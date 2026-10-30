@@ -35,6 +35,23 @@ pub enum Primitive {
 }
 
 impl Primitive {
+    /// Every primitive, in declaration order.
+    pub const ALL: [Self; 13] = [
+        Self::Bool,
+        Self::I8,
+        Self::U8,
+        Self::I16,
+        Self::U16,
+        Self::I32,
+        Self::U32,
+        Self::I64,
+        Self::U64,
+        Self::ISize,
+        Self::USize,
+        Self::F32,
+        Self::F64,
+    ];
+
     /// Returns the Rust spelling of the primitive.
     ///
     /// The returned string is the Rust keyword or primitive type name.
@@ -65,22 +82,6 @@ impl Primitive {
             .into_iter()
             .find(|primitive| primitive.rust_name() == name)
     }
-
-    const ALL: [Self; 13] = [
-        Self::Bool,
-        Self::I8,
-        Self::U8,
-        Self::I16,
-        Self::U16,
-        Self::I32,
-        Self::U32,
-        Self::I64,
-        Self::U64,
-        Self::ISize,
-        Self::USize,
-        Self::F32,
-        Self::F64,
-    ];
 }
 
 #[cfg(test)]
