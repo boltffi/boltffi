@@ -17,7 +17,7 @@ repository = "https://github.com/boltffi/boltffi"
 
 [workspace.dependencies]
 boltffi = { version = "0.32.1", path = "boltffi" }
-boltffi_core = { version = "0.32.1", path = "boltffi_core" }
+boltffi_core = { version = "0.32.1", path = "boltffi_core", default-features = false }
 boltffi_macros = { version = "0.32.1", path = "boltffi_macros" }
 boltffi_bindgen = { version = "0.32.1", path = "boltffi_bindgen" }
 boltffi_ast = { version = "0.32.1", path = "boltffi_ast" }
