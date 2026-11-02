@@ -301,7 +301,7 @@ mod tests {
             PackageInfo::new("demo", version.map(str::to_owned)),
         )
         .expect("source should scan");
-        lower::<Native>(&source).expect("source should lower")
+        lower::<Native>(&boltffi_testing::compiled(source)).expect("source should lower")
     }
 
     fn render(host: RubyCExtHost, source: &str) -> GeneratedOutput {

@@ -32,13 +32,6 @@ pub struct ConstantPath(Vec<Constant>);
 pub struct Literal(String);
 
 impl LanguageSyntax for Syntax {
-    // The table lists the keyword tokens from Prism 1.9, the Ruby 4.1 grammar.
-    // The `ruby-prism` Rust API exposes only `parse`, not a keyword table.
-    // A parse per candidate name also adds a `bindgen` build step for all users.
-    // `__END__` is not a keyword, but Ruby treats the marker as end of source.
-    // The table rejects `__END__` as an identifier name for that reason.
-    // Ruby adds keywords rarely, because a new keyword breaks valid programs.
-    // Update this table when BoltFFI raises the supported Ruby version.
     const KEYWORDS: &'static [&'static str] = &[
         "BEGIN",
         "END",
