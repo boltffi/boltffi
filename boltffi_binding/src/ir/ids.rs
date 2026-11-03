@@ -94,7 +94,6 @@ binding_id! {
 /// `DeclarationId::Function(FunctionId::from_raw(0))` share the same raw value but
 /// are distinct `DeclarationId`s; both can coexist in the same contract.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-#[non_exhaustive]
 pub enum DeclarationId {
     /// Record id.
     Record(RecordId),

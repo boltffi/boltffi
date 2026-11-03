@@ -31,7 +31,6 @@ pub struct Scalar<T>(PhantomData<T>);
 /// Recorded inside the operation tree so a deserialized expression still
 /// knows what arithmetic precision to use.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[non_exhaustive]
 pub enum ScalarTy {
     /// Primitive scalar.
     Primitive(Primitive),
@@ -66,7 +65,6 @@ impl BinderId {
 /// `Binder` references the element bound by an enclosing repeated
 /// operation.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[non_exhaustive]
 pub enum ValueRoot {
     /// The value currently being encoded or decoded.
     SelfValue,
@@ -261,7 +259,6 @@ impl<T> Op<Scalar<T>> {
 /// directly. The untyped node still has to be public for inspection and
 /// serialization.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[non_exhaustive]
 pub enum OpNode {
     /// Reference to a value in scope.
     Value(ValueRef),
@@ -300,7 +297,6 @@ pub enum OpNode {
 /// asks for the encoded byte count of a value. Targets render these with
 /// whatever idiomatic call their language provides.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[non_exhaustive]
 pub enum IntrinsicOp {
     /// UTF-8 byte length of a string.
     Utf8ByteCount,

@@ -18,10 +18,6 @@ impl LowerError {
         Self { kind }
     }
 
-    pub(crate) fn unsupported_declaration(family: DeclarationFamily) -> Self {
-        Self::new(LowerErrorKind::UnsupportedDeclaration(family))
-    }
-
     pub(crate) fn unsupported_type(unsupported: UnsupportedType) -> Self {
         Self::new(LowerErrorKind::UnsupportedType(unsupported))
     }
@@ -85,6 +81,14 @@ impl LowerError {
         Self::new(LowerErrorKind::InvalidAlignment(bytes))
     }
 
+    pub(crate) fn uncompiled_record(id: impl fmt::Display) -> Self {
+        Self::new(LowerErrorKind::UncompiledRecord(id.to_string()))
+    }
+
+    pub(crate) fn compiled_layout_mismatch(id: impl fmt::Display) -> Self {
+        Self::new(LowerErrorKind::CompiledLayoutMismatch(id.to_string()))
+    }
+
     pub(crate) fn discriminant_overflow() -> Self {
         Self::new(LowerErrorKind::DiscriminantOverflow)
     }
@@ -106,9 +110,6 @@ impl LowerError {
 impl fmt::Display for LowerError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.kind {
-            LowerErrorKind::UnsupportedDeclaration(family) => {
-                write!(formatter, "{} lowering is not implemented", family)
-            }
             LowerErrorKind::UnsupportedType(
                 UnsupportedType::MutableClassReceiverRequiresUnsafeSingleThreaded,
             ) => formatter.write_str(
@@ -169,6 +170,18 @@ impl fmt::Display for LowerError {
             LowerErrorKind::InvalidAlignment(alignment) => {
                 write!(formatter, "invalid record alignment {alignment}")
             }
+            LowerErrorKind::UncompiledRecord(id) => {
+                write!(
+                    formatter,
+                    "record `{id}` carries no crossing from a compiled artifact"
+                )
+            }
+            LowerErrorKind::CompiledLayoutMismatch(id) => {
+                write!(
+                    formatter,
+                    "compiled layout of record `{id}` does not have one offset per field"
+                )
+            }
             LowerErrorKind::DiscriminantOverflow => {
                 formatter.write_str("enum discriminant overflow")
             }
@@ -196,8 +209,6 @@ impl Error for LowerError {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum LowerErrorKind {
-    /// A top-level declaration family is not lowered by this slice yet.
-    UnsupportedDeclaration(DeclarationFamily),
     /// A source type has no binding-IR representation yet.
     UnsupportedType(UnsupportedType),
     /// A function declaration carried a non-function source placement.
@@ -238,6 +249,11 @@ pub enum LowerErrorKind {
     UnknownFunction(String),
     /// A computed record alignment was not a valid ABI alignment.
     InvalidAlignment(u64),
+    /// A record carries no crossing rustc compiled for it, and lowering was
+    /// given no decision for it either.
+    UncompiledRecord(String),
+    /// A record's compiled layout does not have one offset per field.
+    CompiledLayoutMismatch(String),
     /// An enum discriminant sequence overflowed `i128`.
     DiscriminantOverflow,
     /// A data enum variant index could not fit in a variant tag.

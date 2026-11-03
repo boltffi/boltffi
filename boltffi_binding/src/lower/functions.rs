@@ -71,6 +71,7 @@ mod tests {
         TypeRef, ValueRef, Wasm32, native, wasm32,
     };
 
+    #[derive(Clone)]
     struct TestContract {
         source: SourceContract,
     }
@@ -98,7 +99,7 @@ mod tests {
         }
 
         fn lower<S: SurfaceLower>(self) -> Result<Bindings<S>, LowerError> {
-            lower::<S>(&self.source)
+            lower::<S>(&boltffi_testing::compiled(self.source.clone()))
         }
 
         fn lower_ok<S: SurfaceLower>(self) -> Bindings<S> {
@@ -252,7 +253,7 @@ mod tests {
     }
 
     #[test]
-    fn string_param_lowers_to_encoded_with_native_slice_shape() {
+    fn string_param_lowers_to_encoded_with_native_span_shape() {
         let mut greet = function("demo::greet", "greet");
         greet.parameters = vec![value_param("name", TypeExpr::String)];
         greet.returns = ReturnDef::value(TypeExpr::String);
@@ -266,7 +267,7 @@ mod tests {
             ParamPlan::Encoded {
                 ty: TypeRef::String,
                 codec,
-                shape: native::BufferShape::Slice,
+                shape: native::BufferShape::Span,
                 receive: Receive::ByValue,
             } => {
                 assert_eq!(
@@ -275,7 +276,7 @@ mod tests {
                 );
                 assert_eq!(codec.root(), &CodecNode::String);
             }
-            other => panic!("expected encoded String param with slice shape, got {other:?}"),
+            other => panic!("expected encoded String param with span shape, got {other:?}"),
         }
         match callable.returns().plan() {
             ReturnPlan::EncodedViaReturnSlot {
@@ -333,16 +334,16 @@ mod tests {
             ReturnPlan::EncodedViaReturnSlot {
                 ty: TypeRef::String,
                 codec,
-                shape: wasm32::BufferShape::Packed,
+                shape: wasm32::BufferShape::Buffer,
             } => {
                 assert_eq!(codec.root(), &CodecNode::Utf8String);
             }
-            other => panic!("expected wasm32 packed string return, got {other:?}"),
+            other => panic!("expected wasm32 string buffer return, got {other:?}"),
         }
     }
 
     #[test]
-    fn result_return_splits_into_lift_and_encoded_error() {
+    fn result_success_keeps_its_plain_plan_beside_the_encoded_error() {
         let mut try_open = function("demo::try_open", "try_open");
         try_open.returns = ReturnDef::value(TypeExpr::result(
             TypeExpr::Primitive(Primitive::I32),
@@ -356,7 +357,7 @@ mod tests {
 
         assert_eq!(
             callable.returns().plan(),
-            &ReturnPlan::DirectViaOutPointer {
+            &ReturnPlan::DirectViaReturnSlot {
                 ty: DirectValueType::Primitive(BindingPrimitive::I32),
             }
         );
@@ -550,7 +551,7 @@ mod tests {
     }
 
     #[test]
-    fn async_result_vec_success_falls_back_to_encoded_out_pointer() {
+    fn async_result_vec_success_keeps_its_direct_vector_plan() {
         let mut load_all = function("demo::load_all", "load_all");
         load_all.execution = ExecutionKind::Async;
         load_all.returns = ReturnDef::value(TypeExpr::result(
@@ -563,25 +564,10 @@ mod tests {
             .lower_ok::<Native>();
         let callable = first_function(&bindings).callable();
 
-        match callable.returns().plan() {
-            ReturnPlan::EncodedViaOutPointer { ty, codec, shape } => {
-                assert_eq!(
-                    ty,
-                    &TypeRef::Sequence(Box::new(TypeRef::Primitive(BindingPrimitive::I32)))
-                );
-                match codec.root() {
-                    CodecNode::Sequence { element, .. } => {
-                        assert_eq!(
-                            element.as_ref(),
-                            &CodecNode::Primitive(BindingPrimitive::I32)
-                        );
-                    }
-                    other => panic!("expected sequence codec, got {other:?}"),
-                }
-                assert_eq!(shape, &native::BufferShape::Buffer);
-            }
-            other => panic!("expected encoded async result vec success, got {other:?}"),
-        }
+        assert!(matches!(
+            callable.returns().plan(),
+            ReturnPlan::DirectVecViaReturnSlot { .. }
+        ));
         assert_native_string_error(callable.error());
     }
 
@@ -702,7 +688,7 @@ mod tests {
         assert_eq!(
             symbol_names(&bindings),
             vec![
-                "boltffi_method_record_4demo5Point4free",
+                "boltffi_method_data_4demo5Point4free",
                 "boltffi_function_4demo5Point4free",
             ]
         );
@@ -991,45 +977,57 @@ mod tests {
     }
 
     #[test]
-    fn result_option_primitive_ok_does_not_specialize() {
-        let bindings = TestContract::new()
-            .with_function(returning(
-                "demo::try_count",
-                "try_count",
-                TypeExpr::result(
-                    TypeExpr::option(TypeExpr::Primitive(Primitive::I32)),
-                    TypeExpr::String,
-                ),
-            ))
-            .lower_ok::<Native>();
-        let callable = first_function(&bindings).callable();
-
-        assert!(matches!(
-            callable.returns().plan(),
-            ReturnPlan::EncodedViaOutPointer { .. }
+    fn result_option_primitive_success_specializes_like_a_plain_return() {
+        let contract = TestContract::new().with_function(returning(
+            "demo::try_count",
+            "try_count",
+            TypeExpr::result(
+                TypeExpr::option(TypeExpr::Primitive(Primitive::I32)),
+                TypeExpr::String,
+            ),
         ));
-        assert_native_string_error(callable.error());
+        let native = contract.clone().lower_ok::<Native>();
+        let wasm32 = contract.lower_ok::<Wasm32>();
+
+        assert_eq!(
+            first_function(&native).callable().returns().plan(),
+            &ReturnPlan::ScalarOptionViaReturnSlot {
+                primitive: BindingPrimitive::I32,
+                enum_target: None,
+            }
+        );
+        assert_native_string_error(first_function(&native).callable().error());
+        assert_eq!(
+            first_function(&wasm32).callable().returns().plan(),
+            &ReturnPlan::ScalarOptionViaReturnSlot {
+                primitive: BindingPrimitive::I32,
+                enum_target: None,
+            }
+        );
     }
 
     #[test]
-    fn result_vec_primitive_ok_does_not_specialize() {
-        let bindings = TestContract::new()
-            .with_function(returning(
-                "demo::try_samples",
-                "try_samples",
-                TypeExpr::result(
-                    TypeExpr::vec(TypeExpr::Primitive(Primitive::F64)),
-                    TypeExpr::String,
-                ),
-            ))
-            .lower_ok::<Native>();
-        let callable = first_function(&bindings).callable();
+    fn result_vec_primitive_success_specializes_like_a_plain_return() {
+        let contract = TestContract::new().with_function(returning(
+            "demo::try_samples",
+            "try_samples",
+            TypeExpr::result(
+                TypeExpr::vec(TypeExpr::Primitive(Primitive::F64)),
+                TypeExpr::String,
+            ),
+        ));
+        let native = contract.clone().lower_ok::<Native>();
+        let wasm32 = contract.lower_ok::<Wasm32>();
 
         assert!(matches!(
-            callable.returns().plan(),
-            ReturnPlan::EncodedViaOutPointer { .. }
+            first_function(&native).callable().returns().plan(),
+            ReturnPlan::DirectVecViaReturnSlot { .. }
         ));
-        assert_native_string_error(callable.error());
+        assert_native_string_error(first_function(&native).callable().error());
+        assert!(matches!(
+            first_function(&wasm32).callable().returns().plan(),
+            ReturnPlan::DirectVecViaReturnSlot { .. }
+        ));
     }
 
     #[test]
@@ -1144,6 +1142,7 @@ mod tests {
             &ParamPlan::DirectVec {
                 element: DirectVectorElementType::primitive(BindingPrimitive::U32)
                     .expect("u32 is a direct-vector primitive"),
+                shape: native::BufferShape::Span,
                 receive: Receive::ByValue,
             }
         );
@@ -1165,6 +1164,7 @@ mod tests {
             &ParamPlan::DirectVec {
                 element: DirectVectorElementType::primitive(BindingPrimitive::U32)
                     .expect("u32 is a direct-vector primitive"),
+                shape: wasm32::BufferShape::Span,
                 receive: Receive::ByValue,
             }
         );
@@ -1264,13 +1264,14 @@ mod tests {
             &ParamPlan::DirectVec {
                 element: DirectVectorElementType::primitive(BindingPrimitive::U32)
                     .expect("u32 is a direct-vector primitive"),
+                shape: native::BufferShape::Span,
                 receive: Receive::ByRef,
             }
         );
     }
 
     #[test]
-    fn mut_slice_primitive_param_lowers_to_mutable_direct_vec() {
+    fn mut_slice_primitive_param_lowers_to_a_writable_span() {
         let mut decl = function("demo::increment", "increment");
         decl.parameters = vec![ParameterDef {
             name: name("values").into(),
@@ -1288,6 +1289,7 @@ mod tests {
             &ParamPlan::DirectVec {
                 element: DirectVectorElementType::primitive(BindingPrimitive::U64)
                     .expect("u64 is a direct-vector primitive"),
+                shape: native::BufferShape::SpanMut,
                 receive: Receive::ByMutRef,
             }
         );

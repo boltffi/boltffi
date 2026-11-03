@@ -104,15 +104,15 @@ mod tests {
         CanonicalName as SourceName, CustomRemoteType, CustomTypeConverter, CustomTypeConverters,
         CustomTypeDef, CustomTypeId as SourceCustomTypeId, DefaultValue as SourceDefaultValue,
         DeprecationInfo as SourceDeprecationInfo, DocComment as SourceDocComment, FieldDef,
-        PackageInfo as SourcePackage, ParameterDef, Path as SourcePath, Primitive, RecordDef,
-        ReturnDef, SourceContract, TypeExpr,
+        PackageInfo as SourcePackage, ParameterDef, ParameterPassing, Path as SourcePath,
+        Primitive, RecordDef, ReturnDef, SourceContract, TypeExpr,
     };
 
     use crate::lower::{LowerError, LowerErrorKind, UnsupportedType, lower};
     use crate::{
         Bindings, CanonicalName, CodecNode, CustomTypeDecl, CustomTypeId, Decl, DefaultValue,
-        Native, ParamPlan, Primitive as BindingPrimitive, Receive, RecordDecl, RecordId,
-        ReturnPlan, SurfaceLower, TypeRef, Wasm32,
+        DirectValueType, Native, ParamPlan, Primitive as BindingPrimitive, Receive, RecordDecl,
+        RecordId, ReturnPlan, SurfaceLower, TypeRef, Wasm32,
     };
 
     fn package() -> SourceContract {
@@ -149,12 +149,39 @@ mod tests {
         TypeExpr::custom(id.into(), SourcePath::single(path))
     }
 
+    fn open_function(repr: TypeExpr, passing: ParameterPassing) -> Bindings<Native> {
+        let mut contract = package();
+        contract
+            .customs
+            .push(custom_type("demo::Handle", "Handle", repr));
+        let mut function =
+            boltffi_ast::FunctionDef::new(boltffi_ast::FunctionId::new("demo::open"), name("open"));
+        let mut handle = ParameterDef::value(name("handle"), custom_ref("demo::Handle", "Handle"));
+        handle.passing = passing;
+        function.parameters = vec![handle];
+        function.returns = ReturnDef::value(custom_ref("demo::Handle", "Handle"));
+        contract.functions.push(function);
+        lower::<Native>(&boltffi_testing::compiled(contract.clone()))
+            .expect("contract should lower")
+    }
+
+    fn open_callable(bindings: &Bindings<Native>) -> &crate::ExportedCallable<Native> {
+        bindings
+            .decls()
+            .iter()
+            .find_map(|decl| match decl {
+                Decl::Function(function) => Some(function.callable()),
+                _ => None,
+            })
+            .expect("expected function declaration")
+    }
+
     fn lower_customs<S: SurfaceLower>(
         customs: Vec<CustomTypeDef>,
     ) -> Result<Bindings<S>, LowerError> {
         let mut contract = package();
         contract.customs = customs;
-        lower::<S>(&contract)
+        lower::<S>(&boltffi_testing::compiled(contract.clone()))
     }
 
     fn lower_customs_ok<S: SurfaceLower>(customs: Vec<CustomTypeDef>) -> Bindings<S> {
@@ -246,7 +273,8 @@ mod tests {
             record_type("demo::Point", "Point"),
         ));
 
-        let bindings = lower::<Native>(&contract).expect("contract should lower");
+        let bindings = lower::<Native>(&boltffi_testing::compiled(contract.clone()))
+            .expect("contract should lower");
         let decl = custom_decls(&bindings)[0];
 
         assert_eq!(
@@ -323,63 +351,84 @@ mod tests {
     }
 
     #[test]
-    fn function_referencing_custom_type_lowers_through_type_ref_custom() {
-        let mut contract = package();
-        contract.customs.push(custom_type(
-            "demo::Handle",
-            "Handle",
+    fn a_custom_type_over_a_number_crosses_as_that_number() {
+        let bindings = open_function(TypeExpr::Primitive(Primitive::U64), ParameterPassing::Value);
+        let callable = open_callable(&bindings);
+
+        assert_eq!(
+            callable.params()[0].as_value().unwrap(),
+            &ParamPlan::Custom {
+                id: CustomTypeId::from_raw(0),
+                representation: Box::new(ParamPlan::Direct {
+                    ty: DirectValueType::primitive(BindingPrimitive::U64),
+                    receive: Receive::ByValue,
+                }),
+            }
+        );
+        assert_eq!(
+            callable.returns().plan(),
+            &ReturnPlan::Custom {
+                id: CustomTypeId::from_raw(0),
+                representation: Box::new(ReturnPlan::DirectViaReturnSlot {
+                    ty: DirectValueType::primitive(BindingPrimitive::U64),
+                }),
+            }
+        );
+    }
+
+    #[test]
+    fn a_borrowed_custom_type_crosses_encoded() {
+        let bindings = open_function(TypeExpr::Primitive(Primitive::U64), ParameterPassing::Ref);
+        let callable = open_callable(&bindings);
+
+        match callable.params()[0].as_value().unwrap() {
+            ParamPlan::Encoded { codec, receive, .. } => {
+                assert_eq!(*receive, Receive::ByRef);
+                assert!(matches!(codec.root(), CodecNode::Custom { .. }));
+            }
+            other => panic!("expected an encoded custom parameter, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_mutably_borrowed_custom_type_crosses_encoded_with_its_writeback() {
+        let bindings = open_function(
             TypeExpr::Primitive(Primitive::U64),
-        ));
-        let mut function =
-            boltffi_ast::FunctionDef::new(boltffi_ast::FunctionId::new("demo::open"), name("open"));
-        function.parameters = vec![ParameterDef::value(
-            name("handle"),
-            custom_ref("demo::Handle", "Handle"),
-        )];
-        function.returns = ReturnDef::value(custom_ref("demo::Handle", "Handle"));
-        contract.functions.push(function);
+            ParameterPassing::RefMut,
+        );
+        let callable = open_callable(&bindings);
 
-        let bindings = lower::<Native>(&contract).expect("contract should lower");
-        let function = bindings
-            .decls()
-            .iter()
-            .find_map(|decl| match decl {
-                Decl::Function(function) => Some(function.as_ref()),
-                _ => None,
-            })
-            .expect("expected function declaration");
+        match callable.params()[0].as_value().unwrap() {
+            ParamPlan::Encoded { codec, receive, .. } => {
+                assert_eq!(*receive, Receive::ByMutRef);
+                assert!(matches!(codec.root(), CodecNode::Custom { .. }));
+            }
+            other => panic!("expected an encoded custom parameter, got {other:?}"),
+        }
+    }
 
-        match function.callable().params()[0].as_value().unwrap() {
-            ParamPlan::Encoded {
-                ty,
-                receive: Receive::ByValue,
-                codec,
+    #[test]
+    fn a_custom_type_over_a_string_crosses_encoded_as_that_string() {
+        let bindings = open_function(TypeExpr::String, ParameterPassing::Value);
+        let callable = open_callable(&bindings);
+
+        match callable.params()[0].as_value().unwrap() {
+            ParamPlan::Encoded { codec, .. } => assert_eq!(
+                codec.root(),
+                &CodecNode::Custom {
+                    id: CustomTypeId::from_raw(0),
+                    representation: Box::new(CodecNode::String),
+                }
+            ),
+            other => panic!("expected an encoded custom parameter, got {other:?}"),
+        }
+        assert!(matches!(
+            callable.returns().plan(),
+            ReturnPlan::EncodedViaReturnSlot {
+                ty: TypeRef::Custom(_),
                 ..
-            } => {
-                assert_eq!(ty, &TypeRef::Custom(CustomTypeId::from_raw(0)));
-                assert_eq!(
-                    codec.root(),
-                    &CodecNode::Custom {
-                        id: CustomTypeId::from_raw(0),
-                        representation: Box::new(CodecNode::Primitive(BindingPrimitive::U64)),
-                    }
-                );
             }
-            other => panic!("expected encoded custom param, got {other:?}"),
-        }
-        match function.callable().returns().plan() {
-            ReturnPlan::EncodedViaReturnSlot { ty, codec, .. } => {
-                assert_eq!(ty, &TypeRef::Custom(CustomTypeId::from_raw(0)));
-                assert_eq!(
-                    codec.root(),
-                    &CodecNode::Custom {
-                        id: CustomTypeId::from_raw(0),
-                        representation: Box::new(CodecNode::Primitive(BindingPrimitive::U64)),
-                    }
-                );
-            }
-            other => panic!("expected encoded custom return, got {other:?}"),
-        }
+        ));
     }
 
     /// A record whose only field is the custom type `demo::Limit` with a
@@ -403,7 +452,8 @@ mod tests {
             TypeExpr::Primitive(Primitive::U32),
         )));
 
-        let bindings = lower::<Native>(&contract).expect("contract should lower");
+        let bindings = lower::<Native>(&boltffi_testing::compiled(contract.clone()))
+            .expect("contract should lower");
         let record = bindings
             .decls()
             .iter()
@@ -426,7 +476,7 @@ mod tests {
     fn none_default_rejects_on_a_custom_type_not_represented_as_an_option() {
         let contract = none_default_on_custom_field(TypeExpr::Primitive(Primitive::U32));
 
-        let error = lower::<Native>(&contract)
+        let error = lower::<Native>(&boltffi_testing::compiled(contract.clone()))
             .expect_err("a custom type represented as u32 cannot default to None");
 
         assert!(matches!(

@@ -21,7 +21,6 @@ use crate::{
 /// `[UserProfile]?` in Swift or `list[UserProfile] | None` in Python is a
 /// later decision.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[non_exhaustive]
 pub enum TypeRef {
     /// Primitive scalar value.
     Primitive(Primitive),
@@ -196,11 +195,6 @@ impl<'de> Deserialize<'de> for DirectVectorPrimitive {
     where
         D: Deserializer<'de>,
     {
-        // `u8` is admitted here even though [`Self::new`] rejects it, because
-        // [`Self::writable_bytes`] mints one for `&mut [u8]` and metadata has
-        // to round-trip what lowering produced. The invariant that byte
-        // buffers do not take this transport is enforced at the one place that
-        // decides it, not at the decoder.
         Ok(Self(Primitive::deserialize(deserializer)?))
     }
 }
@@ -275,7 +269,6 @@ impl<'de> Deserialize<'de> for DirectFieldType {
 
 /// Element type admitted by direct-vector transport.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[non_exhaustive]
 pub enum DirectVectorElementType {
     /// Primitive element copied directly.
     Primitive(DirectVectorPrimitive),
@@ -285,7 +278,6 @@ pub enum DirectVectorElementType {
 
 /// Value type admitted by direct ABI transport.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[non_exhaustive]
 pub enum DirectValueType {
     /// Primitive scalar copied directly.
     Primitive(Primitive),
@@ -324,6 +316,14 @@ impl DirectVectorElementType {
     /// Returns a direct-vector element for a direct record.
     pub const fn record(record: RecordId) -> Self {
         Self::Record(record)
+    }
+
+    /// Returns the direct value one element crosses as.
+    pub const fn value(&self) -> DirectValueType {
+        match self {
+            Self::Primitive(primitive) => DirectValueType::Primitive(primitive.primitive()),
+            Self::Record(record) => DirectValueType::Record(*record),
+        }
     }
 }
 
@@ -460,7 +460,6 @@ impl TypeRefWalker {
 /// `ReturnTypeRef::Value(TypeRef::Primitive(Primitive::I32))` for
 /// `fn count() -> i32`.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[non_exhaustive]
 pub enum ReturnTypeRef {
     /// The callable returns no value.
     Void,
@@ -482,7 +481,6 @@ pub enum ReturnTypeRef {
 /// as `HandleTarget::Class(engine_id)`. A foreign-implemented callback
 /// trait is `HandleTarget::Callback(listener_id)`.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[non_exhaustive]
 pub enum HandleTarget {
     /// Class instance owned by Rust.
     Class(ClassId),
@@ -500,7 +498,6 @@ pub enum HandleTarget {
 /// the carrier is the same width and a zero/null sentinel encodes the
 /// absent state.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[non_exhaustive]
 pub enum HandlePresence {
     /// Caller must supply a live handle.
     Required,

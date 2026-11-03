@@ -1,17 +1,13 @@
-use boltffi_ast::{
-    Primitive as SourcePrimitive, RecordDef as SourceRecord, ReprAttr, ReprItem, TypeExpr,
-};
+use boltffi_ast::{RecordDef as SourceRecord, TypeExpr};
 
 use crate::{
-    CanonicalName, DirectFieldDecl, DirectFieldType, DirectRecordDecl, EncodedFieldDecl,
-    EncodedRecordDecl, ExportedMethodDecl, FieldKey, InitializerDecl, NativeSymbol, RecordDecl,
-    ValueRef,
+    CanonicalName, DirectFieldDecl, DirectRecordDecl, EncodedFieldDecl, EncodedRecordDecl,
+    ExportedMethodDecl, FieldKey, InitializerDecl, NativeSymbol, RecordDecl, ValueRef,
 };
 
 use super::{
     LowerError, codecs, error::UnsupportedType, ids::DeclarationIds, index::Index, layout,
-    layout::PortableAlignment, metadata, methods, primitive, surface::SurfaceLower,
-    symbol::SymbolAllocator, types,
+    metadata, methods, primitive, surface::SurfaceLower, symbol::SymbolAllocator, types,
 };
 
 /// Lowers every record in the source contract.
@@ -36,70 +32,14 @@ pub fn lower<S: SurfaceLower>(
         .collect()
 }
 
-/// Reports whether a source record crosses by direct memory.
-///
-/// Exposed to the codec lane so a nested `TypeExpr::Record(id)` can
-/// pick `DirectRecord` vs `EncodedRecord` from the same predicate the
-/// record's own declaration uses.
-///
-/// A record with no `repr` items qualifies because `#[data]` materializes
-/// `#[repr(C)]` on the emitted struct; expansion verifies the resulting
-/// layout against the lowered record layout with compile-time assertions.
-/// `repr(C)` with `align(N)` or `packed(N)` qualifies only while the
-/// modifier leaves that layout unchanged on every supported ABI; any other
-/// repr keeps the layout intent it wrote and crosses encoded. Records whose
-/// size or field offsets change between supported native ABI alignment
-/// profiles also cross encoded.
-pub fn is_direct(record: &SourceRecord) -> bool {
-    direct_record_fields(
-        &record.repr,
-        record.fields.iter().map(|field| match &field.type_expr {
-            TypeExpr::Primitive(field_primitive) => Some(*field_primitive),
-            _ => None,
-        }),
-    )
-}
-
-/// Classifies record fields for direct-vs-encoded crossing from the
-/// record's repr and per-field primitives, `None` marking a field whose
-/// type is not a primitive.
-///
-/// The record classification rule itself, split out of `is_direct` and
-/// exported so a lane that cannot run the full lowering pass classifies a
-/// record through the same rule: at least one field, every field an
-/// admissible fixed-width primitive, byte layout agreement across the
-/// supported native ABI alignment profiles, and a repr that keeps the
-/// natural `repr(C)` layout.
-pub fn direct_record_fields<I>(repr: &ReprAttr, field_primitives: I) -> bool
-where
-    I: IntoIterator<Item = Option<SourcePrimitive>>,
-{
-    let Some(field_types) = field_primitives
-        .into_iter()
-        .map(|field_primitive| {
-            field_primitive.and_then(|field_primitive| DirectFieldType::new(field_primitive.into()))
-        })
-        .collect::<Option<Vec<_>>>()
-    else {
-        return false;
-    };
-    !field_types.is_empty()
-        && layout::portable_alignment(&field_types)
-            .is_some_and(|alignment| keeps_natural_c_layout(repr, &alignment))
-}
-
-/// `align(N)` must not raise the alignment under the narrowest profile and
-/// `packed(N)` must not lower it under the widest, so the compiled struct
-/// has the natural layout the C bridge declares on every supported ABI.
-fn keeps_natural_c_layout(repr: &ReprAttr, alignment: &PortableAlignment) -> bool {
-    repr.items.is_empty()
-        || (repr.items.iter().any(|item| matches!(item, ReprItem::C))
-            && repr.items.iter().all(|item| match item {
-                ReprItem::C => true,
-                ReprItem::Align(bytes) => u64::from(*bytes) <= alignment.least,
-                ReprItem::Packed(bytes) => u64::from(bytes.unwrap_or(1)) >= alignment.greatest,
-                _ => false,
-            }))
+/// A decision on how a record crosses, given to lowering for a record that
+/// has not been compiled yet.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecordCrossing {
+    /// As its own `#[repr(C)]` memory.
+    Memory,
+    /// As its encoding.
+    Encoded,
 }
 
 fn lower_one<S: SurfaceLower>(
@@ -110,7 +50,7 @@ fn lower_one<S: SurfaceLower>(
 ) -> Result<RecordDecl<S>, LowerError> {
     let initializers = methods::lower_record_initializers::<S>(index, ids, allocator, record)?;
     let record_methods = methods::lower_record_methods::<S>(index, ids, allocator, record)?;
-    if is_direct(record) {
+    if index.crosses_as_memory(record)? {
         lower_direct(index, ids, record, initializers, record_methods).map(RecordDecl::direct)
     } else {
         lower_encoded(index, ids, record, initializers, record_methods).map(RecordDecl::encoded)
@@ -150,7 +90,7 @@ fn lower_direct<S: SurfaceLower>(
         fields,
         initializers,
         record_methods,
-        layout::compute(record)?,
+        layout::compiled(record, index.record_memory(record)?)?,
     ))
 }
 
@@ -210,12 +150,13 @@ fn lower_encoded<S: SurfaceLower>(
 #[cfg(test)]
 mod tests {
     use boltffi_ast::{
-        CanonicalName as SourceName, DefaultValue as SourceDefaultValue,
+        CanonicalName as SourceName, CompiledRecord, DefaultValue as SourceDefaultValue,
         DeprecationInfo as SourceDeprecationInfo, DocComment as SourceDocComment, EnumDef,
         ExecutionKind, FieldDef, FnSig, FnTrait, FnTraitKind, IntegerLiteral, MapKind, MethodDef,
         MethodId as SourceMethodId, PackageInfo as SourcePackage, ParameterDef, ParameterPassing,
-        Path as SourcePath, PathRoot, PathSegment, Primitive, Receiver, RecordDef, ReprAttr,
-        ReprItem, ReturnDef, Source, SourceContract, TypeExpr, VariantDef, VariantPayload,
+        Path as SourcePath, PathRoot, PathSegment, Primitive, Receiver, RecordDef, RecordMemory,
+        ReprAttr, ReprItem, ReturnDef, Source, SourceContract, TypeExpr, VariantDef,
+        VariantPayload,
     };
 
     use crate::lower::lower;
@@ -297,33 +238,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn classifies_unannotated_primitive_record_as_direct() {
-        let bindings = lower_record::<Native>(record(
-            "demo::Point",
-            "point",
-            vec![
-                field("x", TypeExpr::Primitive(Primitive::F64)),
-                field("y", TypeExpr::Primitive(Primitive::F64)),
-            ],
-        ));
-        let record = direct_record(&bindings);
-
-        assert_eq!(record.fields().len(), 2);
-        assert_eq!(record.layout().size(), ByteSize::new(16));
-        assert_eq!(
-            record
-                .layout()
-                .fields()
-                .iter()
-                .map(|field| field.offset().get())
-                .collect::<Vec<_>>(),
-            vec![0, 8]
-        );
+    fn memory(size: u64, alignment: u64, offsets: Vec<u64>) -> Option<CompiledRecord> {
+        Some(CompiledRecord::Memory(RecordMemory {
+            size,
+            alignment,
+            offsets,
+        }))
     }
 
     #[test]
-    fn lays_out_direct_record_with_padding() {
+    fn a_record_compiled_as_memory_lowers_direct_with_the_compiled_layout() {
         let mut source = record(
             "demo::Header",
             "header",
@@ -332,7 +256,7 @@ mod tests {
                 field("count", TypeExpr::Primitive(Primitive::U32)),
             ],
         );
-        source.repr = ReprAttr::new(vec![ReprItem::C]);
+        source.compiled = memory(8, 4, vec![0, 4]);
         let bindings = lower_record::<Native>(source);
         let record = direct_record(&bindings);
 
@@ -350,190 +274,55 @@ mod tests {
     }
 
     #[test]
-    fn classifies_empty_record_as_encoded() {
-        let bindings = lower_record::<Native>(record("demo::Empty", "empty", Vec::new()));
-        let record = encoded_record(&bindings);
-
-        assert_eq!(record.fields().len(), 0);
-    }
-
-    #[test]
-    fn classifies_platform_sized_field_as_encoded() {
-        let bindings = lower_record::<Native>(record(
-            "demo::Index",
-            "index",
-            vec![field("raw", TypeExpr::Primitive(Primitive::USize))],
-        ));
-
-        encoded_record(&bindings);
-    }
-
-    #[test]
-    fn classifies_abi_variant_primitive_record_as_encoded() {
-        let bindings = lower_record::<Native>(record(
-            "demo::Trade",
-            "trade",
+    fn a_record_compiled_as_its_encoding_lowers_encoded() {
+        let mut source = record(
+            "demo::Pair",
+            "pair",
             vec![
-                field("id", TypeExpr::Primitive(Primitive::I64)),
-                field("symbol_id", TypeExpr::Primitive(Primitive::I32)),
-                field("price", TypeExpr::Primitive(Primitive::F64)),
+                field("x", TypeExpr::Primitive(Primitive::F64)),
+                field("y", TypeExpr::Primitive(Primitive::F64)),
             ],
-        ));
-
-        encoded_record(&bindings);
-    }
-
-    #[test]
-    fn a_lookup_record_classifies_like_its_resolved_copy() {
-        let slot = TypeExpr::record(
-            format!("{}0", crate::SLOT_ID_PREFIX).into(),
-            SourcePath::single("Other"),
         );
-        let resolved = [
-            TypeExpr::record("demo::Other".into(), SourcePath::single("Other")),
-            TypeExpr::enumeration("demo::Other".into(), SourcePath::single("Other")),
-            TypeExpr::class("demo::Other".into(), SourcePath::single("Other")),
-        ];
-        let with = |type_expr: TypeExpr| {
-            record(
-                "demo::Pair",
-                "pair",
-                vec![
-                    field("x", TypeExpr::Primitive(Primitive::F64)),
-                    field("other", type_expr),
-                ],
-            )
-        };
+        source.compiled = Some(CompiledRecord::Encoded);
 
-        resolved.into_iter().for_each(|type_expr| {
-            assert_eq!(
-                super::is_direct(&with(slot.clone())),
-                super::is_direct(&with(type_expr))
-            );
-        });
-        let data_enum = |type_expr: TypeExpr| {
-            let mut enumeration = EnumDef::new("demo::Shape".into(), name("shape"));
-            enumeration.variants = vec![VariantDef {
-                payload: VariantPayload::Tuple(vec![type_expr]),
-                ..VariantDef::unit(name("holds"))
-            }];
-            enumeration
-        };
-        assert_eq!(
-            crate::lower::enums::is_c_style(&data_enum(slot.clone())),
-            crate::lower::enums::is_c_style(&data_enum(TypeExpr::record(
-                "demo::Other".into(),
-                SourcePath::single("Other"),
-            )))
+        encoded_record(&lower_record::<Native>(source));
+    }
+
+    #[test]
+    fn a_record_without_a_compiled_crossing_does_not_lower() {
+        let mut contract = package();
+        contract.records = vec![record(
+            "demo::Point",
+            "point",
+            vec![field("x", TypeExpr::Primitive(Primitive::F64))],
+        )];
+        let error =
+            lower::<Native>(&contract).expect_err("a record needs the crossing rustc compiled");
+
+        assert!(matches!(
+            error.kind(),
+            LowerErrorKind::UncompiledRecord(id) if id == "demo::Point"
+        ));
+    }
+
+    #[test]
+    fn a_compiled_layout_without_an_offset_per_field_does_not_lower() {
+        let mut source = record(
+            "demo::Point",
+            "point",
+            vec![
+                field("x", TypeExpr::Primitive(Primitive::F64)),
+                field("y", TypeExpr::Primitive(Primitive::F64)),
+            ],
         );
-    }
+        source.compiled = memory(16, 8, vec![0]);
+        let error = lower_record_result::<Native>(source)
+            .expect_err("each field needs its compiled offset");
 
-    #[test]
-    fn classifies_non_primitive_field_as_encoded() {
-        let bindings = lower_record::<Native>(record(
-            "demo::User",
-            "user",
-            vec![field("name", TypeExpr::String)],
+        assert!(matches!(
+            error.kind(),
+            LowerErrorKind::CompiledLayoutMismatch(id) if id == "demo::Point"
         ));
-
-        encoded_record(&bindings);
-    }
-
-    #[test]
-    fn classifies_transparent_record_as_encoded() {
-        let mut record = record(
-            "demo::UserId",
-            "user_id",
-            vec![field("raw", TypeExpr::Primitive(Primitive::U64))],
-        );
-        record.repr = ReprAttr::new(vec![ReprItem::Transparent]);
-
-        let bindings = lower_record::<Native>(record);
-
-        encoded_record(&bindings);
-    }
-
-    fn repr_record(fields: Vec<(&str, Primitive)>, repr: Vec<ReprItem>) -> RecordDef {
-        let mut record = record(
-            "demo::Cell",
-            "cell",
-            fields
-                .into_iter()
-                .map(|(field_name, primitive)| field(field_name, TypeExpr::Primitive(primitive)))
-                .collect(),
-        );
-        record.repr = ReprAttr::new(repr);
-        record
-    }
-
-    #[test]
-    fn classifies_alignment_that_changes_nothing_as_direct() {
-        let bindings = lower_record::<Native>(repr_record(
-            vec![("value", Primitive::U32)],
-            vec![ReprItem::C, ReprItem::Align(4)],
-        ));
-
-        direct_record(&bindings);
-    }
-
-    #[test]
-    fn classifies_over_aligned_record_as_encoded() {
-        let bindings = lower_record::<Native>(repr_record(
-            vec![("a", Primitive::U32), ("b", Primitive::U32)],
-            vec![ReprItem::C, ReprItem::Align(8)],
-        ));
-
-        encoded_record(&bindings);
-    }
-
-    #[test]
-    fn classifies_alignment_raised_only_on_32_bit_x86_as_encoded() {
-        let bindings = lower_record::<Native>(repr_record(
-            vec![("value", Primitive::U64)],
-            vec![ReprItem::C, ReprItem::Align(8)],
-        ));
-
-        encoded_record(&bindings);
-    }
-
-    #[test]
-    fn classifies_packing_that_changes_nothing_as_direct() {
-        let bindings = lower_record::<Native>(repr_record(
-            vec![("tag", Primitive::U8), ("flag", Primitive::Bool)],
-            vec![ReprItem::C, ReprItem::Packed(None)],
-        ));
-
-        direct_record(&bindings);
-    }
-
-    #[test]
-    fn classifies_packed_record_as_encoded() {
-        let bindings = lower_record::<Native>(repr_record(
-            vec![("tag", Primitive::U8), ("count", Primitive::U32)],
-            vec![ReprItem::C, ReprItem::Packed(None)],
-        ));
-
-        encoded_record(&bindings);
-    }
-
-    #[test]
-    fn classifies_packing_below_wide_scalar_alignment_as_encoded() {
-        let bindings = lower_record::<Native>(repr_record(
-            vec![("value", Primitive::U64)],
-            vec![ReprItem::C, ReprItem::Packed(Some(4))],
-        ));
-
-        encoded_record(&bindings);
-    }
-
-    #[test]
-    fn classifies_alignment_without_repr_c_as_encoded() {
-        let bindings = lower_record::<Native>(repr_record(
-            vec![("value", Primitive::U32)],
-            vec![ReprItem::Align(4)],
-        ));
-
-        encoded_record(&bindings);
     }
 
     #[test]
@@ -562,6 +351,7 @@ mod tests {
             ],
         );
         record.repr = ReprAttr::new(vec![ReprItem::C]);
+        record.compiled = memory(16, 8, vec![0, 8]);
         record
     }
 
@@ -604,7 +394,7 @@ mod tests {
     ) -> Result<Bindings<S>, LowerError> {
         let mut contract = package();
         contract.records = records;
-        lower::<S>(&contract)
+        lower::<S>(&boltffi_testing::compiled(contract.clone()))
     }
 
     fn lower_contract<S: SurfaceLower>(
@@ -614,7 +404,7 @@ mod tests {
         let mut contract = package();
         contract.records = records;
         contract.enums = enums;
-        lower::<S>(&contract).expect("record should lower")
+        lower::<S>(&boltffi_testing::compiled(contract.clone())).expect("record should lower")
     }
 
     fn record_methods_at<S: SurfaceLower>(
@@ -670,7 +460,7 @@ mod tests {
         assert_eq!(methods[0].name().parts().len(), 1);
         assert_eq!(
             methods[0].target().name().as_str(),
-            "boltffi_method_record_4demo5Point9translate"
+            "boltffi_method_data_4demo5Point9translate"
         );
 
         let callable = methods[0].callable();
@@ -709,7 +499,7 @@ mod tests {
         assert_eq!(initializers.len(), 1);
         assert_eq!(
             initializers[0].symbol().name().as_str(),
-            "boltffi_init_record_4demo5Point3new"
+            "boltffi_init_data_4demo5Point3new"
         );
         assert_eq!(initializers[0].callable().receiver(), None);
         assert_eq!(initializers[0].callable().params().len(), 2);
@@ -731,12 +521,12 @@ mod tests {
         assert_eq!(initializers.len(), 1);
         assert_eq!(
             initializers[0].symbol().name().as_str(),
-            "boltffi_init_record_4demo5Point7from_xy"
+            "boltffi_init_data_4demo5Point7from_xy"
         );
     }
 
     #[test]
-    fn result_self_initializer_uses_success_out_and_encoded_error() {
+    fn result_self_initializer_carries_success_beside_the_encoded_error() {
         let bindings = lower_point_method::<Native>(method_with(
             "try_new",
             Receiver::None,
@@ -752,11 +542,11 @@ mod tests {
         assert!(record_decl_methods(&bindings).is_empty());
         assert_eq!(
             initializers[0].symbol().name().as_str(),
-            "boltffi_init_record_4demo5Point7try_new"
+            "boltffi_init_data_4demo5Point7try_new"
         );
         assert_eq!(
             initializers[0].callable().returns().plan(),
-            &ReturnPlan::DirectViaOutPointer {
+            &ReturnPlan::DirectViaReturnSlot {
                 ty: DirectValueType::Record(RecordId::from_raw(0)),
             }
         );
@@ -764,7 +554,7 @@ mod tests {
     }
 
     #[test]
-    fn result_self_initializer_on_encoded_record_uses_encoded_success_out() {
+    fn result_self_initializer_on_encoded_record_carries_encoded_success() {
         let mut user = user_record();
         user.methods.push(method_with(
             "try_new",
@@ -783,7 +573,7 @@ mod tests {
         assert!(record.methods().is_empty());
         assert_eq!(
             initializers[0].callable().returns().plan(),
-            &ReturnPlan::EncodedViaOutPointer {
+            &ReturnPlan::EncodedViaReturnSlot {
                 ty: TypeRef::Record(RecordId::from_raw(0)),
                 codec: ReadPlan::new(CodecNode::EncodedRecord(RecordId::from_raw(0))),
                 shape: native::BufferShape::Buffer,
@@ -823,7 +613,7 @@ mod tests {
 
         assert_eq!(
             start_symbol.name().as_str(),
-            "boltffi_method_record_4demo5Point7compute"
+            "boltffi_method_data_4demo5Point7compute"
         );
         match callable.execution() {
             ExecutionDecl::Asynchronous(native::AsyncProtocol::PollHandle {
@@ -837,23 +627,23 @@ mod tests {
                 assert_eq!(handle, &native::HandleCarrier::U64);
                 assert_eq!(
                     poll.name().as_str(),
-                    "boltffi_async_method_record_4demo5Point7compute_poll"
+                    "boltffi_async_method_data_4demo5Point7compute_poll"
                 );
                 assert_eq!(
                     complete.name().as_str(),
-                    "boltffi_async_method_record_4demo5Point7compute_complete"
+                    "boltffi_async_method_data_4demo5Point7compute_complete"
                 );
                 assert_eq!(
                     cancel.name().as_str(),
-                    "boltffi_async_method_record_4demo5Point7compute_cancel"
+                    "boltffi_async_method_data_4demo5Point7compute_cancel"
                 );
                 assert_eq!(
                     free.name().as_str(),
-                    "boltffi_async_method_record_4demo5Point7compute_free"
+                    "boltffi_async_method_data_4demo5Point7compute_free"
                 );
                 assert_eq!(
                     panic_message.name().as_str(),
-                    "boltffi_async_method_record_4demo5Point7compute_panic_message"
+                    "boltffi_async_method_data_4demo5Point7compute_panic_message"
                 );
             }
             other => panic!("expected native PollHandle protocol, got {other:?}"),
@@ -881,23 +671,23 @@ mod tests {
                 assert_eq!(handle, &wasm32::HandleCarrier::U32);
                 assert_eq!(
                     poll_sync.name().as_str(),
-                    "boltffi_async_method_record_4demo5Point7compute_poll_sync"
+                    "boltffi_async_method_data_4demo5Point7compute_poll_sync"
                 );
                 assert_eq!(
                     complete.name().as_str(),
-                    "boltffi_async_method_record_4demo5Point7compute_complete"
+                    "boltffi_async_method_data_4demo5Point7compute_complete"
                 );
                 assert_eq!(
                     cancel.name().as_str(),
-                    "boltffi_async_method_record_4demo5Point7compute_cancel"
+                    "boltffi_async_method_data_4demo5Point7compute_cancel"
                 );
                 assert_eq!(
                     free.name().as_str(),
-                    "boltffi_async_method_record_4demo5Point7compute_free"
+                    "boltffi_async_method_data_4demo5Point7compute_free"
                 );
                 assert_eq!(
                     panic_message.name().as_str(),
-                    "boltffi_async_method_record_4demo5Point7compute_panic_message"
+                    "boltffi_async_method_data_4demo5Point7compute_panic_message"
                 );
             }
             other => panic!("expected wasm32 PollHandle protocol, got {other:?}"),
@@ -917,12 +707,12 @@ mod tests {
             .map(|symbol| symbol.name().as_str())
             .collect();
 
-        assert!(names.contains(&"boltffi_method_record_4demo5Point7compute"));
-        assert!(names.contains(&"boltffi_async_method_record_4demo5Point7compute_poll"));
-        assert!(names.contains(&"boltffi_async_method_record_4demo5Point7compute_complete"));
-        assert!(names.contains(&"boltffi_async_method_record_4demo5Point7compute_cancel"));
-        assert!(names.contains(&"boltffi_async_method_record_4demo5Point7compute_free"));
-        assert!(names.contains(&"boltffi_async_method_record_4demo5Point7compute_panic_message"));
+        assert!(names.contains(&"boltffi_method_data_4demo5Point7compute"));
+        assert!(names.contains(&"boltffi_async_method_data_4demo5Point7compute_poll"));
+        assert!(names.contains(&"boltffi_async_method_data_4demo5Point7compute_complete"));
+        assert!(names.contains(&"boltffi_async_method_data_4demo5Point7compute_cancel"));
+        assert!(names.contains(&"boltffi_async_method_data_4demo5Point7compute_free"));
+        assert!(names.contains(&"boltffi_async_method_data_4demo5Point7compute_panic_message"));
     }
 
     #[test]
@@ -939,8 +729,8 @@ mod tests {
             .map(|symbol| symbol.name().as_str())
             .collect();
 
-        assert!(names.contains(&"boltffi_async_method_record_4demo5Point7compute_poll"));
-        assert!(names.contains(&"boltffi_method_record_4demo5Point12compute_poll"));
+        assert!(names.contains(&"boltffi_async_method_data_4demo5Point7compute_poll"));
+        assert!(names.contains(&"boltffi_method_data_4demo5Point12compute_poll"));
     }
 
     #[test]
@@ -958,7 +748,7 @@ mod tests {
 
         assert_eq!(
             initializers[0].symbol().name().as_str(),
-            "boltffi_init_record_4demo5Point3new"
+            "boltffi_init_data_4demo5Point3new"
         );
         match initializers[0].callable().execution() {
             ExecutionDecl::Asynchronous(native::AsyncProtocol::PollHandle {
@@ -971,23 +761,23 @@ mod tests {
             }) => {
                 assert_eq!(
                     poll.name().as_str(),
-                    "boltffi_async_init_record_4demo5Point3new_poll"
+                    "boltffi_async_init_data_4demo5Point3new_poll"
                 );
                 assert_eq!(
                     complete.name().as_str(),
-                    "boltffi_async_init_record_4demo5Point3new_complete"
+                    "boltffi_async_init_data_4demo5Point3new_complete"
                 );
                 assert_eq!(
                     cancel.name().as_str(),
-                    "boltffi_async_init_record_4demo5Point3new_cancel"
+                    "boltffi_async_init_data_4demo5Point3new_cancel"
                 );
                 assert_eq!(
                     free.name().as_str(),
-                    "boltffi_async_init_record_4demo5Point3new_free"
+                    "boltffi_async_init_data_4demo5Point3new_free"
                 );
                 assert_eq!(
                     panic_message.name().as_str(),
-                    "boltffi_async_init_record_4demo5Point3new_panic_message"
+                    "boltffi_async_init_data_4demo5Point3new_panic_message"
                 );
             }
             other => panic!("expected native PollHandle protocol, got {other:?}"),
@@ -995,7 +785,7 @@ mod tests {
     }
 
     #[test]
-    fn method_returning_result_uses_success_out_and_encoded_error() {
+    fn method_returning_result_carries_success_beside_the_encoded_error() {
         let bindings = lower_point_method::<Native>(method_with(
             "try_distance",
             Receiver::Shared,
@@ -1010,7 +800,7 @@ mod tests {
         assert_eq!(methods.len(), 1);
         assert_eq!(
             methods[0].callable().returns().plan(),
-            &ReturnPlan::DirectViaOutPointer {
+            &ReturnPlan::DirectViaReturnSlot {
                 ty: DirectValueType::Primitive(BindingPrimitive::F64),
             }
         );
@@ -1049,8 +839,8 @@ mod tests {
         assert_eq!(
             names,
             vec![
-                "boltffi_init_record_4demo5Point3new",
-                "boltffi_method_record_4demo5Point9translate"
+                "boltffi_init_data_4demo5Point3new",
+                "boltffi_method_data_4demo5Point9translate"
             ]
         );
     }
@@ -1171,7 +961,7 @@ mod tests {
         assert_eq!(methods[0].callable().receiver(), None);
         assert_eq!(
             methods[0].target().name().as_str(),
-            "boltffi_method_record_4demo5Point8origin_x"
+            "boltffi_method_data_4demo5Point8origin_x"
         );
     }
 
@@ -1214,7 +1004,7 @@ mod tests {
     }
 
     #[test]
-    fn string_parameter_lowers_to_encoded_with_native_slice_shape() {
+    fn string_parameter_lowers_to_encoded_with_native_span_shape() {
         let bindings = lower_point_method::<Native>(method_with(
             "greet",
             Receiver::Shared,
@@ -1226,11 +1016,11 @@ mod tests {
         match methods[0].callable().params()[0].as_value().unwrap() {
             ParamPlan::Encoded {
                 ty: TypeRef::String,
-                shape: native::BufferShape::Slice,
+                shape: native::BufferShape::Span,
                 receive: Receive::ByValue,
                 ..
             } => {}
-            other => panic!("expected encoded String param with slice shape, got {other:?}"),
+            other => panic!("expected encoded String param with span shape, got {other:?}"),
         }
     }
 
@@ -1272,7 +1062,7 @@ mod tests {
             ParamPlan::Encoded {
                 ty,
                 codec,
-                shape: native::BufferShape::Slice,
+                shape: native::BufferShape::Span,
                 receive: Receive::ByValue,
             } => {
                 assert_eq!(ty, &TypeRef::Optional(Box::new(TypeRef::String)));
@@ -1302,7 +1092,7 @@ mod tests {
             ParamPlan::Encoded {
                 ty,
                 codec,
-                shape: native::BufferShape::Slice,
+                shape: native::BufferShape::Span,
                 receive: Receive::ByValue,
             } => {
                 assert_eq!(
@@ -1341,7 +1131,7 @@ mod tests {
             ParamPlan::Encoded {
                 ty,
                 codec,
-                shape: native::BufferShape::Slice,
+                shape: native::BufferShape::Span,
                 receive: Receive::ByValue,
             } => {
                 assert_eq!(
@@ -1414,7 +1204,7 @@ mod tests {
             ParamPlan::Encoded {
                 ty,
                 codec,
-                shape: native::BufferShape::Slice,
+                shape: native::BufferShape::Span,
                 receive: Receive::ByValue,
             } => {
                 assert_eq!(ty, &TypeRef::Record(RecordId::from_raw(0)));
@@ -1489,7 +1279,7 @@ mod tests {
             ParamPlan::Encoded {
                 ty,
                 codec,
-                shape: native::BufferShape::Slice,
+                shape: native::BufferShape::Span,
                 receive: Receive::ByValue,
             } => {
                 assert_eq!(ty, &TypeRef::Enum(EnumId::from_raw(0)));
@@ -1585,7 +1375,7 @@ mod tests {
             ParamPlan::Encoded {
                 ty: TypeRef::String,
                 codec,
-                shape: native::BufferShape::Slice,
+                shape: native::BufferShape::Span,
                 receive: (),
             } => {
                 assert_eq!(codec.root(), &CodecNode::String);
@@ -1606,7 +1396,7 @@ mod tests {
     }
 
     #[test]
-    fn closure_return_lowers_to_closure_via_out_pointer_on_native() {
+    fn closure_return_lowers_to_closure_via_return_slot_on_native() {
         let mut record = point_record();
         record.methods.push(method_with(
             "project",
@@ -1624,15 +1414,11 @@ mod tests {
         let plan = methods[0].callable().returns().plan();
 
         let closure_crossing = match plan {
-            ReturnPlan::ClosureViaOutPointer(crossing) => crossing,
-            other => panic!("expected ClosureViaOutPointer, got {other:?}"),
+            ReturnPlan::ClosureViaReturnSlot(crossing) => crossing,
+            other => panic!("expected ClosureViaReturnSlot, got {other:?}"),
         };
         assert_eq!(closure_crossing.form(), crate::ClosureForm::Fn);
         assert_eq!(closure_crossing.presence(), HandlePresence::Required);
-        // Native closure params and returns share the same logical invoke/context
-        // marker, but the parent enum keeps the wire positions separate.
-        // Parameter closures can only appear through IncomingParam/OutgoingParam;
-        // closure returns can only appear through ClosureViaOutPointer.
         assert_eq!(
             closure_crossing.registration().shape(),
             &native::ClosureRegistration::InvokeContextRelease
@@ -1655,7 +1441,7 @@ mod tests {
     }
 
     #[test]
-    fn nullable_closure_return_lowers_to_nullable_closure_via_out_pointer() {
+    fn nullable_closure_return_lowers_to_nullable_closure_via_return_slot() {
         let mut record = point_record();
         record.methods.push(method_with(
             "maybe_project",
@@ -1672,11 +1458,11 @@ mod tests {
         let methods = direct_record(&bindings).methods();
 
         match methods[0].callable().returns().plan() {
-            ReturnPlan::ClosureViaOutPointer(closure) => {
+            ReturnPlan::ClosureViaReturnSlot(closure) => {
                 assert_eq!(closure.presence(), HandlePresence::Nullable);
                 assert_eq!(closure.form(), crate::ClosureForm::Fn);
             }
-            other => panic!("expected nullable ClosureViaOutPointer, got {other:?}"),
+            other => panic!("expected nullable ClosureViaReturnSlot, got {other:?}"),
         }
     }
 
@@ -1707,8 +1493,8 @@ mod tests {
         let plan = methods[0].callable().returns().plan();
 
         let closure_param = match plan {
-            ReturnPlan::ClosureViaOutPointer(closure_param) => closure_param,
-            other => panic!("expected ClosureViaOutPointer, got {other:?}"),
+            ReturnPlan::ClosureViaReturnSlot(closure_param) => closure_param,
+            other => panic!("expected ClosureViaReturnSlot, got {other:?}"),
         };
 
         assert_eq!(closure_param.form(), crate::ClosureForm::Fn);
@@ -1778,15 +1564,15 @@ mod tests {
         assert!(
             matches!(
                 callable.returns().plan(),
-                ReturnPlan::ClosureViaOutPointer(_)
+                ReturnPlan::ClosureViaReturnSlot(_)
             ),
-            "closure success must use an out-pointer so the error can own the return slot"
+            "closure success crosses in the result slot beside the error"
         );
         match callable.error() {
             ErrorDecl::EncodedViaReturnSlot {
                 ty: TypeRef::String,
                 codec,
-                shape: wasm32::BufferShape::Packed,
+                shape: wasm32::BufferShape::Buffer,
             } => {
                 assert_eq!(codec.root(), &CodecNode::String);
             }
@@ -1822,7 +1608,7 @@ mod tests {
             .invoke();
         assert!(matches!(
             callable.returns().plan(),
-            ReturnPlan::DirectViaOutPointer {
+            ReturnPlan::DirectViaReturnSlot {
                 ty: DirectValueType::Primitive(BindingPrimitive::I32),
             }
         ));
@@ -1955,6 +1741,7 @@ mod tests {
             "on_change",
             closure(vec![TypeExpr::Primitive(Primitive::F64)], ReturnDef::Void),
         ));
+        record.compiled = Some(CompiledRecord::Encoded);
 
         let error = lower_record_result::<Native>(record)
             .expect_err("closure inside record field is not supported");
@@ -2144,7 +1931,7 @@ mod tests {
     }
 
     #[test]
-    fn wasm32_encoded_param_uses_slice_shape() {
+    fn wasm32_encoded_param_crosses_in_one_span_slot() {
         let bindings = lower_point_method::<Wasm32>(method_with(
             "greet",
             Receiver::Shared,
@@ -2157,7 +1944,7 @@ mod tests {
             ParamPlan::Encoded {
                 ty: TypeRef::String,
                 codec,
-                shape: wasm32::BufferShape::Slice,
+                shape: wasm32::BufferShape::Span,
                 receive: Receive::ByValue,
             } => assert_eq!(codec.root(), &CodecNode::Utf8String),
             other => panic!("expected wasm32 slice param shape, got {other:?}"),
@@ -2165,7 +1952,7 @@ mod tests {
     }
 
     #[test]
-    fn wasm32_encoded_return_uses_packed_shape() {
+    fn wasm32_encoded_return_is_a_buffer_returned_by_value() {
         let bindings = lower_point_method::<Wasm32>(method_with(
             "describe",
             Receiver::Shared,
@@ -2178,9 +1965,9 @@ mod tests {
             ReturnPlan::EncodedViaReturnSlot {
                 ty: TypeRef::String,
                 codec,
-                shape: wasm32::BufferShape::Packed,
+                shape: wasm32::BufferShape::Buffer,
             } => assert_eq!(codec.root(), &CodecNode::Utf8String),
-            other => panic!("expected wasm32 packed return shape, got {other:?}"),
+            other => panic!("expected wasm32 buffer return shape, got {other:?}"),
         }
     }
 
@@ -2268,7 +2055,7 @@ mod tests {
         assert_eq!(methods.len(), 1);
         assert_eq!(
             methods[0].target().name().as_str(),
-            "boltffi_method_record_4demo4User5greet"
+            "boltffi_method_data_4demo4User5greet"
         );
         let RecordDecl::Encoded(_) = first_record(&bindings) else {
             panic!("expected encoded record");
@@ -2515,7 +2302,7 @@ mod tests {
         )])];
         contract.enums = vec![mode];
 
-        let error = lower::<Native>(&contract)
+        let error = lower::<Native>(&boltffi_testing::compiled(contract.clone()))
             .expect_err("a default path qualified by another enum must reject");
 
         assert!(matches!(
@@ -2590,7 +2377,7 @@ mod tests {
 
         assert_eq!(
             methods[0].target().name().as_str(),
-            "boltffi_method_record_4demo10HTTPHeader7process"
+            "boltffi_method_data_4demo10HTTPHeader7process"
         );
     }
 
@@ -2607,7 +2394,7 @@ mod tests {
         match error.kind() {
             LowerErrorKind::InvalidBindings(error) => match error.kind() {
                 BindingErrorKind::DuplicateSymbolName(name) => {
-                    assert_eq!(name, "boltffi_method_record_4demo5Point9translate");
+                    assert_eq!(name, "boltffi_method_data_4demo5Point9translate");
                 }
                 other => panic!("expected DuplicateSymbolName, got {other:?}"),
             },

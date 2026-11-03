@@ -225,7 +225,7 @@ fn lower_initializer<S: SurfaceLower>(
     id: InitializerId,
     returns: TypeRef,
 ) -> Result<InitializerDecl<S>, LowerError> {
-    let symbol = allocator.mint_initializer(symbol_owner(owner), &method.name)?;
+    let symbol = allocator.mint_initializer(symbol_owner(owner, method), &method.name)?;
     let callable_decl = callable::lower_exported_method::<S>(
         index,
         ids,
@@ -252,7 +252,7 @@ fn lower_method<S: SurfaceLower>(
     method: &MethodDef,
     id: MethodId,
 ) -> Result<ExportedMethodDecl<S, NativeSymbol>, LowerError> {
-    let symbol = allocator.mint_method(symbol_owner(owner), &method.name)?;
+    let symbol = allocator.mint_method(symbol_owner(owner, method), &method.name)?;
     let callable_decl = callable::lower_exported_method::<S>(
         index,
         ids,
@@ -348,13 +348,17 @@ fn require_callback_receiver(receiver: Receiver) -> Result<(), LowerError> {
     }
 }
 
-fn symbol_owner(owner: callable::CallableOwner) -> SymbolOwner {
+fn symbol_owner<'source>(
+    owner: callable::CallableOwner<'source>,
+    method: &'source MethodDef,
+) -> SymbolOwner<'source> {
+    let written = |declared: &'source str| method.id.owner().unwrap_or(declared);
     match owner {
-        callable::CallableOwner::Record(record) => SymbolOwner::record(record.id.as_str()),
+        callable::CallableOwner::Record(record) => SymbolOwner::record(written(record.id.as_str())),
         callable::CallableOwner::Enum(enumeration) => {
-            SymbolOwner::enumeration(enumeration.id.as_str())
+            SymbolOwner::enumeration(written(enumeration.id.as_str()))
         }
-        callable::CallableOwner::Class(class) => SymbolOwner::class(class.id.as_str()),
+        callable::CallableOwner::Class(class) => SymbolOwner::class(written(class.id.as_str())),
         callable::CallableOwner::Trait(source_trait) => {
             SymbolOwner::callback(source_trait.id.as_str())
         }

@@ -80,13 +80,10 @@ impl fmt::Display for BindingError {
                     "native symbol `{name}` is not referenced by a declaration"
                 )
             }
-            BindingErrorKind::ReturnSlotConflict => {
-                formatter.write_str("callable return and error both claim the native return slot")
-            }
-            BindingErrorKind::PackedInParamPosition => formatter
-                .write_str("BufferShape::Packed cannot appear on a parameter encoded crossing"),
-            BindingErrorKind::SliceInReturnPosition => formatter.write_str(
-                "BufferShape::Slice cannot appear on a return or error encoded crossing",
+            BindingErrorKind::ReturnBufferInParamPosition => formatter
+                .write_str("a returned buffer shape cannot appear on a parameter encoded crossing"),
+            BindingErrorKind::BorrowedBufferInReturnPosition => formatter.write_str(
+                "a borrowed buffer shape cannot appear on a return or error encoded crossing",
             ),
             BindingErrorKind::MutableClassReceiverRequiresUnsafeSingleThreaded => formatter
                 .write_str("mutable class receivers require UnsafeSingleThreaded class export"),
@@ -144,16 +141,13 @@ pub enum BindingErrorKind {
     UnregisteredSymbol(String),
     /// The symbol table contains a native symbol not referenced by a declaration.
     UnreferencedSymbol(String),
-    /// A callable's return shape and error channel both claim the native
-    /// return slot.
-    ReturnSlotConflict,
-    /// A parameter's encoded crossing was tagged `BufferShape::Packed`,
-    /// but packing is only meaningful in return position.
-    PackedInParamPosition,
-    /// A return or error's encoded crossing was tagged
-    /// `BufferShape::Slice`, but a borrowed slice cannot be returned to
-    /// foreign code with no owner to free it.
-    SliceInReturnPosition,
+    /// A parameter's encoded crossing was tagged with a returned buffer
+    /// shape, which only an owned result can carry.
+    ReturnBufferInParamPosition,
+    /// A return or error's encoded crossing was tagged with a borrowed
+    /// buffer shape, but borrowed bytes cannot be returned to foreign code
+    /// with no owner to free them.
+    BorrowedBufferInReturnPosition,
     /// A class requires `Send + Sync` but exposes a `&mut self` method.
     MutableClassReceiverRequiresUnsafeSingleThreaded,
 }

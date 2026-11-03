@@ -13,7 +13,6 @@ use super::{layout::ByteSize, surface::Surface};
 /// Source aliases (a `u32` written as `MyHandle` in Rust) are resolved
 /// before a value reaches this enum.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-#[non_exhaustive]
 pub enum Primitive {
     /// Rust `bool`.
     Bool,
@@ -82,7 +81,6 @@ impl Primitive {
 /// A C-style enum tagged as `i32` is represented by `IntegerRepr::I32`.
 /// `primitive()` converts it to its scalar carrier, `Primitive::I32`.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-#[non_exhaustive]
 pub enum IntegerRepr {
     /// Rust `i8`.
     I8,

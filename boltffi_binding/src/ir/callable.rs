@@ -10,8 +10,8 @@ use boltffi_ast::FnTraitKind;
 use crate::{
     AsyncProtocolIntrospect, BindingError, BindingErrorKind, BufferShapeRules, BuiltinType,
     CallableScope, CanonicalName, ClassId, ClosureRegistrationIntrospect, ClosureSignature,
-    DeclarationId, DirectValueType, DirectVectorElementType, Direction, ElementMeta, ForeignBody,
-    HandlePresence, HandleTarget, IntegerRepr, IntoRust, NativeSymbol, OutOfRust, Primitive,
+    CustomTypeId, DeclarationId, DirectValueType, DirectVectorElementType, Direction, ElementMeta,
+    ForeignBody, HandlePresence, HandleTarget, IntoRust, NativeSymbol, OutOfRust, Primitive,
     RustBody, Surface, TypeRef,
 };
 
@@ -70,37 +70,38 @@ where
         Ok(callable)
     }
 
-    /// Checks the slot-conflict and buffer-shape invariants.
+    /// Checks the buffer-shape invariants.
     ///
     /// Fails when:
-    /// - both the return and the error channel use the native return
-    ///   slot;
     /// - an encoded param has a buffer shape forbidden on params for
-    ///   this surface (e.g. `wasm32::BufferShape::Packed`);
+    ///   this surface (e.g. `wasm32::BufferShape::Buffer`);
     /// - an encoded return or error has a buffer shape forbidden on
     ///   return slots (e.g. any `Slice`).
     ///
     /// `Bindings::validate` calls this on every callable.
     pub fn validate(&self) -> Result<(), BindingError> {
-        if self.returns.plan().uses_return_slot() && self.error.uses_return_slot() {
-            return Err(BindingError::new(BindingErrorKind::ReturnSlotConflict));
-        }
         for param in &self.params {
             if let Some(shape) = param.buffer_shape()
                 && !shape.is_valid_in_param()
             {
-                return Err(BindingError::new(BindingErrorKind::PackedInParamPosition));
+                return Err(BindingError::new(
+                    BindingErrorKind::ReturnBufferInParamPosition,
+                ));
             }
         }
         if let Some(shape) = self.returns.plan().buffer_shape()
             && !shape.is_valid_in_return()
         {
-            return Err(BindingError::new(BindingErrorKind::SliceInReturnPosition));
+            return Err(BindingError::new(
+                BindingErrorKind::BorrowedBufferInReturnPosition,
+            ));
         }
         if let Some(shape) = self.error.buffer_shape()
             && !shape.is_valid_in_return()
         {
-            return Err(BindingError::new(BindingErrorKind::SliceInReturnPosition));
+            return Err(BindingError::new(
+                BindingErrorKind::BorrowedBufferInReturnPosition,
+            ));
         }
         Ok(())
     }
@@ -536,10 +537,12 @@ impl<S: Surface, D: ParamDirection<S>> ParamDecl<S, D> {
 }
 
 impl<S: Surface> ParamDecl<S, IntoRust> {
+    #[cfg(test)]
     pub(crate) fn as_value(&self) -> Option<&ParamPlan<S, IntoRust>> {
         self.payload.as_value()
     }
 
+    #[cfg(test)]
     pub(crate) fn as_closure(&self) -> Option<&ClosureParameter<S, IntoRust>> {
         self.payload.as_closure()
     }
@@ -558,10 +561,12 @@ impl<S: Surface> ParamDecl<S, IntoRust> {
 }
 
 impl<S: Surface> ParamDecl<S, OutOfRust> {
+    #[cfg(test)]
     pub(crate) fn as_value(&self) -> Option<&ParamPlan<S, OutOfRust>> {
         self.payload.as_value()
     }
 
+    #[cfg(test)]
     pub(crate) fn as_closure(&self) -> Option<&ClosureParameter<S, OutOfRust>> {
         self.payload.as_closure()
     }
@@ -841,7 +846,6 @@ where
 /// (`Fn`, `FnMut`, `FnOnce`, or a bare function pointer) matches what
 /// the user wrote.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[non_exhaustive]
 pub enum ClosureForm {
     /// Bare `fn(...)` function-pointer parameter.
     FunctionPointer,
@@ -906,7 +910,6 @@ impl<S: Surface, D: Direction> ClosureRegistration<S, D> {
     serialize = "S::BufferShape: Serialize, S::HandleCarrier: Serialize, D: Direction, D::Codec: Serialize, D::Receive: Serialize",
     deserialize = "S::BufferShape: serde::de::DeserializeOwned, S::HandleCarrier: serde::de::DeserializeOwned, D: Direction, D::Codec: serde::de::DeserializeOwned, D::Receive: serde::de::DeserializeOwned"
 ))]
-#[non_exhaustive]
 pub enum ParamPlan<S: Surface, D: Direction> {
     /// Value occupies a native call slot directly.
     Direct {
@@ -954,8 +957,21 @@ pub enum ParamPlan<S: Surface, D: Direction> {
     DirectVec {
         /// Element type.
         element: DirectVectorElementType,
+        /// Slot layout of the vector.
+        shape: S::BufferShape,
         /// Rust-side receive mode.
         receive: D::Receive,
+    },
+    /// A custom type crossing as its representation, converted on each
+    /// side of the boundary.
+    ///
+    /// A `UtcDateTime` whose representation is `i64` occupies the `i64`
+    /// slot its representation plan describes.
+    Custom {
+        /// The custom type.
+        id: CustomTypeId,
+        /// How the representation crosses.
+        representation: Box<ParamPlan<S, D>>,
     },
 }
 
@@ -980,7 +996,23 @@ impl<S: Surface, D: Direction> ParamPlan<S, D> {
                 receive,
             } => renderer.handle(target, *carrier, *presence, *receive),
             Self::ScalarOption { primitive } => renderer.scalar_option(*primitive),
-            Self::DirectVec { element, receive } => renderer.direct_vector(element, *receive),
+            Self::DirectVec {
+                element,
+                shape,
+                receive,
+            } => renderer.direct_vector(element, *shape, *receive),
+            Self::Custom { id, representation } => renderer.custom(*id, representation),
+        }
+    }
+
+    /// Returns the plan the value crosses as.
+    ///
+    /// A custom type crosses as its representation, through every custom layer;
+    /// any other plan crosses as itself.
+    pub fn crossing(&self) -> &Self {
+        match self {
+            Self::Custom { representation, .. } => representation.crossing(),
+            plan => plan,
         }
     }
 
@@ -1018,12 +1050,14 @@ impl<S: Surface, D: Direction> ParamPlan<S, D> {
                 }
                 DirectVectorElementType::Record(id) => TypeRef::Record(*id),
             }))),
+            Self::Custom { id, .. } => Some(TypeRef::Custom(*id)),
         }
     }
 
     pub(crate) fn buffer_shape(&self) -> Option<S::BufferShape> {
         match self {
             Self::Encoded { shape, .. } => Some(*shape),
+            Self::Custom { representation, .. } => representation.buffer_shape(),
             _ => None,
         }
     }
@@ -1031,6 +1065,7 @@ impl<S: Surface, D: Direction> ParamPlan<S, D> {
     fn uses_result_codec(&self) -> bool {
         match self {
             Self::Encoded { codec, .. } => D::codec_uses_result(codec),
+            Self::Custom { representation, .. } => representation.uses_result_codec(),
             _ => false,
         }
     }
@@ -1038,18 +1073,20 @@ impl<S: Surface, D: Direction> ParamPlan<S, D> {
     fn uses_builtin_codec(&self, kind: BuiltinType) -> bool {
         match self {
             Self::Encoded { codec, .. } => D::codec_uses_builtin(codec, kind),
+            Self::Custom { representation, .. } => representation.uses_builtin_codec(kind),
             _ => false,
         }
     }
 
     fn uses_direct_record_vector(&self) -> bool {
-        matches!(
-            self,
+        match self {
             Self::DirectVec {
                 element: DirectVectorElementType::Record(_),
                 ..
-            }
-        )
+            } => true,
+            Self::Custom { representation, .. } => representation.uses_direct_record_vector(),
+            _ => false,
+        }
     }
 
     fn append_referenced_declarations(&self, references: &mut BTreeSet<DeclarationId>) {
@@ -1062,6 +1099,10 @@ impl<S: Surface, D: Direction> ParamPlan<S, D> {
             Self::Handle { target, .. } => append_handle_references(target, references),
             Self::DirectVec { element, .. } => append_direct_vector_references(element, references),
             Self::ScalarOption { .. } => {}
+            Self::Custom { id, representation } => {
+                references.insert(DeclarationId::CustomType(*id));
+                representation.append_referenced_declarations(references);
+            }
         }
     }
 
@@ -1077,12 +1118,17 @@ impl<S: Surface, D: Direction> ParamPlan<S, D> {
                 direct_vector_references_declaration(element, declaration)
             }
             Self::ScalarOption { .. } => false,
+            Self::Custom { id, representation } => {
+                declaration == DeclarationId::CustomType(*id)
+                    || representation.references_declaration(declaration)
+            }
         }
     }
 
     fn contains_interned_string(&self) -> bool {
         match self {
             Self::Encoded { codec, .. } => D::codec_uses_interned_string(codec),
+            Self::Custom { representation, .. } => representation.contains_interned_string(),
             _ => false,
         }
     }
@@ -1184,8 +1230,12 @@ pub trait ParamPlanRender<'plan, S: Surface, D: Direction> {
     fn direct_vector(
         &mut self,
         element: &'plan DirectVectorElementType,
+        shape: S::BufferShape,
         receive: D::Receive,
     ) -> Self::Output;
+
+    /// Renders a custom type parameter through its representation plan.
+    fn custom(&mut self, id: CustomTypeId, representation: &'plan ParamPlan<S, D>) -> Self::Output;
 }
 
 /// A callable's return slot.
@@ -1256,16 +1306,14 @@ where
 
 /// How a return value crosses the boundary in direction `D`.
 ///
-/// The `*ViaReturnSlot` variants occupy the native return slot. The
-/// `*ViaOutPointer` variants write the value through a caller-supplied
-/// out-pointer parameter while the return slot carries an error status
-/// instead. `Void` names the no-value case explicitly.
+/// Every value variant occupies the return slot: a struct the surface
+/// cannot return in registers goes through the hidden result pointer its
+/// C ABI passes first. `Void` names the no-value case explicitly.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(bound(
     serialize = "S::BufferShape: Serialize, S::HandleCarrier: Serialize, D: Direction, D::Codec: Serialize, S::IncomingClosureRegistration: Serialize, S::OutgoingClosureRegistration: Serialize, S::AsyncProtocol: Serialize, D::Receive: Serialize, <D::Opposite as Direction>::Codec: Serialize, <D::Opposite as Direction>::Receive: Serialize, <D::Opposite as ParamDirection<S>>::Payload: Serialize",
     deserialize = "S::BufferShape: serde::de::DeserializeOwned, S::HandleCarrier: serde::de::DeserializeOwned, D: Direction, D::Codec: serde::de::DeserializeOwned, S::IncomingClosureRegistration: serde::de::DeserializeOwned, S::OutgoingClosureRegistration: serde::de::DeserializeOwned, S::AsyncProtocol: serde::de::DeserializeOwned, D::Receive: serde::de::DeserializeOwned, <D::Opposite as Direction>::Codec: serde::de::DeserializeOwned, <D::Opposite as Direction>::Receive: serde::de::DeserializeOwned, <D::Opposite as ParamDirection<S>>::Payload: serde::de::DeserializeOwned"
 ))]
-#[non_exhaustive]
 pub enum ReturnPlan<S: Surface, D: Direction>
 where
     D::Opposite: ParamDirection<S>,
@@ -1308,62 +1356,29 @@ where
         /// Element type.
         element: DirectVectorElementType,
     },
-    /// Direct value through an out-pointer (return slot carries the
-    /// error status).
-    DirectViaOutPointer {
-        /// Foreign-side spelling.
-        ty: DirectValueType,
-    },
-    /// Encoded value through an out-pointer.
-    EncodedViaOutPointer {
-        /// Foreign-side spelling.
-        ty: TypeRef,
-        /// Foreign-side codec.
-        codec: D::Codec,
-        /// Slot layout of the encoded bytes.
-        shape: S::BufferShape,
-    },
-    /// Handle through an out-pointer.
-    HandleViaOutPointer {
-        /// Declaration the handle points to.
-        target: HandleTarget,
-        /// Wire carrier for the handle.
-        carrier: S::HandleCarrier,
-        /// Whether the slot may be null.
-        presence: HandlePresence,
-    },
-    /// Closure handle written through a caller-supplied out-pointer.
+    /// Closure registration returned in the return slot.
     ///
-    /// Closure returns always cross via out-pointer on every surface.
-    /// The rendered ABI is uniform:
-    /// `extern "C" fn(..., out: *mut ClosureReturnStorage)` — the
-    /// caller allocates space for the closure registration value and
-    /// the callee writes through the pointer. The return slot is
-    /// free for an error status, so `Result<closure, E>` lowers
-    /// naturally with the closure success going through the
-    /// out-pointer and the error status taking the return slot.
-    ///
-    /// One ABI for every surface, including platforms whose C ABI
-    /// (Win64) would otherwise force a hidden sret pointer on wide
-    /// struct returns. No backend guessing, no platform split.
-    ClosureViaOutPointer(ClosureReturn<S, D>),
-}
-
-/// Where a returned value is delivered in the native ABI.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-#[non_exhaustive]
-pub enum ReturnValueSlot {
-    /// The value is the native function's return value.
-    ReturnSlot,
-    /// The value is written through a caller-provided out pointer.
-    OutPointer,
+    /// On the native surface a closure crosses as one `FfiClosure`
+    /// value holding its call function, context and release function;
+    /// on wasm32 it crosses as its `u32` handle. Either is returned like
+    /// any other value.
+    ClosureViaReturnSlot(ClosureReturn<S, D>),
+    /// A custom type returned as its representation, converted on each
+    /// side of the boundary. It occupies the slot its representation
+    /// plan names.
+    Custom {
+        /// The custom type.
+        id: CustomTypeId,
+        /// How the representation crosses.
+        representation: Box<ReturnPlan<S, D>>,
+    },
 }
 
 /// Target-language rendering for return plans.
 ///
 /// The shared walker owns the `ReturnPlan` variant traversal. Backends
-/// implement the rendering leaves, so return-slot and out-pointer cases
-/// cannot drift into parallel local enum walks.
+/// implement the rendering leaves, so return shapes cannot drift into
+/// parallel local enum walks.
 pub trait ReturnPlanRender<'plan, S: Surface, D: Direction>
 where
     D::Opposite: ParamDirection<S>,
@@ -1375,12 +1390,11 @@ where
     fn void(&mut self) -> Self::Output;
 
     /// Renders a directly-carried value.
-    fn direct(&mut self, slot: ReturnValueSlot, ty: &'plan DirectValueType) -> Self::Output;
+    fn direct(&mut self, ty: &'plan DirectValueType) -> Self::Output;
 
     /// Renders an encoded value.
     fn encoded(
         &mut self,
-        slot: ReturnValueSlot,
         ty: &'plan TypeRef,
         codec: &'plan D::Codec,
         shape: S::BufferShape,
@@ -1389,7 +1403,6 @@ where
     /// Renders a handle value.
     fn handle(
         &mut self,
-        slot: ReturnValueSlot,
         target: &'plan HandleTarget,
         carrier: S::HandleCarrier,
         presence: HandlePresence,
@@ -1414,6 +1427,10 @@ where
 
     /// Renders a closure return.
     fn closure(&mut self, closure: &'plan ClosureReturn<S, D>) -> Self::Output;
+
+    /// Renders a custom type return through its representation plan.
+    fn custom(&mut self, id: CustomTypeId, representation: &'plan ReturnPlan<S, D>)
+    -> Self::Output;
 }
 
 impl<S: Surface, D: Direction> ReturnPlan<S, D>
@@ -1427,15 +1444,13 @@ where
     {
         match self {
             Self::Void => renderer.void(),
-            Self::DirectViaReturnSlot { ty } => renderer.direct(ReturnValueSlot::ReturnSlot, ty),
-            Self::EncodedViaReturnSlot { ty, codec, shape } => {
-                renderer.encoded(ReturnValueSlot::ReturnSlot, ty, codec, *shape)
-            }
+            Self::DirectViaReturnSlot { ty } => renderer.direct(ty),
+            Self::EncodedViaReturnSlot { ty, codec, shape } => renderer.encoded(ty, codec, *shape),
             Self::HandleViaReturnSlot {
                 target,
                 carrier,
                 presence,
-            } => renderer.handle(ReturnValueSlot::ReturnSlot, target, *carrier, *presence),
+            } => renderer.handle(target, *carrier, *presence),
             Self::ScalarOptionViaReturnSlot {
                 primitive,
                 enum_target,
@@ -1444,70 +1459,54 @@ where
                 None => renderer.scalar_option(*primitive),
             },
             Self::DirectVecViaReturnSlot { element } => renderer.direct_vector(element),
-            Self::DirectViaOutPointer { ty } => renderer.direct(ReturnValueSlot::OutPointer, ty),
-            Self::EncodedViaOutPointer { ty, codec, shape } => {
-                renderer.encoded(ReturnValueSlot::OutPointer, ty, codec, *shape)
-            }
-            Self::HandleViaOutPointer {
-                target,
-                carrier,
-                presence,
-            } => renderer.handle(ReturnValueSlot::OutPointer, target, *carrier, *presence),
-            Self::ClosureViaOutPointer(closure) => renderer.closure(closure),
+            Self::ClosureViaReturnSlot(closure) => renderer.closure(closure),
+            Self::Custom { id, representation } => renderer.custom(*id, representation),
+        }
+    }
+
+    /// Returns the plan the value crosses as, as [`ParamPlan::crossing`] resolves it.
+    pub fn crossing(&self) -> &Self {
+        match self {
+            Self::Custom { representation, .. } => representation.crossing(),
+            plan => plan,
         }
     }
 
     pub(crate) fn native_symbols(&self) -> Box<dyn Iterator<Item = &NativeSymbol> + '_> {
         match self {
-            Self::ClosureViaOutPointer(closure) => closure.native_symbols(),
+            Self::ClosureViaReturnSlot(closure) => closure.native_symbols(),
+            Self::Custom { representation, .. } => representation.native_symbols(),
             Self::Void
             | Self::DirectViaReturnSlot { .. }
             | Self::EncodedViaReturnSlot { .. }
             | Self::HandleViaReturnSlot { .. }
             | Self::ScalarOptionViaReturnSlot { .. }
-            | Self::DirectVecViaReturnSlot { .. }
-            | Self::DirectViaOutPointer { .. }
-            | Self::EncodedViaOutPointer { .. }
-            | Self::HandleViaOutPointer { .. } => Box::new(std::iter::empty()),
+            | Self::DirectVecViaReturnSlot { .. } => Box::new(std::iter::empty()),
         }
-    }
-
-    pub(crate) const fn uses_return_slot(&self) -> bool {
-        matches!(
-            self,
-            Self::DirectViaReturnSlot { .. }
-                | Self::EncodedViaReturnSlot { .. }
-                | Self::HandleViaReturnSlot { .. }
-                | Self::ScalarOptionViaReturnSlot { .. }
-                | Self::DirectVecViaReturnSlot { .. }
-        )
     }
 
     pub(crate) fn buffer_shape(&self) -> Option<S::BufferShape> {
         match self {
-            Self::EncodedViaReturnSlot { shape, .. } | Self::EncodedViaOutPointer { shape, .. } => {
-                Some(*shape)
-            }
+            Self::EncodedViaReturnSlot { shape, .. } => Some(*shape),
+            Self::Custom { representation, .. } => representation.buffer_shape(),
             _ => None,
         }
     }
 
     fn uses_result_codec(&self) -> bool {
         match self {
-            Self::EncodedViaReturnSlot { codec, .. } | Self::EncodedViaOutPointer { codec, .. } => {
-                D::codec_uses_result(codec)
-            }
-            Self::ClosureViaOutPointer(closure) => closure.uses_result_codec(),
+            Self::EncodedViaReturnSlot { codec, .. } => D::codec_uses_result(codec),
+            Self::ClosureViaReturnSlot(closure) => closure.uses_result_codec(),
+            Self::Custom { representation, .. } => representation.uses_result_codec(),
             _ => false,
         }
     }
 
     fn uses_builtin_codec(&self, kind: BuiltinType) -> bool {
         match self {
-            Self::EncodedViaReturnSlot { codec, .. } | Self::EncodedViaOutPointer { codec, .. } => {
-                D::codec_uses_builtin(codec, kind)
-            }
-            Self::ClosureViaOutPointer(closure) => closure.uses_builtin_codec(kind),
+            Self::EncodedViaReturnSlot { codec, .. } => D::codec_uses_builtin(codec, kind),
+            Self::ClosureViaReturnSlot(closure) => closure.uses_builtin_codec(kind),
+            Self::Custom { representation, .. } => representation.uses_builtin_codec(kind),
             _ => false,
         }
     }
@@ -1517,29 +1516,33 @@ where
             Self::DirectVecViaReturnSlot {
                 element: DirectVectorElementType::Record(_),
             } => true,
-            Self::ClosureViaOutPointer(closure) => closure.uses_direct_record_vector(),
+            Self::ClosureViaReturnSlot(closure) => closure.uses_direct_record_vector(),
+            Self::Custom { representation, .. } => representation.uses_direct_record_vector(),
             _ => false,
         }
     }
 
     fn append_referenced_declarations(&self, references: &mut BTreeSet<DeclarationId>) {
         match self {
-            Self::DirectViaReturnSlot { ty } | Self::DirectViaOutPointer { ty } => {
+            Self::DirectViaReturnSlot { ty } => {
                 append_direct_value_references(ty, references);
             }
-            Self::EncodedViaReturnSlot { ty, codec, .. }
-            | Self::EncodedViaOutPointer { ty, codec, .. } => {
+            Self::EncodedViaReturnSlot { ty, codec, .. } => {
                 ty.append_referenced_declarations(references);
                 D::codec_append_referenced_declarations(codec, references);
             }
-            Self::HandleViaReturnSlot { target, .. } | Self::HandleViaOutPointer { target, .. } => {
+            Self::HandleViaReturnSlot { target, .. } => {
                 append_handle_references(target, references);
             }
             Self::DirectVecViaReturnSlot { element } => {
                 append_direct_vector_references(element, references);
             }
-            Self::ClosureViaOutPointer(closure) => {
+            Self::ClosureViaReturnSlot(closure) => {
                 closure.append_referenced_declarations(references)
+            }
+            Self::Custom { id, representation } => {
+                references.insert(DeclarationId::CustomType(*id));
+                representation.append_referenced_declarations(references);
             }
             Self::Void | Self::ScalarOptionViaReturnSlot { .. } => {}
         }
@@ -1547,59 +1550,34 @@ where
 
     fn references_declaration(&self, declaration: DeclarationId) -> bool {
         match self {
-            Self::DirectViaReturnSlot { ty } | Self::DirectViaOutPointer { ty } => {
+            Self::DirectViaReturnSlot { ty } => {
                 direct_value_references_declaration(ty, declaration)
             }
-            Self::EncodedViaReturnSlot { ty, codec, .. }
-            | Self::EncodedViaOutPointer { ty, codec, .. } => {
+            Self::EncodedViaReturnSlot { ty, codec, .. } => {
                 ty.references_declaration(declaration)
                     || D::codec_references_declaration(codec, declaration)
             }
-            Self::HandleViaReturnSlot { target, .. } | Self::HandleViaOutPointer { target, .. } => {
+            Self::HandleViaReturnSlot { target, .. } => {
                 handle_references_declaration(target, declaration)
             }
             Self::DirectVecViaReturnSlot { element } => {
                 direct_vector_references_declaration(element, declaration)
             }
-            Self::ClosureViaOutPointer(closure) => closure.references_declaration(declaration),
+            Self::ClosureViaReturnSlot(closure) => closure.references_declaration(declaration),
+            Self::Custom { id, representation } => {
+                declaration == DeclarationId::CustomType(*id)
+                    || representation.references_declaration(declaration)
+            }
             Self::Void | Self::ScalarOptionViaReturnSlot { .. } => false,
         }
     }
 
     fn contains_interned_string(&self) -> bool {
         match self {
-            Self::EncodedViaReturnSlot { codec, .. } | Self::EncodedViaOutPointer { codec, .. } => {
-                D::codec_uses_interned_string(codec)
-            }
-            Self::ClosureViaOutPointer(closure) => closure.contains_interned_string(),
+            Self::EncodedViaReturnSlot { codec, .. } => D::codec_uses_interned_string(codec),
+            Self::ClosureViaReturnSlot(closure) => closure.contains_interned_string(),
+            Self::Custom { representation, .. } => representation.contains_interned_string(),
             _ => false,
-        }
-    }
-
-    /// Switches a `*ViaReturnSlot` variant to its `*ViaOutPointer`
-    /// counterpart. Called when the matching error channel takes the
-    /// return slot.
-    ///
-    /// A closure return has no out-pointer counterpart (the wire shape
-    /// is always a handle in the return slot), so a closure-bearing
-    /// return paired with a fallible error channel is rejected at the
-    /// lowering step before reaching here.
-    pub(crate) fn into_out(self) -> Self {
-        match self {
-            Self::DirectViaReturnSlot { ty } => Self::DirectViaOutPointer { ty },
-            Self::EncodedViaReturnSlot { ty, codec, shape } => {
-                Self::EncodedViaOutPointer { ty, codec, shape }
-            }
-            Self::HandleViaReturnSlot {
-                target,
-                carrier,
-                presence,
-            } => Self::HandleViaOutPointer {
-                target,
-                carrier,
-                presence,
-            },
-            other => other,
         }
     }
 }
@@ -1607,41 +1585,18 @@ where
 /// How a fallible callable reports its error in direction `D`.
 ///
 /// `None` means the callable cannot fail across the boundary.
-/// `Status*` carries an integer where one value is success and the
-/// others map to specific failures. `Encoded*` carries the failure as
-/// a typed payload. The variant suffix names the delivery slot:
-/// `ViaReturnSlot` claims the native return slot, `ViaOutPointer`
-/// writes through a trailing out-pointer parameter.
+/// `EncodedViaReturnSlot` carries the failure as a typed payload in the
+/// return slot.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(bound(
     serialize = "S::BufferShape: Serialize, D: Direction, D::Codec: Serialize",
     deserialize = "S::BufferShape: serde::de::DeserializeOwned, D: Direction, D::Codec: serde::de::DeserializeOwned"
 ))]
-#[non_exhaustive]
 pub enum ErrorDecl<S: Surface, D: Direction> {
     /// No error channel.
     None(#[serde(skip)] PhantomData<(S, D)>),
-    /// Status integer in the return slot.
-    StatusViaReturnSlot {
-        /// Status integer representation.
-        repr: IntegerRepr,
-    },
-    /// Status integer in an out-pointer.
-    StatusViaOutPointer {
-        /// Status integer representation.
-        repr: IntegerRepr,
-    },
     /// Encoded error in the return slot.
     EncodedViaReturnSlot {
-        /// Error type.
-        ty: TypeRef,
-        /// Foreign-side codec.
-        codec: D::Codec,
-        /// Slot layout of the encoded bytes.
-        shape: S::BufferShape,
-    },
-    /// Encoded error in an out-pointer.
-    EncodedViaOutPointer {
         /// Error type.
         ty: TypeRef,
         /// Foreign-side codec.
@@ -1653,16 +1608,11 @@ pub enum ErrorDecl<S: Surface, D: Direction> {
 
 /// The error transport selected for one callable.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-#[non_exhaustive]
 pub enum ErrorChannel<'error, S: Surface, D: Direction> {
     /// The callable has no error transport.
     None,
-    /// The callable reports errors through a status value.
-    Status,
     /// The callable reports errors through an encoded payload.
     Encoded {
-        /// The slot used by the encoded payload.
-        placement: ErrorPlacement,
         /// The source error type.
         ty: &'error TypeRef,
         /// The codec selected for the encoded payload.
@@ -1670,16 +1620,6 @@ pub enum ErrorChannel<'error, S: Surface, D: Direction> {
         /// The buffer shape used by the payload.
         shape: S::BufferShape,
     },
-}
-
-/// Where an error value is transported in the C-facing call shape.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-#[non_exhaustive]
-pub enum ErrorPlacement {
-    /// The error uses the return slot.
-    ReturnSlot,
-    /// The error uses an out-pointer parameter.
-    OutPointer,
 }
 
 impl<S: Surface, D: Direction> ErrorDecl<S, D> {
@@ -1692,17 +1632,7 @@ impl<S: Surface, D: Direction> ErrorDecl<S, D> {
     pub fn channel<'error>(&'error self) -> ErrorChannel<'error, S, D> {
         match self {
             Self::None(_) => ErrorChannel::None,
-            Self::StatusViaReturnSlot { .. } | Self::StatusViaOutPointer { .. } => {
-                ErrorChannel::Status
-            }
             Self::EncodedViaReturnSlot { ty, codec, shape } => ErrorChannel::Encoded {
-                placement: ErrorPlacement::ReturnSlot,
-                ty,
-                codec,
-                shape: *shape,
-            },
-            Self::EncodedViaOutPointer { ty, codec, shape } => ErrorChannel::Encoded {
-                placement: ErrorPlacement::OutPointer,
                 ty,
                 codec,
                 shape: *shape,
@@ -1710,70 +1640,50 @@ impl<S: Surface, D: Direction> ErrorDecl<S, D> {
         }
     }
 
-    pub(crate) const fn uses_return_slot(&self) -> bool {
-        matches!(
-            self,
-            Self::StatusViaReturnSlot { .. } | Self::EncodedViaReturnSlot { .. }
-        )
-    }
-
     pub(crate) fn buffer_shape(&self) -> Option<S::BufferShape> {
         match self {
-            Self::EncodedViaReturnSlot { shape, .. } | Self::EncodedViaOutPointer { shape, .. } => {
-                Some(*shape)
-            }
+            Self::EncodedViaReturnSlot { shape, .. } => Some(*shape),
             _ => None,
         }
     }
 
     fn uses_result_codec(&self) -> bool {
         match self {
-            Self::EncodedViaReturnSlot { codec, .. } | Self::EncodedViaOutPointer { codec, .. } => {
-                D::codec_uses_result(codec)
-            }
+            Self::EncodedViaReturnSlot { codec, .. } => D::codec_uses_result(codec),
             _ => false,
         }
     }
 
     fn uses_builtin_codec(&self, kind: BuiltinType) -> bool {
         match self {
-            Self::EncodedViaReturnSlot { codec, .. } | Self::EncodedViaOutPointer { codec, .. } => {
-                D::codec_uses_builtin(codec, kind)
-            }
+            Self::EncodedViaReturnSlot { codec, .. } => D::codec_uses_builtin(codec, kind),
             _ => false,
         }
     }
 
     fn append_referenced_declarations(&self, references: &mut BTreeSet<DeclarationId>) {
         match self {
-            Self::EncodedViaReturnSlot { ty, codec, .. }
-            | Self::EncodedViaOutPointer { ty, codec, .. } => {
+            Self::EncodedViaReturnSlot { ty, codec, .. } => {
                 ty.append_referenced_declarations(references);
                 D::codec_append_referenced_declarations(codec, references);
             }
-            Self::None(_) | Self::StatusViaReturnSlot { .. } | Self::StatusViaOutPointer { .. } => {
-            }
+            Self::None(_) => {}
         }
     }
 
     fn references_declaration(&self, declaration: DeclarationId) -> bool {
         match self {
-            Self::EncodedViaReturnSlot { ty, codec, .. }
-            | Self::EncodedViaOutPointer { ty, codec, .. } => {
+            Self::EncodedViaReturnSlot { ty, codec, .. } => {
                 ty.references_declaration(declaration)
                     || D::codec_references_declaration(codec, declaration)
             }
-            Self::None(_) | Self::StatusViaReturnSlot { .. } | Self::StatusViaOutPointer { .. } => {
-                false
-            }
+            Self::None(_) => false,
         }
     }
 
     fn contains_interned_string(&self) -> bool {
         match self {
-            Self::EncodedViaReturnSlot { codec, .. } | Self::EncodedViaOutPointer { codec, .. } => {
-                D::codec_uses_interned_string(codec)
-            }
+            Self::EncodedViaReturnSlot { codec, .. } => D::codec_uses_interned_string(codec),
             _ => false,
         }
     }
@@ -1789,7 +1699,6 @@ impl<S: Surface, D: Direction> ErrorDecl<S, D> {
     serialize = "S::AsyncProtocol: Serialize",
     deserialize = "S::AsyncProtocol: serde::de::DeserializeOwned"
 ))]
-#[non_exhaustive]
 pub enum ExecutionDecl<S: Surface> {
     /// Control returns when the call returns.
     Synchronous(#[serde(skip)] PhantomData<S>),
@@ -1831,7 +1740,6 @@ impl<S: Surface> ExecutionDecl<S> {
 /// `Receive::ByRef`. `fn finalize(self)` records its receiver as
 /// `Receive::ByValue`.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[non_exhaustive]
 pub enum Receive {
     /// `self` or by-value parameter. Rust takes ownership.
     ByValue,
