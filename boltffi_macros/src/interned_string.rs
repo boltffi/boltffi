@@ -118,9 +118,6 @@ fn runtime_crate() -> proc_macro2::TokenStream {
 
 fn runtime_crate_named(name: &str) -> Option<proc_macro2::TokenStream> {
     match crate_name(name).ok()? {
-        // `crate` resolves to rustdoc's generated doctest crate, not the
-        // runtime crate. Both runtimes publish a canonical self alias so this
-        // absolute path works internally, from doctests, and for consumers.
         FoundCrate::Itself => {
             let name = format_ident!("{name}");
             Some(quote! { ::#name })

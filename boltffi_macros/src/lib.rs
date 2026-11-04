@@ -8,9 +8,8 @@ mod custom;
 mod data;
 mod expansion;
 mod interned_string;
-mod lane;
+mod invocation;
 
-/// Checks that a type has exactly `#[repr(C)]`; it generates no code.
 #[proc_macro_derive(FfiType)]
 pub fn derive_ffi_type(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -29,86 +28,66 @@ pub fn derive_ffi_type(input: TokenStream) -> TokenStream {
     }
 }
 
-/// Exposes an exported method returning `Arc<EventSubscription<T>>` as a native stream of `item`.
-///
-/// See [Streaming](https://boltffi.dev/docs/streaming).
 #[proc_macro_attribute]
 pub fn ffi_stream(_attribute: TokenStream, item: TokenStream) -> TokenStream {
     item
 }
 
-/// Exposes a type you own through its `CustomFfiConvertible` impl; put it on that impl.
-///
-/// See [Custom types](https://boltffi.dev/docs/custom-types).
 #[proc_macro_attribute]
 pub fn custom_ffi(attribute: TokenStream, item: TokenStream) -> TokenStream {
-    invocation(lane::Kind::CustomFfi, attribute, item)
+    let crossing = syn::parse::<syn::ItemImpl>(item.clone())
+        .ok()
+        .and_then(|parsed| custom::convertible::tokens(&parsed))
+        .unwrap_or_default();
+    append_capture(
+        invocation(invocation::Kind::CustomFfi, attribute, item),
+        crossing,
+    )
 }
 
-/// Maps a type from another crate, such as `uuid::Uuid`, to an FFI representation and back.
-///
-/// See [Custom types](https://boltffi.dev/docs/custom-types).
 #[proc_macro]
 pub fn custom_type(item: TokenStream) -> TokenStream {
-    let captured = records(
-        lane::Kind::CustomType,
-        &proc_macro2::TokenStream::new(),
-        item.clone(),
-    );
-    let lane = lane::start(
-        lane::Kind::CustomType,
+    let described = described(
+        invocation::Kind::CustomType,
         proc_macro2::TokenStream::new(),
         item.clone().into(),
     );
-    let expanded = proc_macro2::TokenStream::from(custom::r#type::custom_type_impl(item));
-    append_capture(quote!(#expanded #lane).into(), captured)
+    append_capture(custom::r#type::custom_type_impl(item), described)
 }
 
 #[proc_macro]
 pub fn interned_string_pool(item: TokenStream) -> TokenStream {
-    let captured = records(
-        lane::Kind::Pool,
-        &proc_macro2::TokenStream::new(),
-        item.clone(),
-    );
-    let lane = lane::start(
-        lane::Kind::Pool,
+    let described = described(
+        invocation::Kind::Pool,
         proc_macro2::TokenStream::new(),
         item.clone().into(),
     );
-    let expanded = proc_macro2::TokenStream::from(interned_string::interned_string_pool_impl(item));
-    append_capture(quote!(#expanded #lane).into(), captured)
+    append_capture(interned_string::interned_string_pool_impl(item), described)
 }
 
-/// Marks a struct or enum as a record, a value type copied across the boundary.
-///
-/// `#[data(impl)]` on its `impl` block exports its methods.
-///
-/// See [Records](https://boltffi.dev/docs/records) and [Types](https://boltffi.dev/docs/types).
 #[proc_macro_attribute]
 pub fn data(attribute: TokenStream, item: TokenStream) -> TokenStream {
     if attribute.to_string().trim() == "impl" {
-        return invocation(lane::Kind::DataImpl, attribute, item);
+        return invocation(invocation::Kind::DataImpl, attribute, item);
     }
     syn::parse::<syn::Item>(item.clone())
         .ok()
-        .and_then(|mut parsed| refuse_second_marker(lane::Kind::Data, &attribute, &mut parsed))
-        .unwrap_or_else(|| invocation(lane::Kind::Data, attribute, item))
+        .and_then(|mut parsed| {
+            refuse_second_marker(invocation::Kind::Data, &attribute, &mut parsed)
+        })
+        .unwrap_or_else(|| invocation(invocation::Kind::Data, attribute, item))
 }
 
-/// The BoltFFI markers that each declare what a struct or enum is.
 const TYPE_MARKERS: [&str; 3] = ["data", "error", "export"];
 
-/// Refuses a struct or enum carrying a second type marker besides the one expanding as
-/// `kind`, and expands it once with that marker dropped, since it has not expanded yet.
 fn refuse_second_marker(
-    kind: lane::Kind,
+    kind: invocation::Kind,
     attribute: &TokenStream,
     item: &mut syn::Item,
 ) -> Option<TokenStream> {
     let own = match kind {
-        lane::Kind::Data => "data",
-        lane::Kind::Error => "error",
+        invocation::Kind::Data => "data",
+        invocation::Kind::Error => "error",
         _ => "export",
     };
     let (noun, attrs) = match item {
@@ -153,8 +132,6 @@ fn refuse_second_marker(
     Some(quote! { #error #expanded }.into())
 }
 
-/// The type marker `attr` spells, bare or under `boltffi::`. A bare `error(..)` is
-/// thiserror's message, not BoltFFI's marker.
 fn type_marker(attr: &syn::Attribute) -> Option<&'static str> {
     let path = attr.path();
     if !is_boltffi_helper_path(path) {
@@ -167,29 +144,23 @@ fn type_marker(attr: &syn::Attribute) -> Option<&'static str> {
         .find(|marker| ident == marker && !(message && *marker == "error"))
 }
 
-/// Marks a struct or enum as an error, which targets throw natively when it is returned as `Err`.
-///
-/// See [Errors](https://boltffi.dev/docs/errors).
 #[proc_macro_attribute]
 pub fn error(attribute: TokenStream, item: TokenStream) -> TokenStream {
     syn::parse::<syn::Item>(item.clone())
         .ok()
-        .and_then(|mut parsed| refuse_second_marker(lane::Kind::Error, &attribute, &mut parsed))
-        .unwrap_or_else(|| invocation(lane::Kind::Error, attribute, item))
+        .and_then(|mut parsed| {
+            refuse_second_marker(invocation::Kind::Error, &attribute, &mut parsed)
+        })
+        .unwrap_or_else(|| invocation(invocation::Kind::Error, attribute, item))
 }
 
-/// Exports a function, constant, class (on its struct or enum), `impl` block or callback trait.
-///
-/// See [Functions](https://boltffi.dev/docs/functions),
-/// [Classes](https://boltffi.dev/docs/classes), [Callbacks](https://boltffi.dev/docs/callbacks)
-/// and [Constants](https://boltffi.dev/docs/constants).
 #[proc_macro_attribute]
 pub fn export(attribute: TokenStream, item: TokenStream) -> TokenStream {
     let mut parsed = match syn::parse::<syn::Item>(item.clone()) {
         Ok(parsed) => parsed,
         Err(error) => return error.to_compile_error().into(),
     };
-    if let Some(refused) = refuse_second_marker(lane::Kind::Export, &attribute, &mut parsed) {
+    if let Some(refused) = refuse_second_marker(invocation::Kind::Export, &attribute, &mut parsed) {
         return refused;
     }
     match parsed {
@@ -221,12 +192,12 @@ pub fn export(attribute: TokenStream, item: TokenStream) -> TokenStream {
             .to_compile_error()
             .into()
         }
-        syn::Item::Impl(_) => invocation(lane::Kind::ExportMethods, attribute, item),
+        syn::Item::Impl(_) => invocation(invocation::Kind::ExportMethods, attribute, item),
         syn::Item::Const(_)
         | syn::Item::Enum(_)
         | syn::Item::Fn(_)
         | syn::Item::Struct(_)
-        | syn::Item::Trait(_) => invocation(lane::Kind::Export, attribute, item),
+        | syn::Item::Trait(_) => invocation(invocation::Kind::Export, attribute, item),
         item => syn::Error::new_spanned(
             item,
             "export can only be applied to const, enum, fn, impl, struct, or trait",
@@ -244,23 +215,18 @@ pub fn cfg_eval(input: TokenStream) -> TokenStream {
         Ok(evaluated) => {
             let item = &evaluated.item;
             let item = quote!(#item);
-            let records = records(evaluated.kind, &evaluated.attribute, item.clone().into());
-            let chain = lane::start(evaluated.kind, evaluated.attribute, item);
-            quote!(#records #chain).into()
+            described(evaluated.kind, evaluated.attribute, item).into()
         }
         Err(error) => error.to_compile_error().into(),
     }
 }
 
-/// One invocation: the item as written, plus its records and lane chain once the
-/// compiler has settled which of its members exist.
-fn invocation(kind: lane::Kind, attribute: TokenStream, item: TokenStream) -> TokenStream {
+fn invocation(kind: invocation::Kind, attribute: TokenStream, item: TokenStream) -> TokenStream {
     let parsed = syn::parse::<syn::Item>(item.clone()).ok();
     let emitted = match kind {
-        lane::Kind::Data | lane::Kind::Error => match data::repr::materialize(item.clone()) {
-            Ok(item) => strip_boltffi_attrs(item),
-            Err(error) => return error,
-        },
+        invocation::Kind::Data | invocation::Kind::Error => {
+            strip_boltffi_attrs(data::repr::materialize(item.clone()))
+        }
         _ => strip_boltffi_attrs(item.clone()),
     };
     let emitted = proc_macro2::TokenStream::from(emitted);
@@ -273,44 +239,39 @@ fn invocation(kind: lane::Kind, attribute: TokenStream, item: TokenStream) -> To
         Some(parsed) if cfg_eval::is_conditional(parsed) => {
             cfg_eval::defer(kind, attribute, item.into(), parsed)
         }
-        _ => {
-            let records = records(kind, &attribute, item.clone());
-            let chain = lane::start(kind, attribute, item.into());
-            quote!(#records #chain)
-        }
+        _ => described(kind, attribute, item.into()),
     };
     quote!(#emitted #identity #described).into()
 }
 
-/// The source records bindgen reads for one invocation.
-fn records(
-    kind: lane::Kind,
-    attribute: &proc_macro2::TokenStream,
-    item: TokenStream,
+fn described(
+    kind: invocation::Kind,
+    attribute: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
 ) -> proc_macro2::TokenStream {
-    match kind {
-        lane::Kind::Data
-        | lane::Kind::Error
-        | lane::Kind::Export
-        | lane::Kind::DataImpl
-        | lane::Kind::ExportMethods => {
-            capture::item_tokens(item, kind.capture(attribute), kind == lane::Kind::Error)
+    let captured = invocation::fragments(kind, &attribute, &item);
+    let frames = match kind {
+        invocation::Kind::Data
+        | invocation::Kind::Error
+        | invocation::Kind::Export
+        | invocation::Kind::DataImpl
+        | invocation::Kind::ExportMethods => {
+            capture::item_tokens(&item, kind.capture(&attribute), &captured)
         }
-        lane::Kind::CustomFfi => capture::custom_ffi_tokens(item),
-        lane::Kind::CustomType => capture::custom_type_tokens(item),
-        lane::Kind::Pool => capture::interned_string_pool_tokens(item),
-    }
+        invocation::Kind::CustomFfi => capture::custom_ffi_tokens(&item, &captured),
+        invocation::Kind::CustomType => capture::custom_type_tokens(&item, &captured),
+        invocation::Kind::Pool => capture::interned_string_pool_tokens(&captured),
+    };
+    let invoked = invocation::start(kind, item, &captured);
+    quote!(#frames #invoked)
 }
 
 #[doc(hidden)]
 #[proc_macro]
-pub fn lane_resume(input: TokenStream) -> TokenStream {
-    lane::resume(input.into()).into()
+pub fn builtin_crossings(root: TokenStream) -> TokenStream {
+    expansion::crossing::builtin_impls(&root.into()).into()
 }
 
-/// Call once at the root of every crate that uses BoltFFI; the other macros expand against it.
-///
-/// See [Getting started](https://boltffi.dev/docs/getting-started).
 #[proc_macro]
 pub fn scaffolding(item: TokenStream) -> TokenStream {
     if !item.is_empty() {
@@ -329,26 +290,16 @@ fn append_capture(expanded: TokenStream, captured: proc_macro2::TokenStream) -> 
     quote!(#expanded #captured).into()
 }
 
-/// Keeps a method or associated constant of an exported `impl` block or callback trait out of the
-/// bindings.
-///
-/// See [Classes](https://boltffi.dev/docs/classes).
 #[proc_macro_attribute]
 pub fn skip(_attribute: TokenStream, item: TokenStream) -> TokenStream {
     item
 }
 
-/// Accepted on exported items and currently has no effect.
 #[proc_macro_attribute]
 pub fn name(_attribute: TokenStream, item: TokenStream) -> TokenStream {
     item
 }
 
-/// Gives a record field, enum variant field or parameter a default value, which targets with
-/// default arguments make optional.
-///
-/// See [Records](https://boltffi.dev/docs/records) and
-/// [Functions](https://boltffi.dev/docs/functions).
 #[proc_macro_attribute]
 pub fn default(_attribute: TokenStream, item: TokenStream) -> TokenStream {
     item

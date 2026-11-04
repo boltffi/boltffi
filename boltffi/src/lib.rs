@@ -106,27 +106,30 @@ macro_rules! __source_record {
 #[doc(hidden)]
 pub mod __private {
     pub use crate::__source_record as source_record;
+    pub use boltffi_core::CfgEval;
     pub use boltffi_core::capture;
+    pub use boltffi_core::crossing;
     pub use boltffi_core::{
         ArcFromCallbackHandle, AsyncCallback, AsyncCallbackString, AsyncCallbackVoid,
-        BoxFromCallbackHandle, CallbackForeignType, CallbackHandle, CallbackLocalHandle,
-        CallbackMarker, ClassHandle, CustomReprTag, CustomType, EventSubscription, FfiBuf, FfiSpan,
-        FfiStatus, ForeignCall, InternedString, InternedStringPool, InternedStringRepr,
-        NativeCallbackOwner, Passable, ReprArg, ReprArgOf, RustFutureContinuationCallback,
-        RustFutureHandle, StreamContinuationCallback, StreamPollResult, SubscriptionHandle,
-        UnexpectedFfiCallbackError, UnexpectedFfiCallbackPayload, VecTransport, WaitResult,
-        WirePassable, callback_arc, callback_box, rustfuture, set_last_error, set_last_error_debug,
-        set_last_error_display, set_last_error_len, take_last_error, wire,
+        BoxFromCallbackHandle, CallbackErrorOf, CallbackForeignType, CallbackHandle,
+        CallbackLocalHandle, CallbackMarker, ClassifiedCallbackError, ClassifyCallbackError,
+        CustomType, DeclaredCallbackError, DeclaredData, EventSubscription, FfiBuf, FfiClosure,
+        FfiFallible, FfiOption, FfiRelease, FfiSpan, FfiSpanMut, FfiStatus, FfiWriteback,
+        ForeignCall, Instance, InternedString, InternedStringPool, InternedStringRepr,
+        NativeCallbackOwner, RustFutureContinuationCallback, RustFutureHandle, SingleThreadedClass,
+        StreamContinuationCallback, StreamPollResult, SubscriptionHandle,
+        UnexpectedFfiCallbackError, UnexpectedFfiCallbackPayload, WaitResult, callback_arc,
+        callback_box, rustfuture, set_last_error, set_last_error_debug, set_last_error_display,
+        set_last_error_len, take_last_error, wire,
     };
     #[cfg(target_arch = "wasm32")]
     pub use boltffi_core::{
         AsyncCallbackCompletion, AsyncCallbackCompletionCode, AsyncCallbackCompletionResult,
         AsyncCallbackRegistry, AsyncCallbackRequestGuard, AsyncCallbackRequestId,
-        AsyncCallbackWait, WasmCallbackOutBuf, WasmCallbackOwner, rust_future_panic_message,
-        rust_future_poll_sync, take_packed_bytes, take_packed_utf8_string, take_return_slot_vec,
-        write_option_f64_presence, write_return_slot,
+        AsyncCallbackWait, WasmCallbackOwner, rust_future_panic_message, rust_future_poll_sync,
+        take_packed_bytes, take_packed_utf8_string, write_option_f64_presence,
     };
-    pub use boltffi_core::{CfgEval, lane_resume};
+    pub use boltffi_core::{callback_error, if_url, if_uuid};
 }
 
 #[cfg(test)]

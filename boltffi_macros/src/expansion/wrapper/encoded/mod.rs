@@ -6,10 +6,6 @@ pub mod callback_error;
 pub mod incoming;
 pub mod outgoing;
 
-mod custom;
-
-pub use self::custom::{BorrowedOutgoing, Incoming, Outgoing};
-
 pub fn require_runtime_wire(codec: &CodecNode) -> Result<(), Error> {
     RuntimeWireCodec.require_supported(codec)
 }
@@ -48,7 +44,7 @@ impl RuntimeWireCodec {
                 self.require_supported_map_key(key)?;
                 self.require_supported(value)
             }
-            CodecNode::ClassHandle(_) | CodecNode::CallbackHandle(_) | _ => {
+            CodecNode::ClassHandle(_) | CodecNode::CallbackHandle(_) => {
                 Err(Error::UnsupportedExpansion("codec node"))
             }
         }
@@ -72,7 +68,19 @@ impl RuntimeWireCodec {
                 .iter()
                 .try_for_each(|element| self.require_supported_map_key(element)),
             CodecNode::Tuple(_) => Err(Error::UnsupportedExpansion("encoded tuple arity")),
-            _ => self.require_supported(codec),
+            CodecNode::Primitive(_)
+            | CodecNode::String
+            | CodecNode::Utf8String
+            | CodecNode::RawBytes
+            | CodecNode::InternedString { .. }
+            | CodecNode::Bytes
+            | CodecNode::DirectRecord(_)
+            | CodecNode::EncodedRecord(_)
+            | CodecNode::CStyleEnum(_)
+            | CodecNode::DataEnum(_)
+            | CodecNode::ClassHandle(_)
+            | CodecNode::CallbackHandle(_)
+            | CodecNode::Builtin(_) => self.require_supported(codec),
         }
     }
 }

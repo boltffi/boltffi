@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 
 use boltffi_ast::{
-    ClassDef, ConstantDef, ConstantOwner, EnumId, RecordId, SourceContract, StreamDef, TraitDef,
+    ClassDef, ConstantDef, ConstantOwner, EnumId, Path, RecordId, SourceContract, StreamDef,
+    TraitDef, TypeExpr,
 };
 use boltffi_binding::{Native, SurfaceLower, Wasm32};
 use proc_macro2::TokenStream;
@@ -10,7 +11,7 @@ use quote::format_ident;
 use quote::quote;
 use syn::{Path as RustPath, Type};
 
-use crate::expansion::{contract::Expansion, error::Error, rust_api, wrapper};
+use crate::expansion::{contract::Expansion, crossing, error::Error, rust_api, wrapper};
 
 pub struct Expander<'lowered> {
     source: &'lowered SourceContract,
@@ -31,46 +32,34 @@ struct StreamOwner<'source> {
 }
 
 #[derive(Clone, Copy)]
-enum ExpansionSurface<'expansion, 'lowered> {
+pub enum ExpansionSurface<'expansion, 'lowered> {
     Native(&'expansion Expansion<'lowered, Native>),
     Wasm32(&'expansion Expansion<'lowered, Wasm32>),
 }
 
+pub trait ExpandedSurface: SurfaceLower {
+    fn expansion<'expansion, 'lowered>(
+        expansion: &'expansion Expansion<'lowered, Self>,
+    ) -> ExpansionSurface<'expansion, 'lowered>;
+}
+
+impl ExpandedSurface for Native {
+    fn expansion<'expansion, 'lowered>(
+        expansion: &'expansion Expansion<'lowered, Self>,
+    ) -> ExpansionSurface<'expansion, 'lowered> {
+        ExpansionSurface::Native(expansion)
+    }
+}
+
+impl ExpandedSurface for Wasm32 {
+    fn expansion<'expansion, 'lowered>(
+        expansion: &'expansion Expansion<'lowered, Self>,
+    ) -> ExpansionSurface<'expansion, 'lowered> {
+        ExpansionSurface::Wasm32(expansion)
+    }
+}
+
 impl<'expansion, 'lowered> SurfaceExpander<'expansion, 'lowered> {
-    const fn native(
-        source: &'lowered SourceContract,
-        expansion: &'expansion Expansion<'lowered, Native>,
-    ) -> Self {
-        Self {
-            source,
-            selected: None,
-            extends_classes: false,
-            expansion: ExpansionSurface::Native(expansion),
-        }
-    }
-
-    const fn wasm32(
-        source: &'lowered SourceContract,
-        expansion: &'expansion Expansion<'lowered, Wasm32>,
-    ) -> Self {
-        Self {
-            source,
-            selected: None,
-            extends_classes: false,
-            expansion: ExpansionSurface::Wasm32(expansion),
-        }
-    }
-
-    const fn selecting(mut self, selected: Option<&'expansion HashSet<String>>) -> Self {
-        self.selected = selected;
-        self
-    }
-
-    const fn extending_classes(mut self, extends_classes: bool) -> Self {
-        self.extends_classes = extends_classes;
-        self
-    }
-
     fn selected(&self, id: &str) -> bool {
         self.selected.is_none_or(|selected| selected.contains(id))
     }
@@ -80,7 +69,6 @@ impl<'expansion, 'lowered> SurfaceExpander<'expansion, 'lowered> {
         source.id.as_str().split("::").next() == Some(package.as_str())
     }
 
-    /// The declaration's type as its own invocation site names it.
     fn declared_type(&self, id: &str) -> Result<Type, Error> {
         if self.selected.is_none() {
             return self.root_type(id);
@@ -201,8 +189,6 @@ impl<'lowered> Expander<'lowered> {
         }
     }
 
-    /// Expands only the declarations one macro invocation owns, resolving
-    /// everything they reference against the rest of `contract`.
     pub fn invocation(
         contract: &'lowered SourceContract,
         selected: impl IntoIterator<Item = String>,
@@ -214,27 +200,22 @@ impl<'lowered> Expander<'lowered> {
         }
     }
 
-    /// Renders selected classes as an `#[export] impl` block does: members only, since the
-    /// class's `#[export]` struct or enum renders the handle and release.
     pub fn extending_classes(mut self) -> Self {
         self.extends_classes = true;
         self
     }
 
-    pub fn native(&self, expansion: &Expansion<'lowered, Native>) -> Result<TokenStream, Error> {
-        let wrappers = SurfaceExpander::native(self.source, expansion)
-            .selecting(self.selected.as_ref())
-            .extending_classes(self.extends_classes)
-            .expand()?;
-        Ok(wrappers)
-    }
-
-    pub fn wasm32(&self, expansion: &Expansion<'lowered, Wasm32>) -> Result<TokenStream, Error> {
-        let wrappers = SurfaceExpander::wasm32(self.source, expansion)
-            .selecting(self.selected.as_ref())
-            .extending_classes(self.extends_classes)
-            .expand()?;
-        Ok(wrappers)
+    pub fn surface<S: ExpandedSurface>(
+        &self,
+        expansion: &Expansion<'lowered, S>,
+    ) -> Result<TokenStream, Error> {
+        SurfaceExpander {
+            source: self.source,
+            selected: self.selected.as_ref(),
+            extends_classes: self.extends_classes,
+            expansion: S::expansion(expansion),
+        }
+        .expand()
     }
 
     pub fn record_runtime<S: SurfaceLower>(
@@ -248,7 +229,17 @@ impl<'lowered> Expander<'lowered> {
             .iter()
             .find(|record| &record.id == id)
             .ok_or(Error::WrongDeclaration)?;
-        wrapper::record::Record::new(expansion.record(source)?, expansion).render_runtime()
+        let runtime =
+            wrapper::record::Record::new(expansion.record(source)?, expansion).render_runtime()?;
+        let crossings = crossing::declared_impls::<S>(
+            self.source,
+            &TypeExpr::record(source.id.clone(), Path::single(source.name.spelling())),
+            &source.name,
+        )?;
+        Ok(quote! {
+            #runtime
+            #crossings
+        })
     }
 
     pub fn enumeration_runtime<S: SurfaceLower>(
@@ -262,8 +253,21 @@ impl<'lowered> Expander<'lowered> {
             .iter()
             .find(|enumeration| &enumeration.id == id)
             .ok_or(Error::WrongDeclaration)?;
-        wrapper::enumeration::Enumeration::new(expansion.enumeration(source)?, expansion)
-            .render_runtime()
+        let runtime =
+            wrapper::enumeration::Enumeration::new(expansion.enumeration(source)?, expansion)
+                .render_runtime()?;
+        let crossings = crossing::declared_impls::<S>(
+            self.source,
+            &TypeExpr::Enum {
+                id: source.id.clone(),
+                path: Path::single(source.name.spelling()),
+            },
+            &source.name,
+        )?;
+        Ok(quote! {
+            #runtime
+            #crossings
+        })
     }
 
     #[cfg(test)]
@@ -275,12 +279,12 @@ impl<'lowered> Expander<'lowered> {
         let native = Self::surface_module(
             format_ident!("__boltffi_native"),
             quote! { #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))] },
-            self.native(native)?,
+            self.surface(native)?,
         );
         let wasm32 = Self::surface_module(
             format_ident!("__boltffi_wasm32"),
             quote! { #[cfg(target_arch = "wasm32")] },
-            self.wasm32(wasm32)?,
+            self.surface(wasm32)?,
         );
 
         Ok(quote! {
@@ -400,19 +404,41 @@ impl<'expansion, 'lowered> SurfaceExpander<'expansion, 'lowered> {
             .classes
             .iter()
             .filter(|source| self.selected(source.id.as_str()))
-            .map(|source| match self.expansion {
-                ExpansionSurface::Native(expansion) => {
-                    wrapper::class::Class::new(expansion.class(source)?, expansion)
-                        .extending(self.extends_classes)
-                        .render()
-                }
-                ExpansionSurface::Wasm32(expansion) => {
-                    wrapper::class::Class::new(expansion.class(source)?, expansion)
-                        .extending(self.extends_classes)
-                        .render()
-                }
+            .map(|source| {
+                let (class, crossings) = match self.expansion {
+                    ExpansionSurface::Native(expansion) => (
+                        wrapper::class::Class::new(expansion.class(source)?, expansion)
+                            .extending(self.extends_classes)
+                            .render()?,
+                        self.class_crossings::<Native>(source)?,
+                    ),
+                    ExpansionSurface::Wasm32(expansion) => (
+                        wrapper::class::Class::new(expansion.class(source)?, expansion)
+                            .extending(self.extends_classes)
+                            .render()?,
+                        self.class_crossings::<Wasm32>(source)?,
+                    ),
+                };
+                Ok(quote! {
+                    #class
+                    #crossings
+                })
             })
             .collect()
+    }
+
+    fn class_crossings<S: SurfaceLower>(&self, source: &ClassDef) -> Result<TokenStream, Error> {
+        if self.extends_classes {
+            return Ok(TokenStream::new());
+        }
+        crossing::declared_impls::<S>(
+            self.source,
+            &TypeExpr::Class {
+                id: source.id.clone(),
+                path: Path::single(source.name.spelling()),
+            },
+            &source.name,
+        )
     }
 
     fn streams(&self) -> Result<Vec<TokenStream>, Error> {
@@ -428,26 +454,22 @@ impl<'expansion, 'lowered> SurfaceExpander<'expansion, 'lowered> {
                             expansion.stream(source)?,
                             expansion.class(owner.declaration)?,
                             owner.rust_type,
-                            expansion,
                         )
                         .render()
                     }
                     (ExpansionSurface::Native(expansion), None) => {
-                        wrapper::stream::Stream::function(expansion.stream(source)?, expansion)
-                            .render()
+                        wrapper::stream::Stream::function(expansion.stream(source)?).render()
                     }
                     (ExpansionSurface::Wasm32(expansion), Some(owner)) => {
                         wrapper::stream::Stream::new(
                             expansion.stream(source)?,
                             expansion.class(owner.declaration)?,
                             owner.rust_type,
-                            expansion,
                         )
                         .render()
                     }
                     (ExpansionSurface::Wasm32(expansion), None) => {
-                        wrapper::stream::Stream::function(expansion.stream(source)?, expansion)
-                            .render()
+                        wrapper::stream::Stream::function(expansion.stream(source)?).render()
                     }
                 }
             })
@@ -497,12 +519,10 @@ impl<'expansion, 'lowered> SurfaceExpander<'expansion, 'lowered> {
             .filter(|source| self.selected(source.id.as_str()))
             .map(|source| match self.expansion {
                 ExpansionSurface::Native(expansion) => {
-                    wrapper::function::Function::new(expansion.function(source)?, expansion)
-                        .render()
+                    wrapper::export::Export::function(expansion.function(source)?, expansion)
                 }
                 ExpansionSurface::Wasm32(expansion) => {
-                    wrapper::function::Function::new(expansion.function(source)?, expansion)
-                        .render()
+                    wrapper::export::Export::function(expansion.function(source)?, expansion)
                 }
             })
             .collect()
@@ -531,11 +551,12 @@ mod tests {
     #[test]
     fn expands_all_declaration_families_in_contract_order() {
         let source = source_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("contract lowers");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("contract lowers");
         let expansion = Expansion::new(&lowered);
         let expander = expander::Expander::new(&source);
 
-        let exports = expander.native(&expansion).expect("contract expands");
+        let exports = expander.surface(&expansion).expect("contract expands");
         let record_runtimes = source
             .records
             .iter()
@@ -565,8 +586,8 @@ mod tests {
             #(#enumeration_runtimes)*
         };
         let rendered_runtimes = runtimes.to_string();
-        assert!(rendered_runtimes.contains("Passable for Point"));
-        assert!(rendered_runtimes.contains("Passable for Status"));
+        assert!(rendered_runtimes.contains("DeclaredRecord for Point"));
+        assert!(rendered_runtimes.contains("Discriminated for Status"));
         let tokens = quote! {
             #runtimes
             #exports
@@ -591,12 +612,14 @@ mod tests {
             PackageInfo::new("demo", None),
         )
         .expect("source scans");
-        let native = lower_with_declarations::<Native>(&source).expect("native contract lowers");
-        let wasm = lower_with_declarations::<Wasm32>(&source).expect("wasm contract lowers");
+        let native = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("native contract lowers");
+        let wasm = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("wasm contract lowers");
         let expander = expander::Expander::new(&source);
         [
-            expander.native(&Expansion::new(&native)),
-            expander.wasm32(&Expansion::new(&wasm)),
+            expander.surface(&Expansion::new(&native)),
+            expander.surface(&Expansion::new(&wasm)),
         ]
         .into_iter()
         .for_each(|result| {
@@ -619,22 +642,20 @@ mod tests {
             Receiver::Shared,
         ));
         source.classes.push(engine);
-        let lowered = lower_with_declarations::<Native>(&source).expect("contract lowers");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("contract lowers");
         let expansion = Expansion::new(&lowered);
 
         let rendered = expander::Expander::new(&source)
             .extending_classes()
-            .native(&expansion)
+            .surface(&expansion)
             .expect("contract expands")
             .to_string();
 
         assert!(rendered.contains("fn boltffi_method_class_4demo6Engine5start"));
-        assert!(
-            rendered.contains(
-                "< Engine as :: boltffi :: __private :: ClassHandle > :: Handle :: shared"
-            )
-        );
-        assert!(!rendered.contains("struct __BoltffiEngineHandle"));
+        assert!(rendered.contains(
+            "< Engine as :: boltffi :: __private :: crossing :: CrossesByRef < _ >> :: borrow"
+        ));
         assert!(!rendered.contains("boltffi_release_class_4demo6Engine"));
         assert!(!rendered.contains("BoltFFIThreadSafe"));
     }
@@ -642,11 +663,12 @@ mod tests {
     #[test]
     fn renders_ownerless_stream_from_free_function() {
         let source = ownerless_stream_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("contract lowers");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("contract lowers");
         let expansion = Expansion::new(&lowered);
 
         let tokens = expander::Expander::new(&source)
-            .native(&expansion)
+            .surface(&expansion)
             .expect("contract expands");
         let rendered = tokens.to_string();
 
@@ -655,14 +677,6 @@ mod tests {
         assert_generated_crate_checks("expander_ownerless_stream", ownerless_stream_crate(tokens));
     }
 
-    /// A hyphenated package scans and expands as one chain.
-    ///
-    /// `root_type` decides whether a declaration is local by comparing the id's
-    /// first segment against the package name with hyphens replaced, so the
-    /// scan has to write the id with the module name rather than the package
-    /// name. Constructing the contract by hand proves nothing here: the two
-    /// halves have to meet. Every fixture is named `demo`, which has no second
-    /// spelling to disagree about.
     #[test]
     fn scans_and_expands_a_hyphenated_package() {
         let source = boltffi_scan::scan_file(
@@ -671,11 +685,12 @@ mod tests {
             PackageInfo::new("my-root", None),
         )
         .expect("source scans");
-        let lowered = lower_with_declarations::<Native>(&source).expect("contract lowers");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("contract lowers");
         let expansion = Expansion::new(&lowered);
 
         expander::Expander::new(&source)
-            .native(&expansion)
+            .surface(&expansion)
             .expect("a declaration of this crate expands");
     }
 
@@ -702,11 +717,12 @@ mod tests {
         );
         black.owner = Some(ConstantOwner::Record("demo::Color".into()));
         source.constants.push(black);
-        let lowered = lower_with_declarations::<Native>(&source).expect("contract lowers");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("contract lowers");
         let expansion = Expansion::new(&lowered);
         let expander = expander::Expander::new(&source);
 
-        let exports = expander.native(&expansion).expect("contract expands");
+        let exports = expander.surface(&expansion).expect("contract expands");
         let runtime = expander
             .record_runtime(&source.records[0].id, &expansion)
             .expect("record runtime expands");
@@ -765,10 +781,11 @@ mod tests {
         .expect("source scans");
         assert!(source.constants.is_empty());
 
-        let lowered = lower_with_declarations::<Native>(&source).expect("contract lowers");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("contract lowers");
         let expansion = Expansion::new(&lowered);
         let tokens = expander::Expander::new(&source)
-            .native(&expansion)
+            .surface(&expansion)
             .expect("contract expands");
 
         assert!(!tokens.to_string().contains("unexported_associated"));
@@ -777,8 +794,12 @@ mod tests {
     #[test]
     fn expands_native_and_wasm_surfaces_together() {
         let source = source_contract();
-        let native_lowered = lower_with_declarations::<Native>(&source).expect("native lowers");
-        let wasm32_lowered = lower_with_declarations::<Wasm32>(&source).expect("wasm lowers");
+        let native_lowered =
+            lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+                .expect("native lowers");
+        let wasm32_lowered =
+            lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+                .expect("wasm lowers");
         let native = Expansion::new(&native_lowered);
         let wasm32 = Expansion::new(&wasm32_lowered);
 
@@ -1001,6 +1022,7 @@ mod tests {
             let source = quote! {
                 #![deny(warnings)]
                 #code
+                ::boltffi::scaffolding!();
             };
             fs::write(self.root.join("src/lib.rs"), source.to_string()).expect("write lib.rs");
         }
@@ -1009,17 +1031,14 @@ mod tests {
             if cfg!(miri) {
                 return;
             }
+            let shared = workspace_root()
+                .join("target")
+                .join("expander-checks-target");
             let output = Command::new(cargo())
-                .arg("check")
-                .arg("--quiet")
-                .arg("--manifest-path")
+                .args(["check", "--quiet", "--manifest-path"])
                 .arg(self.root.join("Cargo.toml"))
-                .env(
-                    "CARGO_TARGET_DIR",
-                    workspace_root()
-                        .join("target")
-                        .join("expander-checks-target"),
-                )
+                .env("CARGO_TARGET_DIR", &shared)
+                .env("CARGO_BUILD_BUILD_DIR", &shared)
                 .output()
                 .expect("run cargo check for generated crate");
             assert!(

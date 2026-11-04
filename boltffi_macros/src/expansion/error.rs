@@ -16,6 +16,8 @@ pub enum Error {
     SourceSyntaxMismatch(&'static str),
 
     UnsupportedExpansion(&'static str),
+
+    UnmatchedCrossing(String),
 }
 
 impl From<LowerError> for Error {
@@ -37,6 +39,7 @@ impl fmt::Display for Error {
             }
             Self::SourceSyntaxMismatch(message) => formatter.write_str(message),
             Self::UnsupportedExpansion(kind) => write!(formatter, "unsupported expansion: {kind}"),
+            Self::UnmatchedCrossing(message) => formatter.write_str(message),
         }
     }
 }

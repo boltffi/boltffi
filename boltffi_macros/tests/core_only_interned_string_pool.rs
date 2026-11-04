@@ -18,6 +18,7 @@ fn check_fixture(name: &str) {
         .args(["check", "--locked", "--manifest-path"])
         .arg(&fixture)
         .env("CARGO_TARGET_DIR", &target_dir)
+        .env("CARGO_BUILD_BUILD_DIR", &target_dir)
         .output()
         .expect("fixture cargo check starts");
     let cleanup = std::fs::remove_dir_all(&target_dir);

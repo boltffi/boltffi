@@ -8,9 +8,8 @@ use boltffi_ast::{
     SourceContract, StreamDef, TraitDef,
 };
 use boltffi_binding::{
-    CallbackDecl, CallbackId, ClassDecl, ConstantDecl, CustomTypeDecl, CustomTypeId, Decl,
-    DeclarationId, DeclarationMap, EnumDecl, FunctionDecl, LoweredInvocation, RecordDecl,
-    StreamDecl, Surface,
+    CallbackDecl, CallbackId, ClassDecl, ConstantDecl, Decl, DeclarationId, DeclarationMap,
+    EnumDecl, FunctionDecl, LoweredInvocation, RecordDecl, StreamDecl, Surface,
 };
 
 use self::index::ExpansionIndex;
@@ -43,7 +42,14 @@ impl<'lowered, S: Surface> Expansion<'lowered, S> {
                 Decl::Callback(callback) if callback.local_protocol().is_some() => {
                     Some(callback.id())
                 }
-                _ => None,
+                Decl::Record(_)
+                | Decl::Enum(_)
+                | Decl::Function(_)
+                | Decl::Class(_)
+                | Decl::Callback(_)
+                | Decl::Stream(_)
+                | Decl::Constant(_)
+                | Decl::CustomType(_) => None,
             })
             .collect();
         Self {
@@ -54,7 +60,6 @@ impl<'lowered, S: Surface> Expansion<'lowered, S> {
         }
     }
 
-    /// Also answers local-protocol questions for lookup-only callback traits in `source`.
     pub fn with_lookup_traits(mut self, source: &SourceContract) -> Self {
         let declarations = self.declarations;
         self.local_callbacks.extend(
@@ -74,10 +79,6 @@ impl<'lowered, S: Surface> Expansion<'lowered, S> {
 
     pub fn has_local_callback(&self, id: CallbackId) -> bool {
         self.local_callbacks.contains(&id)
-    }
-
-    pub fn custom_type(&self, id: CustomTypeId) -> Result<&'lowered CustomTypeDecl, Error> {
-        self.index.custom_type(self.decls, id)
     }
 
     pub fn callback_trait(
@@ -202,7 +203,7 @@ mod tests {
     use syn::ItemFn;
 
     use super::Expansion;
-    use crate::expansion::{error::Error, wrapper};
+    use crate::expansion::{crossing, error::Error, wrapper};
 
     struct GeneratedCrate {
         root: PathBuf,
@@ -226,6 +227,19 @@ mod tests {
             Self { root }
         }
 
+        fn cargo_check(&self) -> Command {
+            let shared = workspace_root()
+                .join("target")
+                .join("wrapper-checks-target");
+            let mut command = Command::new(cargo());
+            command
+                .args(["check", "--quiet", "--manifest-path"])
+                .arg(self.root.join("Cargo.toml"))
+                .env("CARGO_TARGET_DIR", &shared)
+                .env("CARGO_BUILD_BUILD_DIR", &shared);
+            command
+        }
+
         fn write(&self, code: TokenStream) {
             if cfg!(miri) {
                 return;
@@ -234,6 +248,7 @@ mod tests {
             let source = quote! {
                 #![deny(warnings)]
                 #code
+                ::boltffi::scaffolding!();
             };
             fs::write(self.root.join("src/lib.rs"), source.to_string()).expect("write lib.rs");
         }
@@ -242,17 +257,8 @@ mod tests {
             if cfg!(miri) {
                 return;
             }
-            let output = Command::new(cargo())
-                .arg("check")
-                .arg("--quiet")
-                .arg("--manifest-path")
-                .arg(self.root.join("Cargo.toml"))
-                .env(
-                    "CARGO_TARGET_DIR",
-                    workspace_root()
-                        .join("target")
-                        .join("wrapper-checks-target"),
-                )
+            let output = self
+                .cargo_check()
                 .output()
                 .expect("run cargo check for generated crate");
             assert!(
@@ -271,19 +277,10 @@ mod tests {
                 target_installed(target_triple),
                 "rust target {target_triple} is not installed"
             );
-            let output = Command::new(cargo())
-                .arg("check")
-                .arg("--quiet")
+            let output = self
+                .cargo_check()
                 .arg("--target")
                 .arg(target_triple)
-                .arg("--manifest-path")
-                .arg(self.root.join("Cargo.toml"))
-                .env(
-                    "CARGO_TARGET_DIR",
-                    workspace_root()
-                        .join("target")
-                        .join("wrapper-checks-target"),
-                )
                 .output()
                 .expect("run cargo target check for generated crate");
             assert!(
@@ -302,11 +299,30 @@ mod tests {
         }
     }
 
-    /// Drops the dart sync-export enter guard so expansion snapshots stay focused
-    /// on ABI shape. The guard is always present on native sync exports.
     fn expansion_string(tokens: &TokenStream) -> String {
         const GUARD: &str = "let _boltffi_dart_sync_ffi = :: boltffi :: __dart_sync_ffi :: SyncFfiScope :: enter () ; ";
         tokens.to_string().replace(GUARD, "")
+    }
+
+    fn assert_wasm_expansion_matches_native(source: &SourceContract, syntax: ItemFn) {
+        let native_lowered = lower_with_declarations::<Native>(source).expect("native bindings");
+        let wasm_lowered = lower_with_declarations::<Wasm32>(source).expect("wasm bindings");
+        let native = expand_function(
+            &Expansion::new(&native_lowered),
+            &source.functions[0],
+            syntax.clone(),
+        )
+        .expect("native expansion");
+        let wasm = expand_function(&Expansion::new(&wasm_lowered), &source.functions[0], syntax)
+            .expect("wasm expansion");
+        let native_cfg =
+            quote! { #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))] }.to_string();
+        let wasm_cfg = quote! { #[cfg(target_arch = "wasm32")] }.to_string();
+
+        assert_eq!(
+            expansion_string(&wasm),
+            expansion_string(&native).replace(&native_cfg, &wasm_cfg)
+        );
     }
 
     fn assert_generated_crate_checks(name: &str, code: TokenStream) {
@@ -385,7 +401,7 @@ mod tests {
             expansion: &Expansion<'lowered, Self>,
             source: &'lowered FunctionDef,
         ) -> Result<TokenStream, Error> {
-            wrapper::function::Function::new(expansion.function(source)?, expansion).render()
+            wrapper::export::Export::function(expansion.function(source)?, expansion)
         }
 
         fn record<'lowered>(
@@ -442,7 +458,6 @@ mod tests {
                 expansion.stream(stream)?,
                 expansion.class(owner)?,
                 owner_rust_type,
-                expansion,
             )
             .render()
         }
@@ -460,7 +475,7 @@ mod tests {
             expansion: &Expansion<'lowered, Self>,
             source: &'lowered FunctionDef,
         ) -> Result<TokenStream, Error> {
-            wrapper::function::Function::new(expansion.function(source)?, expansion).render()
+            wrapper::export::Export::function(expansion.function(source)?, expansion)
         }
 
         fn record<'lowered>(
@@ -517,7 +532,6 @@ mod tests {
                 expansion.stream(stream)?,
                 expansion.class(owner)?,
                 owner_rust_type,
-                expansion,
             )
             .render()
         }
@@ -563,33 +577,69 @@ mod tests {
     }
 
     fn expand_record<'lowered, S>(
+        contract: &SourceContract,
         expansion: &Expansion<'lowered, S>,
         source: &'lowered RecordDef,
     ) -> Result<TokenStream, Error>
     where
         S: ExpansionTarget,
     {
-        S::record(expansion, source)
+        let record = S::record(expansion, source)?;
+        let crossings = crossing::declared_impls::<S>(
+            contract,
+            &TypeExpr::record(source.id.clone(), Path::single(source.name.spelling())),
+            &source.name,
+        )?;
+        Ok(quote! {
+            #record
+            #crossings
+        })
     }
 
     fn expand_enumeration<'lowered, S>(
+        contract: &SourceContract,
         expansion: &Expansion<'lowered, S>,
         source: &'lowered EnumDef,
     ) -> Result<TokenStream, Error>
     where
         S: ExpansionTarget,
     {
-        S::enumeration(expansion, source)
+        let enumeration = S::enumeration(expansion, source)?;
+        let crossings = crossing::declared_impls::<S>(
+            contract,
+            &TypeExpr::Enum {
+                id: source.id.clone(),
+                path: Path::single(source.name.spelling()),
+            },
+            &source.name,
+        )?;
+        Ok(quote! {
+            #enumeration
+            #crossings
+        })
     }
 
     fn expand_class<'lowered, S>(
+        contract: &SourceContract,
         expansion: &Expansion<'lowered, S>,
         source: &'lowered ClassDef,
     ) -> Result<TokenStream, Error>
     where
         S: ExpansionTarget,
     {
-        S::class(expansion, source)
+        let class = S::class(expansion, source)?;
+        let crossings = crossing::declared_impls::<S>(
+            contract,
+            &TypeExpr::Class {
+                id: source.id.clone(),
+                path: Path::single(source.name.spelling()),
+            },
+            &source.name,
+        )?;
+        Ok(quote! {
+            #class
+            #crossings
+        })
     }
 
     fn expand_stream<'lowered, S>(
@@ -723,6 +773,23 @@ mod tests {
                 CustomTypeConverter::path(Path::single("timestamp_try_from_ffi")),
             ),
         )
+    }
+
+    fn timestamp_registration() -> TokenStream {
+        quote! {
+            ::boltffi::custom_type!(
+                Timestamp,
+                remote = Timestamp,
+                repr = i64,
+                error = (),
+                into_ffi = timestamp_into_ffi,
+                try_from_ffi = timestamp_try_from_ffi,
+            );
+        }
+    }
+
+    fn crosses_as(written: &str) -> String {
+        format!("< {written} as :: boltffi :: __private :: crossing :: Crosses < _ >>")
     }
 
     fn byte_slice() -> TypeExpr {
@@ -876,22 +943,6 @@ mod tests {
             CanonicalName::single("name"),
             TypeExpr::String,
         )];
-        function.returns = ReturnDef::value(TypeExpr::Primitive(Primitive::U32));
-
-        let mut source = SourceContract::new(PackageInfo::new("demo", None));
-        source.functions.push(function);
-        source
-    }
-
-    fn async_borrowed_string_param_contract() -> SourceContract {
-        let mut function = FunctionDef::new(
-            FunctionId::new("demo::name_len"),
-            CanonicalName::single("name_len"),
-        );
-        function.execution = ExecutionKind::Async;
-        let mut parameter = ParameterDef::value(CanonicalName::single("name"), TypeExpr::String);
-        parameter.passing = ParameterPassing::Ref;
-        function.parameters = vec![parameter];
         function.returns = ReturnDef::value(TypeExpr::Primitive(Primitive::U32));
 
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
@@ -1269,6 +1320,21 @@ mod tests {
         source
     }
 
+    fn unit_fallible_listener_contract() -> SourceContract {
+        let mut listener = listener_trait();
+        let mut run = MethodDef::new(
+            MethodId::new("run"),
+            CanonicalName::single("run"),
+            Receiver::Shared,
+        );
+        run.returns = result_return(TypeExpr::Unit, TypeExpr::String);
+        listener.methods.push(run);
+
+        let mut source = SourceContract::new(PackageInfo::new("demo", None));
+        source.traits.push(listener);
+        source
+    }
+
     fn async_callback_returning_listener_contract() -> SourceContract {
         let mut listener = listener_trait();
         let mut method = MethodDef::new(
@@ -1375,6 +1441,23 @@ mod tests {
         source
     }
 
+    fn custom_listener_contract() -> SourceContract {
+        let mut listener = listener_trait();
+        let mut method = MethodDef::new(
+            MethodId::new("moved"),
+            CanonicalName::single("moved"),
+            Receiver::Shared,
+        );
+        method.parameters = vec![parameter("at", custom_timestamp())];
+        method.returns = ReturnDef::value(custom_timestamp());
+        listener.methods.push(method);
+
+        let mut source = SourceContract::new(PackageInfo::new("demo", None));
+        source.customs.push(timestamp_custom_def());
+        source.traits.push(listener);
+        source
+    }
+
     fn closure_param_contract() -> SourceContract {
         let mut function = FunctionDef::new(
             FunctionId::new("demo::apply"),
@@ -1462,6 +1545,32 @@ mod tests {
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.customs.push(timestamp_custom_def());
         source.functions.push(function);
+        source
+    }
+
+    fn fallible_custom_closure_param_contract() -> SourceContract {
+        let mut function = FunctionDef::new(
+            FunctionId::new("demo::apply"),
+            CanonicalName::single("apply"),
+        );
+        function.parameters = vec![ParameterDef::value(
+            CanonicalName::single("callback"),
+            impl_closure(
+                Vec::<TypeExpr>::new(),
+                result_return(custom_timestamp(), TypeExpr::String),
+            ),
+        )];
+        function.returns = ReturnDef::value(TypeExpr::Primitive(Primitive::U32));
+
+        let mut source = SourceContract::new(PackageInfo::new("demo", None));
+        source.customs.push(timestamp_custom_def());
+        source.functions.push(function);
+        source
+    }
+
+    fn async_custom_return_contract() -> SourceContract {
+        let mut source = custom_return_contract();
+        source.functions[0].execution = ExecutionKind::Async;
         source
     }
 
@@ -1647,6 +1756,42 @@ mod tests {
         ));
 
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
+        source.functions.push(function);
+        source
+    }
+
+    fn custom_argument_closure_param_contract() -> SourceContract {
+        let mut function = FunctionDef::new(
+            FunctionId::new("demo::apply"),
+            CanonicalName::single("apply"),
+        );
+        function.parameters = vec![ParameterDef::value(
+            CanonicalName::single("callback"),
+            impl_closure(
+                vec![custom_timestamp()],
+                ReturnDef::value(TypeExpr::Primitive(Primitive::U32)),
+            ),
+        )];
+        function.returns = ReturnDef::value(TypeExpr::Primitive(Primitive::U32));
+
+        let mut source = SourceContract::new(PackageInfo::new("demo", None));
+        source.customs.push(timestamp_custom_def());
+        source.functions.push(function);
+        source
+    }
+
+    fn custom_argument_closure_return_contract() -> SourceContract {
+        let mut function = FunctionDef::new(
+            FunctionId::new("demo::make_reader"),
+            CanonicalName::single("make_reader"),
+        );
+        function.returns = ReturnDef::value(impl_closure(
+            vec![custom_timestamp()],
+            ReturnDef::value(TypeExpr::Primitive(Primitive::U32)),
+        ));
+
+        let mut source = SourceContract::new(PackageInfo::new("demo", None));
+        source.customs.push(timestamp_custom_def());
         source.functions.push(function);
         source
     }
@@ -2474,7 +2619,8 @@ mod tests {
             TypeExpr::Primitive(Primitive::U32),
             ConstExpr::Literal(Literal::Integer(IntegerLiteral::new(42, "42"))),
         );
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
         let tokens = expand_constant(&expansion, &source.constants[0]).expect("expanded constant");
@@ -2490,7 +2636,8 @@ mod tests {
             byte_slice(),
             ConstExpr::Literal(Literal::Bytes(b"ffi".to_vec())),
         );
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
         let tokens = expand_constant(&expansion, &source.constants[0]).expect("expanded constant");
@@ -2504,19 +2651,20 @@ mod tests {
         assert_generated_crate_checks("native_bytes_constant", generated);
         let rendered = tokens.to_string();
         assert!(rendered.contains("fn boltffi_const_4demo5MAGIC"));
-        assert!(rendered.contains("let __boltffi_result : & [u8] = MAGIC"));
+        assert!(rendered.contains("let __boltffi_result = MAGIC ;"));
         assert!(rendered.contains("FfiBuf :: wire_encode (& __boltffi_result)"));
     }
 
     #[test]
-    fn wasm_bytes_constant_expansion_emits_packed_accessor() {
+    fn wasm_bytes_constant_expansion_returns_the_buffer_by_value() {
         let source = constant_contract(
             "demo::MAGIC",
             "MAGIC",
             byte_slice(),
             ConstExpr::Literal(Literal::Bytes(b"ffi".to_vec())),
         );
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
         let tokens = expand_constant(&expansion, &source.constants[0]).expect("expanded constant");
@@ -2533,15 +2681,14 @@ mod tests {
             generated,
         );
         let rendered = tokens.to_string();
-        assert!(rendered.contains("# [cfg (target_arch = \"wasm32\")]"));
         assert!(rendered.contains("fn boltffi_const_4demo5MAGIC"));
-        assert!(rendered.contains(") -> u64"));
-        assert!(rendered.contains("let __boltffi_result : & [u8] = MAGIC"));
-        assert!(rendered.contains("into_packed"));
+        assert!(rendered.contains(") -> :: boltffi :: __private :: FfiBuf"));
+        assert!(rendered.contains("let __boltffi_result = MAGIC ;"));
+        assert!(!rendered.contains("into_packed"));
     }
 
     #[test]
-    fn native_custom_slice_constant_expansion_borrows_elements_before_conversion() {
+    fn native_custom_slice_constant_encodes_through_the_custom_codec() {
         let mut source = constant_contract(
             "demo::TIMES",
             "TIMES",
@@ -2549,37 +2696,42 @@ mod tests {
             ConstExpr::Raw("& []".to_owned()),
         );
         source.customs.push(timestamp_custom_def());
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
         let tokens = expand_constant(&expansion, &source.constants[0]).expect("expanded constant");
-        let generated = quote! {
-            pub struct Timestamp(i64);
-
-            pub const TIMES: &[Timestamp] = &[];
-
-            pub fn timestamp_into_ffi(value: &Timestamp) -> i64 {
-                value.0
-            }
-
-            pub fn timestamp_try_from_ffi(value: i64) -> Result<Timestamp, ()> {
-                Ok(Timestamp(value))
-            }
-
-            #tokens
-        };
-
-        assert_generated_crate_checks("native_custom_slice_constant", generated);
         let rendered = tokens.to_string();
-        assert!(rendered.contains("let __boltffi_result = TIMES"));
-        assert!(rendered.contains("(timestamp_into_ffi) (value)"));
-        assert!(!rendered.contains("(timestamp_into_ffi) (& value)"));
+
+        assert!(rendered.contains("let __boltffi_result = TIMES ;"));
+        assert!(!rendered.contains("timestamp_into_ffi"));
+        let registration = timestamp_registration();
+        assert_generated_crate_checks(
+            "native_custom_slice_constant",
+            quote! {
+                pub struct Timestamp(i64);
+
+                pub fn timestamp_into_ffi(value: &Timestamp) -> i64 {
+                    value.0
+                }
+
+                pub fn timestamp_try_from_ffi(value: i64) -> Result<Timestamp, ()> {
+                    Ok(Timestamp(value))
+                }
+
+                pub const TIMES: &[Timestamp] = &[];
+
+                #registration
+                #tokens
+            },
+        );
     }
 
     #[test]
     fn function_expansion_uses_exact_source_declaration() {
         let source = source_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax: ItemFn = syn::parse_quote! {
             pub fn answer() -> u32 {
@@ -2596,10 +2748,13 @@ mod tests {
                 pub fn answer() -> u32 {
                     42
                 }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
-                pub extern "C" fn boltffi_function_4demo6answer() -> u32 {
-                    self::answer()
+                pub extern "C" fn boltffi_function_4demo6answer()
+                -> ::boltffi::__private::crossing::OutOfRustReturn<u32, { <u32 as ::boltffi::__private::crossing::Crosses<_>>::KIND }> {
+                    let __boltffi_result = self::answer();
+                    <u32 as ::boltffi::__private::crossing::Crosses<_>>::send_return(
+                        __boltffi_result
+                    )
                 }
             }
             .to_string()
@@ -2609,7 +2764,8 @@ mod tests {
     #[test]
     fn function_expansion_invokes_source_name_spelling() {
         let source = source_name_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn syntax_payload() -> u32 {
@@ -2626,10 +2782,13 @@ mod tests {
                 pub fn syntax_payload() -> u32 {
                     42
                 }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
-                pub extern "C" fn boltffi_function_4demo12http_request() -> u32 {
-                    self::HTTPRequest()
+                pub extern "C" fn boltffi_function_4demo12http_request()
+                -> ::boltffi::__private::crossing::OutOfRustReturn<u32, { <u32 as ::boltffi::__private::crossing::Crosses<_>>::KIND }> {
+                    let __boltffi_result = self::HTTPRequest();
+                    <u32 as ::boltffi::__private::crossing::Crosses<_>>::send_return(
+                        __boltffi_result
+                    )
                 }
             }
             .to_string()
@@ -2639,7 +2798,8 @@ mod tests {
     #[test]
     fn function_expansion_uses_source_parameter_name_spelling() {
         let source = source_parameter_name_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn syntax_payload(value: u32) -> u32 {
@@ -2656,12 +2816,26 @@ mod tests {
                 pub fn syntax_payload(value: u32) -> u32 {
                     value
                 }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
                 pub unsafe extern "C" fn boltffi_function_4demo14syntax_payload(
-                    HTTPCode: u32
-                ) -> u32 {
-                    self::syntax_payload(HTTPCode)
+                    HTTPCode: ::boltffi::__private::crossing::IntoRustParam<u32, { <u32 as ::boltffi::__private::crossing::Crosses<_>>::KIND }>
+                ) -> ::boltffi::__private::crossing::OutOfRustReturn<u32, { <u32 as ::boltffi::__private::crossing::Crosses<_>>::KIND }> {
+                    let HTTPCode = unsafe {
+                        <u32 as ::boltffi::__private::crossing::Crosses<_>>::receive_param(
+                            HTTPCode
+                        )
+                    };
+                    let HTTPCode = match HTTPCode {
+                        Ok(value) => value,
+                        Err(rejected) => {
+                            rejected.record(stringify!(HTTPCode));
+                            return < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: rejected_return () ;
+                        }
+                    };
+                    let __boltffi_result = self::syntax_payload(HTTPCode);
+                    <u32 as ::boltffi::__private::crossing::Crosses<_>>::send_return(
+                        __boltffi_result
+                    )
                 }
             }
             .to_string()
@@ -2671,7 +2845,8 @@ mod tests {
     #[test]
     fn function_expansion_uses_private_source_visibility() {
         let source = source_visibility_contract(Visibility::Private);
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax: ItemFn = syn::parse_quote! {
             pub fn answer() -> u32 {
@@ -2688,10 +2863,13 @@ mod tests {
                 pub fn answer() -> u32 {
                     42
                 }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
-                extern "C" fn boltffi_function_4demo6answer() -> u32 {
-                    self::answer()
+                extern "C" fn boltffi_function_4demo6answer()
+                -> ::boltffi::__private::crossing::OutOfRustReturn<u32, { <u32 as ::boltffi::__private::crossing::Crosses<_>>::KIND }> {
+                    let __boltffi_result = self::answer();
+                    <u32 as ::boltffi::__private::crossing::Crosses<_>>::send_return(
+                        __boltffi_result
+                    )
                 }
             }
             .to_string()
@@ -2699,9 +2877,10 @@ mod tests {
     }
 
     #[test]
-    fn native_custom_param_expansion_decodes_repr_and_calls_try_from_ffi() {
+    fn native_custom_param_crosses_as_its_representation() {
         let source = custom_param_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn year(when: Timestamp) -> u32 {
@@ -2718,55 +2897,62 @@ mod tests {
                 pub fn year(when: Timestamp) -> u32 {
                     when.year()
                 }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
                 pub unsafe extern "C" fn boltffi_function_4demo4year(
-                    __boltffi_when_ptr: *const u8,
-                    __boltffi_when_len: usize
-                ) -> u32 {
-                    let when = {
-                        if __boltffi_when_ptr.is_null() && __boltffi_when_len > 0 {
-                            ::boltffi::__private::set_last_error_len(stringify!(when), "null pointer with non-zero length", __boltffi_when_len as usize);
-                            return <u32 as ::core::default::Default>::default();
-                        }
-                        let __boltffi_bytes: &[u8] = if __boltffi_when_len == 0 {
-                            &[]
-                        } else {
-                            unsafe {
-                                ::core::slice::from_raw_parts(
-                                    __boltffi_when_ptr,
-                                    __boltffi_when_len
-                                )
-                            }
-                        };
-                        let __boltffi_decoded = match ::boltffi::__private::wire::decode::<i64>(__boltffi_bytes) {
-                            Ok(value) => value,
-                            Err(error) => {
-                                ::boltffi::__private::set_last_error_display(stringify!(when), "wire decode failed", &error, __boltffi_when_len as usize);
-                                return <u32 as ::core::default::Default>::default();
-                            }
-                        };
-                        match (|__boltffi_value: i64| (timestamp_try_from_ffi)(__boltffi_value))(
-                            __boltffi_decoded
-                        ) {
-                            Ok(value) => value,
-                            Err(error) => {
-                                ::boltffi::__private::set_last_error_debug(stringify!(when), "custom conversion failed", &error, __boltffi_when_len as usize);
-                                return <u32 as ::core::default::Default>::default();
-                            }
+                    when: ::boltffi::__private::crossing::IntoRustParam<Timestamp, { <Timestamp as ::boltffi::__private::crossing::Crosses<_>>::KIND }>
+                ) -> ::boltffi::__private::crossing::OutOfRustReturn<u32, { <u32 as ::boltffi::__private::crossing::Crosses<_>>::KIND }> {
+                    let when = unsafe {
+                        <Timestamp as ::boltffi::__private::crossing::Crosses<_>>::receive_param(when)
+                    };
+                    let when = match when {
+                        Ok(value) => value,
+                        Err(rejected) => {
+                            rejected.record(stringify!(when));
+                            return <u32 as ::boltffi::__private::crossing::Crosses<_>>::rejected_return();
                         }
                     };
-                    self::year(when)
+                    let __boltffi_result = self::year(when);
+                    <u32 as ::boltffi::__private::crossing::Crosses<_>>::send_return(__boltffi_result)
                 }
             }
             .to_string()
         );
+        let registration = timestamp_registration();
+        assert_generated_crate_checks(
+            "native_custom_param",
+            quote! {
+                pub struct Timestamp(i64);
+
+                pub fn timestamp_into_ffi(value: &Timestamp) -> i64 {
+                    value.0
+                }
+
+                pub fn timestamp_try_from_ffi(value: i64) -> Result<Timestamp, ()> {
+                    Ok(Timestamp(value))
+                }
+
+                impl Timestamp {
+                    fn year(&self) -> u32 {
+                        self.0 as u32
+                    }
+                }
+
+                const _: () = assert!(
+                    <Timestamp as ::boltffi::__private::crossing::Crosses<_>>::KIND
+                        == <i64 as ::boltffi::__private::crossing::Crosses<_>>::KIND
+                );
+
+                #registration
+                #tokens
+            },
+        );
     }
 
     #[test]
-    fn native_custom_tuple_param_expansion_decodes_repr_and_calls_try_from_ffi() {
+    fn native_custom_tuple_param_decodes_through_the_custom_codec() {
         let source = custom_tuple_param_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn tuple_year(value: (Timestamp, u32)) -> u32 {
@@ -2776,17 +2962,18 @@ mod tests {
 
         let tokens =
             expand_function(&expansion, &source.functions[0], syntax).expect("expanded function");
+        let rendered = tokens.to_string();
 
+        assert!(rendered.contains(&format!(
+            "{} :: receive_param",
+            crosses_as("(Timestamp , u32)")
+        )));
+        assert!(!rendered.contains("timestamp_try_from_ffi"));
+        let registration = timestamp_registration();
         assert_generated_crate_checks(
             "native_custom_tuple_param",
             quote! {
                 pub struct Timestamp(i64);
-
-                impl Timestamp {
-                    fn year(&self) -> u32 {
-                        self.0 as u32
-                    }
-                }
 
                 pub fn timestamp_into_ffi(value: &Timestamp) -> i64 {
                     value.0
@@ -2796,15 +2983,23 @@ mod tests {
                     Ok(Timestamp(value))
                 }
 
+                impl Timestamp {
+                    fn year(&self) -> u32 {
+                        self.0 as u32
+                    }
+                }
+
+                #registration
                 #tokens
             },
         );
     }
 
     #[test]
-    fn native_custom_map_param_expansion_decodes_repr_and_calls_try_from_ffi() {
+    fn native_custom_map_param_decodes_through_the_custom_codec() {
         let source = custom_map_param_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn map_years(values: HashMap<String, Timestamp>) -> u32 {
@@ -2814,19 +3009,19 @@ mod tests {
 
         let tokens =
             expand_function(&expansion, &source.functions[0], syntax).expect("expanded function");
+        let rendered = tokens.to_string();
 
+        assert!(rendered.contains(&format!(
+            "{} :: receive_param",
+            crosses_as(":: std :: collections :: HashMap < String , Timestamp >")
+        )));
+        assert!(!rendered.contains("timestamp_try_from_ffi"));
+        assert!(!rendered.contains("HashMap < String , i64 >"));
+        let registration = timestamp_registration();
         assert_generated_crate_checks(
             "native_custom_map_param",
             quote! {
-                use std::collections::HashMap;
-
                 pub struct Timestamp(i64);
-
-                impl Timestamp {
-                    fn year(&self) -> u32 {
-                        self.0 as u32
-                    }
-                }
 
                 pub fn timestamp_into_ffi(value: &Timestamp) -> i64 {
                     value.0
@@ -2836,23 +3031,23 @@ mod tests {
                     Ok(Timestamp(value))
                 }
 
-                #tokens
+                impl Timestamp {
+                    fn year(&self) -> u32 {
+                        self.0 as u32
+                    }
+                }
+
+                #registration
+                use std::collections::HashMap; #tokens
             },
         );
-
-        let rendered = tokens.to_string();
-        assert!(
-            rendered.contains(
-                "wire :: decode :: < :: std :: collections :: HashMap < String , i64 > >"
-            )
-        );
-        assert!(!rendered.contains("Vec < (String , i64) >"));
     }
 
     #[test]
     fn native_custom_map_key_param_expansion_rejects_identity_losing_conversion() {
         let source = custom_map_key_param_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn map_years(values: HashMap<Timestamp, u32>) -> u32 {
@@ -2872,7 +3067,8 @@ mod tests {
     #[test]
     fn native_custom_map_key_return_expansion_rejects_identity_losing_conversion() {
         let source = custom_map_key_return_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn map_years() -> HashMap<Timestamp, u32> {
@@ -2892,7 +3088,8 @@ mod tests {
     #[test]
     fn native_floating_point_map_key_param_expansion_rejects_generated_trait_failure() {
         let source = floating_point_map_key_param_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn sum_values(values: HashMap<f32, u32>) -> u32 {
@@ -2912,7 +3109,8 @@ mod tests {
     #[test]
     fn native_oversized_tuple_param_expansion_rejects_missing_runtime_wire_impl() {
         let source = oversized_tuple_param_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn sum_tuple(values: (u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32)) -> u32 {
@@ -2930,34 +3128,55 @@ mod tests {
     }
 
     #[test]
-    fn native_mutable_byte_vec_param_expansion_rejects_unsupported_growable_param() {
+    fn native_mutable_byte_vec_param_expansion_reads_and_replaces_one_writeback() {
         let source = mutable_byte_vec_param_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn grow(bytes: &mut Vec<u8>) {}
         };
 
-        let error = expand_function(&expansion, &source.functions[0], syntax)
-            .expect_err("`&mut Vec<u8>` params must reject");
+        let tokens =
+            expand_function(&expansion, &source.functions[0], syntax).expect("expanded function");
 
-        assert!(matches!(
-            error,
-            Error::UnsupportedExpansion(
-                "`&mut Vec<u8>` parameters are not supported; \
-                 use `&mut [u8]` for in-place mutation or return `Vec<u8>`"
-            )
-        ));
+        assert_eq!(
+            expansion_string(&tokens),
+            quote! {
+                pub fn grow(bytes: &mut Vec<u8>) {
+                }
+                #[unsafe(no_mangle)]
+                pub unsafe extern "C" fn boltffi_function_4demo4grow(bytes: ::boltffi::__private::crossing::IntoRustMutParam<Vec<u8>, { <Vec<u8> as ::boltffi::__private::crossing::CrossesByMut<_>>::KIND }>) -> ::boltffi::__private::FfiStatus {
+                    let __boltffi_bytes_storage = unsafe {
+                        <Vec<u8> as ::boltffi::__private::crossing::CrossesByMut<_>>::hold(bytes)
+                    };
+                    let mut __boltffi_bytes_storage = match __boltffi_bytes_storage {
+                        Ok(value) => value, Err(rejected) => {
+                            rejected.record(stringify!(bytes));
+                            return ::boltffi::__private::FfiStatus::INVALID_ARG;
+                        }
+                    };
+                    self::grow(<Vec<u8> as ::boltffi::__private::crossing::CrossesByMut<_>>::borrow_mut(&mut __boltffi_bytes_storage));
+                    unsafe {
+                        <Vec<u8> as ::boltffi::__private::crossing::CrossesByMut<_>>::write_back(__boltffi_bytes_storage, bytes)
+                    };
+                    ::boltffi::__private::FfiStatus::OK
+                }
+            }
+            .to_string()
+        );
     }
 
     #[test]
-    fn native_direct_record_expansion_emits_raw_memory_traits() {
+    fn native_direct_record_expansion_declares_its_memory_to_rustc() {
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.records.push(direct_point_record());
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_record(&expansion, &source.records[0]).expect("expanded record");
+        let tokens =
+            expand_record(&source, &expansion, &source.records[0]).expect("expanded record");
 
         syn::parse2::<syn::File>(quote! {
             #[repr(C)]
@@ -2969,19 +3188,37 @@ mod tests {
         })
         .expect("direct record expansion parses");
         let rendered = tokens.to_string();
-        assert!(rendered.contains("unsafe impl :: boltffi :: __private :: Passable for Point"));
+        assert!(rendered.contains(
+            "impl :: boltffi :: __private :: crossing :: Crosses < Point > for Point { type As = < :: boltffi :: __private :: crossing :: Decided < { < Point as :: boltffi :: __private :: crossing :: DeclaredRecord > :: CROSSES_AS_MEMORY } > as :: boltffi :: __private :: crossing :: Choose < :: boltffi :: __private :: crossing :: DirectRecord < Point > , :: boltffi :: __private :: crossing :: Encoded < Point , () > >> :: Way ; }"
+        ));
+        assert!(rendered.contains(
+            "unsafe impl :: boltffi :: __private :: crossing :: DeclaredRecord for Point"
+        ));
+        assert!(rendered.contains(
+            "const REPR : & 'static [:: boltffi :: __private :: crossing :: Repr] = & [:: boltffi :: __private :: crossing :: Repr :: C] ;"
+        ));
+        assert!(rendered.contains(
+            "& [< f64 as :: boltffi :: __private :: capture :: TypeDesc < _ >> :: FIELD]"
+        ));
+        assert!(!rendered.contains(":: wire :: Blittable for Point"));
+        assert!(rendered.contains(
+            "return < Point as :: boltffi :: __private :: crossing :: DeclaredRecord > :: encode_memory (self , buffer) ;"
+        ));
+        assert!(rendered.contains(
+            "return < Point as :: boltffi :: __private :: crossing :: DeclaredRecord > :: decode_memory (buffer)"
+        ));
+        assert!(rendered.contains(
+            "impl :: boltffi :: __private :: crossing :: CrossesInSequence < Point > for Point { type As = < :: boltffi :: __private :: crossing :: Decided < { < Point as :: boltffi :: __private :: crossing :: DeclaredRecord > :: CROSSES_AS_MEMORY } > as :: boltffi :: __private :: crossing :: Choose < :: boltffi :: __private :: crossing :: DirectVec < Point > , :: boltffi :: __private :: crossing :: Encoded < :: std :: vec :: Vec < Point > , () > >> :: Way ; }"
+        ));
+        assert!(rendered.contains(
+            "const _ : () = if let :: core :: option :: Option :: Some (memory) = < Point as :: boltffi :: __private :: crossing :: DeclaredRecord > :: MEMORY {"
+        ));
         assert!(
-            rendered.contains("unsafe impl :: boltffi :: __private :: wire :: Blittable for Point")
+            rendered
+                .contains(":: core :: mem :: size_of :: < Point > () as u64 == memory . size ()")
         );
-        assert!(rendered.contains("impl :: boltffi :: __private :: VecTransport for Point"));
         assert!(rendered.contains(
-            "const _ : [() ; 8usize] = [() ; :: core :: mem :: size_of :: < Point > ()] ;"
-        ));
-        assert!(rendered.contains(
-            "const _ : [() ; 0] = [() ; 8usize % :: core :: mem :: align_of :: < Point > ()] ;"
-        ));
-        assert!(rendered.contains(
-            "const _ : [() ; 0usize] = [() ; :: core :: mem :: offset_of ! (Point , x)] ;"
+            "memory . offset (0usize) , :: core :: option :: Option :: Some (offset) if offset == :: core :: mem :: offset_of ! (Point , x) as u64"
         ));
     }
 
@@ -2989,10 +3226,12 @@ mod tests {
     fn native_encoded_record_expansion_emits_wire_traits() {
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.records.push(profile_record());
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_record(&expansion, &source.records[0]).expect("expanded record");
+        let tokens =
+            expand_record(&source, &expansion, &source.records[0]).expect("expanded record");
 
         syn::parse2::<syn::File>(quote! {
             pub struct Profile {
@@ -3002,9 +3241,9 @@ mod tests {
         })
         .expect("encoded record expansion parses");
         let rendered = tokens.to_string();
-        assert!(
-            rendered.contains("unsafe impl :: boltffi :: __private :: WirePassable for Profile")
-        );
+        assert!(rendered.contains(
+            "impl :: boltffi :: __private :: crossing :: Crosses < Profile > for Profile { type As = < :: boltffi :: __private :: crossing :: Decided < { < Profile as :: boltffi :: __private :: crossing :: DeclaredRecord > :: CROSSES_AS_MEMORY } > as :: boltffi :: __private :: crossing :: Choose < :: boltffi :: __private :: crossing :: DirectRecord < Profile > , :: boltffi :: __private :: crossing :: Encoded < Profile , () > >> :: Way ; }"
+        ));
         assert!(
             rendered.contains("impl :: boltffi :: __private :: wire :: WireEncode for Profile")
         );
@@ -3012,53 +3251,55 @@ mod tests {
             rendered.contains("impl :: boltffi :: __private :: wire :: WireDecode for Profile")
         );
         assert!(rendered.contains(
-            ":: boltffi :: __private :: wire :: WireEncode :: wire_size (& self . name)"
+            ":: boltffi :: __private :: wire :: WireEncode :: < _ > :: wire_size (& self . name)"
         ));
-        assert!(rendered.contains("let name : String = __boltffi_name_decoded ;"));
+        assert!(rendered.contains(
+            "let (name , __boltffi_name_used) = < String as :: boltffi :: __private :: wire :: WireDecode < _ >> :: decode_from"
+        ));
     }
 
     #[test]
-    fn native_encoded_record_expansion_converts_custom_fields_inside_wire_traits() {
+    fn native_encoded_record_encodes_custom_fields_through_their_codec() {
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.customs.push(timestamp_custom_def());
         source.records.push(custom_profile_record());
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_record(&expansion, &source.records[0]).expect("expanded record");
+        let tokens =
+            expand_record(&source, &expansion, &source.records[0]).expect("expanded record");
 
-        syn::parse2::<syn::File>(quote! {
-            pub struct Timestamp(i64);
-
-            pub fn timestamp_into_ffi(value: &Timestamp) -> i64 {
-                value.0
-            }
-
-            pub fn timestamp_try_from_ffi(value: i64) -> Result<Timestamp, ()> {
-                Ok(Timestamp(value))
-            }
-
-            pub struct Profile {
-                pub when: Timestamp,
-            }
-
-            #tokens
-        })
-        .expect("custom encoded record expansion parses");
         let rendered = tokens.to_string();
-        assert!(
-            rendered.contains("let __boltffi_when_wire = (timestamp_into_ffi) (& self . when) ;")
-        );
-        assert!(
-            rendered.contains(
-                "< i64 as :: boltffi :: __private :: wire :: WireDecode > :: decode_from"
-            )
-        );
         assert!(rendered.contains(
-            "match (| __boltffi_value : i64 | (timestamp_try_from_ffi) (__boltffi_value)) (__boltffi_when_decoded)"
+            ":: boltffi :: __private :: wire :: WireEncode :: < _ > :: wire_size (& self . when)"
         ));
-        assert!(
-            !rendered.contains("< Timestamp as :: boltffi :: __private :: wire :: WireDecode >")
+        assert!(rendered.contains(
+            "let (when , __boltffi_when_used) = < Timestamp as :: boltffi :: __private :: wire :: WireDecode < _ >> :: decode_from"
+        ));
+        assert!(!rendered.contains("timestamp_into_ffi"));
+        assert!(!rendered.contains("timestamp_try_from_ffi"));
+        let registration = timestamp_registration();
+        assert_generated_crate_checks(
+            "native_custom_record_field",
+            quote! {
+                pub struct Timestamp(i64);
+
+                pub fn timestamp_into_ffi(value: &Timestamp) -> i64 {
+                    value.0
+                }
+
+                pub fn timestamp_try_from_ffi(value: i64) -> Result<Timestamp, ()> {
+                    Ok(Timestamp(value))
+                }
+
+                pub struct Profile {
+                    pub when: Timestamp,
+                }
+
+                #registration
+                #tokens
+            },
         );
     }
 
@@ -3074,10 +3315,12 @@ mod tests {
         source
             .records
             .push(direct_point_record_with_method(initializer));
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_record(&expansion, &source.records[0]).expect("expanded record");
+        let tokens =
+            expand_record(&source, &expansion, &source.records[0]).expect("expanded record");
 
         syn::parse2::<syn::File>(quote! {
             #[repr(C)]
@@ -3096,7 +3339,7 @@ mod tests {
         })
         .expect("direct record initializer expansion parses");
         let rendered = tokens.to_string();
-        assert!(rendered.contains("fn boltffi_init_record_4demo5Point3new"));
+        assert!(rendered.contains("fn boltffi_init_data_4demo5Point3new"));
         assert!(rendered.contains("Point :: new (x)"));
     }
 
@@ -3110,10 +3353,12 @@ mod tests {
         );
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.records.push(direct_point_record_with_method(method));
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_record(&expansion, &source.records[0]).expect("expanded record");
+        let tokens =
+            expand_record(&source, &expansion, &source.records[0]).expect("expanded record");
 
         syn::parse2::<syn::File>(quote! {
             #[repr(C)]
@@ -3132,8 +3377,8 @@ mod tests {
         })
         .expect("direct record static method expansion parses");
         let rendered = tokens.to_string();
-        assert!(rendered.contains("fn boltffi_method_record_4demo5Point8origin_x"));
-        assert!(!rendered.contains("fn boltffi_init_record_4demo5Point8origin_x"));
+        assert!(rendered.contains("fn boltffi_method_data_4demo5Point8origin_x"));
+        assert!(!rendered.contains("fn boltffi_init_data_4demo5Point8origin_x"));
         assert!(!rendered.contains("__boltffi_receiver"));
         assert!(rendered.contains("Point :: origin_x ()"));
     }
@@ -3151,10 +3396,12 @@ mod tests {
         source
             .records
             .push(direct_point_record_with_method(initializer));
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_record(&expansion, &source.records[0]).expect("expanded record");
+        let tokens =
+            expand_record(&source, &expansion, &source.records[0]).expect("expanded record");
 
         let generated = quote! {
             #[repr(C)]
@@ -3175,12 +3422,12 @@ mod tests {
             .expect("direct record async initializer parses");
         assert_generated_crate_checks("native_direct_record_async_initializer", generated);
         let rendered = tokens.to_string();
-        assert!(rendered.contains("fn boltffi_init_record_4demo5Point4load"));
+        assert!(rendered.contains("fn boltffi_init_data_4demo5Point4load"));
         assert!(rendered.contains(
             ":: boltffi :: __private :: rustfuture :: rust_future_new (async move { Point :: load () . await })"
         ));
-        assert!(rendered.contains("fn boltffi_async_init_record_4demo5Point4load_poll"));
-        assert!(rendered.contains("fn boltffi_async_init_record_4demo5Point4load_complete"));
+        assert!(rendered.contains("fn boltffi_async_init_data_4demo5Point4load_poll"));
+        assert!(rendered.contains("fn boltffi_async_init_data_4demo5Point4load_complete"));
     }
 
     #[test]
@@ -3193,18 +3440,20 @@ mod tests {
         );
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.records.push(direct_point_record_with_method(method));
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_record(&expansion, &source.records[0]).expect("expanded record");
+        let tokens =
+            expand_record(&source, &expansion, &source.records[0]).expect("expanded record");
 
         let rendered = tokens.to_string();
-        assert!(rendered.contains("fn boltffi_method_record_4demo5Point4norm"));
+        assert!(rendered.contains("fn boltffi_method_data_4demo5Point4norm"));
         assert!(rendered.contains(
-            "__boltffi_receiver : < Point as :: boltffi :: __private :: Passable > :: In"
+            "__boltffi_receiver : :: boltffi :: __private :: crossing :: IntoRustParam < Point , { < Point as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"
         ));
         assert!(rendered.contains(
-            "let __boltffi_receiver : Point = unsafe { < Point as :: boltffi :: __private :: Passable > :: unpack (__boltffi_receiver) } ;"
+            "let __boltffi_receiver = unsafe { < Point as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_param (__boltffi_receiver) } ;"
         ));
         assert!(rendered.contains("__boltffi_receiver . norm ()"));
     }
@@ -3219,10 +3468,12 @@ mod tests {
         );
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.records.push(direct_point_record_with_method(method));
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_record(&expansion, &source.records[0]).expect("expanded record");
+        let tokens =
+            expand_record(&source, &expansion, &source.records[0]).expect("expanded record");
 
         syn::parse2::<syn::File>(quote! {
             #[repr(C)]
@@ -3241,9 +3492,10 @@ mod tests {
         })
         .expect("direct record self-returning method expansion parses");
         let rendered = tokens.to_string();
-        assert!(rendered.contains("fn boltffi_method_record_4demo5Point4copy"));
-        assert!(rendered.contains("-> < Point as :: boltffi :: __private :: Passable > :: Out"));
-        assert!(!rendered.contains("< Self as :: boltffi :: __private :: Passable >"));
+        assert!(rendered.contains("fn boltffi_method_data_4demo5Point4copy"));
+        assert!(rendered.contains(
+            "-> :: boltffi :: __private :: crossing :: OutOfRustReturn < Point , { < Point as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"
+        ));
         assert!(rendered.contains("__boltffi_receiver . copy ()"));
     }
 
@@ -3258,10 +3510,12 @@ mod tests {
         method.execution = ExecutionKind::Async;
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.records.push(direct_point_record_with_method(method));
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_record(&expansion, &source.records[0]).expect("expanded record");
+        let tokens =
+            expand_record(&source, &expansion, &source.records[0]).expect("expanded record");
 
         syn::parse2::<syn::File>(quote! {
             #[repr(C)]
@@ -3280,11 +3534,11 @@ mod tests {
         })
         .expect("direct record async method expansion parses");
         let rendered = tokens.to_string();
-        assert!(rendered.contains("fn boltffi_method_record_4demo5Point7compute"));
+        assert!(rendered.contains("fn boltffi_method_data_4demo5Point7compute"));
         assert!(rendered.contains(
             ":: boltffi :: __private :: rustfuture :: rust_future_new (async move { __boltffi_receiver . compute () . await })"
         ));
-        assert!(rendered.contains("fn boltffi_async_method_record_4demo5Point7compute_poll"));
+        assert!(rendered.contains("fn boltffi_async_method_data_4demo5Point7compute_poll"));
     }
 
     #[test]
@@ -3298,10 +3552,12 @@ mod tests {
         method.execution = ExecutionKind::Async;
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.records.push(direct_point_record_with_method(method));
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_record(&expansion, &source.records[0]).expect("expanded record");
+        let tokens =
+            expand_record(&source, &expansion, &source.records[0]).expect("expanded record");
 
         syn::parse2::<syn::File>(quote! {
             #[repr(C)]
@@ -3320,17 +3576,18 @@ mod tests {
         })
         .expect("wasm direct record async method expansion parses");
         let rendered = tokens.to_string();
-        assert!(rendered.contains("# [cfg (target_arch = \"wasm32\")]"));
-        assert!(rendered.contains("fn boltffi_method_record_4demo5Point7compute"));
-        assert!(rendered.contains("__boltffi_receiver : * const u8"));
+        assert!(rendered.contains("fn boltffi_method_data_4demo5Point7compute"));
+        assert!(rendered.contains(
+            "__boltffi_receiver : :: boltffi :: __private :: crossing :: IntoRustParam < Point , { < Point as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"
+        ));
         assert!(rendered.contains(
             ":: boltffi :: __private :: rustfuture :: rust_future_new (async move { __boltffi_receiver . compute () . await })"
         ));
-        assert!(rendered.contains("fn boltffi_async_method_record_4demo5Point7compute_poll_sync"));
+        assert!(rendered.contains("fn boltffi_async_method_data_4demo5Point7compute_poll_sync"));
     }
 
     #[test]
-    fn wasm_direct_record_expansion_writes_async_return_out_pointer() {
+    fn wasm_direct_record_expansion_completes_async_return_by_value() {
         let mut method = record_method(
             "duplicate",
             Receiver::Shared,
@@ -3340,10 +3597,12 @@ mod tests {
         method.execution = ExecutionKind::Async;
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.records.push(direct_point_record_with_method(method));
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_record(&expansion, &source.records[0]).expect("expanded record");
+        let tokens =
+            expand_record(&source, &expansion, &source.records[0]).expect("expanded record");
 
         syn::parse2::<syn::File>(quote! {
             #[repr(C)]
@@ -3362,17 +3621,20 @@ mod tests {
         })
         .expect("wasm direct record async return expansion parses");
         let rendered = tokens.to_string();
-        assert!(rendered.contains("fn boltffi_async_method_record_4demo5Point9duplicate_complete"));
         assert!(rendered.contains(
-            "__boltffi_return_out : * mut < Point as :: boltffi :: __private :: Passable > :: Out"
+            "fn boltffi_async_method_data_4demo5Point9duplicate_complete (handle : :: boltffi :: __private :: RustFutureHandle , out_status : * mut :: boltffi :: __private :: FfiStatus ,) -> :: boltffi :: __private :: crossing :: OutOfRustReturn < Point , { < Point as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"
         ));
         assert!(rendered.contains(
-            "< Point as :: boltffi :: __private :: Passable > :: pack (__boltffi_result)"
+            "< Point as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return (__boltffi_result)"
         ));
+        assert!(rendered.contains(
+            "< Point as :: boltffi :: __private :: crossing :: Crosses < _ >> :: rejected_return ()"
+        ));
+        assert!(!rendered.contains("__boltffi_return_out"));
     }
 
     #[test]
-    fn native_direct_record_expansion_writes_mutable_receiver_back() {
+    fn native_direct_record_expansion_lends_a_mutable_receiver_through_its_crossing() {
         let method = record_method(
             "shift",
             Receiver::Mutable,
@@ -3381,24 +3643,27 @@ mod tests {
         );
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.records.push(direct_point_record_with_method(method));
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_record(&expansion, &source.records[0]).expect("expanded record");
+        let tokens =
+            expand_record(&source, &expansion, &source.records[0]).expect("expanded record");
 
         let rendered = tokens.to_string();
-        assert!(rendered.contains("fn boltffi_method_record_4demo5Point5shift"));
+        assert!(rendered.contains("fn boltffi_method_data_4demo5Point5shift"));
         assert!(rendered.contains(
-            "__boltffi_receiver : < Point as :: boltffi :: __private :: Passable > :: In"
+            "__boltffi_receiver : :: boltffi :: __private :: crossing :: IntoRustMutParam < Point , { < Point as :: boltffi :: __private :: crossing :: CrossesByMut < _ >> :: KIND } >"
         ));
         assert!(rendered.contains(
-            "____boltffi_boltffi_receiver_out : * mut < Point as :: boltffi :: __private :: Passable > :: In"
+            "< Point as :: boltffi :: __private :: crossing :: CrossesByMut < _ >> :: hold (__boltffi_receiver)"
         ));
-        assert!(rendered.contains("receiver writeback pointer is null"));
-        assert!(rendered.contains("__boltffi_receiver . shift ()"));
-        assert!(rendered.contains(
-            ":: core :: ptr :: write_unaligned (____boltffi_boltffi_receiver_out , < Point as :: boltffi :: __private :: Passable > :: pack (__boltffi_receiver))"
-        ));
+        assert!(rendered.contains("< Point as :: boltffi :: __private :: crossing :: CrossesByMut < _ >> :: borrow_mut (& mut ____boltffi_boltffi_receiver_storage) . shift ()"));
+        assert!(
+            rendered.contains(
+                ":: write_back (____boltffi_boltffi_receiver_storage , __boltffi_receiver)"
+            )
+        );
     }
 
     #[test]
@@ -3411,19 +3676,27 @@ mod tests {
         );
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.records.push(direct_point_record_with_method(method));
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_record(&expansion, &source.records[0]).expect("expanded record");
+        let tokens =
+            expand_record(&source, &expansion, &source.records[0]).expect("expanded record");
 
         let rendered = tokens.to_string();
-        assert!(rendered.contains("fn boltffi_method_record_4demo5Point5shift"));
-        assert!(rendered.contains("__boltffi_receiver : * mut u8"));
-        assert!(rendered.contains("let ____boltffi_boltffi_receiver_out = __boltffi_receiver ;"));
-        assert!(rendered.contains("__boltffi_receiver . shift ()"));
+        assert!(rendered.contains("fn boltffi_method_data_4demo5Point5shift"));
         assert!(rendered.contains(
-            ":: core :: ptr :: write_unaligned (____boltffi_boltffi_receiver_out as * mut < Point as :: boltffi :: __private :: Passable > :: In"
+            "__boltffi_receiver : :: boltffi :: __private :: crossing :: IntoRustMutParam < Point , { < Point as :: boltffi :: __private :: crossing :: CrossesByMut < _ >> :: KIND } >"
         ));
+        assert!(rendered.contains(
+            "< Point as :: boltffi :: __private :: crossing :: CrossesByMut < _ >> :: hold (__boltffi_receiver)"
+        ));
+        assert!(rendered.contains("< Point as :: boltffi :: __private :: crossing :: CrossesByMut < _ >> :: borrow_mut (& mut ____boltffi_boltffi_receiver_storage) . shift ()"));
+        assert!(
+            rendered.contains(
+                ":: write_back (____boltffi_boltffi_receiver_storage , __boltffi_receiver)"
+            )
+        );
     }
 
     #[test]
@@ -3436,19 +3709,26 @@ mod tests {
         );
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.records.push(profile_record_with_method(initializer));
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_record(&expansion, &source.records[0]).expect("expanded record");
+        let tokens =
+            expand_record(&source, &expansion, &source.records[0]).expect("expanded record");
 
         let rendered = tokens.to_string();
-        assert!(rendered.contains("fn boltffi_init_record_4demo7Profile9from_name"));
+        assert!(rendered.contains("fn boltffi_init_data_4demo7Profile9from_name"));
         assert!(rendered.contains("Profile :: from_name (name)"));
-        assert!(rendered.contains(":: boltffi :: __private :: FfiBuf :: wire_encode"));
+        assert!(rendered.contains(
+            "< String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_param (name)"
+        ));
+        assert!(rendered.contains(
+            "< Profile as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return (__boltffi_result)"
+        ));
     }
 
     #[test]
-    fn native_encoded_record_expansion_emits_fallible_initializer_success_out() {
+    fn native_encoded_record_expansion_emits_fallible_initializer_slot() {
         let initializer = record_method(
             "try_from_name",
             Receiver::None,
@@ -3457,19 +3737,23 @@ mod tests {
         );
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.records.push(profile_record_with_method(initializer));
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_record(&expansion, &source.records[0]).expect("expanded record");
+        let tokens =
+            expand_record(&source, &expansion, &source.records[0]).expect("expanded record");
 
         let rendered = tokens.to_string();
-        assert!(rendered.contains("fn boltffi_init_record_4demo7Profile13try_from_name"));
+        assert!(rendered.contains(
+            "fn boltffi_init_data_4demo7Profile13try_from_name (name : :: boltffi :: __private :: crossing :: IntoRustParam < String , { < String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: FfiFallible < :: boltffi :: __private :: crossing :: OutOfRustReturn < Profile , { < Profile as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > >"
+        ));
         assert!(
-            rendered.contains("__boltffi_return_out : * mut :: boltffi :: __private :: FfiBuf")
+            rendered.contains("return :: boltffi :: __private :: FfiFallible :: rejected () ;")
         );
         assert!(rendered.contains("Profile :: try_from_name (name)"));
         assert!(rendered.contains(
-            ":: core :: ptr :: write (__boltffi_return_out , :: boltffi :: __private :: FfiBuf :: wire_encode"
+            ":: core :: result :: Result :: Ok (__boltffi_success) => { :: boltffi :: __private :: FfiFallible :: succeeded (< Profile as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return (__boltffi_success)) }"
         ));
     }
 
@@ -3483,19 +3767,21 @@ mod tests {
         );
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.records.push(profile_record_with_method(method));
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_record(&expansion, &source.records[0]).expect("expanded record");
+        let tokens =
+            expand_record(&source, &expansion, &source.records[0]).expect("expanded record");
 
         let rendered = tokens.to_string();
-        assert!(rendered.contains("fn boltffi_method_record_4demo7Profile12display_name"));
-        assert!(rendered.contains("____boltffi_boltffi_receiver_ptr : * const u8"));
-        assert!(rendered.contains("____boltffi_boltffi_receiver_len : usize"));
-        assert!(rendered.contains("let ____boltffi_boltffi_receiver_storage : Profile ="));
-        assert!(
-            rendered.contains("let __boltffi_receiver = & ____boltffi_boltffi_receiver_storage ;")
-        );
+        assert!(rendered.contains("fn boltffi_method_data_4demo7Profile12display_name"));
+        assert!(rendered.contains(
+            "__boltffi_receiver : :: boltffi :: __private :: crossing :: IntoRustParam < Profile , { < Profile as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"
+        ));
+        assert!(rendered.contains(
+            "< Profile as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_param (__boltffi_receiver)"
+        ));
         assert!(rendered.contains("__boltffi_receiver . display_name ()"));
     }
 
@@ -3510,10 +3796,12 @@ mod tests {
         method.execution = ExecutionKind::Async;
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.records.push(profile_record_with_method(method));
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_record(&expansion, &source.records[0]).expect("expanded record");
+        let tokens =
+            expand_record(&source, &expansion, &source.records[0]).expect("expanded record");
 
         let generated = quote! {
             pub struct Profile {
@@ -3532,10 +3820,8 @@ mod tests {
             .expect("encoded record async method expansion parses");
         assert_generated_crate_checks("native_encoded_record_async_method", generated);
         let rendered = tokens.to_string();
-        assert!(rendered.contains("fn boltffi_method_record_4demo7Profile12display_name"));
-        assert!(
-            rendered.contains("fn boltffi_async_method_record_4demo7Profile12display_name_poll")
-        );
+        assert!(rendered.contains("fn boltffi_method_data_4demo7Profile12display_name"));
+        assert!(rendered.contains("fn boltffi_async_method_data_4demo7Profile12display_name_poll"));
         assert!(
             rendered
                 .contains(":: boltffi :: __private :: rustfuture :: rust_future_new (async move")
@@ -3552,28 +3838,35 @@ mod tests {
         );
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.records.push(profile_record_with_method(method));
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_record(&expansion, &source.records[0]).expect("expanded record");
+        let tokens =
+            expand_record(&source, &expansion, &source.records[0]).expect("expanded record");
 
         let rendered = tokens.to_string();
-        assert!(rendered.contains("# [cfg (target_arch = \"wasm32\")]"));
-        assert!(rendered.contains("fn boltffi_method_record_4demo7Profile12display_name"));
-        assert!(rendered.contains("____boltffi_boltffi_receiver_ptr : * const u8"));
-        assert!(rendered.contains("____boltffi_boltffi_receiver_len : usize"));
+        assert!(rendered.contains("fn boltffi_method_data_4demo7Profile12display_name"));
+        assert!(rendered.contains(
+            "__boltffi_receiver : :: boltffi :: __private :: crossing :: IntoRustParam < Profile , { < Profile as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"
+        ));
+        assert!(rendered.contains(
+            "< Profile as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_param (__boltffi_receiver)"
+        ));
         assert!(rendered.contains("__boltffi_receiver . display_name ()"));
-        assert!(rendered.contains("into_packed"));
+        assert!(!rendered.contains("into_packed"));
     }
 
     #[test]
     fn native_c_style_enum_expansion_emits_scalar_transport_traits() {
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.enums.push(status_enum());
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_enumeration(&expansion, &source.enums[0]).expect("expanded enum");
+        let tokens =
+            expand_enumeration(&source, &expansion, &source.enums[0]).expect("expanded enum");
 
         syn::parse2::<syn::File>(quote! {
             pub enum Status {
@@ -3585,15 +3878,22 @@ mod tests {
         })
         .expect("c-style enum expansion parses");
         let rendered = tokens.to_string();
-        assert!(rendered.contains("unsafe impl :: boltffi :: __private :: Passable for Status"));
-        assert!(rendered.contains("type In = i32"));
+        assert!(rendered.contains(
+            "impl :: boltffi :: __private :: crossing :: Crosses < Status > for Status { type As = :: boltffi :: __private :: crossing :: DirectEnum < Status > ; }"
+        ));
+        assert!(rendered.contains(
+            "unsafe impl :: boltffi :: __private :: crossing :: Discriminated for Status"
+        ));
+        assert!(rendered.contains("type Discriminant = i32"));
         assert!(rendered.contains("impl :: boltffi :: __private :: wire :: WireEncode for Status"));
         assert!(rendered.contains("impl :: boltffi :: __private :: wire :: WireDecode for Status"));
-        assert!(rendered.contains("impl :: boltffi :: __private :: VecTransport for Status"));
         assert!(rendered.contains("Status :: Ready as i32"));
         assert!(rendered.contains("Status :: Failed as i32"));
-        assert!(rendered.contains("Ok (Status :: Ready)"));
-        assert!(rendered.contains("Ok (Status :: Failed)"));
+        assert!(rendered.contains("Some (Status :: Ready)"));
+        assert!(rendered.contains("Some (Status :: Failed)"));
+        assert!(rendered.contains(
+            "< Self as :: boltffi :: __private :: crossing :: Discriminated > :: from_discriminant (value)"
+        ));
         assert!(rendered.contains("InvalidWireValue :: EnumTag"));
     }
 
@@ -3607,10 +3907,12 @@ mod tests {
         );
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.enums.push(status_enum_with_method(method));
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_enumeration(&expansion, &source.enums[0]).expect("expanded enum");
+        let tokens =
+            expand_enumeration(&source, &expansion, &source.enums[0]).expect("expanded enum");
 
         syn::parse2::<syn::File>(quote! {
             pub enum Status {
@@ -3628,49 +3930,65 @@ mod tests {
         })
         .expect("c-style enum method expansion parses");
         let rendered = tokens.to_string();
-        assert!(rendered.contains("fn boltffi_method_enum_4demo6Status8is_ready"));
+        assert!(rendered.contains("fn boltffi_method_data_4demo6Status8is_ready"));
         assert!(rendered.contains(
-            "__boltffi_receiver : < Status as :: boltffi :: __private :: Passable > :: In"
+            "__boltffi_receiver : :: boltffi :: __private :: crossing :: IntoRustParam < Status , { < Status as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"
+        ));
+        assert!(rendered.contains(
+            "< Status as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_param (__boltffi_receiver)"
         ));
         assert!(rendered.contains("__boltffi_receiver . is_ready ()"));
     }
 
     #[test]
-    fn native_scalar_enum_mutation_has_writeback_storage() {
+    fn native_scalar_enum_expansion_lends_a_mutable_receiver_through_its_crossing() {
         let method = record_method("replace", Receiver::Mutable, Vec::new(), ReturnDef::Void);
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.enums.push(status_enum_with_method(method));
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
-        let tokens = expand_enumeration(&expansion, &source.enums[0]).expect("mutable enum");
+        let tokens =
+            expand_enumeration(&source, &expansion, &source.enums[0]).expect("mutable enum");
         let rendered = tokens.to_string();
         assert!(rendered.contains(
-            "____boltffi_boltffi_receiver_out : * mut < Status as :: boltffi :: __private :: Passable > :: In"
+            "__boltffi_receiver : :: boltffi :: __private :: crossing :: IntoRustMutParam < Status , { < Status as :: boltffi :: __private :: crossing :: CrossesByMut < _ >> :: KIND } >"
         ));
-        assert!(rendered.contains("receiver writeback pointer is null"));
+        assert!(rendered.contains(
+            "< Status as :: boltffi :: __private :: crossing :: CrossesByMut < _ >> :: hold (__boltffi_receiver)"
+        ));
+        assert!(rendered.contains("< Status as :: boltffi :: __private :: crossing :: CrossesByMut < _ >> :: borrow_mut (& mut ____boltffi_boltffi_receiver_storage) . replace ()"));
         assert!(
-            rendered
-                .contains(":: core :: ptr :: write_unaligned (____boltffi_boltffi_receiver_out")
+            rendered.contains(
+                ":: write_back (____boltffi_boltffi_receiver_storage , __boltffi_receiver)"
+            )
         );
     }
 
     #[test]
-    fn wasm32_scalar_enum_mutation_has_writeback_storage() {
+    fn wasm32_scalar_enum_expansion_lends_a_mutable_receiver_through_its_crossing() {
         let method = record_method("replace", Receiver::Mutable, Vec::new(), ReturnDef::Void);
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.enums.push(status_enum_with_method(method));
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
-        let tokens = expand_enumeration(&expansion, &source.enums[0]).expect("mutable enum");
+        let tokens =
+            expand_enumeration(&source, &expansion, &source.enums[0]).expect("mutable enum");
         let rendered = tokens.to_string();
         assert!(rendered.contains(
-            "____boltffi_boltffi_receiver_out : * mut < Status as :: boltffi :: __private :: Passable > :: In"
+            "__boltffi_receiver : :: boltffi :: __private :: crossing :: IntoRustMutParam < Status , { < Status as :: boltffi :: __private :: crossing :: CrossesByMut < _ >> :: KIND } >"
         ));
-        assert!(rendered.contains("receiver writeback pointer is null"));
+        assert!(rendered.contains(
+            "< Status as :: boltffi :: __private :: crossing :: CrossesByMut < _ >> :: hold (__boltffi_receiver)"
+        ));
+        assert!(rendered.contains("< Status as :: boltffi :: __private :: crossing :: CrossesByMut < _ >> :: borrow_mut (& mut ____boltffi_boltffi_receiver_storage) . replace ()"));
         assert!(
-            rendered
-                .contains(":: core :: ptr :: write_unaligned (____boltffi_boltffi_receiver_out")
+            rendered.contains(
+                ":: write_back (____boltffi_boltffi_receiver_storage , __boltffi_receiver)"
+            )
         );
+        assert!(!rendered.contains("receiver_out"));
     }
 
     #[test]
@@ -3683,10 +4001,12 @@ mod tests {
         );
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.enums.push(status_enum_with_method(method));
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_enumeration(&expansion, &source.enums[0]).expect("expanded enum");
+        let tokens =
+            expand_enumeration(&source, &expansion, &source.enums[0]).expect("expanded enum");
 
         syn::parse2::<syn::File>(quote! {
             pub enum Status {
@@ -3704,8 +4024,8 @@ mod tests {
         })
         .expect("c-style enum static method expansion parses");
         let rendered = tokens.to_string();
-        assert!(rendered.contains("fn boltffi_method_enum_4demo6Status5count"));
-        assert!(!rendered.contains("fn boltffi_init_enum_demo_status_count"));
+        assert!(rendered.contains("fn boltffi_method_data_4demo6Status5count"));
+        assert!(!rendered.contains("fn boltffi_init_data_demo_status_count"));
         assert!(!rendered.contains("__boltffi_receiver"));
         assert!(rendered.contains("Status :: count ()"));
     }
@@ -3720,10 +4040,12 @@ mod tests {
         );
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.enums.push(status_enum_with_method(initializer));
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_enumeration(&expansion, &source.enums[0]).expect("expanded enum");
+        let tokens =
+            expand_enumeration(&source, &expansion, &source.enums[0]).expect("expanded enum");
 
         syn::parse2::<syn::File>(quote! {
             pub enum Status {
@@ -3741,10 +4063,12 @@ mod tests {
         })
         .expect("c-style enum initializer expansion parses");
         let rendered = tokens.to_string();
-        assert!(rendered.contains("fn boltffi_init_enum_4demo6Status14default_status"));
-        assert!(!rendered.contains("fn boltffi_method_enum_demo_status_default_status"));
+        assert!(rendered.contains("fn boltffi_init_data_4demo6Status14default_status"));
+        assert!(!rendered.contains("fn boltffi_method_data_demo_status_default_status"));
         assert!(rendered.contains("Status :: default_status ()"));
-        assert!(rendered.contains("-> < Status as :: boltffi :: __private :: Passable > :: Out"));
+        assert!(rendered.contains(
+            "-> :: boltffi :: __private :: crossing :: OutOfRustReturn < Status , { < Status as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"
+        ));
     }
 
     #[test]
@@ -3758,10 +4082,12 @@ mod tests {
         initializer.execution = ExecutionKind::Async;
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.enums.push(status_enum_with_method(initializer));
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_enumeration(&expansion, &source.enums[0]).expect("expanded enum");
+        let tokens =
+            expand_enumeration(&source, &expansion, &source.enums[0]).expect("expanded enum");
 
         syn::parse2::<syn::File>(quote! {
             pub enum Status {
@@ -3779,12 +4105,12 @@ mod tests {
         })
         .expect("c-style enum async initializer expansion parses");
         let rendered = tokens.to_string();
-        assert!(rendered.contains("fn boltffi_init_enum_4demo6Status4load"));
+        assert!(rendered.contains("fn boltffi_init_data_4demo6Status4load"));
         assert!(rendered.contains(
             ":: boltffi :: __private :: rustfuture :: rust_future_new (async move { Status :: load () . await })"
         ));
-        assert!(rendered.contains("fn boltffi_async_init_enum_4demo6Status4load_poll"));
-        assert!(rendered.contains("fn boltffi_async_init_enum_4demo6Status4load_complete"));
+        assert!(rendered.contains("fn boltffi_async_init_data_4demo6Status4load_poll"));
+        assert!(rendered.contains("fn boltffi_async_init_data_4demo6Status4load_complete"));
     }
 
     #[test]
@@ -3798,19 +4124,20 @@ mod tests {
         initializer.execution = ExecutionKind::Async;
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.enums.push(status_enum_with_method(initializer));
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_enumeration(&expansion, &source.enums[0]).expect("expanded enum");
+        let tokens =
+            expand_enumeration(&source, &expansion, &source.enums[0]).expect("expanded enum");
 
         let rendered = tokens.to_string();
-        assert!(rendered.contains("# [cfg (target_arch = \"wasm32\")]"));
-        assert!(rendered.contains("fn boltffi_init_enum_4demo6Status4load"));
+        assert!(rendered.contains("fn boltffi_init_data_4demo6Status4load"));
         assert!(rendered.contains(
             ":: boltffi :: __private :: rustfuture :: rust_future_new (async move { Status :: load () . await })"
         ));
-        assert!(rendered.contains("fn boltffi_async_init_enum_4demo6Status4load_poll_sync"));
-        assert!(rendered.contains("fn boltffi_async_init_enum_4demo6Status4load_complete"));
+        assert!(rendered.contains("fn boltffi_async_init_data_4demo6Status4load_poll_sync"));
+        assert!(rendered.contains("fn boltffi_async_init_data_4demo6Status4load_complete"));
     }
 
     #[test]
@@ -3823,14 +4150,18 @@ mod tests {
         );
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.enums.push(status_enum_with_method(method));
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_enumeration(&expansion, &source.enums[0]).expect("expanded enum");
+        let tokens =
+            expand_enumeration(&source, &expansion, &source.enums[0]).expect("expanded enum");
 
         let rendered = tokens.to_string();
-        assert!(rendered.contains("fn boltffi_method_enum_4demo6Status12clone_status"));
-        assert!(rendered.contains("-> < Status as :: boltffi :: __private :: Passable > :: Out"));
+        assert!(rendered.contains("fn boltffi_method_data_4demo6Status12clone_status"));
+        assert!(rendered.contains(
+            "-> :: boltffi :: __private :: crossing :: OutOfRustReturn < Status , { < Status as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"
+        ));
         assert!(rendered.contains("__boltffi_receiver . clone_status ()"));
     }
 
@@ -3838,10 +4169,12 @@ mod tests {
     fn native_data_enum_expansion_emits_wire_traits_for_payload_variants() {
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.enums.push(event_enum());
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_enumeration(&expansion, &source.enums[0]).expect("expanded enum");
+        let tokens =
+            expand_enumeration(&source, &expansion, &source.enums[0]).expect("expanded enum");
 
         syn::parse2::<syn::File>(quote! {
             pub enum Event {
@@ -3854,7 +4187,9 @@ mod tests {
         })
         .expect("data enum expansion parses");
         let rendered = tokens.to_string();
-        assert!(rendered.contains("unsafe impl :: boltffi :: __private :: WirePassable for Event"));
+        assert!(rendered.contains(
+            "impl :: boltffi :: __private :: crossing :: Crosses < Event > for Event { type As = :: boltffi :: __private :: crossing :: Encoded < Event , () > ; }"
+        ));
         assert!(rendered.contains("impl :: boltffi :: __private :: wire :: WireEncode for Event"));
         assert!(rendered.contains("impl :: boltffi :: __private :: wire :: WireDecode for Event"));
         assert!(rendered.contains("Event :: Empty => 4usize"));
@@ -3865,8 +4200,12 @@ mod tests {
                 .contains("buffer [0 .. 4] . copy_from_slice (& (1i32 as i32) . to_le_bytes ())")
         );
         assert!(rendered.contains("InvalidWireValue :: EnumTag"));
-        assert!(rendered.contains("let (__boltffi_payload0_decoded , __boltffi_payload0_used)"));
-        assert!(rendered.contains("let (__boltffi_name_decoded , __boltffi_name_used)"));
+        assert!(rendered.contains(
+            "let (__boltffi_payload0 , __boltffi_payload0_used) = < u32 as :: boltffi :: __private :: wire :: WireDecode < _ >> :: decode_from"
+        ));
+        assert!(rendered.contains(
+            "let (name , __boltffi_name_used) = < String as :: boltffi :: __private :: wire :: WireDecode < _ >> :: decode_from"
+        ));
     }
 
     #[test]
@@ -3879,50 +4218,73 @@ mod tests {
         );
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.enums.push(event_enum_with_method(method));
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_enumeration(&expansion, &source.enums[0]).expect("expanded enum");
+        let tokens =
+            expand_enumeration(&source, &expansion, &source.enums[0]).expect("expanded enum");
 
         let rendered = tokens.to_string();
-        assert!(rendered.contains("fn boltffi_method_enum_4demo5Event5label"));
-        assert!(rendered.contains("____boltffi_boltffi_receiver_ptr : * const u8"));
-        assert!(rendered.contains("____boltffi_boltffi_receiver_len : usize"));
-        assert!(rendered.contains("let __boltffi_receiver : Event ="));
+        assert!(rendered.contains("fn boltffi_method_data_4demo5Event5label"));
+        assert!(rendered.contains(
+            "__boltffi_receiver : :: boltffi :: __private :: crossing :: IntoRustParam < Event , { < Event as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"
+        ));
+        assert!(rendered.contains(
+            "let __boltffi_receiver = unsafe { < Event as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_param (__boltffi_receiver) } ;"
+        ));
         assert!(!rendered.contains("____boltffi_boltffi_receiver_storage"));
         assert!(rendered.contains("__boltffi_receiver . label ()"));
     }
 
     #[test]
-    fn native_data_enum_mutation_has_writeback_storage() {
+    fn native_data_enum_expansion_lends_a_mutable_receiver_through_its_crossing() {
         let method = record_method("replace", Receiver::Mutable, Vec::new(), ReturnDef::Void);
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.enums.push(event_enum_with_method(method));
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
-        let tokens = expand_enumeration(&expansion, &source.enums[0]).expect("mutable enum");
+        let tokens =
+            expand_enumeration(&source, &expansion, &source.enums[0]).expect("mutable enum");
         let rendered = tokens.to_string();
         assert!(rendered.contains(
-            "____boltffi_boltffi_receiver_out : * mut :: boltffi :: __private :: FfiBuf"
+            "__boltffi_receiver : :: boltffi :: __private :: crossing :: IntoRustMutParam < Event , { < Event as :: boltffi :: __private :: crossing :: CrossesByMut < _ >> :: KIND } >"
         ));
-        assert!(rendered.contains("____boltffi_boltffi_receiver_storage"));
-        assert!(rendered.contains(":: core :: ptr :: write (____boltffi_boltffi_receiver_out"));
+        assert!(rendered.contains(
+            "< Event as :: boltffi :: __private :: crossing :: CrossesByMut < _ >> :: hold (__boltffi_receiver)"
+        ));
+        assert!(rendered.contains("< Event as :: boltffi :: __private :: crossing :: CrossesByMut < _ >> :: borrow_mut (& mut ____boltffi_boltffi_receiver_storage) . replace ()"));
+        assert!(
+            rendered.contains(
+                ":: write_back (____boltffi_boltffi_receiver_storage , __boltffi_receiver)"
+            )
+        );
     }
 
     #[test]
-    fn wasm32_data_enum_mutation_has_writeback_storage() {
+    fn wasm32_data_enum_expansion_lends_a_mutable_receiver_through_its_crossing() {
         let method = record_method("replace", Receiver::Mutable, Vec::new(), ReturnDef::Void);
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.enums.push(event_enum_with_method(method));
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
-        let tokens = expand_enumeration(&expansion, &source.enums[0]).expect("mutable enum");
+        let tokens =
+            expand_enumeration(&source, &expansion, &source.enums[0]).expect("mutable enum");
         let rendered = tokens.to_string();
         assert!(rendered.contains(
-            "____boltffi_boltffi_receiver_out : * mut :: boltffi :: __private :: FfiBuf"
+            "__boltffi_receiver : :: boltffi :: __private :: crossing :: IntoRustMutParam < Event , { < Event as :: boltffi :: __private :: crossing :: CrossesByMut < _ >> :: KIND } >"
         ));
-        assert!(rendered.contains("____boltffi_boltffi_receiver_storage"));
-        assert!(rendered.contains(":: core :: ptr :: write (____boltffi_boltffi_receiver_out"));
+        assert!(rendered.contains(
+            "< Event as :: boltffi :: __private :: crossing :: CrossesByMut < _ >> :: hold (__boltffi_receiver)"
+        ));
+        assert!(rendered.contains("< Event as :: boltffi :: __private :: crossing :: CrossesByMut < _ >> :: borrow_mut (& mut ____boltffi_boltffi_receiver_storage) . replace ()"));
+        assert!(
+            rendered.contains(
+                ":: write_back (____boltffi_boltffi_receiver_storage , __boltffi_receiver)"
+            )
+        );
     }
 
     #[test]
@@ -3936,10 +4298,12 @@ mod tests {
         method.execution = ExecutionKind::Async;
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.enums.push(event_enum_with_method(method));
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_enumeration(&expansion, &source.enums[0]).expect("expanded enum");
+        let tokens =
+            expand_enumeration(&source, &expansion, &source.enums[0]).expect("expanded enum");
 
         let generated = quote! {
             pub enum Event {
@@ -3960,8 +4324,8 @@ mod tests {
             .expect("data enum async method expansion parses");
         assert_generated_crate_checks("native_data_enum_async_method", generated);
         let rendered = tokens.to_string();
-        assert!(rendered.contains("fn boltffi_method_enum_4demo5Event5label"));
-        assert!(rendered.contains("fn boltffi_async_method_enum_4demo5Event5label_poll"));
+        assert!(rendered.contains("fn boltffi_method_data_4demo5Event5label"));
+        assert!(rendered.contains("fn boltffi_async_method_data_4demo5Event5label_poll"));
         assert!(
             rendered
                 .contains(":: boltffi :: __private :: rustfuture :: rust_future_new (async move")
@@ -3979,10 +4343,12 @@ mod tests {
         method.execution = ExecutionKind::Async;
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.enums.push(event_enum_with_method(method));
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_enumeration(&expansion, &source.enums[0]).expect("expanded enum");
+        let tokens =
+            expand_enumeration(&source, &expansion, &source.enums[0]).expect("expanded enum");
 
         syn::parse2::<syn::File>(quote! {
             pub enum Event {
@@ -4001,15 +4367,15 @@ mod tests {
         })
         .expect("wasm data enum async method expansion parses");
         let rendered = tokens.to_string();
-        assert!(rendered.contains("# [cfg (target_arch = \"wasm32\")]"));
-        assert!(rendered.contains("fn boltffi_method_enum_4demo5Event5label"));
-        assert!(rendered.contains("____boltffi_boltffi_receiver_ptr : * const u8"));
-        assert!(rendered.contains("____boltffi_boltffi_receiver_len : usize"));
+        assert!(rendered.contains("fn boltffi_method_data_4demo5Event5label"));
+        assert!(rendered.contains(
+            "__boltffi_receiver : :: boltffi :: __private :: crossing :: IntoRustParam < Event , { < Event as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"
+        ));
         assert!(
             rendered
                 .contains(":: boltffi :: __private :: rustfuture :: rust_future_new (async move")
         );
-        assert!(rendered.contains("fn boltffi_async_method_enum_4demo5Event5label_poll_sync"));
+        assert!(rendered.contains("fn boltffi_async_method_data_4demo5Event5label_poll_sync"));
     }
 
     #[test]
@@ -4022,10 +4388,12 @@ mod tests {
         );
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.enums.push(event_enum_with_method(method));
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_enumeration(&expansion, &source.enums[0]).expect("expanded enum");
+        let tokens =
+            expand_enumeration(&source, &expansion, &source.enums[0]).expect("expanded enum");
 
         syn::parse2::<syn::File>(quote! {
             pub enum Event {
@@ -4044,8 +4412,8 @@ mod tests {
         })
         .expect("data enum static method expansion parses");
         let rendered = tokens.to_string();
-        assert!(rendered.contains("fn boltffi_method_enum_4demo5Event10kind_count"));
-        assert!(!rendered.contains("fn boltffi_init_enum_demo_event_kind_count"));
+        assert!(rendered.contains("fn boltffi_method_data_4demo5Event10kind_count"));
+        assert!(!rendered.contains("fn boltffi_init_data_demo_event_kind_count"));
         assert!(!rendered.contains("__boltffi_receiver"));
         assert!(rendered.contains("Event :: kind_count ()"));
     }
@@ -4060,10 +4428,12 @@ mod tests {
         );
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.enums.push(event_enum_with_method(initializer));
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_enumeration(&expansion, &source.enums[0]).expect("expanded enum");
+        let tokens =
+            expand_enumeration(&source, &expansion, &source.enums[0]).expect("expanded enum");
 
         syn::parse2::<syn::File>(quote! {
             pub enum Event {
@@ -4082,10 +4452,15 @@ mod tests {
         })
         .expect("data enum initializer expansion parses");
         let rendered = tokens.to_string();
-        assert!(rendered.contains("fn boltffi_init_enum_4demo5Event11empty_event"));
-        assert!(!rendered.contains("fn boltffi_method_enum_demo_event_empty_event"));
+        assert!(rendered.contains("fn boltffi_init_data_4demo5Event11empty_event"));
+        assert!(!rendered.contains("fn boltffi_method_data_demo_event_empty_event"));
         assert!(rendered.contains("Event :: empty_event ()"));
-        assert!(rendered.contains(":: boltffi :: __private :: FfiBuf :: wire_encode"));
+        assert!(rendered.contains(
+            "fn boltffi_init_data_4demo5Event11empty_event () -> :: boltffi :: __private :: crossing :: OutOfRustReturn < Event , { < Event as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"
+        ));
+        assert!(rendered.contains(
+            "< Event as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return (__boltffi_result)"
+        ));
     }
 
     #[test]
@@ -4098,18 +4473,22 @@ mod tests {
         );
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.enums.push(event_enum_with_method(initializer));
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_enumeration(&expansion, &source.enums[0]).expect("expanded enum");
+        let tokens =
+            expand_enumeration(&source, &expansion, &source.enums[0]).expect("expanded enum");
 
         let rendered = tokens.to_string();
-        assert!(rendered.contains("# [cfg (target_arch = \"wasm32\")]"));
-        assert!(rendered.contains("fn boltffi_init_enum_4demo5Event11empty_event"));
+        assert!(rendered.contains(
+            "fn boltffi_init_data_4demo5Event11empty_event () -> :: boltffi :: __private :: crossing :: OutOfRustReturn < Event , { < Event as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"
+        ));
         assert!(rendered.contains("Event :: empty_event ()"));
         assert!(rendered.contains(
-            ":: boltffi :: __private :: FfiBuf :: wire_encode (& __boltffi_result) . into_packed ()"
+            "< Event as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return (__boltffi_result) }"
         ));
+        assert!(!rendered.contains("into_packed"));
     }
 
     #[test]
@@ -4123,10 +4502,12 @@ mod tests {
         initializer.execution = ExecutionKind::Async;
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.enums.push(event_enum_with_method(initializer));
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_enumeration(&expansion, &source.enums[0]).expect("expanded enum");
+        let tokens =
+            expand_enumeration(&source, &expansion, &source.enums[0]).expect("expanded enum");
 
         syn::parse2::<syn::File>(quote! {
             pub enum Event {
@@ -4145,18 +4526,19 @@ mod tests {
         })
         .expect("data enum async initializer expansion parses");
         let rendered = tokens.to_string();
-        assert!(rendered.contains("fn boltffi_init_enum_4demo5Event4load"));
+        assert!(rendered.contains("fn boltffi_init_data_4demo5Event4load"));
         assert!(rendered.contains(
             ":: boltffi :: __private :: rustfuture :: rust_future_new (async move { Event :: load () . await })"
         ));
-        assert!(rendered.contains("fn boltffi_async_init_enum_4demo5Event4load_poll"));
-        assert!(rendered.contains("fn boltffi_async_init_enum_4demo5Event4load_complete"));
+        assert!(rendered.contains("fn boltffi_async_init_data_4demo5Event4load_poll"));
+        assert!(rendered.contains("fn boltffi_async_init_data_4demo5Event4load_complete"));
     }
 
     #[test]
-    fn native_custom_return_expansion_calls_into_ffi_before_wire_encode() {
+    fn native_custom_return_crosses_as_its_representation() {
         let source = custom_return_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn stamp() -> Timestamp {
@@ -4173,24 +4555,50 @@ mod tests {
                 pub fn stamp() -> Timestamp {
                     Timestamp::now()
                 }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
-                pub extern "C" fn boltffi_function_4demo5stamp() -> ::boltffi::__private::FfiBuf {
+                pub extern "C" fn boltffi_function_4demo5stamp() -> ::boltffi::__private::crossing::OutOfRustReturn<Timestamp, { <Timestamp as ::boltffi::__private::crossing::Crosses<_>>::KIND }> {
                     let __boltffi_result = self::stamp();
-                    {
-                        let __boltffi_wire = (timestamp_into_ffi)(&__boltffi_result);
-                        ::boltffi::__private::FfiBuf::wire_encode(&__boltffi_wire)
-                    }
+                    <Timestamp as ::boltffi::__private::crossing::Crosses<_>>::send_return(__boltffi_result)
                 }
             }
             .to_string()
         );
+        let registration = timestamp_registration();
+        assert_generated_crate_checks(
+            "native_custom_return",
+            quote! {
+                pub struct Timestamp(i64);
+
+                pub fn timestamp_into_ffi(value: &Timestamp) -> i64 {
+                    value.0
+                }
+
+                pub fn timestamp_try_from_ffi(value: i64) -> Result<Timestamp, ()> {
+                    Ok(Timestamp(value))
+                }
+
+                impl Timestamp {
+                    fn now() -> Self {
+                        Timestamp(7)
+                    }
+                }
+
+                const _: () = assert!(
+                    <Timestamp as ::boltffi::__private::crossing::Crosses<_>>::KIND
+                        == <i64 as ::boltffi::__private::crossing::Crosses<_>>::KIND
+                );
+
+                #registration
+                #tokens
+            },
+        );
     }
 
     #[test]
-    fn native_custom_error_expansion_converts_error_before_wire_encode() {
+    fn native_custom_error_encodes_through_the_custom_codec() {
         let source = custom_result_error_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn try_stamp() -> Result<u32, Timestamp> {
@@ -4203,22 +4611,41 @@ mod tests {
         let rendered = tokens.to_string();
 
         assert!(rendered.contains(
-            "pub unsafe extern \"C\" fn boltffi_function_4demo9try_stamp (__boltffi_return_out : * mut u32) -> :: boltffi :: __private :: FfiBuf"
+            "pub extern \"C\" fn boltffi_function_4demo9try_stamp () -> :: boltffi :: __private :: FfiFallible < :: boltffi :: __private :: crossing :: OutOfRustReturn < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > >"
         ));
-        assert!(rendered.contains("Err (__boltffi_error) =>"));
-        assert!(
-            rendered.contains("let __boltffi_wire = (timestamp_into_ffi) (& __boltffi_error) ;")
-        );
-        assert!(
-            rendered
-                .contains(":: boltffi :: __private :: FfiBuf :: wire_encode (& __boltffi_wire)")
+        assert!(rendered.contains(":: core :: result :: Result :: Err (__boltffi_error) => { :: boltffi :: __private :: FfiFallible :: failed (:: boltffi :: __private :: FfiBuf :: from_vec (:: boltffi :: __private :: wire :: WireEncode :: < _ > :: into_wire_bytes (__boltffi_error))) }"));
+        assert!(!rendered.contains("timestamp_into_ffi"));
+        let registration = timestamp_registration();
+        assert_generated_crate_checks(
+            "native_custom_error",
+            quote! {
+                pub struct Timestamp(i64);
+
+                pub fn timestamp_into_ffi(value: &Timestamp) -> i64 {
+                    value.0
+                }
+
+                pub fn timestamp_try_from_ffi(value: i64) -> Result<Timestamp, ()> {
+                    Ok(Timestamp(value))
+                }
+
+                impl Timestamp {
+                    fn now() -> Self {
+                        Timestamp(7)
+                    }
+                }
+
+                #registration
+                #tokens
+            },
         );
     }
 
     #[test]
-    fn native_nested_custom_return_expansion_converts_every_inner_value() {
+    fn native_nested_custom_return_crosses_through_the_custom_codec() {
         let source = nested_custom_return_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn timeline() -> Vec<Option<Timestamp>> {
@@ -4230,18 +4657,36 @@ mod tests {
             expand_function(&expansion, &source.functions[0], syntax).expect("expanded function");
         let rendered = tokens.to_string();
 
-        assert!(rendered.contains("let __boltffi_result = self :: timeline () ;"));
-        assert!(rendered.contains(". into_iter () . map (| value | value . map (| value | (timestamp_into_ffi) (& value))) . collect :: < Vec < _ >> ()"));
-        assert!(
-            rendered
-                .contains(":: boltffi :: __private :: FfiBuf :: wire_encode (& __boltffi_wire)")
+        assert!(rendered.contains(&format!(
+            "{} :: send_return",
+            crosses_as("Vec < Option < Timestamp > >")
+        )));
+        assert!(!rendered.contains("timestamp_into_ffi"));
+        let registration = timestamp_registration();
+        assert_generated_crate_checks(
+            "native_nested_custom_return",
+            quote! {
+                pub struct Timestamp(i64);
+
+                pub fn timestamp_into_ffi(value: &Timestamp) -> i64 {
+                    value.0
+                }
+
+                pub fn timestamp_try_from_ffi(value: i64) -> Result<Timestamp, ()> {
+                    Ok(Timestamp(value))
+                }
+
+                #registration
+                #tokens
+            },
         );
     }
 
     #[test]
-    fn native_interned_string_and_custom_wrappers_compile_without_remote_wire_traits() {
+    fn native_interned_strings_and_customs_cross_together() {
         let source = interned_string_and_custom_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn transform(
@@ -4267,43 +4712,10 @@ mod tests {
         let tokens =
             expand_function(&expansion, &source.functions[0], syntax).expect("expanded function");
         let rendered = tokens.to_string();
-        let incoming_result_error = "Err (error) => (timestamp_try_from_ffi) (error) . map (Err)";
-        let incoming_map_value = "__boltffi_value . into_iter () . map (| (key , value) | { Ok ((key , match (timestamp_try_from_ffi) (value) { Ok (value) => value , Err (error) => return Err (error) , })) }) . collect :: < Result < _ , _ >> ()";
-        let outgoing_tuple_map_value = "let __boltffi_wire = ((__boltffi_success) . 0 , (__boltffi_success) . 1 , (__boltffi_success) . 2 . into_iter () . map (| (key , value) | (key , (timestamp_into_ffi) (& value))) . collect :: < Vec < _ >> () ,)";
-        let outgoing_result_error =
-            "let __boltffi_wire = (timestamp_into_ffi) (& __boltffi_error) ;";
 
-        assert_eq!(
-            rendered.match_indices(incoming_result_error).count(),
-            1,
-            "the incoming Result error arm must convert its custom value exactly once"
-        );
-        assert_eq!(
-            rendered.match_indices(incoming_map_value).count(),
-            1,
-            "the incoming map value path must convert every custom value exactly once"
-        );
-        assert_eq!(
-            rendered.match_indices(outgoing_tuple_map_value).count(),
-            1,
-            "the outgoing tuple's map value path must convert every custom value exactly once"
-        );
-        assert_eq!(
-            rendered.match_indices(outgoing_result_error).count(),
-            1,
-            "the outgoing Result error arm must convert its custom value exactly once"
-        );
-        assert_eq!(
-            rendered.match_indices("timestamp_try_from_ffi").count(),
-            2,
-            "the two incoming custom conversion paths must both be present"
-        );
-        assert_eq!(
-            rendered.match_indices("timestamp_into_ffi").count(),
-            2,
-            "the two outgoing custom conversion paths must both be present"
-        );
-
+        assert!(!rendered.contains("timestamp_into_ffi"));
+        assert!(!rendered.contains("timestamp_try_from_ffi"));
+        let registration = timestamp_registration();
         assert_generated_crate_checks(
             "native_interned_string_and_custom",
             quote! {
@@ -4324,6 +4736,7 @@ mod tests {
                     Ok(Timestamp(value))
                 }
 
+                #registration
                 #tokens
             },
         );
@@ -4332,7 +4745,8 @@ mod tests {
     #[test]
     fn function_expansion_uses_restricted_source_visibility() {
         let source = source_visibility_contract(Visibility::Restricted("crate".to_owned()));
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn answer() -> u32 {
@@ -4349,10 +4763,13 @@ mod tests {
                 pub fn answer() -> u32 {
                     42
                 }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
-                pub(in crate) extern "C" fn boltffi_function_4demo6answer() -> u32 {
-                    self::answer()
+                pub(in crate) extern "C" fn boltffi_function_4demo6answer()
+                -> ::boltffi::__private::crossing::OutOfRustReturn<u32, { <u32 as ::boltffi::__private::crossing::Crosses<_>>::KIND }> {
+                    let __boltffi_result = self::answer();
+                    <u32 as ::boltffi::__private::crossing::Crosses<_>>::send_return(
+                        __boltffi_result
+                    )
                 }
             }
             .to_string()
@@ -4362,7 +4779,8 @@ mod tests {
     #[test]
     fn wasm_function_expansion_uses_wasm_cfg() {
         let source = source_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn answer() -> u32 {
@@ -4379,10 +4797,13 @@ mod tests {
                 pub fn answer() -> u32 {
                     42
                 }
-                #[cfg(target_arch = "wasm32")]
                 #[unsafe(no_mangle)]
-                pub extern "C" fn boltffi_function_4demo6answer() -> u32 {
-                    self::answer()
+                pub extern "C" fn boltffi_function_4demo6answer()
+                -> ::boltffi::__private::crossing::OutOfRustReturn<u32, { <u32 as ::boltffi::__private::crossing::Crosses<_>>::KIND }> {
+                    let __boltffi_result = self::answer();
+                    <u32 as ::boltffi::__private::crossing::Crosses<_>>::send_return(
+                        __boltffi_result
+                    )
                 }
             }
             .to_string()
@@ -4393,9 +4814,11 @@ mod tests {
     fn function_wrappers_compose_native_and_wasm_without_reemitting_source_item() {
         let source = source_contract();
         let native_lowered =
-            lower_with_declarations::<Native>(&source).expect("native lowered bindings");
+            lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+                .expect("native lowered bindings");
         let wasm_lowered =
-            lower_with_declarations::<Wasm32>(&source).expect("wasm lowered bindings");
+            lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+                .expect("wasm lowered bindings");
         let native_expansion = Expansion::new(&native_lowered);
         let wasm_expansion = Expansion::new(&wasm_lowered);
         let syntax: ItemFn = syn::parse_quote! {
@@ -4404,17 +4827,15 @@ mod tests {
             }
         };
 
-        let native_wrapper = wrapper::function::Function::new(
+        let native_wrapper = wrapper::export::Export::function(
             native_expansion.function(&source.functions[0]).unwrap(),
             &native_expansion,
         )
-        .render()
         .expect("native wrapper");
-        let wasm_wrapper = wrapper::function::Function::new(
+        let wasm_wrapper = wrapper::export::Export::function(
             wasm_expansion.function(&source.functions[0]).unwrap(),
             &wasm_expansion,
         )
-        .render()
         .expect("wasm wrapper");
 
         let tokens = quote! {
@@ -4429,15 +4850,21 @@ mod tests {
                 pub fn answer() -> u32 {
                     42
                 }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
-                pub extern "C" fn boltffi_function_4demo6answer() -> u32 {
-                    self::answer()
+                pub extern "C" fn boltffi_function_4demo6answer()
+                -> ::boltffi::__private::crossing::OutOfRustReturn<u32, { <u32 as ::boltffi::__private::crossing::Crosses<_>>::KIND }> {
+                    let __boltffi_result = self::answer();
+                    <u32 as ::boltffi::__private::crossing::Crosses<_>>::send_return(
+                        __boltffi_result
+                    )
                 }
-                #[cfg(target_arch = "wasm32")]
                 #[unsafe(no_mangle)]
-                pub extern "C" fn boltffi_function_4demo6answer() -> u32 {
-                    self::answer()
+                pub extern "C" fn boltffi_function_4demo6answer()
+                -> ::boltffi::__private::crossing::OutOfRustReturn<u32, { <u32 as ::boltffi::__private::crossing::Crosses<_>>::KIND }> {
+                    let __boltffi_result = self::answer();
+                    <u32 as ::boltffi::__private::crossing::Crosses<_>>::send_return(
+                        __boltffi_result
+                    )
                 }
             }
             .to_string()
@@ -4454,18 +4881,18 @@ mod tests {
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.functions.push(function);
         let native_lowered =
-            lower_with_declarations::<Native>(&source).expect("native lowered bindings");
+            lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+                .expect("native lowered bindings");
         let native_expansion = Expansion::new(&native_lowered);
         let syntax: ItemFn = syn::parse_quote! {
             pub fn label() -> &'static str {
                 "up"
             }
         };
-        let native_wrapper = wrapper::function::Function::new(
+        let native_wrapper = wrapper::export::Export::function(
             native_expansion.function(&source.functions[0]).unwrap(),
             &native_expansion,
         )
-        .render()
         .expect("native wrapper");
         let tokens = quote! {
             #syntax
@@ -4478,7 +4905,8 @@ mod tests {
     #[test]
     fn native_async_function_expansion_exports_poll_handle_lifecycle() {
         let source = async_answer_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub async fn answer() -> u32 {
@@ -4495,14 +4923,12 @@ mod tests {
                 pub async fn answer() -> u32 {
                     42
                 }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
                 pub extern "C" fn boltffi_function_4demo6answer() -> ::boltffi::__private::RustFutureHandle {
                     ::boltffi::__private::rustfuture::rust_future_new(async move {
                         self::answer().await
                     })
                 }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
                 pub unsafe extern "C" fn boltffi_async_function_4demo6answer_poll(
                     handle: ::boltffi::__private::RustFutureHandle,
@@ -4517,20 +4943,19 @@ mod tests {
                         )
                     }
                 }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
                 pub unsafe extern "C" fn boltffi_async_function_4demo6answer_complete(
                     handle: ::boltffi::__private::RustFutureHandle,
                     out_status: *mut ::boltffi::__private::FfiStatus,
-                ) -> u32 {
+                ) -> ::boltffi::__private::crossing::OutOfRustReturn<u32, { <u32 as ::boltffi::__private::crossing::Crosses<_>>::KIND }> {
                     match unsafe { ::boltffi::__private::rustfuture::rust_future_complete::<u32>(handle) } {
-                        Ok(result) => {
+                        Ok(__boltffi_result) => {
                             if !out_status.is_null() {
                                 unsafe {
                                     *out_status = ::boltffi::__private::FfiStatus::OK;
                                 }
                             }
-                            result
+                            <u32 as ::boltffi::__private::crossing::Crosses<_>>::send_return(__boltffi_result)
                         }
                         Err(status) => {
                             if !out_status.is_null() {
@@ -4538,11 +4963,10 @@ mod tests {
                                     *out_status = status;
                                 }
                             }
-                            <u32 as ::core::default::Default>::default()
+                            <u32 as ::boltffi::__private::crossing::Crosses<_>>::rejected_return()
                         }
                     }
                 }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
                 pub unsafe extern "C" fn boltffi_async_function_4demo6answer_panic_message(
                     handle: ::boltffi::__private::RustFutureHandle,
@@ -4552,7 +4976,6 @@ mod tests {
                         None => ::boltffi::__private::FfiBuf::empty(),
                     }
                 }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
                 pub unsafe extern "C" fn boltffi_async_function_4demo6answer_cancel(
                     handle: ::boltffi::__private::RustFutureHandle
@@ -4561,7 +4984,6 @@ mod tests {
                         ::boltffi::__private::rustfuture::rust_future_cancel::<u32>(handle)
                     }
                 }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
                 pub unsafe extern "C" fn boltffi_async_function_4demo6answer_free(
                     handle: ::boltffi::__private::RustFutureHandle
@@ -4578,7 +5000,8 @@ mod tests {
     #[test]
     fn native_async_encoded_return_expansion_completes_with_encoded_value() {
         let source = async_greet_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub async fn greet() -> String {
@@ -4595,14 +5018,12 @@ mod tests {
                 pub async fn greet() -> String {
                     String::from("hello")
                 }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
                 pub extern "C" fn boltffi_function_4demo5greet() -> ::boltffi::__private::RustFutureHandle {
                     ::boltffi::__private::rustfuture::rust_future_new(async move {
                         self::greet().await
                     })
                 }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
                 pub unsafe extern "C" fn boltffi_async_function_4demo5greet_poll(
                     handle: ::boltffi::__private::RustFutureHandle,
@@ -4617,12 +5038,11 @@ mod tests {
                         )
                     }
                 }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
                 pub unsafe extern "C" fn boltffi_async_function_4demo5greet_complete(
                     handle: ::boltffi::__private::RustFutureHandle,
                     out_status: *mut ::boltffi::__private::FfiStatus,
-                ) -> ::boltffi::__private::FfiBuf {
+                ) -> ::boltffi::__private::crossing::OutOfRustReturn<String, { <String as ::boltffi::__private::crossing::Crosses<_>>::KIND }> {
                     match unsafe { ::boltffi::__private::rustfuture::rust_future_complete::<String>(handle) } {
                         Ok(__boltffi_result) => {
                             if !out_status.is_null() {
@@ -4630,7 +5050,7 @@ mod tests {
                                     *out_status = ::boltffi::__private::FfiStatus::OK;
                                 }
                             }
-                            ::boltffi::__private::FfiBuf::wire_encode_owned_string(__boltffi_result)
+                            <String as ::boltffi::__private::crossing::Crosses<_>>::send_return(__boltffi_result)
                         }
                         Err(status) => {
                             if !out_status.is_null() {
@@ -4638,11 +5058,10 @@ mod tests {
                                     *out_status = status;
                                 }
                             }
-                            ::boltffi::__private::FfiBuf::default()
+                            <String as ::boltffi::__private::crossing::Crosses<_>>::rejected_return()
                         }
                     }
                 }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
                 pub unsafe extern "C" fn boltffi_async_function_4demo5greet_panic_message(
                     handle: ::boltffi::__private::RustFutureHandle,
@@ -4652,7 +5071,6 @@ mod tests {
                         None => ::boltffi::__private::FfiBuf::empty(),
                     }
                 }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
                 pub unsafe extern "C" fn boltffi_async_function_4demo5greet_cancel(
                     handle: ::boltffi::__private::RustFutureHandle
@@ -4661,7 +5079,6 @@ mod tests {
                         ::boltffi::__private::rustfuture::rust_future_cancel::<String>(handle)
                     }
                 }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
                 pub unsafe extern "C" fn boltffi_async_function_4demo5greet_free(
                     handle: ::boltffi::__private::RustFutureHandle
@@ -4676,9 +5093,10 @@ mod tests {
     }
 
     #[test]
-    fn native_async_result_expansion_writes_success_out_pointer_and_encoded_error() {
+    fn native_async_result_expansion_completes_with_one_fallible_slot() {
         let source = async_result_i32_string_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub async fn try_count() -> Result<i32, String> {
@@ -4688,105 +5106,53 @@ mod tests {
 
         let tokens = expand_function(&expansion, &source.functions[0], syntax)
             .expect("expanded async function");
-        let rust_return_type: syn::Type = syn::parse_quote! { Result<i32, String> };
 
         assert_eq!(
             expansion_string(&tokens),
             quote! {
-                pub async fn try_count() -> Result<i32, String> {
-                    Ok(7)
-                }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
-                #[unsafe(no_mangle)]
-                pub extern "C" fn boltffi_function_4demo9try_count() -> ::boltffi::__private::RustFutureHandle {
-                    ::boltffi::__private::rustfuture::rust_future_new(async move {
-                        self::try_count().await
-                    })
-                }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
-                #[unsafe(no_mangle)]
-                pub unsafe extern "C" fn boltffi_async_function_4demo9try_count_poll(
-                    handle: ::boltffi::__private::RustFutureHandle,
-                    callback_data: u64,
-                    callback: ::boltffi::__private::RustFutureContinuationCallback,
-                ) -> i8 {
-                    unsafe {
-                        ::boltffi::__private::rustfuture::rust_future_poll::<#rust_return_type>(
-                            handle,
-                            callback,
-                            callback_data
-                        )
-                    }
-                }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
-                #[unsafe(no_mangle)]
-                pub unsafe extern "C" fn boltffi_async_function_4demo9try_count_complete(
-                    handle: ::boltffi::__private::RustFutureHandle,
-                    out_status: *mut ::boltffi::__private::FfiStatus,
-                    __boltffi_return_out: *mut i32
-                ) -> ::boltffi::__private::FfiBuf {
-                    match unsafe { ::boltffi::__private::rustfuture::rust_future_complete::<#rust_return_type>(handle) } {
-                        Ok(Ok(__boltffi_success)) => {
-                            if !out_status.is_null() {
-                                unsafe {
-                                    *out_status = ::boltffi::__private::FfiStatus::OK;
-                                }
-                            }
-                            if !__boltffi_return_out.is_null() {
-                                unsafe {
-                                    ::core::ptr::write(
-                                        __boltffi_return_out,
-                                        __boltffi_success
-                                    );
-                                }
-                            }
-                            ::boltffi::__private::FfiBuf::default()
-                        }
-                        Ok(Err(__boltffi_error)) => {
-                            if !out_status.is_null() {
-                                unsafe {
-                                    *out_status = ::boltffi::__private::FfiStatus::OK;
-                                }
-                            }
-                            ::boltffi::__private::FfiBuf::wire_encode_owned_string(__boltffi_error)
-                        }
-                        Err(status) => {
-                            if !out_status.is_null() {
-                                unsafe {
-                                    *out_status = status;
-                                }
-                            }
-                            ::boltffi::__private::FfiBuf::default()
-                        }
-                    }
-                }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
-                #[unsafe(no_mangle)]
-                pub unsafe extern "C" fn boltffi_async_function_4demo9try_count_panic_message(
-                    handle: ::boltffi::__private::RustFutureHandle,
-                ) -> ::boltffi::__private::FfiBuf {
-                    match unsafe { ::boltffi::__private::rustfuture::rust_future_panic_message::<#rust_return_type>(handle) } {
-                        Some(message) => ::boltffi::__private::FfiBuf::wire_encode(&message),
-                        None => ::boltffi::__private::FfiBuf::empty(),
-                    }
-                }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
-                #[unsafe(no_mangle)]
-                pub unsafe extern "C" fn boltffi_async_function_4demo9try_count_cancel(
-                    handle: ::boltffi::__private::RustFutureHandle
-                ) {
-                    unsafe {
-                        ::boltffi::__private::rustfuture::rust_future_cancel::<#rust_return_type>(handle)
-                    }
-                }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
-                #[unsafe(no_mangle)]
-                pub unsafe extern "C" fn boltffi_async_function_4demo9try_count_free(
-                    handle: ::boltffi::__private::RustFutureHandle
-                ) {
-                    unsafe {
-                        ::boltffi::__private::rustfuture::rust_future_free::<#rust_return_type>(handle)
-                    }
+                pub async fn try_count () -> Result < i32 , String > {
+                Ok (7) }
+                # [unsafe (no_mangle)] pub extern "C" fn boltffi_function_4demo9try_count () -> :: boltffi :: __private :: RustFutureHandle {
+                :: boltffi :: __private :: rustfuture :: rust_future_new (async move {
+                self :: try_count () . await }) }
+                # [unsafe (no_mangle)] pub unsafe extern "C" fn boltffi_async_function_4demo9try_count_poll (handle : :: boltffi :: __private :: RustFutureHandle , callback_data : u64 , callback : :: boltffi :: __private :: RustFutureContinuationCallback ,) -> i8 {
+                unsafe {
+                :: boltffi :: __private :: rustfuture :: rust_future_poll :: < Result < i32 , String > > (handle , callback , callback_data) }
+                } # [unsafe (no_mangle)] pub unsafe extern "C" fn boltffi_async_function_4demo9try_count_complete (handle : :: boltffi :: __private :: RustFutureHandle , out_status : * mut :: boltffi :: __private :: FfiStatus ,) -> :: boltffi :: __private :: FfiFallible < :: boltffi :: __private :: crossing :: OutOfRustReturn < i32 , {
+                < i32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND }
+                > > {
+                match unsafe {
+                :: boltffi :: __private :: rustfuture :: rust_future_complete :: < Result < i32 , String > > (handle) }
+                {
+                Ok (__boltffi_result) => {
+                if ! out_status . is_null () {
+                unsafe {
+                * out_status = :: boltffi :: __private :: FfiStatus :: OK ;
+                } }
+                match __boltffi_result {
+                :: core :: result :: Result :: Ok (__boltffi_success) => {
+                :: boltffi :: __private :: FfiFallible :: succeeded (< i32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return (__boltffi_success)) }
+                :: core :: result :: Result :: Err (__boltffi_error) => {
+                :: boltffi :: __private :: FfiFallible :: failed (:: boltffi :: __private :: FfiBuf :: from_vec (:: boltffi :: __private :: wire :: WireEncode :: < _ > :: into_wire_bytes (__boltffi_error))) }
+                } }
+                Err (status) => {
+                if ! out_status . is_null () {
+                unsafe {
+                * out_status = status ;
+                } }
+                :: boltffi :: __private :: FfiFallible :: rejected () }
+                } }
+                # [unsafe (no_mangle)] pub unsafe extern "C" fn boltffi_async_function_4demo9try_count_panic_message (handle : :: boltffi :: __private :: RustFutureHandle ,) -> :: boltffi :: __private :: FfiBuf {
+                match unsafe {
+                :: boltffi :: __private :: rustfuture :: rust_future_panic_message :: < Result < i32 , String > > (handle) }
+                {
+                Some (message) => :: boltffi :: __private :: FfiBuf :: wire_encode (& message) , None => :: boltffi :: __private :: FfiBuf :: empty () , }
+                } # [unsafe (no_mangle)] pub unsafe extern "C" fn boltffi_async_function_4demo9try_count_cancel (handle : :: boltffi :: __private :: RustFutureHandle) {
+                unsafe {
+                :: boltffi :: __private :: rustfuture :: rust_future_cancel :: < Result < i32 , String > > (handle) }
+                } # [unsafe (no_mangle)] pub unsafe extern "C" fn boltffi_async_function_4demo9try_count_free (handle : :: boltffi :: __private :: RustFutureHandle) {
+                unsafe {
+                :: boltffi :: __private :: rustfuture :: rust_future_free :: < Result < i32 , String > > (handle) }
                 }
             }
             .to_string()
@@ -4796,7 +5162,8 @@ mod tests {
     #[test]
     fn wasm_async_void_function_expansion_exports_sync_poll_lifecycle() {
         let source = async_ping_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub async fn ping() {}
@@ -4809,14 +5176,12 @@ mod tests {
             expansion_string(&tokens),
             quote! {
                 pub async fn ping() {}
-                #[cfg(target_arch = "wasm32")]
                 #[unsafe(no_mangle)]
                 pub extern "C" fn boltffi_function_4demo4ping() -> ::boltffi::__private::RustFutureHandle {
                     ::boltffi::__private::rustfuture::rust_future_new(async move {
                         self::ping().await
                     })
                 }
-                #[cfg(target_arch = "wasm32")]
                 #[unsafe(no_mangle)]
                 pub unsafe extern "C" fn boltffi_async_function_4demo4ping_poll_sync(
                     handle: ::boltffi::__private::RustFutureHandle,
@@ -4825,7 +5190,6 @@ mod tests {
                         ::boltffi::__private::rust_future_poll_sync::<()>(handle)
                     }
                 }
-                #[cfg(target_arch = "wasm32")]
                 #[unsafe(no_mangle)]
                 pub unsafe extern "C" fn boltffi_async_function_4demo4ping_complete(
                     handle: ::boltffi::__private::RustFutureHandle,
@@ -4848,7 +5212,6 @@ mod tests {
                         }
                     }
                 }
-                #[cfg(target_arch = "wasm32")]
                 #[unsafe(no_mangle)]
                 pub unsafe extern "C" fn boltffi_async_function_4demo4ping_panic_message(
                     handle: ::boltffi::__private::RustFutureHandle,
@@ -4858,7 +5221,6 @@ mod tests {
                         None => ::boltffi::__private::FfiBuf::empty(),
                     }
                 }
-                #[cfg(target_arch = "wasm32")]
                 #[unsafe(no_mangle)]
                 pub unsafe extern "C" fn boltffi_async_function_4demo4ping_cancel(
                     handle: ::boltffi::__private::RustFutureHandle
@@ -4867,7 +5229,6 @@ mod tests {
                         ::boltffi::__private::rustfuture::rust_future_cancel::<()>(handle)
                     }
                 }
-                #[cfg(target_arch = "wasm32")]
                 #[unsafe(no_mangle)]
                 pub unsafe extern "C" fn boltffi_async_function_4demo4ping_free(
                     handle: ::boltffi::__private::RustFutureHandle
@@ -4884,7 +5245,8 @@ mod tests {
     #[test]
     fn native_async_owned_string_param_expansion_decodes_before_spawning_future() {
         let source = async_string_param_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub async fn name_len(name: String) -> u32 {
@@ -4901,40 +5263,25 @@ mod tests {
                 pub async fn name_len(name: String) -> u32 {
                     name.len() as u32
                 }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
                 pub unsafe extern "C" fn boltffi_function_4demo8name_len(
-                    __boltffi_name_ptr: *const u8,
-                    __boltffi_name_len: usize
+                    name: ::boltffi::__private::crossing::IntoRustParam<
+                        String,
+                        { <String as ::boltffi::__private::crossing::Crosses<_>>::KIND }
+                    >
                 ) -> ::boltffi::__private::RustFutureHandle {
-                    let name: String = {
-                        if __boltffi_name_ptr.is_null() && __boltffi_name_len > 0 {
-                            ::boltffi::__private::set_last_error_len(stringify!(name), "null pointer with non-zero length", __boltffi_name_len as usize);
+                    let name = unsafe {
+                        <String as ::boltffi::__private::crossing::Crosses<_>>::receive_param(name)
+                    };
+                    let name = match name {
+                        Ok(value) => value,
+                        Err(rejected) => {
+                            rejected.record(stringify!(name));
                             return ::boltffi::__private::rustfuture::rust_future_invalid_arg::<u32>();
                         }
-                        let __boltffi_bytes: &[u8] = if __boltffi_name_len == 0 {
-                            &[]
-                        } else {
-                            unsafe {
-                                ::core::slice::from_raw_parts(
-                                    __boltffi_name_ptr,
-                                    __boltffi_name_len
-                                )
-                            }
-                        };
-                        match ::boltffi::__private::wire::decode::<String>(__boltffi_bytes) {
-                            Ok(value) => value,
-                            Err(error) => {
-                                ::boltffi::__private::set_last_error_display(stringify!(name), "wire decode failed", &error, __boltffi_name_len as usize);
-                                return ::boltffi::__private::rustfuture::rust_future_invalid_arg::<u32>();
-                            }
-                        }
                     };
-                    ::boltffi::__private::rustfuture::rust_future_new(async move {
-                        self::name_len(name).await
-                    })
+                    ::boltffi::__private::rustfuture::rust_future_new(async move { self::name_len(name).await })
                 }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
                 pub unsafe extern "C" fn boltffi_async_function_4demo8name_len_poll(
                     handle: ::boltffi::__private::RustFutureHandle,
@@ -4942,27 +5289,22 @@ mod tests {
                     callback: ::boltffi::__private::RustFutureContinuationCallback,
                 ) -> i8 {
                     unsafe {
-                        ::boltffi::__private::rustfuture::rust_future_poll::<u32>(
-                            handle,
-                            callback,
-                            callback_data
-                        )
+                        ::boltffi::__private::rustfuture::rust_future_poll::<u32>(handle, callback, callback_data)
                     }
                 }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
                 pub unsafe extern "C" fn boltffi_async_function_4demo8name_len_complete(
                     handle: ::boltffi::__private::RustFutureHandle,
                     out_status: *mut ::boltffi::__private::FfiStatus,
-                ) -> u32 {
+                ) -> ::boltffi::__private::crossing::OutOfRustReturn<u32, { <u32 as ::boltffi::__private::crossing::Crosses<_>>::KIND }> {
                     match unsafe { ::boltffi::__private::rustfuture::rust_future_complete::<u32>(handle) } {
-                        Ok(result) => {
+                        Ok(__boltffi_result) => {
                             if !out_status.is_null() {
                                 unsafe {
                                     *out_status = ::boltffi::__private::FfiStatus::OK;
                                 }
                             }
-                            result
+                            <u32 as ::boltffi::__private::crossing::Crosses<_>>::send_return(__boltffi_result)
                         }
                         Err(status) => {
                             if !out_status.is_null() {
@@ -4970,11 +5312,10 @@ mod tests {
                                     *out_status = status;
                                 }
                             }
-                            <u32 as ::core::default::Default>::default()
+                            <u32 as ::boltffi::__private::crossing::Crosses<_>>::rejected_return()
                         }
                     }
                 }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
                 pub unsafe extern "C" fn boltffi_async_function_4demo8name_len_panic_message(
                     handle: ::boltffi::__private::RustFutureHandle,
@@ -4984,23 +5325,17 @@ mod tests {
                         None => ::boltffi::__private::FfiBuf::empty(),
                     }
                 }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
                 pub unsafe extern "C" fn boltffi_async_function_4demo8name_len_cancel(
                     handle: ::boltffi::__private::RustFutureHandle
                 ) {
-                    unsafe {
-                        ::boltffi::__private::rustfuture::rust_future_cancel::<u32>(handle)
-                    }
+                    unsafe { ::boltffi::__private::rustfuture::rust_future_cancel::<u32>(handle) }
                 }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
                 pub unsafe extern "C" fn boltffi_async_function_4demo8name_len_free(
                     handle: ::boltffi::__private::RustFutureHandle
                 ) {
-                    unsafe {
-                        ::boltffi::__private::rustfuture::rust_future_free::<u32>(handle)
-                    }
+                    unsafe { ::boltffi::__private::rustfuture::rust_future_free::<u32>(handle) }
                 }
             }
             .to_string()
@@ -5008,29 +5343,10 @@ mod tests {
     }
 
     #[test]
-    fn async_borrowed_param_expansion_rejects_reference_capture() {
-        let source = async_borrowed_string_param_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
-        let expansion = Expansion::new(&lowered);
-        let syntax = syn::parse_quote! {
-            pub async fn name_len(name: &str) -> u32 {
-                name.len() as u32
-            }
-        };
-
-        let error = expand_function(&expansion, &source.functions[0], syntax)
-            .expect_err("async borrowed params must not capture FFI memory");
-
-        assert_eq!(
-            error.to_string(),
-            "unsupported expansion: async reference parameter"
-        );
-    }
-
-    #[test]
     fn async_borrowed_class_param_expansion_retains_required_handle() {
         let source = async_borrowed_class_param_contract(ParameterPassing::Ref);
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub async fn engine_id(engine: &Engine) -> u32 {
@@ -5044,23 +5360,28 @@ mod tests {
         assert!(tokens.to_string().contains(
             &quote! {
                 pub unsafe extern "C" fn boltffi_function_4demo9engine_id(
-                    engine: u64
+                    engine: ::boltffi::__private::crossing::IntoRustRefParam<
+                        Engine,
+                        { <Engine as ::boltffi::__private::crossing::CrossesByRef<_>>::KIND }
+                    >
                 ) -> ::boltffi::__private::RustFutureHandle {
-                    if engine == 0 {
-                        ::boltffi::__private::set_last_error(concat!(stringify!(engine), ": null class handle"));
-                        return ::boltffi::__private::rustfuture::rust_future_invalid_arg::<u32>();
-                    }
-                    let engine = match unsafe {
-                        <Engine as ::boltffi::__private::ClassHandle>::Handle::retain(engine as usize as *mut <Engine as ::boltffi::__private::ClassHandle>::Handle)
-                    } {
-                        Some(handle) => handle,
-                        None => {
-                            ::boltffi::__private::set_last_error(concat!(stringify!(engine), ": released class handle"));
+                    let __boltffi_engine_storage = unsafe {
+                        <Engine as ::boltffi::__private::crossing::CrossesByRef<_>>::retain(engine)
+                    };
+                    let __boltffi_engine_storage = match __boltffi_engine_storage {
+                        Ok(value) => value,
+                        Err(rejected) => {
+                            rejected.record(stringify!(engine));
                             return ::boltffi::__private::rustfuture::rust_future_invalid_arg::<u32>();
                         }
                     };
                     ::boltffi::__private::rustfuture::rust_future_new(async move {
-                        self::engine_id(engine.shared()).await
+                        self::engine_id(
+                            <Engine as ::boltffi::__private::crossing::CrossesByRef<_>>::borrow_retained(
+                                &__boltffi_engine_storage
+                            )
+                        )
+                        .await
                     })
                 }
             }
@@ -5085,21 +5406,25 @@ mod tests {
             };
             let generated = match target {
                 None => {
-                    let lowered =
-                        lower_with_declarations::<Native>(&source).expect("lowered bindings");
+                    let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(
+                        source.clone(),
+                    ))
+                    .expect("lowered bindings");
                     let expansion = Expansion::new(&lowered);
-                    let class_tokens =
-                        expand_class(&expansion, &source.classes[0]).expect("expanded class");
+                    let class_tokens = expand_class(&source, &expansion, &source.classes[0])
+                        .expect("expanded class");
                     let function_tokens = expand_function(&expansion, &source.functions[0], syntax)
                         .expect("expanded function");
                     quote! { #class_tokens #function_tokens }
                 }
                 Some(_) => {
-                    let lowered =
-                        lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+                    let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(
+                        source.clone(),
+                    ))
+                    .expect("lowered bindings");
                     let expansion = Expansion::new(&lowered);
-                    let class_tokens =
-                        expand_class(&expansion, &source.classes[0]).expect("expanded class");
+                    let class_tokens = expand_class(&source, &expansion, &source.classes[0])
+                        .expect("expanded class");
                     let function_tokens = expand_function(&expansion, &source.functions[0], syntax)
                         .expect("expanded function");
                     quote! { #class_tokens #function_tokens }
@@ -5128,7 +5453,8 @@ mod tests {
     #[test]
     fn async_mutably_borrowed_class_param_expansion_is_rejected() {
         let source = async_borrowed_class_param_contract(ParameterPassing::RefMut);
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub async fn engine_id(engine: &mut Engine) -> u32 {
@@ -5148,7 +5474,8 @@ mod tests {
     #[test]
     fn async_borrowed_optional_class_param_expansion_is_rejected() {
         let source = async_borrowed_optional_class_param_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub async fn engine_id(engine: &Option<Engine>) -> u32 {
@@ -5168,7 +5495,8 @@ mod tests {
     #[test]
     fn void_function_expansion_returns_void() {
         let source = void_source_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn ping() {}
@@ -5181,7 +5509,6 @@ mod tests {
             expansion_string(&tokens),
             quote! {
                 pub fn ping() {}
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
                 pub extern "C" fn boltffi_function_4demo4ping() {
                     self::ping();
@@ -5194,7 +5521,8 @@ mod tests {
     #[test]
     fn direct_record_param_expansion_unpacks_passable_input() {
         let source = direct_record_param_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn norm(point: Point) -> f64 {
@@ -5211,15 +5539,26 @@ mod tests {
                 pub fn norm(point: Point) -> f64 {
                     point.x
                 }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
                 pub unsafe extern "C" fn boltffi_function_4demo4norm(
-                    point: <Point as ::boltffi::__private::Passable>::In
-                ) -> f64 {
-                    let point: Point = unsafe {
-                        <Point as ::boltffi::__private::Passable>::unpack(point)
+                    point: ::boltffi::__private::crossing::IntoRustParam<Point, { <Point as ::boltffi::__private::crossing::Crosses<_>>::KIND }>
+                ) -> ::boltffi::__private::crossing::OutOfRustReturn<f64, { <f64 as ::boltffi::__private::crossing::Crosses<_>>::KIND }> {
+                    let point = unsafe {
+                        <Point as ::boltffi::__private::crossing::Crosses<_>>::receive_param(
+                            point
+                        )
                     };
-                    self::norm(point)
+                    let point = match point {
+                        Ok(value) => value,
+                        Err(rejected) => {
+                            rejected.record(stringify!(point));
+                            return < f64 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: rejected_return () ;
+                        }
+                    };
+                    let __boltffi_result = self::norm(point);
+                    <f64 as ::boltffi::__private::crossing::Crosses<_>>::send_return(
+                        __boltffi_result
+                    )
                 }
             }
             .to_string()
@@ -5229,7 +5568,8 @@ mod tests {
     #[test]
     fn wasm_direct_record_param_expansion_reads_writer_pointer() {
         let source = direct_record_param_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn norm(point: Point) -> f64 {
@@ -5246,23 +5586,26 @@ mod tests {
                 pub fn norm(point: Point) -> f64 {
                     point.x
                 }
-                #[cfg(target_arch = "wasm32")]
                 #[unsafe(no_mangle)]
                 pub unsafe extern "C" fn boltffi_function_4demo4norm(
-                    point: *const u8
-                ) -> f64 {
-                    if point.is_null() {
-                        ::boltffi::__private::set_last_error(concat!(stringify!(point), ": null direct record pointer"));
-                        return <f64 as ::core::default::Default>::default();
-                    }
-                    let point: Point = unsafe {
-                        let __boltffi_value =
-                            ::core::ptr::read_unaligned(
-                                point as *const <Point as ::boltffi::__private::Passable>::In
-                            );
-                        <Point as ::boltffi::__private::Passable>::unpack(__boltffi_value)
+                    point: ::boltffi::__private::crossing::IntoRustParam<Point, { <Point as ::boltffi::__private::crossing::Crosses<_>>::KIND }>
+                ) -> ::boltffi::__private::crossing::OutOfRustReturn<f64, { <f64 as ::boltffi::__private::crossing::Crosses<_>>::KIND }> {
+                    let point = unsafe {
+                        <Point as ::boltffi::__private::crossing::Crosses<_>>::receive_param(
+                            point
+                        )
                     };
-                    self::norm(point)
+                    let point = match point {
+                        Ok(value) => value,
+                        Err(rejected) => {
+                            rejected.record(stringify!(point));
+                            return < f64 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: rejected_return () ;
+                        }
+                    };
+                    let __boltffi_result = self::norm(point);
+                    <f64 as ::boltffi::__private::crossing::Crosses<_>>::send_return(
+                        __boltffi_result
+                    )
                 }
             }
             .to_string()
@@ -5272,7 +5615,8 @@ mod tests {
     #[test]
     fn mutable_direct_record_param_expansion_passes_mutable_local() {
         let source = mutable_direct_record_param_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn shift(point: &mut Point) -> f64 {
@@ -5291,17 +5635,30 @@ mod tests {
                     point.x += 1.0;
                     point.x
                 }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
                 pub unsafe extern "C" fn boltffi_function_4demo5shift(
-                    point: *mut <Point as ::boltffi::__private::Passable>::In
-                ) -> f64 {
-                    if point.is_null() {
-                        ::boltffi::__private::set_last_error(concat!(stringify!(point), ": null direct record pointer"));
-                        return <f64 as ::core::default::Default>::default();
-                    }
-                    let point: &mut Point = unsafe { &mut *(point as *mut Point) };
-                    self::shift(point)
+                    point: ::boltffi::__private::crossing::IntoRustMutParam<Point, { <Point as ::boltffi::__private::crossing::CrossesByMut<_>>::KIND }>
+                ) -> ::boltffi::__private::crossing::OutOfRustReturn<f64, { <f64 as ::boltffi::__private::crossing::Crosses<_>>::KIND }> {
+                    let __boltffi_point_storage = unsafe {
+                        <Point as ::boltffi::__private::crossing::CrossesByMut<_>>::hold(point)
+                    };
+                    let mut __boltffi_point_storage = match __boltffi_point_storage {
+                        Ok(value) => value,
+                        Err(rejected) => {
+                            rejected.record(stringify!(point));
+                            return < f64 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: rejected_return () ;
+                        }
+                    };
+                    let __boltffi_result = self::shift(<Point as ::boltffi::__private::crossing::CrossesByMut<_>>::borrow_mut(&mut __boltffi_point_storage));
+                    unsafe {
+                        <Point as ::boltffi::__private::crossing::CrossesByMut<_>>::write_back(
+                            __boltffi_point_storage,
+                            point
+                        )
+                    };
+                    <f64 as ::boltffi::__private::crossing::Crosses<_>>::send_return(
+                        __boltffi_result
+                    )
                 }
             }
             .to_string()
@@ -5311,7 +5668,8 @@ mod tests {
     #[test]
     fn wasm_mutable_direct_record_param_expansion_writes_mutated_value_back() {
         let source = mutable_direct_record_param_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn shift(point: &mut Point) -> f64 {
@@ -5330,31 +5688,30 @@ mod tests {
                     point.x += 1.0;
                     point.x
                 }
-                #[cfg(target_arch = "wasm32")]
                 #[unsafe(no_mangle)]
                 pub unsafe extern "C" fn boltffi_function_4demo5shift(
-                    point: *mut u8
-                ) -> f64 {
-                    let __boltffi_point_out = point;
-                    if __boltffi_point_out.is_null() {
-                        ::boltffi::__private::set_last_error(concat!(stringify!(point), ": null direct record pointer"));
-                        return <f64 as ::core::default::Default>::default();
-                    }
-                    let mut point: Point = unsafe {
-                        let __boltffi_value =
-                            ::core::ptr::read_unaligned(
-                                __boltffi_point_out as *const <Point as ::boltffi::__private::Passable>::In
-                            );
-                        <Point as ::boltffi::__private::Passable>::unpack(__boltffi_value)
+                    point: ::boltffi::__private::crossing::IntoRustMutParam<Point, { <Point as ::boltffi::__private::crossing::CrossesByMut<_>>::KIND }>
+                ) -> ::boltffi::__private::crossing::OutOfRustReturn<f64, { <f64 as ::boltffi::__private::crossing::Crosses<_>>::KIND }> {
+                    let __boltffi_point_storage = unsafe {
+                        <Point as ::boltffi::__private::crossing::CrossesByMut<_>>::hold(point)
                     };
-                    let __boltffi_result = self::shift(&mut point);
+                    let mut __boltffi_point_storage = match __boltffi_point_storage {
+                        Ok(value) => value,
+                        Err(rejected) => {
+                            rejected.record(stringify!(point));
+                            return < f64 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: rejected_return () ;
+                        }
+                    };
+                    let __boltffi_result = self::shift(<Point as ::boltffi::__private::crossing::CrossesByMut<_>>::borrow_mut(&mut __boltffi_point_storage));
                     unsafe {
-                        ::core::ptr::write_unaligned(
-                            __boltffi_point_out as *mut <Point as ::boltffi::__private::Passable>::In,
-                            <Point as ::boltffi::__private::Passable>::pack(point)
-                        );
-                    }
-                    __boltffi_result
+                        <Point as ::boltffi::__private::crossing::CrossesByMut<_>>::write_back(
+                            __boltffi_point_storage,
+                            point
+                        )
+                    };
+                    <f64 as ::boltffi::__private::crossing::Crosses<_>>::send_return(
+                        __boltffi_result
+                    )
                 }
             }
             .to_string()
@@ -5362,9 +5719,10 @@ mod tests {
     }
 
     #[test]
-    fn mutable_direct_primitive_param_expansion_passes_mutable_local() {
+    fn native_mutable_primitive_param_expansion_writes_back_through_one_pointer() {
         let source = mutable_direct_primitive_param_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn bump(count: &mut i32) {
@@ -5381,13 +5739,21 @@ mod tests {
                 pub fn bump(count: &mut i32) {
                     *count += 1;
                 }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
-                pub unsafe extern "C" fn boltffi_function_4demo4bump(
-                    count: i32
-                ) -> ::boltffi::__private::FfiStatus {
-                    let mut count = count;
-                    self::bump(&mut count);
+                pub unsafe extern "C" fn boltffi_function_4demo4bump(count: ::boltffi::__private::crossing::IntoRustMutParam<i32, { <i32 as ::boltffi::__private::crossing::CrossesByMut<_>>::KIND }>) -> ::boltffi::__private::FfiStatus {
+                    let __boltffi_count_storage = unsafe {
+                        <i32 as ::boltffi::__private::crossing::CrossesByMut<_>>::hold(count)
+                    };
+                    let mut __boltffi_count_storage = match __boltffi_count_storage {
+                        Ok(value) => value, Err(rejected) => {
+                            rejected.record(stringify!(count));
+                            return ::boltffi::__private::FfiStatus::INVALID_ARG;
+                        }
+                    };
+                    self::bump(<i32 as ::boltffi::__private::crossing::CrossesByMut<_>>::borrow_mut(&mut __boltffi_count_storage));
+                    unsafe {
+                        <i32 as ::boltffi::__private::crossing::CrossesByMut<_>>::write_back(__boltffi_count_storage, count)
+                    };
                     ::boltffi::__private::FfiStatus::OK
                 }
             }
@@ -5398,7 +5764,8 @@ mod tests {
     #[test]
     fn native_string_param_expansion_decodes_owned_string() {
         let source = string_param_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn name_len(name: String) -> u32 {
@@ -5415,36 +5782,26 @@ mod tests {
                 pub fn name_len(name: String) -> u32 {
                     name.len() as u32
                 }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
                 pub unsafe extern "C" fn boltffi_function_4demo8name_len(
-                    __boltffi_name_ptr: *const u8,
-                    __boltffi_name_len: usize
-                ) -> u32 {
-                    let name: String = {
-                        if __boltffi_name_ptr.is_null() && __boltffi_name_len > 0 {
-                            ::boltffi::__private::set_last_error_len(stringify!(name), "null pointer with non-zero length", __boltffi_name_len as usize);
-                            return <u32 as ::core::default::Default>::default();
-                        }
-                        let __boltffi_bytes: &[u8] = if __boltffi_name_len == 0 {
-                            &[]
-                        } else {
-                            unsafe {
-                                ::core::slice::from_raw_parts(
-                                    __boltffi_name_ptr,
-                                    __boltffi_name_len
-                                )
-                            }
-                        };
-                        match ::boltffi::__private::wire::decode::<String>(__boltffi_bytes) {
-                            Ok(value) => value,
-                            Err(error) => {
-                                ::boltffi::__private::set_last_error_display(stringify!(name), "wire decode failed", &error, __boltffi_name_len as usize);
-                                return <u32 as ::core::default::Default>::default();
-                            }
+                    name: ::boltffi::__private::crossing::IntoRustParam<String, { <String as ::boltffi::__private::crossing::Crosses<_>>::KIND }>
+                ) -> ::boltffi::__private::crossing::OutOfRustReturn<u32, { <u32 as ::boltffi::__private::crossing::Crosses<_>>::KIND }> {
+                    let name = unsafe {
+                        <String as ::boltffi::__private::crossing::Crosses<_>>::receive_param(
+                            name
+                        )
+                    };
+                    let name = match name {
+                        Ok(value) => value,
+                        Err(rejected) => {
+                            rejected.record(stringify!(name));
+                            return < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: rejected_return () ;
                         }
                     };
-                    self::name_len(name)
+                    let __boltffi_result = self::name_len(name);
+                    <u32 as ::boltffi::__private::crossing::Crosses<_>>::send_return(
+                        __boltffi_result
+                    )
                 }
             }
             .to_string()
@@ -5454,7 +5811,8 @@ mod tests {
     #[test]
     fn native_borrowed_string_param_expansion_decodes_str_ref() {
         let source = borrowed_string_param_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn name_len(name: &str) -> u32 {
@@ -5471,37 +5829,24 @@ mod tests {
                 pub fn name_len(name: &str) -> u32 {
                     name.len() as u32
                 }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
                 pub unsafe extern "C" fn boltffi_function_4demo8name_len(
-                    __boltffi_name_ptr: *const u8,
-                    __boltffi_name_len: usize
-                ) -> u32 {
-                    let __boltffi_name_storage: String = {
-                        if __boltffi_name_ptr.is_null() && __boltffi_name_len > 0 {
-                            ::boltffi::__private::set_last_error_len(stringify!(__boltffi_name_storage), "null pointer with non-zero length", __boltffi_name_len as usize);
-                            return <u32 as ::core::default::Default>::default();
-                        }
-                        let __boltffi_bytes: &[u8] = if __boltffi_name_len == 0 {
-                            &[]
-                        } else {
-                            unsafe {
-                                ::core::slice::from_raw_parts(
-                                    __boltffi_name_ptr,
-                                    __boltffi_name_len
-                                )
-                            }
-                        };
-                        match ::boltffi::__private::wire::decode::<String>(__boltffi_bytes) {
-                            Ok(value) => value,
-                            Err(error) => {
-                                ::boltffi::__private::set_last_error_display(stringify!(__boltffi_name_storage), "wire decode failed", &error, __boltffi_name_len as usize);
-                                return <u32 as ::core::default::Default>::default();
-                            }
+                    name: ::boltffi::__private::crossing::IntoRustRefParam<str, { <str as ::boltffi::__private::crossing::CrossesByRef<_>>::KIND }>
+                ) -> ::boltffi::__private::crossing::OutOfRustReturn<u32, { <u32 as ::boltffi::__private::crossing::Crosses<_>>::KIND }> {
+                    let __boltffi_name_storage = unsafe {
+                        <str as ::boltffi::__private::crossing::CrossesByRef<_>>::hold(name)
+                    };
+                    let __boltffi_name_storage = match __boltffi_name_storage {
+                        Ok(value) => value,
+                        Err(rejected) => {
+                            rejected.record(stringify!(name));
+                            return < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: rejected_return () ;
                         }
                     };
-                    let name = __boltffi_name_storage.as_str();
-                    self::name_len(name)
+                    let __boltffi_result = self::name_len(<str as ::boltffi::__private::crossing::CrossesByRef<_>>::borrow(&__boltffi_name_storage));
+                    <u32 as ::boltffi::__private::crossing::Crosses<_>>::send_return(
+                        __boltffi_result
+                    )
                 }
             }
             .to_string()
@@ -5509,9 +5854,10 @@ mod tests {
     }
 
     #[test]
-    fn native_mutable_string_param_expansion_decodes_mut_str_ref() {
+    fn native_mutable_str_param_expansion_reads_and_replaces_one_writeback() {
         let source = mutable_string_param_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn rewrite(name: &mut str) -> u32 {
@@ -5528,51 +5874,22 @@ mod tests {
                 pub fn rewrite(name: &mut str) -> u32 {
                     name.len() as u32
                 }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
-                pub unsafe extern "C" fn boltffi_function_4demo7rewrite(
-                    __boltffi_name_ptr: *const u8,
-                    __boltffi_name_len: usize,
-                    __boltffi_name_out: *mut ::boltffi::__private::FfiBuf
-                ) -> u32 {
-                    let mut __boltffi_name_storage: String = {
-                        if __boltffi_name_ptr.is_null() && __boltffi_name_len > 0 {
-                            ::boltffi::__private::set_last_error_len(stringify!(__boltffi_name_storage), "null pointer with non-zero length", __boltffi_name_len as usize);
-                            return <u32 as ::core::default::Default>::default();
-                        }
-                        let __boltffi_bytes: &[u8] = if __boltffi_name_len == 0 {
-                            &[]
-                        } else {
-                            unsafe {
-                                ::core::slice::from_raw_parts(
-                                    __boltffi_name_ptr,
-                                    __boltffi_name_len
-                                )
-                            }
-                        };
-                        match ::boltffi::__private::wire::decode::<String>(__boltffi_bytes) {
-                            Ok(value) => value,
-                            Err(error) => {
-                                ::boltffi::__private::set_last_error_display(stringify!(__boltffi_name_storage), "wire decode failed", &error, __boltffi_name_len as usize);
-                                return <u32 as ::core::default::Default>::default();
-                            }
+                pub unsafe extern "C" fn boltffi_function_4demo7rewrite(name: ::boltffi::__private::crossing::IntoRustMutParam<str, { <str as ::boltffi::__private::crossing::CrossesByMut<_>>::KIND }>) -> ::boltffi::__private::crossing::OutOfRustReturn<u32, { <u32 as ::boltffi::__private::crossing::Crosses<_>>::KIND }> {
+                    let __boltffi_name_storage = unsafe {
+                        <str as ::boltffi::__private::crossing::CrossesByMut<_>>::hold(name)
+                    };
+                    let mut __boltffi_name_storage = match __boltffi_name_storage {
+                        Ok(value) => value, Err(rejected) => {
+                            rejected.record(stringify!(name));
+                            return<u32 as ::boltffi::__private::crossing::Crosses<_>>::rejected_return();
                         }
                     };
-                    let name = __boltffi_name_storage.as_mut_str();
-                    if __boltffi_name_out.is_null() {
-                        ::boltffi::__private::set_last_error(concat!(stringify!(__boltffi_name_out), ": writeback pointer is null"));
-                        return <u32 as ::core::default::Default>::default();
-                    }
-                    let __boltffi_result = self::rewrite(name);
+                    let __boltffi_result = self::rewrite(<str as ::boltffi::__private::crossing::CrossesByMut<_>>::borrow_mut(&mut __boltffi_name_storage));
                     unsafe {
-                        ::core::ptr::write(
-                            __boltffi_name_out,
-                            ::boltffi::__private::FfiBuf::wire_encode_owned_string(
-                                __boltffi_name_storage
-                            )
-                        );
-                    }
-                    __boltffi_result
+                        <str as ::boltffi::__private::crossing::CrossesByMut<_>>::write_back(__boltffi_name_storage, name)
+                    };
+                    <u32 as ::boltffi::__private::crossing::Crosses<_>>::send_return(__boltffi_result)
                 }
             }
             .to_string()
@@ -5580,121 +5897,34 @@ mod tests {
     }
 
     #[test]
-    fn wasm_bytes_param_expansion_decodes_owned_bytes() {
+    fn wasm_bytes_param_crosses_in_the_slot_native_uses() {
         let source = bytes_param_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
-        let expansion = Expansion::new(&lowered);
-        let syntax = syn::parse_quote! {
+        let syntax: ItemFn = syn::parse_quote! {
             pub fn bytes_len(bytes: Vec<u8>) -> u32 {
                 bytes.len() as u32
             }
         };
 
-        let tokens =
-            expand_function(&expansion, &source.functions[0], syntax).expect("expanded function");
-
-        assert_eq!(
-            expansion_string(&tokens),
-            quote! {
-                pub fn bytes_len(bytes: Vec<u8>) -> u32 {
-                    bytes.len() as u32
-                }
-                #[cfg(target_arch = "wasm32")]
-                #[unsafe(no_mangle)]
-                pub unsafe extern "C" fn boltffi_function_4demo9bytes_len(
-                    __boltffi_bytes_ptr: *const u8,
-                    __boltffi_bytes_len: usize
-                ) -> u32 {
-                    let bytes: Vec<u8> = {
-                        if __boltffi_bytes_ptr.is_null() && __boltffi_bytes_len > 0 {
-                            ::boltffi::__private::set_last_error_len(stringify!(bytes), "null pointer with non-zero length", __boltffi_bytes_len as usize);
-                            return <u32 as ::core::default::Default>::default();
-                        }
-                        let __boltffi_bytes: &[u8] = if __boltffi_bytes_len == 0 {
-                            &[]
-                        } else {
-                            unsafe {
-                                ::core::slice::from_raw_parts(
-                                    __boltffi_bytes_ptr,
-                                    __boltffi_bytes_len
-                                )
-                            }
-                        };
-                        match ::boltffi::__private::wire::decode::<Vec<u8> >(__boltffi_bytes) {
-                            Ok(value) => value,
-                            Err(error) => {
-                                ::boltffi::__private::set_last_error_display(stringify!(bytes), "wire decode failed", &error, __boltffi_bytes_len as usize);
-                                return <u32 as ::core::default::Default>::default();
-                            }
-                        }
-                    };
-                    self::bytes_len(bytes)
-                }
-            }
-            .to_string()
-        );
+        assert_wasm_expansion_matches_native(&source, syntax);
     }
 
     #[test]
-    fn wasm_borrowed_bytes_param_expansion_borrows_the_payload() {
+    fn wasm_borrowed_bytes_param_crosses_in_the_slot_native_uses() {
         let source = borrowed_bytes_param_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
-        let expansion = Expansion::new(&lowered);
-        let syntax = syn::parse_quote! {
+        let syntax: ItemFn = syn::parse_quote! {
             pub fn bytes_sum(bytes: &[u8]) -> u32 {
                 bytes.iter().map(|byte| u32::from(*byte)).sum()
             }
         };
 
-        let tokens =
-            expand_function(&expansion, &source.functions[0], syntax).expect("expanded function");
-
-        assert_eq!(
-            expansion_string(&tokens),
-            quote! {
-                pub fn bytes_sum(bytes: &[u8]) -> u32 {
-                    bytes.iter().map(|byte| u32::from(*byte)).sum()
-                }
-                #[cfg(target_arch = "wasm32")]
-                #[unsafe(no_mangle)]
-                pub unsafe extern "C" fn boltffi_function_4demo9bytes_sum(
-                    __boltffi_bytes_ptr: *const u8,
-                    __boltffi_bytes_len: usize
-                ) -> u32 {
-                    let bytes: &[u8] = {
-                        if __boltffi_bytes_ptr.is_null() && __boltffi_bytes_len > 0 {
-                            ::boltffi::__private::set_last_error_len(stringify!(bytes), "null pointer with non-zero length", __boltffi_bytes_len as usize);
-                            return <u32 as ::core::default::Default>::default();
-                        }
-                        let __boltffi_bytes: &[u8] = if __boltffi_bytes_len == 0 {
-                            &[]
-                        } else {
-                            unsafe {
-                                ::core::slice::from_raw_parts(
-                                    __boltffi_bytes_ptr,
-                                    __boltffi_bytes_len
-                                )
-                            }
-                        };
-                        match ::boltffi::__private::wire::decode_bytes(__boltffi_bytes) {
-                            Ok(value) => value,
-                            Err(error) => {
-                                ::boltffi::__private::set_last_error_display(stringify!(bytes), "wire decode failed", &error, __boltffi_bytes_len as usize);
-                                return <u32 as ::core::default::Default>::default();
-                            }
-                        }
-                    };
-                    self::bytes_sum(bytes)
-                }
-            }
-            .to_string()
-        );
+        assert_wasm_expansion_matches_native(&source, syntax);
     }
 
     #[test]
     fn wasm_borrowed_byte_vec_param_keeps_decoding_into_owned_storage() {
         let source = borrowed_byte_vec_param_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn vec_sum(bytes: &Vec<u8>) -> u32 {
@@ -5706,14 +5936,25 @@ mod tests {
             .expect("expanded function")
             .to_string();
 
-        assert!(tokens.contains("wire :: decode ::"), "{tokens}");
-        assert!(!tokens.contains("decode_bytes"), "{tokens}");
+        assert!(
+            tokens.contains(
+                "< Vec < u8 > as :: boltffi :: __private :: crossing :: CrossesByRef < _ >> :: hold (bytes)"
+            ),
+            "{tokens}"
+        );
+        assert!(
+            tokens.contains(
+                "self :: vec_sum (< Vec < u8 > as :: boltffi :: __private :: crossing :: CrossesByRef < _ >> :: borrow (& __boltffi_bytes_storage))"
+            ),
+            "{tokens}"
+        );
     }
 
     #[test]
     fn wasm_two_borrowed_bytes_params_each_borrow_their_own_payload() {
         let source = two_borrowed_bytes_params_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn both_sum(left: &[u8], right: &[u8]) -> u32 {
@@ -5725,66 +5966,47 @@ mod tests {
             .expect("expanded function")
             .to_string();
 
-        assert_eq!(tokens.matches("decode_bytes").count(), 2, "{tokens}");
-        assert!(tokens.contains("__boltffi_left_ptr"), "{tokens}");
-        assert!(tokens.contains("__boltffi_right_ptr"), "{tokens}");
+        assert!(
+            tokens.contains(
+                "< [u8] as :: boltffi :: __private :: crossing :: CrossesByRef < _ >> :: hold (left)"
+            ),
+            "{tokens}"
+        );
+        assert!(
+            tokens.contains(
+                "< [u8] as :: boltffi :: __private :: crossing :: CrossesByRef < _ >> :: hold (right)"
+            ),
+            "{tokens}"
+        );
+        assert!(
+            tokens
+                .contains("left : :: boltffi :: __private :: crossing :: IntoRustRefParam < [u8]"),
+            "{tokens}"
+        );
+        assert!(
+            tokens
+                .contains("right : :: boltffi :: __private :: crossing :: IntoRustRefParam < [u8]"),
+            "{tokens}"
+        );
     }
 
-    /// A `&mut [u8]` parameter borrows the host's buffer in place.
-    ///
-    /// This used to decode the payload into a `Vec<u8>` the wrapper owned and
-    /// hand the callee `as_mut_slice()` of it — so everything the callee wrote
-    /// was dropped when the wrapper returned, with no error anywhere. Byte
-    /// buffers have no way to carry writes back, which is why a writable slice
-    /// takes direct-vector transport instead: the pointer crosses unframed and
-    /// the host copies back from the same buffer it passed in.
     #[test]
-    fn wasm_mutable_bytes_param_expansion_borrows_the_host_buffer() {
+    fn wasm_mutable_bytes_param_crosses_in_the_slot_native_uses() {
         let source = mutable_bytes_param_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
-        let expansion = Expansion::new(&lowered);
-        let syntax = syn::parse_quote! {
+        let syntax: ItemFn = syn::parse_quote! {
             pub fn fill(bytes: &mut [u8]) -> u32 {
                 bytes.len() as u32
             }
         };
 
-        let tokens =
-            expand_function(&expansion, &source.functions[0], syntax).expect("expanded function");
-
-        assert_eq!(
-            expansion_string(&tokens),
-            quote! {
-                pub fn fill(bytes: &mut [u8]) -> u32 {
-                    bytes.len() as u32
-                }
-                #[cfg(target_arch = "wasm32")]
-                #[unsafe(no_mangle)]
-                pub unsafe extern "C" fn boltffi_function_4demo4fill(
-                    __boltffi_bytes_ptr: *mut u8,
-                    __boltffi_bytes_len: usize
-                ) -> u32 {
-                    let bytes: &mut [u8] = if __boltffi_bytes_ptr.is_null() {
-                        &mut []
-                    } else {
-                        unsafe {
-                            ::core::slice::from_raw_parts_mut(
-                                __boltffi_bytes_ptr,
-                                __boltffi_bytes_len
-                            )
-                        }
-                    };
-                    self::fill(bytes)
-                }
-            }
-            .to_string()
-        );
+        assert_wasm_expansion_matches_native(&source, syntax);
     }
 
     #[test]
-    fn native_option_i32_param_expansion_decodes_wire_option() {
+    fn native_option_i32_param_expansion_receives_one_option_slot() {
         let source = option_i32_param_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn set_count(count: Option<i32>) {}
@@ -5796,27 +6018,17 @@ mod tests {
         assert_eq!(
             expansion_string(&tokens),
             quote! {
-                pub fn set_count(count: Option<i32>) {}
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
+                pub fn set_count(count: Option<i32>) {
+                }
                 #[unsafe(no_mangle)]
-                pub unsafe extern "C" fn boltffi_function_4demo9set_count(
-                    __boltffi_count_ptr: *const u8,
-                    __boltffi_count_len: usize
-                ) -> ::boltffi::__private::FfiStatus {
-                    let count: Option<i32> = if __boltffi_count_ptr.is_null() {
-                        None
-                    } else {
-                        match ::boltffi::__private::wire::decode::<Option<i32> >(unsafe {
-                            ::core::slice::from_raw_parts(
-                                __boltffi_count_ptr,
-                                __boltffi_count_len
-                            )
-                        }) {
-                            Ok(value) => value,
-                            Err(error) => {
-                                ::boltffi::__private::set_last_error_display(stringify!(count), "invalid optional scalar payload", &error, __boltffi_count_len as usize);
-                                return ::boltffi::__private::FfiStatus::INVALID_ARG;
-                            }
+                pub unsafe extern "C" fn boltffi_function_4demo9set_count(count: ::boltffi::__private::crossing::IntoRustParam<Option<i32>, { <Option<i32> as ::boltffi::__private::crossing::Crosses<_>>::KIND }>) -> ::boltffi::__private::FfiStatus {
+                    let count = unsafe {
+                        <Option<i32> as ::boltffi::__private::crossing::Crosses<_>>::receive_param(count)
+                    };
+                    let count = match count {
+                        Ok(value) => value, Err(rejected) => {
+                            rejected.record(stringify!(count));
+                            return ::boltffi::__private::FfiStatus::INVALID_ARG;
                         }
                     };
                     self::set_count(count);
@@ -5830,7 +6042,8 @@ mod tests {
     #[test]
     fn native_encoded_record_param_expansion_returns_on_decode_failure() {
         let source = encoded_record_param_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn name_score(profile: Profile) -> u32 {
@@ -5847,36 +6060,26 @@ mod tests {
                 pub fn name_score(profile: Profile) -> u32 {
                     profile.name.len() as u32
                 }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
                 pub unsafe extern "C" fn boltffi_function_4demo10name_score(
-                    __boltffi_profile_ptr: *const u8,
-                    __boltffi_profile_len: usize
-                ) -> u32 {
-                    let profile: Profile = {
-                        if __boltffi_profile_ptr.is_null() && __boltffi_profile_len > 0 {
-                            ::boltffi::__private::set_last_error_len(stringify!(profile), "null pointer with non-zero length", __boltffi_profile_len as usize);
-                            return <u32 as ::core::default::Default>::default();
-                        }
-                        let __boltffi_bytes: &[u8] = if __boltffi_profile_len == 0 {
-                            &[]
-                        } else {
-                            unsafe {
-                                ::core::slice::from_raw_parts(
-                                    __boltffi_profile_ptr,
-                                    __boltffi_profile_len
-                                )
-                            }
-                        };
-                        match ::boltffi::__private::wire::decode::<Profile>(__boltffi_bytes) {
-                            Ok(value) => value,
-                            Err(error) => {
-                                ::boltffi::__private::set_last_error_display(stringify!(profile), "wire decode failed", &error, __boltffi_profile_len as usize);
-                                return <u32 as ::core::default::Default>::default();
-                            }
+                    profile: ::boltffi::__private::crossing::IntoRustParam<Profile, { <Profile as ::boltffi::__private::crossing::Crosses<_>>::KIND }>
+                ) -> ::boltffi::__private::crossing::OutOfRustReturn<u32, { <u32 as ::boltffi::__private::crossing::Crosses<_>>::KIND }> {
+                    let profile = unsafe {
+                        <Profile as ::boltffi::__private::crossing::Crosses<_>>::receive_param(
+                            profile
+                        )
+                    };
+                    let profile = match profile {
+                        Ok(value) => value,
+                        Err(rejected) => {
+                            rejected.record(stringify!(profile));
+                            return < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: rejected_return () ;
                         }
                     };
-                    self::name_score(profile)
+                    let __boltffi_result = self::name_score(profile);
+                    <u32 as ::boltffi::__private::crossing::Crosses<_>>::send_return(
+                        __boltffi_result
+                    )
                 }
             }
             .to_string()
@@ -5884,9 +6087,10 @@ mod tests {
     }
 
     #[test]
-    fn native_mutable_encoded_record_param_expansion_passes_mutable_storage_ref() {
+    fn native_mutable_encoded_record_param_expansion_reads_and_replaces_one_writeback() {
         let source = mutable_encoded_record_param_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn rename(profile: &mut Profile) -> u32 {
@@ -5903,51 +6107,22 @@ mod tests {
                 pub fn rename(profile: &mut Profile) -> u32 {
                     profile.name.len() as u32
                 }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
-                pub unsafe extern "C" fn boltffi_function_4demo6rename(
-                    __boltffi_profile_ptr: *const u8,
-                    __boltffi_profile_len: usize,
-                    __boltffi_profile_out: *mut ::boltffi::__private::FfiBuf
-                ) -> u32 {
-                    let mut __boltffi_profile_storage: Profile = {
-                        if __boltffi_profile_ptr.is_null() && __boltffi_profile_len > 0 {
-                            ::boltffi::__private::set_last_error_len(stringify!(__boltffi_profile_storage), "null pointer with non-zero length", __boltffi_profile_len as usize);
-                            return <u32 as ::core::default::Default>::default();
-                        }
-                        let __boltffi_bytes: &[u8] = if __boltffi_profile_len == 0 {
-                            &[]
-                        } else {
-                            unsafe {
-                                ::core::slice::from_raw_parts(
-                                    __boltffi_profile_ptr,
-                                    __boltffi_profile_len
-                                )
-                            }
-                        };
-                        match ::boltffi::__private::wire::decode::<Profile>(__boltffi_bytes) {
-                            Ok(value) => value,
-                            Err(error) => {
-                                ::boltffi::__private::set_last_error_display(stringify!(__boltffi_profile_storage), "wire decode failed", &error, __boltffi_profile_len as usize);
-                                return <u32 as ::core::default::Default>::default();
-                            }
+                pub unsafe extern "C" fn boltffi_function_4demo6rename(profile: ::boltffi::__private::crossing::IntoRustMutParam<Profile, { <Profile as ::boltffi::__private::crossing::CrossesByMut<_>>::KIND }>) -> ::boltffi::__private::crossing::OutOfRustReturn<u32, { <u32 as ::boltffi::__private::crossing::Crosses<_>>::KIND }> {
+                    let __boltffi_profile_storage = unsafe {
+                        <Profile as ::boltffi::__private::crossing::CrossesByMut<_>>::hold(profile)
+                    };
+                    let mut __boltffi_profile_storage = match __boltffi_profile_storage {
+                        Ok(value) => value, Err(rejected) => {
+                            rejected.record(stringify!(profile));
+                            return<u32 as ::boltffi::__private::crossing::Crosses<_>>::rejected_return();
                         }
                     };
-                    let profile = &mut __boltffi_profile_storage;
-                    if __boltffi_profile_out.is_null() {
-                        ::boltffi::__private::set_last_error(concat!(stringify!(__boltffi_profile_out), ": writeback pointer is null"));
-                        return <u32 as ::core::default::Default>::default();
-                    }
-                    let __boltffi_result = self::rename(profile);
+                    let __boltffi_result = self::rename(<Profile as ::boltffi::__private::crossing::CrossesByMut<_>>::borrow_mut(&mut __boltffi_profile_storage));
                     unsafe {
-                        ::core::ptr::write(
-                            __boltffi_profile_out,
-                            ::boltffi::__private::FfiBuf::wire_encode(
-                                &__boltffi_profile_storage
-                            )
-                        );
-                    }
-                    __boltffi_result
+                        <Profile as ::boltffi::__private::crossing::CrossesByMut<_>>::write_back(__boltffi_profile_storage, profile)
+                    };
+                    <u32 as ::boltffi::__private::crossing::Crosses<_>>::send_return(__boltffi_result)
                 }
             }
             .to_string()
@@ -5957,7 +6132,8 @@ mod tests {
     #[test]
     fn native_class_param_expansion_consumes_required_handle_and_returns_nullable_handle() {
         let source = class_param_nullable_return_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn open(engine: Engine) -> Option<Engine> {
@@ -5974,32 +6150,26 @@ mod tests {
                 pub fn open(engine: Engine) -> Option<Engine> {
                     Some(engine)
                 }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
                 pub unsafe extern "C" fn boltffi_function_4demo4open(
-                    engine: u64
-                ) -> u64 {
-                    let __boltffi_engine_storage = unsafe {
-                        <Engine as ::boltffi::__private::ClassHandle>::Handle::take(engine as usize as *mut <Engine as ::boltffi::__private::ClassHandle>::Handle)
+                    engine: ::boltffi::__private::crossing::IntoRustParam<Engine, { <Engine as ::boltffi::__private::crossing::Crosses<_>>::KIND }>
+                ) -> ::boltffi::__private::crossing::OutOfRustReturn<Option<Engine>, { <Option<Engine> as ::boltffi::__private::crossing::Crosses<_>>::KIND }> {
+                    let engine = unsafe {
+                        <Engine as ::boltffi::__private::crossing::Crosses<_>>::receive_param(
+                            engine
+                        )
                     };
-                    if engine == 0 {
-                        ::boltffi::__private::set_last_error(concat!(stringify!(engine), ": null class handle"));
-                        return 0;
-                    }
-                    let engine: Engine = match __boltffi_engine_storage {
-                        Some(value) => value,
-                        None => {
-                            ::boltffi::__private::set_last_error(concat!(stringify!(engine), ": released class handle"));
-                            return 0;
+                    let engine = match engine {
+                        Ok(value) => value,
+                        Err(rejected) => {
+                            rejected.record(stringify!(engine));
+                            return <Option<Engine> as ::boltffi::__private::crossing::Crosses<_>>::rejected_return();
                         }
                     };
-                    let __boltffi_result: Option<Engine> = self::open(engine);
-                    match __boltffi_result {
-                        Some(__boltffi_value) => {
-                            <Engine as ::boltffi::__private::ClassHandle>::Handle::new(__boltffi_value) as usize as u64
-                        }
-                        None => 0,
-                    }
+                    let __boltffi_result = self::open(engine);
+                    <Option<Engine> as ::boltffi::__private::crossing::Crosses<_>>::send_return(
+                        __boltffi_result
+                    )
                 }
             }
             .to_string()
@@ -6009,14 +6179,15 @@ mod tests {
     #[test]
     fn wasm_owned_class_param_expansion_compiles() {
         let source = class_param_nullable_return_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn open(engine: Engine) -> Option<Engine> {
                 Some(engine)
             }
         };
-        let class = expand_class(&expansion, &source.classes[0]).expect("expanded class");
+        let class = expand_class(&source, &expansion, &source.classes[0]).expect("expanded class");
         let function =
             expand_function(&expansion, &source.functions[0], syntax).expect("expanded function");
 
@@ -6035,10 +6206,11 @@ mod tests {
     fn native_class_expansion_emits_release_function() {
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.classes.push(engine_class());
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_class(&expansion, &source.classes[0]).expect("expanded class");
+        let tokens = expand_class(&source, &expansion, &source.classes[0]).expect("expanded class");
 
         syn::parse2::<syn::File>(quote! {
             pub struct Engine;
@@ -6051,17 +6223,19 @@ mod tests {
         assert!(rendered.contains("handle : u64"));
         assert!(rendered.contains("if handle != 0"));
         assert!(rendered.contains(
-            "__BoltffiEngineHandle :: release (handle as usize as * mut __BoltffiEngineHandle)"
+            ":: boltffi :: __private :: Instance :: < Engine > :: release (handle as usize as * mut :: boltffi :: __private :: Instance :: < Engine >)"
         ));
     }
 
     #[test]
     fn native_class_stream_expansion_emits_direct_batch_protocol() {
         let source = engine_stream_contract(stream("values", TypeExpr::Primitive(Primitive::I32)));
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let class_tokens = expand_class(&expansion, &source.classes[0]).expect("expanded class");
+        let class_tokens =
+            expand_class(&source, &expansion, &source.classes[0]).expect("expanded class");
         let stream_tokens = expand_stream(&expansion, &source.streams[0], &source.classes[0])
             .expect("expanded stream");
 
@@ -6090,28 +6264,29 @@ mod tests {
         assert!(rendered.contains(") -> u64"));
         assert!(rendered.contains("subscription_handle : u64"));
         assert!(
-            rendered.contains(
-                "output_ptr : * mut < i32 as :: boltffi :: __private :: Passable > :: Out"
-            )
-        );
-        assert!(rendered.contains("subscription . pop_batch_into (__boltffi_stream_output_slots)"));
-        assert!(rendered.contains("Passable < Out = StreamItem >"));
-        assert!(
             rendered.contains("callback : :: boltffi :: __private :: StreamContinuationCallback")
         );
         assert!(rendered.contains("subscription . poll (callback_data , callback)"));
-        assert!(!rendered.contains("< i32 as :: boltffi :: __private :: Passable > :: pack"));
         assert!(rendered.contains("Arc :: from_raw"));
+        assert!(rendered.contains(
+            "request : :: boltffi :: __private :: crossing :: BatchRequest < i32 , { < i32 as :: boltffi :: __private :: crossing :: CrossesInStream < _ >> :: KIND } >"
+        ));
+        assert!(rendered.contains(
+            "< i32 as :: boltffi :: __private :: crossing :: CrossesInStream < _ >> :: pop_batch (subscription , request)"
+        ));
     }
 
     #[test]
     fn native_class_stream_expansion_emits_direct_record_batch_protocol() {
         let source = point_stream_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let record_tokens = expand_record(&expansion, &source.records[0]).expect("expanded record");
-        let class_tokens = expand_class(&expansion, &source.classes[0]).expect("expanded class");
+        let record_tokens =
+            expand_record(&source, &expansion, &source.records[0]).expect("expanded record");
+        let class_tokens =
+            expand_class(&source, &expansion, &source.classes[0]).expect("expanded class");
         let stream_tokens = expand_stream(&expansion, &source.streams[0], &source.classes[0])
             .expect("expanded stream");
 
@@ -6142,23 +6317,26 @@ mod tests {
         syn::parse2::<syn::File>(generated.clone()).expect("direct record stream expansion parses");
         assert_generated_crate_checks("native_direct_record_stream", generated);
         let rendered = stream_tokens.to_string();
-        assert!(rendered.contains(
-            "output_ptr : * mut < Point as :: boltffi :: __private :: Passable > :: Out"
-        ));
         assert!(rendered.contains("subscription_handle : u64"));
-        assert!(rendered.contains("subscription . pop_batch_into (__boltffi_stream_output_slots)"));
-        assert!(rendered.contains("Passable < Out = StreamItem >"));
-        assert!(!rendered.contains("< Point as :: boltffi :: __private :: Passable > :: pack"));
+        assert!(rendered.contains(
+            "request : :: boltffi :: __private :: crossing :: BatchRequest < Point , { < Point as :: boltffi :: __private :: crossing :: CrossesInStream < _ >> :: KIND } >"
+        ));
+        assert!(rendered.contains(
+            "< Point as :: boltffi :: __private :: crossing :: CrossesInStream < _ >> :: pop_batch (subscription , request)"
+        ));
     }
 
     #[test]
     fn native_class_stream_expansion_packs_direct_enum_items() {
         let source = status_stream_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let enum_tokens = expand_enumeration(&expansion, &source.enums[0]).expect("expanded enum");
-        let class_tokens = expand_class(&expansion, &source.classes[0]).expect("expanded class");
+        let enum_tokens =
+            expand_enumeration(&source, &expansion, &source.enums[0]).expect("expanded enum");
+        let class_tokens =
+            expand_class(&source, &expansion, &source.classes[0]).expect("expanded class");
         let stream_tokens = expand_stream(&expansion, &source.streams[0], &source.classes[0])
             .expect("expanded stream");
 
@@ -6190,18 +6368,25 @@ mod tests {
         syn::parse2::<syn::File>(generated.clone()).expect("direct enum stream expansion parses");
         assert_generated_crate_checks("native_direct_enum_stream", generated);
         let rendered = stream_tokens.to_string();
-        assert!(rendered.contains("< Status as :: boltffi :: __private :: Passable > :: pack"));
-        assert!(!rendered.contains("subscription . pop_batch_into"));
+        assert!(rendered.contains(
+            "request : :: boltffi :: __private :: crossing :: BatchRequest < Status , { < Status as :: boltffi :: __private :: crossing :: CrossesInStream < _ >> :: KIND } >"
+        ));
+        assert!(rendered.contains(
+            "< Status as :: boltffi :: __private :: crossing :: CrossesInStream < _ >> :: pop_batch (subscription , request)"
+        ));
     }
 
     #[test]
     fn native_class_stream_expansion_emits_encoded_batch_protocol() {
         let source = profile_stream_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let record_tokens = expand_record(&expansion, &source.records[0]).expect("expanded record");
-        let class_tokens = expand_class(&expansion, &source.classes[0]).expect("expanded class");
+        let record_tokens =
+            expand_record(&source, &expansion, &source.records[0]).expect("expanded record");
+        let class_tokens =
+            expand_class(&source, &expansion, &source.classes[0]).expect("expanded class");
         let stream_tokens = expand_stream(&expansion, &source.streams[0], &source.classes[0])
             .expect("expanded stream");
 
@@ -6231,20 +6416,23 @@ mod tests {
         syn::parse2::<syn::File>(generated.clone()).expect("encoded stream expansion parses");
         assert_generated_crate_checks("native_encoded_stream", generated);
         let rendered = stream_tokens.to_string();
-        assert!(rendered.contains("max_count : usize"));
-        assert!(rendered.contains("-> :: boltffi :: __private :: FfiBuf"));
         assert!(rendered.contains(
-            ":: boltffi :: __private :: FfiBuf :: wire_encode (& __boltffi_stream_items)"
+            "request : :: boltffi :: __private :: crossing :: BatchRequest < Profile , { < Profile as :: boltffi :: __private :: crossing :: CrossesInStream < _ >> :: KIND } >"
+        ));
+        assert!(rendered.contains(
+            "< Profile as :: boltffi :: __private :: crossing :: CrossesInStream < _ >> :: pop_batch (subscription , request)"
         ));
     }
 
     #[test]
     fn native_class_stream_expansion_uses_owned_storage_for_str_items() {
         let source = engine_stream_contract(stream("lines", TypeExpr::Str));
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let class_tokens = expand_class(&expansion, &source.classes[0]).expect("expanded class");
+        let class_tokens =
+            expand_class(&source, &expansion, &source.classes[0]).expect("expanded class");
         let stream_tokens = expand_stream(&expansion, &source.streams[0], &source.classes[0])
             .expect("expanded stream");
 
@@ -6277,10 +6465,12 @@ mod tests {
             "byte_chunks",
             TypeExpr::slice(TypeExpr::Primitive(Primitive::U8)),
         ));
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let class_tokens = expand_class(&expansion, &source.classes[0]).expect("expanded class");
+        let class_tokens =
+            expand_class(&source, &expansion, &source.classes[0]).expect("expanded class");
         let stream_tokens = expand_stream(&expansion, &source.streams[0], &source.classes[0])
             .expect("expanded stream");
 
@@ -6313,10 +6503,12 @@ mod tests {
             "points",
             TypeExpr::tuple(vec![TypeExpr::Primitive(Primitive::I32), TypeExpr::String]),
         ));
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let class_tokens = expand_class(&expansion, &source.classes[0]).expect("expanded class");
+        let class_tokens =
+            expand_class(&source, &expansion, &source.classes[0]).expect("expanded class");
         let stream_tokens = expand_stream(&expansion, &source.streams[0], &source.classes[0])
             .expect("expanded stream");
 
@@ -6340,7 +6532,12 @@ mod tests {
         syn::parse2::<syn::File>(generated.clone()).expect("tuple stream expansion parses");
         assert_generated_crate_checks("native_tuple_stream", generated);
         let rendered = stream_tokens.to_string();
-        assert!(rendered.contains("FfiBuf :: wire_encode (& __boltffi_stream_items)"));
+        assert!(rendered.contains(
+            "request : :: boltffi :: __private :: crossing :: BatchRequest < (i32 , String) , { < (i32 , String) as :: boltffi :: __private :: crossing :: CrossesInStream < _ >> :: KIND } >"
+        ));
+        assert!(rendered.contains(
+            "< (i32 , String) as :: boltffi :: __private :: crossing :: CrossesInStream < _ >> :: pop_batch (subscription , request)"
+        ));
     }
 
     #[test]
@@ -6349,10 +6546,12 @@ mod tests {
             "counts",
             TypeExpr::hash_map(TypeExpr::String, TypeExpr::Primitive(Primitive::U32)),
         ));
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let class_tokens = expand_class(&expansion, &source.classes[0]).expect("expanded class");
+        let class_tokens =
+            expand_class(&source, &expansion, &source.classes[0]).expect("expanded class");
         let stream_tokens = expand_stream(&expansion, &source.streams[0], &source.classes[0])
             .expect("expanded stream");
 
@@ -6377,58 +6576,60 @@ mod tests {
         syn::parse2::<syn::File>(generated.clone()).expect("map stream expansion parses");
         assert_generated_crate_checks("native_map_stream", generated);
         let rendered = stream_tokens.to_string();
-        assert!(rendered.contains("FfiBuf :: wire_encode (& __boltffi_stream_items)"));
+        assert!(rendered.contains("CrossesInStream < _ >> :: pop_batch (subscription , request)"));
     }
 
     #[test]
-    fn native_class_stream_expansion_converts_custom_items_before_encoding() {
+    fn native_class_stream_encodes_custom_items_through_their_codec() {
         let source = timestamp_stream_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let class_tokens = expand_class(&expansion, &source.classes[0]).expect("expanded class");
+        let class_tokens =
+            expand_class(&source, &expansion, &source.classes[0]).expect("expanded class");
         let stream_tokens = expand_stream(&expansion, &source.streams[0], &source.classes[0])
             .expect("expanded stream");
 
-        let generated = quote! {
-            use std::sync::Arc;
-            use boltffi::{EventSubscription, StreamProducer};
-
-            #[derive(Clone)]
-            pub struct Timestamp(i64);
-
-            pub fn timestamp_into_ffi(value: &Timestamp) -> i64 {
-                value.0
-            }
-
-            pub fn timestamp_try_from_ffi(value: i64) -> Result<Timestamp, ()> {
-                Ok(Timestamp(value))
-            }
-
-            pub struct Engine {
-                producer: StreamProducer<Timestamp>,
-            }
-
-            impl Engine {
-                pub fn timestamps(&self) -> Arc<EventSubscription<Timestamp>> {
-                    self.producer.subscribe()
-                }
-            }
-
-            #class_tokens
-            #stream_tokens
-        };
-        syn::parse2::<syn::File>(generated.clone()).expect("custom stream expansion parses");
-        assert_generated_crate_checks("native_custom_stream", generated);
         let rendered = stream_tokens.to_string();
-        assert!(
-            rendered.contains(". into_iter () . map (| value | (timestamp_into_ffi) (& value))")
+        assert!(!rendered.contains("timestamp_into_ffi"));
+        let registration = timestamp_registration();
+        assert_generated_crate_checks(
+            "native_custom_stream",
+            quote! {
+                use std::sync::Arc;
+                use boltffi::{EventSubscription, StreamProducer};
+
+                #[derive(Clone)]
+                pub struct Timestamp(i64);
+
+                pub fn timestamp_into_ffi(value: &Timestamp) -> i64 {
+                    value.0
+                }
+
+                pub fn timestamp_try_from_ffi(value: i64) -> Result<Timestamp, ()> {
+                    Ok(Timestamp(value))
+                }
+
+                pub struct Engine {
+                    producer: StreamProducer<Timestamp>,
+                }
+
+                impl Engine {
+                    pub fn timestamps(&self) -> Arc<EventSubscription<Timestamp>> {
+                        self.producer.subscribe()
+                    }
+                }
+
+                #registration
+                #class_tokens
+                #stream_tokens
+            },
         );
-        assert!(rendered.contains("FfiBuf :: wire_encode (& __boltffi_wire)"));
     }
 
     #[test]
-    fn native_class_stream_expansion_converts_custom_tuple_items_before_encoding() {
+    fn native_class_stream_encodes_custom_tuple_items_through_their_codec() {
         let mut source = engine_stream_contract(stream(
             "events",
             TypeExpr::tuple(vec![
@@ -6437,106 +6638,117 @@ mod tests {
             ]),
         ));
         source.customs.push(timestamp_custom_def());
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let class_tokens = expand_class(&expansion, &source.classes[0]).expect("expanded class");
+        let class_tokens =
+            expand_class(&source, &expansion, &source.classes[0]).expect("expanded class");
         let stream_tokens = expand_stream(&expansion, &source.streams[0], &source.classes[0])
             .expect("expanded stream");
 
-        let generated = quote! {
-            use std::sync::Arc;
-            use boltffi::{EventSubscription, StreamProducer};
-
-            #[derive(Clone)]
-            pub struct Timestamp(i64);
-
-            pub fn timestamp_into_ffi(value: &Timestamp) -> i64 {
-                value.0
-            }
-
-            pub fn timestamp_try_from_ffi(value: i64) -> Result<Timestamp, ()> {
-                Ok(Timestamp(value))
-            }
-
-            pub struct Engine {
-                producer: StreamProducer<(Timestamp, i32)>,
-            }
-
-            impl Engine {
-                pub fn events(&self) -> Arc<EventSubscription<(Timestamp, i32)>> {
-                    self.producer.subscribe()
-                }
-            }
-
-            #class_tokens
-            #stream_tokens
-        };
-        syn::parse2::<syn::File>(generated.clone()).expect("custom tuple stream expansion parses");
-        assert_generated_crate_checks("native_custom_tuple_stream", generated);
         let rendered = stream_tokens.to_string();
-        assert!(rendered.contains("timestamp_into_ffi"));
-        assert!(rendered.contains("FfiBuf :: wire_encode (& __boltffi_wire)"));
+        assert!(!rendered.contains("timestamp_into_ffi"));
+        let registration = timestamp_registration();
+        assert_generated_crate_checks(
+            "native_custom_tuple_stream",
+            quote! {
+                use std::sync::Arc;
+                use boltffi::{EventSubscription, StreamProducer};
+
+                #[derive(Clone)]
+                pub struct Timestamp(i64);
+
+                pub fn timestamp_into_ffi(value: &Timestamp) -> i64 {
+                    value.0
+                }
+
+                pub fn timestamp_try_from_ffi(value: i64) -> Result<Timestamp, ()> {
+                    Ok(Timestamp(value))
+                }
+
+                pub struct Engine {
+                    producer: StreamProducer<(Timestamp, i32)>,
+                }
+
+                impl Engine {
+                    pub fn events(&self) -> Arc<EventSubscription<(Timestamp, i32)>> {
+                        self.producer.subscribe()
+                    }
+                }
+
+                #registration
+                #class_tokens
+                #stream_tokens
+            },
+        );
     }
 
     #[test]
-    fn native_class_stream_expansion_converts_custom_map_items_before_encoding() {
+    fn native_class_stream_encodes_custom_map_items_through_their_codec() {
         let mut source = engine_stream_contract(stream(
             "timeline",
             TypeExpr::hash_map(TypeExpr::String, custom_timestamp()),
         ));
         source.customs.push(timestamp_custom_def());
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let class_tokens = expand_class(&expansion, &source.classes[0]).expect("expanded class");
+        let class_tokens =
+            expand_class(&source, &expansion, &source.classes[0]).expect("expanded class");
         let stream_tokens = expand_stream(&expansion, &source.streams[0], &source.classes[0])
             .expect("expanded stream");
 
-        let generated = quote! {
-            use std::collections::HashMap;
-            use std::sync::Arc;
-            use boltffi::{EventSubscription, StreamProducer};
-
-            #[derive(Clone)]
-            pub struct Timestamp(i64);
-
-            pub fn timestamp_into_ffi(value: &Timestamp) -> i64 {
-                value.0
-            }
-
-            pub fn timestamp_try_from_ffi(value: i64) -> Result<Timestamp, ()> {
-                Ok(Timestamp(value))
-            }
-
-            pub struct Engine {
-                producer: StreamProducer<HashMap<String, Timestamp>>,
-            }
-
-            impl Engine {
-                pub fn timeline(&self) -> Arc<EventSubscription<HashMap<String, Timestamp>>> {
-                    self.producer.subscribe()
-                }
-            }
-
-            #class_tokens
-            #stream_tokens
-        };
-        syn::parse2::<syn::File>(generated.clone()).expect("custom map stream expansion parses");
-        assert_generated_crate_checks("native_custom_map_stream", generated);
         let rendered = stream_tokens.to_string();
-        assert!(rendered.contains("timestamp_into_ffi"));
-        assert!(rendered.contains("FfiBuf :: wire_encode (& __boltffi_wire)"));
+        assert!(!rendered.contains("timestamp_into_ffi"));
+        let registration = timestamp_registration();
+        assert_generated_crate_checks(
+            "native_custom_map_stream",
+            quote! {
+                use std::collections::HashMap;
+                use std::sync::Arc;
+                use boltffi::{EventSubscription, StreamProducer};
+
+                #[derive(Clone)]
+                pub struct Timestamp(i64);
+
+                pub fn timestamp_into_ffi(value: &Timestamp) -> i64 {
+                    value.0
+                }
+
+                pub fn timestamp_try_from_ffi(value: i64) -> Result<Timestamp, ()> {
+                    Ok(Timestamp(value))
+                }
+
+                pub struct Engine {
+                    producer: StreamProducer<HashMap<String, Timestamp>>,
+                }
+
+                impl Engine {
+                    pub fn timeline(&self) -> Arc<EventSubscription<HashMap<String, Timestamp>>> {
+                        self.producer.subscribe()
+                    }
+                }
+
+                #registration
+                #class_tokens
+                #stream_tokens
+            },
+        );
     }
 
     #[test]
-    fn wasm_class_stream_expansion_packs_encoded_batches() {
+    fn wasm_class_stream_expansion_returns_encoded_batches_by_value() {
         let source = profile_stream_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let record_tokens = expand_record(&expansion, &source.records[0]).expect("expanded record");
-        let class_tokens = expand_class(&expansion, &source.classes[0]).expect("expanded class");
+        let record_tokens =
+            expand_record(&source, &expansion, &source.records[0]).expect("expanded record");
+        let class_tokens =
+            expand_class(&source, &expansion, &source.classes[0]).expect("expanded class");
         let stream_tokens = expand_stream(&expansion, &source.streams[0], &source.classes[0])
             .expect("expanded stream");
 
@@ -6570,7 +6782,6 @@ mod tests {
             generated,
         );
         let rendered = stream_tokens.to_string();
-        assert!(rendered.contains("# [cfg (target_arch = \"wasm32\")]"));
         assert!(rendered.contains("fn boltffi_stream_4demo6Engine8profiles_pop_batch"));
         assert!(rendered.contains("fn boltffi_stream_4demo6Engine8profiles_subscribe"));
         assert!(rendered.contains(
@@ -6580,11 +6791,13 @@ mod tests {
         assert!(!rendered.contains("StreamContinuationCallback"));
         assert!(rendered.contains(") -> u32"));
         assert!(rendered.contains("subscription_handle : u32"));
-        assert!(rendered.contains(") -> u64"));
+        assert!(!rendered.contains("into_packed ()"));
         assert!(rendered.contains(
-            ":: boltffi :: __private :: FfiBuf :: wire_encode (& __boltffi_stream_items)"
+            "request : :: boltffi :: __private :: crossing :: BatchRequest < Profile , { < Profile as :: boltffi :: __private :: crossing :: CrossesInStream < _ >> :: KIND } >"
         ));
-        assert!(rendered.contains("into_packed ()"));
+        assert!(rendered.contains(
+            "< Profile as :: boltffi :: __private :: crossing :: CrossesInStream < _ >> :: pop_batch (subscription , request)"
+        ));
     }
 
     #[test]
@@ -6605,10 +6818,11 @@ mod tests {
         class.methods.push(static_method);
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.classes.push(class);
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_class(&expansion, &source.classes[0]).expect("expanded class");
+        let tokens = expand_class(&source, &expansion, &source.classes[0]).expect("expanded class");
 
         syn::parse2::<syn::File>(quote! {
             pub struct Engine;
@@ -6640,10 +6854,11 @@ mod tests {
         let method = record_method("start", Receiver::Shared, Vec::new(), ReturnDef::Void);
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.classes.push(engine_class_with_method(method));
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_class(&expansion, &source.classes[0]).expect("expanded class");
+        let tokens = expand_class(&source, &expansion, &source.classes[0]).expect("expanded class");
 
         syn::parse2::<syn::File>(quote! {
             pub struct Engine;
@@ -6657,10 +6872,14 @@ mod tests {
         .expect("class instance method expansion parses");
         let rendered = tokens.to_string();
         assert!(rendered.contains("fn boltffi_method_class_4demo6Engine5start"));
-        assert!(rendered.contains("__boltffi_receiver : u64"));
-        assert!(rendered.contains("if __boltffi_receiver == 0"));
-        assert!(rendered.contains("let __boltffi_receiver : & Engine = unsafe"));
-        assert!(rendered.contains("__boltffi_receiver . start ()"));
+        assert!(rendered.contains(
+            "__boltffi_receiver : :: boltffi :: __private :: crossing :: IntoRustRefParam < Engine , { < Engine as :: boltffi :: __private :: crossing :: CrossesByRef < _ >> :: KIND } >"
+        ));
+        assert!(rendered.contains(
+            "< Engine as :: boltffi :: __private :: crossing :: CrossesByRef < _ >> :: hold (__boltffi_receiver)"
+        ));
+        assert!(rendered.contains("rejected . record (stringify ! (__boltffi_receiver))"));
+        assert!(rendered.contains(":: borrow (& ____boltffi_boltffi_receiver_storage) . start ()"));
         assert!(rendered.contains("trait BoltFFIThreadSafe : Send + Sync"));
         assert!(rendered.contains("_assert :: < Engine > ()"));
     }
@@ -6672,10 +6891,11 @@ mod tests {
         class.thread_safety = ClassThreadSafety::UnsafeSingleThreaded;
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.classes.push(class);
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_class(&expansion, &source.classes[0]).expect("expanded class");
+        let tokens = expand_class(&source, &expansion, &source.classes[0]).expect("expanded class");
 
         syn::parse2::<syn::File>(quote! {
             pub struct Engine;
@@ -6702,10 +6922,11 @@ mod tests {
         );
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.classes.push(engine_class_with_method(method));
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_class(&expansion, &source.classes[0]).expect("expanded class");
+        let tokens = expand_class(&source, &expansion, &source.classes[0]).expect("expanded class");
 
         syn::parse2::<syn::File>(quote! {
             pub struct Engine;
@@ -6721,9 +6942,10 @@ mod tests {
         .expect("class self-returning method expansion parses");
         let rendered = tokens.to_string();
         assert!(rendered.contains("fn boltffi_method_class_4demo6Engine12clone_engine"));
-        assert!(rendered.contains("let __boltffi_result : Engine ="));
-        assert!(!rendered.contains("let __boltffi_result : Self"));
-        assert!(rendered.contains("< Engine as :: boltffi :: __private :: ClassHandle > :: Handle :: new (__boltffi_result)"));
+        assert!(rendered.contains(
+            "< Engine as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return (__boltffi_result)"
+        ));
+        assert!(!rendered.contains("< Self as"));
     }
 
     #[test]
@@ -6737,10 +6959,11 @@ mod tests {
         method.execution = ExecutionKind::Async;
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.classes.push(engine_class_with_method(method));
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_class(&expansion, &source.classes[0]).expect("expanded class");
+        let tokens = expand_class(&source, &expansion, &source.classes[0]).expect("expanded class");
 
         let generated = quote! {
             pub struct Engine;
@@ -6760,12 +6983,11 @@ mod tests {
         assert!(rendered.contains("fn boltffi_async_method_class_4demo6Engine7compute_poll"));
         assert!(rendered.contains("rust_future_new (async move"));
         assert!(rendered.contains(
-            "let ____boltffi_boltffi_receiver_handle = match unsafe { __BoltffiEngineHandle :: retain"
+            "let ____boltffi_boltffi_receiver_storage = unsafe { < Engine as :: boltffi :: __private :: crossing :: CrossesByRef < _ >> :: retain (__boltffi_receiver) } ;"
         ));
         assert!(rendered.contains(
-            "let __boltffi_receiver : & Engine = ____boltffi_boltffi_receiver_handle . shared ()"
+            "< Engine as :: boltffi :: __private :: crossing :: CrossesByRef < _ >> :: borrow_retained (& ____boltffi_boltffi_receiver_storage) . compute () . await"
         ));
-        assert!(rendered.contains("__boltffi_receiver . compute ()"));
     }
 
     #[test]
@@ -6778,17 +7000,19 @@ mod tests {
         );
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.classes.push(engine_class_with_method(method));
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_class(&expansion, &source.classes[0]).expect("expanded class");
+        let tokens = expand_class(&source, &expansion, &source.classes[0]).expect("expanded class");
 
         let rendered = tokens.to_string();
-        assert!(rendered.contains("# [cfg (target_arch = \"wasm32\")]"));
         assert!(rendered.contains("fn boltffi_release_class_4demo6Engine (handle : u32)"));
         assert!(rendered.contains("fn boltffi_method_class_4demo6Engine2id"));
-        assert!(rendered.contains("__boltffi_receiver : u32"));
-        assert!(rendered.contains("__boltffi_receiver . id ()"));
+        assert!(rendered.contains(
+            "__boltffi_receiver : :: boltffi :: __private :: crossing :: IntoRustRefParam < Engine , { < Engine as :: boltffi :: __private :: crossing :: CrossesByRef < _ >> :: KIND } >"
+        ));
+        assert!(rendered.contains(":: borrow (& ____boltffi_boltffi_receiver_storage) . id ()"));
     }
 
     #[test]
@@ -6807,10 +7031,11 @@ mod tests {
         );
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.classes.push(engine_class_with_method(initializer));
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_class(&expansion, &source.classes[0]).expect("expanded class");
+        let tokens = expand_class(&source, &expansion, &source.classes[0]).expect("expanded class");
 
         syn::parse2::<syn::File>(quote! {
             pub struct Engine;
@@ -6827,7 +7052,7 @@ mod tests {
         .expect("class closure-param initializer parses");
         let rendered = tokens.to_string();
         assert!(rendered.contains("fn boltffi_init_class_4demo6Engine3new"));
-        assert!(rendered.contains("NativeCallbackOwner :: new"));
+        assert!(rendered.contains("__boltffi_build_closure . into_owned ()"));
         assert!(rendered.contains("Engine :: new (build)"));
         assert_generated_crate_checks(
             "native_class_initializer_with_closure_param",
@@ -6859,10 +7084,11 @@ mod tests {
         );
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.classes.push(engine_class_with_method(method));
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_class(&expansion, &source.classes[0]).expect("expanded class");
+        let tokens = expand_class(&source, &expansion, &source.classes[0]).expect("expanded class");
 
         syn::parse2::<syn::File>(quote! {
             pub struct Engine;
@@ -6877,10 +7103,11 @@ mod tests {
         })
         .expect("class closure-return method parses");
         let rendered = tokens.to_string();
-        assert!(rendered.contains("fn boltffi_method_class_4demo6Engine7handler"));
-        assert!(rendered.contains("__boltffi_return_out : * mut :: core :: ffi :: c_void"));
+        assert!(rendered.contains(
+            "fn boltffi_method_class_4demo6Engine7handler (__boltffi_receiver : :: boltffi :: __private :: crossing :: IntoRustRefParam < Engine , { < Engine as :: boltffi :: __private :: crossing :: CrossesByRef < _ >> :: KIND } >) -> :: boltffi :: __private :: FfiClosure < Option < unsafe extern \"C\" fn (* mut :: core :: ffi :: c_void , :: boltffi :: __private :: crossing :: IntoRustParam < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: crossing :: OutOfRustReturn < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > > , Option < :: boltffi :: __private :: FfiRelease >>"
+        ));
         assert!(rendered.contains("__boltffi_handler_closure_call"));
-        assert!(rendered.contains("__boltffi_receiver . handler ()"));
+        assert!(rendered.contains("< Engine as :: boltffi :: __private :: crossing :: CrossesByRef < _ >> :: borrow (& ____boltffi_boltffi_receiver_storage) . handler ()"));
     }
 
     #[test]
@@ -6894,10 +7121,11 @@ mod tests {
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.traits.push(listener_trait_with_method());
         source.classes.push(engine_class_with_method(method));
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_class(&expansion, &source.classes[0]).expect("expanded class");
+        let tokens = expand_class(&source, &expansion, &source.classes[0]).expect("expanded class");
         let callback_tokens =
             expand_native_callback(&expansion, &source.traits[0]).expect("expanded callback");
 
@@ -6931,7 +7159,7 @@ mod tests {
                 .contains("pub unsafe extern \"C\" fn boltffi_register_callback_4demo8Listener")
         );
         assert!(rendered.contains("__boltffi_local_4demo8Listener_handle"));
-        assert!(rendered.contains("__boltffi_receiver . replace (listener)"));
+        assert!(rendered.contains("< Engine as :: boltffi :: __private :: crossing :: CrossesByRef < _ >> :: borrow (& ____boltffi_boltffi_receiver_storage) . replace (listener)"));
         assert_generated_crate_checks(
             "native_class_method_with_callback_param_and_return",
             quote! {
@@ -6964,40 +7192,27 @@ mod tests {
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.customs.push(timestamp_custom_def());
         source.classes.push(engine_class_with_method(method));
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_class(&expansion, &source.classes[0]).expect("expanded class");
+        let tokens = expand_class(&source, &expansion, &source.classes[0]).expect("expanded class");
 
-        syn::parse2::<syn::File>(quote! {
-            pub struct Timestamp(i64);
-
-            pub fn timestamp_into_ffi(value: &Timestamp) -> i64 {
-                value.0
-            }
-
-            pub fn timestamp_try_from_ffi(value: i64) -> Result<Timestamp, ()> {
-                Ok(Timestamp(value))
-            }
-
-            pub struct Engine;
-
-            impl Engine {
-                pub fn stamp(&self, when: Timestamp) -> Timestamp {
-                    when
-                }
-            }
-
-            #tokens
-        })
-        .expect("class custom method parses");
         let rendered = tokens.to_string();
         assert!(rendered.contains("fn boltffi_method_class_4demo6Engine5stamp"));
-        assert!(rendered.contains("timestamp_try_from_ffi"));
-        assert!(
-            rendered.contains("let __boltffi_wire = (timestamp_into_ffi) (& __boltffi_result)")
-        );
-        assert!(rendered.contains("__boltffi_receiver . stamp (when)"));
+        assert!(rendered.contains(&format!(
+            "{} :: receive_param (when)",
+            crosses_as("Timestamp")
+        )));
+        assert!(rendered.contains(&format!("{} :: send_return", crosses_as("Timestamp"))));
+        assert!(rendered.contains(&format!(
+            "{} :: borrow (& ____boltffi_boltffi_receiver_storage) . stamp (when)",
+            "< Engine as :: boltffi :: __private :: crossing :: CrossesByRef < _ >>"
+        )));
+        assert!(!rendered.contains("timestamp_into_ffi"));
+        assert!(!rendered.contains("timestamp_try_from_ffi"));
+        assert!(!rendered.contains("wire_encode"));
+        let registration = timestamp_registration();
         assert_generated_crate_checks(
             "native_class_method_with_custom_param_and_return",
             quote! {
@@ -7019,6 +7234,7 @@ mod tests {
                     }
                 }
 
+                #registration
                 #tokens
             },
         );
@@ -7035,42 +7251,53 @@ mod tests {
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.customs.push(timestamp_custom_def());
         source.classes.push(engine_class_with_method(method));
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_class(&expansion, &source.classes[0]).expect("expanded class");
+        let tokens = expand_class(&source, &expansion, &source.classes[0]).expect("expanded class");
 
-        syn::parse2::<syn::File>(quote! {
-            pub struct Timestamp(i64);
-
-            pub fn timestamp_into_ffi(value: &Timestamp) -> i64 {
-                value.0
-            }
-
-            pub fn timestamp_try_from_ffi(value: i64) -> Result<Timestamp, ()> {
-                Ok(Timestamp(value))
-            }
-
-            pub struct Engine;
-
-            impl Engine {
-                pub fn stamp(&self, when: Timestamp) -> Timestamp {
-                    when
-                }
-            }
-
-            #tokens
-        })
-        .expect("wasm class custom method parses");
         let rendered = tokens.to_string();
-        assert!(rendered.contains("# [cfg (target_arch = \"wasm32\")]"));
         assert!(rendered.contains("fn boltffi_method_class_4demo6Engine5stamp"));
-        assert!(rendered.contains("__boltffi_receiver : u32"));
-        assert!(rendered.contains("timestamp_try_from_ffi"));
-        assert!(
-            rendered.contains("let __boltffi_wire = (timestamp_into_ffi) (& __boltffi_result)")
+        assert!(rendered.contains(&format!(
+            "{} :: receive_param (when)",
+            crosses_as("Timestamp")
+        )));
+        assert!(rendered.contains(&format!("{} :: send_return", crosses_as("Timestamp"))));
+        assert!(rendered.contains(&format!(
+            "{} :: borrow (& ____boltffi_boltffi_receiver_storage) . stamp (when)",
+            "< Engine as :: boltffi :: __private :: crossing :: CrossesByRef < _ >>"
+        )));
+        assert!(!rendered.contains("timestamp_into_ffi"));
+        assert!(!rendered.contains("timestamp_try_from_ffi"));
+        assert!(!rendered.contains("wire_encode"));
+        let registration = timestamp_registration();
+        assert_generated_crate_checks_target(
+            "wasm_class_method_with_custom_param_and_return",
+            "wasm32-unknown-unknown",
+            quote! {
+                pub struct Timestamp(i64);
+
+                pub fn timestamp_into_ffi(value: &Timestamp) -> i64 {
+                    value.0
+                }
+
+                pub fn timestamp_try_from_ffi(value: i64) -> Result<Timestamp, ()> {
+                    Ok(Timestamp(value))
+                }
+
+                pub struct Engine;
+
+                impl Engine {
+                    pub fn stamp(&self, when: Timestamp) -> Timestamp {
+                        when
+                    }
+                }
+
+                #registration
+                #tokens
+            },
         );
-        assert!(rendered.contains("__boltffi_receiver . stamp (when)"));
     }
 
     #[test]
@@ -7083,10 +7310,11 @@ mod tests {
         );
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.classes.push(engine_class_with_method(initializer));
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_class(&expansion, &source.classes[0]).expect("expanded class");
+        let tokens = expand_class(&source, &expansion, &source.classes[0]).expect("expanded class");
 
         syn::parse2::<syn::File>(quote! {
             pub struct Engine;
@@ -7101,11 +7329,12 @@ mod tests {
         })
         .expect("class fallible initializer parses");
         let rendered = tokens.to_string();
-        assert!(rendered.contains("fn boltffi_init_class_4demo6Engine7try_new"));
-        assert!(rendered.contains("__boltffi_return_out : * mut u64"));
-        assert!(rendered.contains("Engine :: try_new ()"));
         assert!(rendered.contains(
-            ":: core :: ptr :: write (__boltffi_return_out , < Engine as :: boltffi :: __private :: ClassHandle > :: Handle :: new"
+            "fn boltffi_init_class_4demo6Engine7try_new () -> :: boltffi :: __private :: FfiFallible < :: boltffi :: __private :: crossing :: OutOfRustReturn < Engine , { < Engine as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > >"
+        ));
+        assert!(rendered.contains("let __boltffi_result = Engine :: try_new () ;"));
+        assert!(rendered.contains(
+            ":: core :: result :: Result :: Ok (__boltffi_success) => { :: boltffi :: __private :: FfiFallible :: succeeded (< Engine as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return (__boltffi_success)) }"
         ));
     }
 
@@ -7119,10 +7348,11 @@ mod tests {
         );
         let mut source = SourceContract::new(PackageInfo::new("demo", None));
         source.classes.push(engine_class_with_method(method));
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
-        let tokens = expand_class(&expansion, &source.classes[0]).expect("expanded class");
+        let tokens = expand_class(&source, &expansion, &source.classes[0]).expect("expanded class");
 
         syn::parse2::<syn::File>(quote! {
             pub struct Engine;
@@ -7138,15 +7368,19 @@ mod tests {
         .expect("class nullable self-return method parses");
         let rendered = tokens.to_string();
         assert!(rendered.contains("fn boltffi_method_class_4demo6Engine10maybe_self"));
-        assert!(rendered.contains("let __boltffi_result : Option < Engine >"));
-        assert!(rendered.contains("Some (__boltffi_value)"));
-        assert!(rendered.contains("None => 0"));
+        assert!(rendered.contains(
+            "-> :: boltffi :: __private :: crossing :: OutOfRustReturn < Option < Engine > , { < Option < Engine > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"
+        ));
+        assert!(rendered.contains(
+            "< Option < Engine > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return (__boltffi_result)"
+        ));
     }
 
     #[test]
     fn native_boxed_callback_param_expansion_recovers_boxed_trait_object() {
         let source = boxed_callback_param_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn listen(listener: Box<dyn Listener>) {}
@@ -7159,7 +7393,6 @@ mod tests {
             expansion_string(&tokens),
             quote! {
                 pub fn listen(listener: Box<dyn Listener>) {}
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
                 pub unsafe extern "C" fn boltffi_function_4demo6listen(
                     listener: ::boltffi::__private::CallbackHandle
@@ -7183,7 +7416,8 @@ mod tests {
     #[test]
     fn native_bounded_callback_param_expansion_recovers_foreign_proxy() {
         let source = boxed_send_callback_param_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn listen(listener: Box<dyn Listener + Send>) {
@@ -7213,7 +7447,8 @@ mod tests {
     #[test]
     fn native_impl_trait_callback_param_expansion_recovers_foreign_proxy() {
         let source = impl_callback_param_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn listen(listener: impl Listener) {
@@ -7247,7 +7482,8 @@ mod tests {
     #[test]
     fn wasm_impl_trait_callback_param_expansion_recovers_foreign_proxy() {
         let source = impl_callback_param_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn listen(listener: impl Listener) {
@@ -7273,7 +7509,10 @@ mod tests {
                 }
 
                 #callback_tokens
-                #function_tokens
+                #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+                const _: () = {
+                    #function_tokens
+                };
             },
         );
     }
@@ -7281,7 +7520,8 @@ mod tests {
     #[test]
     fn native_async_impl_trait_callback_param_expansion_captures_foreign_proxy() {
         let source = async_impl_callback_param_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub async fn listen(listener: impl Listener) -> u32 {
@@ -7318,7 +7558,8 @@ mod tests {
     #[test]
     fn wasm_async_impl_trait_callback_param_expansion_captures_foreign_proxy() {
         let source = async_impl_callback_param_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub async fn listen(listener: impl Listener) -> u32 {
@@ -7348,7 +7589,10 @@ mod tests {
                 }
 
                 #callback_tokens
-                #function_tokens
+                #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+                const _: () = {
+                    #function_tokens
+                };
             },
         );
     }
@@ -7356,7 +7600,8 @@ mod tests {
     #[test]
     fn native_callback_trait_expansion_emits_vtable_and_local_handle_protocol() {
         let source = listener_trait_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
         let tokens =
@@ -7364,7 +7609,16 @@ mod tests {
         let rendered = tokens.to_string();
 
         assert!(rendered.contains("pub struct ListenerVTable"));
-        assert!(rendered.contains("pub on_value : extern \"C\" fn (handle : u64 , u32) -> u32"));
+        assert!(rendered.contains("pub on_value : extern \"C\" fn (handle : u64 , :: boltffi :: __private :: crossing :: OutOfRustParam < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: crossing :: IntoRustReturn < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"));
+        assert!(rendered.contains(
+            "< u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: lend (value)"
+        ));
+        assert!(rendered.contains(
+            "< u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_return ("
+        ));
+        assert!(rendered.contains(
+            "< u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return ("
+        ));
         assert!(
             rendered
                 .contains("pub unsafe extern \"C\" fn boltffi_register_callback_4demo8Listener")
@@ -7382,7 +7636,8 @@ mod tests {
     #[test]
     fn wasm_callback_trait_expansion_emits_imports_and_local_registry_protocol() {
         let source = listener_trait_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
         let tokens =
@@ -7396,7 +7651,7 @@ mod tests {
             "fn __boltffi_callback_lifecycle_4demo8Listener_clone (handle : u32) -> u32"
         ));
         assert!(rendered.contains(
-            "fn __boltffi_callback_method_4demo8Listener8on_value (handle : u32 , __boltffi_arg0 : u32) -> u32"
+            "fn __boltffi_callback_method_4demo8Listener8on_value (handle : u32 , __boltffi_arg0 : :: boltffi :: __private :: crossing :: OutOfRustParam < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: crossing :: IntoRustReturn < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"
         ));
         assert!(rendered.contains("pub extern \"C\" fn boltffi_create_callback_4demo8Listener"));
         assert!(rendered.contains("impl Listener for ForeignListener"));
@@ -7419,9 +7674,10 @@ mod tests {
     }
 
     #[test]
-    fn wasm_callback_method_returning_bytes_uses_out_buffer() {
+    fn wasm_callback_method_returning_bytes_returns_the_buffer_by_value() {
         let source = bytes_returning_listener_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
         let tokens =
@@ -7430,27 +7686,26 @@ mod tests {
         syn::parse2::<syn::File>(tokens.clone()).expect("expanded callback parses");
 
         assert!(rendered.contains(
-            "fn __boltffi_callback_method_4demo8Listener7payload (handle : u32 , __boltffi_callback_out : * mut :: boltffi :: __private :: WasmCallbackOutBuf)"
+            "fn __boltffi_callback_method_4demo8Listener7payload (handle : u32) -> :: boltffi :: __private :: crossing :: IntoRustReturn < Vec < u8 > , { < Vec < u8 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"
         ));
         assert!(rendered.contains(
-            "let mut __boltffi_callback_out = :: boltffi :: __private :: WasmCallbackOutBuf :: empty ()"
-        ));
-        assert!(rendered.contains("__boltffi_callback_out . as_slice ()"));
-        assert!(rendered.contains(
-            "pub extern \"C\" fn __boltffi_local_4demo8Listener7payload (handle : u32) -> u64"
+            "unsafe { < Vec < u8 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_return (__boltffi_callback_method_4demo8Listener7payload (self . handle)) }"
         ));
         assert!(rendered.contains(
-            ":: boltffi :: __private :: take_packed_bytes (__boltffi_local_4demo8Listener7payload (self . handle))"
+            "pub extern \"C\" fn __boltffi_local_4demo8Listener7payload (handle : u32) -> :: boltffi :: __private :: crossing :: OutOfRustReturn < Vec < u8 > , { < Vec < u8 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"
         ));
-        assert!(!rendered.contains(
-            "__boltffi_local_4demo8Listener7payload (self . handle , & mut __boltffi_callback_out)"
+        assert!(rendered.contains(
+            "fn payload (& self) -> Vec < u8 > { __boltffi_local_4demo8Listener_handle_lookup (self . handle) . payload () }"
         ));
+        assert!(!rendered.contains("WasmCallbackOutBuf"));
+        assert!(!rendered.contains("take_packed_bytes"));
     }
 
     #[test]
     fn native_callback_method_direct_returns_use_return_renderers() {
         let source = direct_returning_listener_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
         let tokens =
@@ -7459,25 +7714,30 @@ mod tests {
         syn::parse2::<syn::File>(tokens.clone()).expect("expanded callback parses");
 
         assert!(rendered.contains(
-            "pub maybe_count : extern \"C\" fn (handle : u64) -> :: boltffi :: __private :: FfiBuf"
+            "pub maybe_count : extern \"C\" fn (handle : u64) -> :: boltffi :: __private :: crossing :: IntoRustReturn < :: core :: option :: Option < i32 > , { < :: core :: option :: Option < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"
         ));
         assert!(rendered.contains(
-            "pub numbers : extern \"C\" fn (handle : u64) -> :: boltffi :: __private :: FfiBuf"
+            "pub numbers : extern \"C\" fn (handle : u64) -> :: boltffi :: __private :: crossing :: IntoRustReturn < Vec < i32 > , { < Vec < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"
         ));
-        assert!(rendered.contains("wire :: decode :: < Option < i32 > >"));
-        assert!(rendered.contains(":: boltffi :: __private :: FfiBuf :: wire_encode"));
-        assert!(
-            rendered.contains("< i32 as :: boltffi :: __private :: VecTransport > :: pack_vec")
-        );
-        assert!(
-            rendered.contains("< i32 as :: boltffi :: __private :: VecTransport > :: unpack_vec")
-        );
+        assert!(rendered.contains(
+            "< Option < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_return"
+        ));
+        assert!(rendered.contains(
+            "< Option < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return (callback . maybe_count ())"
+        ));
+        assert!(rendered.contains(
+            "< Vec < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return (callback . numbers ())"
+        ));
+        assert!(rendered.contains(
+            ":: boltffi :: __private :: crossing :: DirectVec :: < i32 > :: receive_bytes (__boltffi_bytes)"
+        ));
     }
 
     #[test]
     fn wasm_callback_method_direct_returns_use_return_renderers() {
         let source = direct_returning_listener_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
         let tokens =
@@ -7486,20 +7746,35 @@ mod tests {
         syn::parse2::<syn::File>(tokens.clone()).expect("expanded callback parses");
 
         assert!(rendered.contains(
-            "fn __boltffi_callback_method_4demo8Listener11maybe_count (handle : u32) -> f64"
+            "fn __boltffi_callback_method_4demo8Listener11maybe_count (handle : u32) -> :: boltffi :: __private :: crossing :: IntoRustReturn < :: core :: option :: Option < i32 > , { < :: core :: option :: Option < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"
         ));
-        assert!(
-            rendered.contains("fn __boltffi_callback_method_4demo8Listener7numbers (handle : u32)")
-        );
-        assert!(rendered.contains("f64 :: NAN"));
-        assert!(rendered.contains(":: boltffi :: __private :: write_return_slot"));
-        assert!(rendered.contains(":: boltffi :: __private :: take_return_slot_vec :: < i32 >"));
+        assert!(rendered.contains(
+            "fn __boltffi_callback_method_4demo8Listener7numbers (handle : u32) -> :: boltffi :: __private :: crossing :: IntoRustReturn < Vec < i32 > , { < Vec < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"
+        ));
+        assert!(rendered.contains(
+            "< Option < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_return (unsafe { __boltffi_callback_method_4demo8Listener11maybe_count (self . handle) })"
+        ));
+        assert!(rendered.contains(
+            "pub extern \"C\" fn __boltffi_local_4demo8Listener11maybe_count (handle : u32) -> :: boltffi :: __private :: crossing :: OutOfRustReturn < :: core :: option :: Option < i32 > , { < :: core :: option :: Option < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"
+        ));
+        assert!(rendered.contains(
+            "pub extern \"C\" fn __boltffi_local_4demo8Listener7numbers (handle : u32) -> :: boltffi :: __private :: crossing :: OutOfRustReturn < Vec < i32 > , { < Vec < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"
+        ));
+        assert!(rendered.contains(
+            "< Vec < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return (callback . numbers ())"
+        ));
+        assert!(rendered.contains(
+            ":: boltffi :: __private :: crossing :: DirectVec :: < i32 > :: receive_bytes (__boltffi_bytes)"
+        ));
+        assert!(!rendered.contains("write_return_slot"));
+        assert!(!rendered.contains("take_return_slot_vec"));
     }
 
     #[test]
     fn native_callback_method_borrowed_string_param_encodes_reference() {
         let source = borrowed_string_listener_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
         let tokens =
@@ -7508,16 +7783,19 @@ mod tests {
         syn::parse2::<syn::File>(tokens.clone()).expect("expanded callback parses");
 
         assert!(rendered.contains("fn on_name (& self , name : & str)"));
-        assert!(
-            rendered.contains("pub on_name : extern \"C\" fn (handle : u64 , * const u8 , usize)")
-        );
-        assert!(rendered.contains(":: boltffi :: __private :: FfiBuf :: wire_encode (& name)"));
+        assert!(rendered.contains(
+            "pub on_name : extern \"C\" fn (handle : u64 , :: boltffi :: __private :: crossing :: OutOfRustRefParam < str , { < str as :: boltffi :: __private :: crossing :: CrossesByRef < _ >> :: KIND } >)"
+        ));
+        assert!(rendered.contains(
+            "let __boltffi_name_lent = < str as :: boltffi :: __private :: crossing :: CrossesByRef < _ >> :: lend (name) ;"
+        ));
     }
 
     #[test]
     fn native_callback_method_borrowed_direct_scalar_param_passes_value() {
         let source = borrowed_u32_listener_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
         let tokens =
@@ -7526,13 +7804,19 @@ mod tests {
         syn::parse2::<syn::File>(tokens.clone()).expect("expanded callback parses");
 
         assert!(rendered.contains("fn on_value (& self , value : & u32) -> u32"));
-        assert!(rendered.contains("self . handle , * value"));
+        assert!(rendered.contains(
+            "let __boltffi_value_lent = < u32 as :: boltffi :: __private :: crossing :: CrossesByRef < _ >> :: lend (value) ;"
+        ));
+        assert!(rendered.contains(
+            "(self . handle , < u32 as :: boltffi :: __private :: crossing :: CrossesByRef < _ >> :: lent_param (& __boltffi_value_lent))"
+        ));
     }
 
     #[test]
     fn native_async_callback_method_expansion_uses_completion_callback() {
         let source = async_string_listener_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
         let tokens =
@@ -7541,11 +7825,13 @@ mod tests {
         syn::parse2::<syn::File>(tokens.clone()).expect("expanded callback parses");
 
         assert!(rendered.contains(
-            "pub on_event : extern \"C\" fn (handle : u64 , i32 , completion : :: boltffi :: __private :: AsyncCallback < :: boltffi :: __private :: FfiBuf > , completion_data : * mut :: core :: ffi :: c_void)"
+            "pub on_event : extern \"C\" fn (handle : u64 , :: boltffi :: __private :: crossing :: OutOfRustParam < i32 , { < i32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > , completion : :: boltffi :: __private :: AsyncCallback < :: boltffi :: __private :: crossing :: IntoRustReturn < String , { < String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > > , completion_data : * mut :: core :: ffi :: c_void)"
         ));
         assert!(rendered.contains("async fn on_event (& self , value : i32) -> String"));
         assert!(rendered.contains("__boltffi_completion_data"));
-        assert!(rendered.contains("async callback return conversion failed"));
+        assert!(rendered.contains(
+            "< String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_return (__boltffi_result)"
+        ));
         assert!(
             !rendered
                 .contains("impl :: boltffi :: __private :: ArcFromCallbackHandle for dyn Listener")
@@ -7567,7 +7853,8 @@ mod tests {
             Path::single("async_trait"),
             AttributeInput::Empty,
         ));
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
         let tokens =
@@ -7584,7 +7871,8 @@ mod tests {
     #[test]
     fn wasm_async_callback_method_expansion_uses_start_import_and_complete_export() {
         let source = async_string_listener_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
         let tokens =
@@ -7593,7 +7881,7 @@ mod tests {
         syn::parse2::<syn::File>(tokens.clone()).expect("expanded callback parses");
 
         assert!(rendered.contains(
-            "fn __boltffi_callback_async_start_4demo8Listener8on_event (handle : u32 , request_id : u32 , __boltffi_arg0 : i32)"
+            "fn __boltffi_callback_async_start_4demo8Listener8on_event (handle : u32 , request_id : u32 , __boltffi_arg0 : :: boltffi :: __private :: crossing :: OutOfRustParam < i32 , { < i32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >)"
         ));
         assert!(rendered.contains(
             "pub unsafe extern \"C\" fn boltffi_callback_4demo8Listener8on_event_complete"
@@ -7618,7 +7906,8 @@ mod tests {
     #[test]
     fn native_async_callback_method_direct_returns_use_buffer_completion() {
         let source = async_direct_returning_listener_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
         let tokens =
@@ -7629,17 +7918,23 @@ mod tests {
         assert!(rendered.contains(
             "completion : :: boltffi :: __private :: AsyncCallback < :: boltffi :: __private :: FfiBuf >"
         ));
-        assert!(rendered.contains("completion : :: boltffi :: __private :: AsyncCallback < u32 >"));
-        assert!(rendered.contains("wire :: decode :: < Option < i32 > >"));
-        assert!(
-            rendered.contains("< i32 as :: boltffi :: __private :: VecTransport > :: unpack_vec")
-        );
+        assert!(rendered.contains("completion : :: boltffi :: __private :: AsyncCallback < :: boltffi :: __private :: crossing :: IntoRustReturn < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > >"));
+        assert!(rendered.contains(
+            "completion : :: boltffi :: __private :: AsyncCallback < :: boltffi :: __private :: crossing :: IntoRustReturn < Option < i32 > , { < Option < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > >"
+        ));
+        assert!(rendered.contains(
+            "< Option < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_return (__boltffi_result)"
+        ));
+        assert!(rendered.contains(
+            ":: boltffi :: __private :: crossing :: DirectVec :: < i32 > :: receive_bytes (__boltffi_bytes)"
+        ));
     }
 
     #[test]
     fn wasm_async_callback_method_direct_returns_use_completion_bytes() {
         let source = async_direct_returning_listener_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
         let tokens =
@@ -7653,19 +7948,19 @@ mod tests {
         assert!(rendered.contains(
             "fn __boltffi_callback_async_start_4demo8Listener5count (handle : u32 , request_id : u32)"
         ));
-        assert!(rendered.contains("wire :: decode :: < u32 >"));
-        assert!(rendered.contains("wire :: decode :: < Option < i32 > >"));
+        assert!(rendered.contains("wire :: decode :: < u32 , _ >"));
+        assert!(rendered.contains("wire :: decode :: < Option < i32 > , _ >"));
         assert!(rendered.contains("__boltffi_completion . data . as_slice ()"));
-        assert!(
-            rendered.contains("< i32 as :: boltffi :: __private :: VecTransport > :: unpack_vec")
-        );
-        assert!(rendered.contains("__boltffi_completion . data . as_ptr ()"));
+        assert!(rendered.contains(
+            "receive_bytes (:: boltffi :: __private :: FfiSpan :: of (__boltffi_completion . data . as_slice ()))"
+        ));
     }
 
     #[test]
     fn wasm_async_callback_method_callback_return_uses_completion_bytes() {
         let source = async_callback_returning_listener_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
         let tokens =
@@ -7676,15 +7971,16 @@ mod tests {
         assert!(rendered.contains(
             "fn __boltffi_callback_async_start_4demo8Listener8listener (handle : u32 , request_id : u32)"
         ));
-        assert!(rendered.contains("wire :: decode :: < u32 >"));
+        assert!(rendered.contains("wire :: decode :: < u32 , _ >"));
         assert!(rendered.contains("CallbackHandle :: from_wasm_handle"));
         assert!(rendered.contains(":: boltffi :: __private :: callback_box (Listener ,"));
     }
 
     #[test]
-    fn native_async_callback_method_result_return_decodes_success_and_error() {
+    fn native_async_callback_method_result_return_settles_one_fallible_completion() {
         let source = async_fallible_listener_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
         let tokens =
@@ -7693,42 +7989,58 @@ mod tests {
         syn::parse2::<syn::File>(tokens.clone()).expect("expanded callback parses");
 
         assert!(rendered.contains(
-            "completion : :: boltffi :: __private :: AsyncCallback < :: boltffi :: __private :: FfiBuf >"
+            "completion : :: boltffi :: __private :: AsyncCallback < :: boltffi :: __private :: FfiFallible < :: boltffi :: __private :: crossing :: IntoRustReturn < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > >>"
+        ));
+        assert!(rendered.contains(
+            "completion : :: boltffi :: __private :: AsyncCallback < :: boltffi :: __private :: FfiFallible < :: boltffi :: __private :: crossing :: IntoRustReturn < Vec < u8 > , { < Vec < u8 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > >>"
         ));
         assert!(rendered.contains("async fn try_count (& self) -> Result < u32 , String >"));
         assert!(
             rendered.contains("async fn try_numbers (& self) -> Result < Vec < u8 > , String >")
         );
-        assert!(rendered.contains("ForeignCall :: < :: boltffi :: __private :: FfiBuf > :: start"));
-        assert!(rendered.contains("if __boltffi_status . is_err ()"));
-        assert!(rendered.contains(":: boltffi :: __private :: wire :: decode :: < u32 >"));
-        assert!(rendered.contains(":: boltffi :: __private :: wire :: decode :: < Vec < u8 > >"));
-        assert!(rendered.contains(":: boltffi :: __private :: wire :: decode :: < String >"));
+        assert!(rendered.contains(
+            "ForeignCall :: < :: boltffi :: __private :: FfiFallible < :: boltffi :: __private :: crossing :: IntoRustReturn < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > > > :: start"
+        ));
+        assert!(rendered.contains("match __boltffi_result . settle ()"));
+        assert!(rendered.contains(
+            "Ok (Ok (__boltffi_result)) => Ok (match unsafe { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_return (__boltffi_result) }"
+        ));
+        assert!(rendered.contains(":: boltffi :: __private :: wire :: decode :: < String , _ >"));
+        assert!(!rendered.contains(":: boltffi :: __private :: wire :: decode :: < u32 , _ >"));
     }
 
     #[test]
     fn native_typed_callback_errors_restore_unexpected_error_conversion() {
         let source = typed_fallible_listener_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
         let tokens =
             expand_native_callback(&expansion, &source.traits[0]).expect("expanded callback");
         let rendered = tokens.to_string();
         syn::parse2::<syn::File>(tokens).expect("expanded callback parses");
+        let enumeration = expand_enumeration(&source, &expansion, &source.enums[0])
+            .expect("expanded enum")
+            .to_string();
 
-        assert_eq!(rendered.matches("classify_payload").count(), 2);
-        assert!(rendered.contains("UnexpectedFfiCallbackPayload :: Unexpected"));
-        assert!(rendered.contains("UnexpectedFfiCallbackPayload :: Malformed"));
-        assert!(rendered.contains(
-            "Status as :: core :: convert :: From < :: boltffi :: __private :: UnexpectedFfiCallbackError"
-        ));
+        assert_eq!(
+            rendered
+                .matches(":: boltffi :: __private :: callback_error ! (Status ,")
+                .count(),
+            2
+        );
+        assert!(
+            enumeration
+                .contains("impl :: boltffi :: __private :: ClassifiedCallbackError for Status { }")
+        );
     }
 
     #[test]
     fn wasm_typed_callback_errors_convert_unexpected_sync_and_async_errors() {
         let source = typed_fallible_listener_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
         let tokens =
@@ -7736,20 +8048,51 @@ mod tests {
         let rendered = tokens.to_string();
         syn::parse2::<syn::File>(tokens).expect("expanded callback parses");
 
-        assert_eq!(rendered.matches("classify_payload").count(), 2);
-        assert!(rendered.contains("UnexpectedFfiCallbackPayload :: Unexpected"));
-        assert!(rendered.contains("UnexpectedFfiCallbackPayload :: Malformed"));
+        assert_eq!(
+            rendered
+                .matches(":: boltffi :: __private :: callback_error ! (Status ,")
+                .count(),
+            2
+        );
         assert!(rendered.contains(
-            "Status as :: core :: convert :: From < :: boltffi :: __private :: UnexpectedFfiCallbackError"
+            ":: boltffi :: __private :: UnexpectedFfiCallbackError :: new (\"async callback request was cancelled\" ,)"
         ));
         assert!(rendered.contains("async callback request was cancelled"));
         assert!(rendered.contains("AsyncCallbackCompletionCode :: Cancelled"));
     }
 
     #[test]
+    fn wasm_callback_unit_result_settles_one_fallible_slot_on_both_sides() {
+        let source = unit_fallible_listener_contract();
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
+        let expansion = Expansion::new(&lowered);
+
+        let tokens =
+            expand_wasm_callback(&expansion, &source.traits[0]).expect("expanded callback");
+        let rendered = tokens.to_string();
+        syn::parse2::<syn::File>(tokens).expect("expanded callback parses");
+
+        assert!(rendered.contains(
+            "fn __boltffi_callback_method_4demo8Listener3run (handle : u32) -> :: boltffi :: __private :: FfiFallible < () >"
+        ));
+        assert!(rendered.contains(
+            "pub extern \"C\" fn __boltffi_local_4demo8Listener3run (handle : u32) -> :: boltffi :: __private :: FfiFallible < () >"
+        ));
+        assert!(rendered.contains("fn run (& self) -> Result < () , String >"));
+        assert!(
+            rendered.contains("Ok (Ok (__boltffi_success)) => Ok (unsafe { __boltffi_success ; })")
+        );
+        assert!(rendered.contains(
+            "fn run (& self) -> Result < () , String > { __boltffi_local_4demo8Listener_handle_lookup (self . handle) . run () }"
+        ));
+    }
+
+    #[test]
     fn wasm_async_callback_method_result_return_decodes_completion_branch() {
         let source = async_fallible_listener_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
         let tokens =
@@ -7769,20 +8112,21 @@ mod tests {
         );
         assert!(rendered.contains("if __boltffi_completion . code . is_success ()"));
         assert!(rendered.contains(
-            ":: boltffi :: __private :: wire :: decode :: < u32 > (__boltffi_completion . data . as_slice ())"
+            ":: boltffi :: __private :: wire :: decode :: < u32 , _ > (__boltffi_completion . data . as_slice ())"
         ));
         assert!(rendered.contains(
-            ":: boltffi :: __private :: wire :: decode :: < Vec < u8 > > (__boltffi_completion . data . as_slice ())"
+            ":: boltffi :: __private :: wire :: decode :: < Vec < u8 > , _ > (__boltffi_completion . data . as_slice ())"
         ));
         assert!(rendered.contains(
-            ":: boltffi :: __private :: wire :: decode :: < String > (__boltffi_completion . data . as_slice ())"
+            ":: boltffi :: __private :: wire :: decode :: < String , _ > (__boltffi_completion . data . as_slice ())"
         ));
     }
 
     #[test]
     fn native_callback_method_closure_param_expansion_registers_closure() {
         let source = closure_taking_listener_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
         let tokens =
@@ -7805,7 +8149,8 @@ mod tests {
     #[test]
     fn native_callback_method_closure_param_expansion_encodes_closure_invocation() {
         let source = string_closure_taking_listener_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
         let tokens =
@@ -7815,10 +8160,12 @@ mod tests {
 
         assert!(rendered.contains("fn on_render (& self , callback : impl Fn (String) -> String)"));
         assert!(rendered.contains(
-            "extern \"C\" fn __boltffi_callback_call (__boltffi_context : * mut :: core :: ffi :: c_void , __boltffi_arg0_ptr : * const u8 , __boltffi_arg0_len : usize) -> :: boltffi :: __private :: FfiBuf"
+            "extern \"C\" fn __boltffi_callback_call (__boltffi_context : * mut :: core :: ffi :: c_void , __boltffi_arg0 : :: boltffi :: __private :: crossing :: IntoRustParam < String , { < String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: crossing :: OutOfRustReturn < String , { < String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"
         ));
-        assert!(rendered.contains(":: boltffi :: __private :: wire :: decode :: < String >"));
-        assert!(rendered.contains(":: boltffi :: __private :: FfiBuf :: wire_encode"));
+        assert!(rendered.contains("let __boltffi_arg0 = unsafe { < String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_param (__boltffi_arg0) } ;"));
+        assert!(rendered.contains(
+            "< String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return ("
+        ));
         assert!(
             !rendered
                 .contains("impl :: boltffi :: __private :: ArcFromCallbackHandle for dyn Listener")
@@ -7828,7 +8175,8 @@ mod tests {
     #[test]
     fn wasm_callback_method_closure_param_expansion_encodes_closure_invocation() {
         let source = string_closure_taking_listener_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
         let tokens =
@@ -7839,10 +8187,12 @@ mod tests {
         assert!(rendered.contains("fn on_render (& self , callback : impl Fn (String) -> String)"));
         assert!(rendered.contains("pub unsafe extern \"C\" fn boltffi_closure_"));
         assert!(rendered.contains(
-            "(__boltffi_context : u32 , __boltffi_arg0_ptr : * const u8 , __boltffi_arg0_len : usize) -> u64"
+            "(__boltffi_context : u32 , __boltffi_arg0 : :: boltffi :: __private :: crossing :: IntoRustParam < String , { < String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: crossing :: OutOfRustReturn < String , { < String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"
         ));
-        assert!(rendered.contains(":: boltffi :: __private :: wire :: decode :: < String >"));
-        assert!(rendered.contains(":: boltffi :: __private :: FfiBuf :: wire_encode"));
+        assert!(rendered.contains("let __boltffi_arg0 = unsafe { < String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_param (__boltffi_arg0) } ;"));
+        assert!(rendered.contains(
+            "< String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return ("
+        ));
         assert!(
             !rendered
                 .contains("impl :: boltffi :: __private :: ArcFromCallbackHandle for dyn Listener")
@@ -7852,7 +8202,8 @@ mod tests {
     #[test]
     fn native_callback_method_closure_return_expansion_reads_native_registration() {
         let source = closure_returning_listener_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
         let tokens =
@@ -7861,21 +8212,22 @@ mod tests {
         syn::parse2::<syn::File>(tokens.clone()).expect("expanded callback parses");
 
         assert!(rendered.contains(
-            "pub make_handler : extern \"C\" fn (handle : u64 , __boltffi_return_out : * mut :: core :: ffi :: c_void) -> :: boltffi :: __private :: FfiStatus"
+            "pub make_handler : extern \"C\" fn (handle : u64) -> :: boltffi :: __private :: FfiClosure < Option < unsafe extern \"C\" fn (* mut :: core :: ffi :: c_void , :: boltffi :: __private :: crossing :: OutOfRustParam < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: crossing :: IntoRustReturn < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > > , Option < :: boltffi :: __private :: FfiRelease >>"
         ));
         assert!(rendered.contains("fn make_handler (& self) -> impl Fn (u32) -> u32"));
         assert!(rendered.contains(
-            "let mut __boltffi_return_out = :: core :: mem :: MaybeUninit :: < __BoltffiCallbackClosureReturn__boltffi_closure > :: uninit ()"
+            "let __boltffi_closure_closure : :: boltffi :: __private :: FfiClosure < Option < unsafe extern \"C\" fn (* mut :: core :: ffi :: c_void , :: boltffi :: __private :: crossing :: OutOfRustParam < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: crossing :: IntoRustReturn < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > > , Option < :: boltffi :: __private :: FfiRelease >> = unsafe { ((* self . vtable) . make_handler) (self . handle) }"
         ));
         assert!(rendered.contains(
-            "NativeCallbackOwner :: new (__boltffi_closure_context , __boltffi_closure_release)"
+            "let (__boltffi_closure_call , __boltffi_closure_owner) = __boltffi_closure_closure . into_owned ()"
         ));
     }
 
     #[test]
     fn wasm_callback_method_closure_return_expansion_reads_wasm_handle() {
         let source = closure_returning_listener_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
         let tokens =
@@ -7884,19 +8236,21 @@ mod tests {
         syn::parse2::<syn::File>(tokens.clone()).expect("expanded callback parses");
 
         assert!(rendered.contains(
-            "fn __boltffi_callback_method_4demo8Listener12make_handler (handle : u32 , __boltffi_return_out : * mut u32) -> :: boltffi :: __private :: FfiStatus"
+            "fn __boltffi_callback_method_4demo8Listener12make_handler (handle : u32) -> u32"
         ));
         assert!(rendered.contains("fn make_handler (& self) -> impl Fn (u32) -> u32"));
         assert!(rendered.contains(
-            "let mut __boltffi_return_out = :: core :: mem :: MaybeUninit :: < u32 > :: uninit ()"
+            "let __boltffi_closure : u32 = unsafe { __boltffi_callback_method_4demo8Listener12make_handler (self . handle) }"
         ));
         assert!(rendered.contains("WasmCallbackOwner :: new (__boltffi_closure"));
+        assert!(!rendered.contains("__boltffi_return_out"));
     }
 
     #[test]
     fn native_callback_local_method_closure_return_expansion_writes_local_registration() {
         let source = boxed_closure_returning_listener_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
         let tokens =
@@ -7905,18 +8259,16 @@ mod tests {
         syn::parse2::<syn::File>(tokens.clone()).expect("expanded callback parses");
 
         assert!(rendered.contains(
-            "extern \"C\" fn __boltffi_local_4demo8Listener12make_handler (handle : u64 , __boltffi_return_out : * mut :: core :: ffi :: c_void) -> :: boltffi :: __private :: FfiStatus"
+            "extern \"C\" fn __boltffi_local_4demo8Listener12make_handler (handle : u64) -> :: boltffi :: __private :: FfiClosure < Option < unsafe extern \"C\" fn (* mut :: core :: ffi :: c_void , :: boltffi :: __private :: crossing :: OutOfRustParam < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: crossing :: IntoRustReturn < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > > , Option < :: boltffi :: __private :: FfiRelease >>"
         ));
-        assert!(rendered.contains(
-            "* __boltffi_return_out = __BoltffiClosureReturn__boltffi_closure { invoke : Some"
-        ));
-        assert!(rendered.contains("release : Some"));
+        assert!(rendered.contains(":: boltffi :: __private :: FfiClosure :: present (:: boltffi :: __private :: FfiClosure :: new ("));
     }
 
     #[test]
-    fn native_callback_method_returning_callback_result_uses_local_success_handle() {
+    fn native_callback_method_returning_callback_result_carries_handle_in_fallible_slot() {
         let source = fallible_callback_returning_listener_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
 
         let tokens =
@@ -7925,25 +8277,43 @@ mod tests {
         syn::parse2::<syn::File>(tokens.clone()).expect("expanded callback parses");
 
         assert!(rendered.contains(
-            "pub listener : extern \"C\" fn (handle : u64 , __boltffi_success_out : * mut :: boltffi :: __private :: CallbackHandle) -> :: boltffi :: __private :: FfiBuf"
+            "pub listener : extern \"C\" fn (handle : u64) -> :: boltffi :: __private :: FfiFallible < :: boltffi :: __private :: CallbackHandle >"
         ));
-        assert!(rendered.contains(
-            "let mut __boltffi_success_out = :: core :: mem :: MaybeUninit :: < :: boltffi :: __private :: CallbackHandle > :: uninit ()"
-        ));
+        assert!(rendered.contains("match __boltffi_fallible . settle ()"));
         assert!(rendered.contains("BoxFromCallbackHandle"));
         assert!(rendered.contains(
-            "callback_box (Listener , unsafe { __boltffi_success_out . assume_init () })"
+            "Ok (Ok (__boltffi_success)) => Ok (unsafe { :: boltffi :: __private :: callback_box (Listener , unsafe { __boltffi_success }) as _ })"
         ));
         assert!(rendered.contains(
-            "* __boltffi_success_out = < dyn Listener as :: boltffi :: __private :: CallbackLocalHandle > :: local_callback_handle (:: std :: sync :: Arc :: from (__boltffi_success))"
+            ":: boltffi :: __private :: FfiFallible :: succeeded ({ { let __boltffi_result = __boltffi_success ; < dyn Listener as :: boltffi :: __private :: CallbackLocalHandle > :: local_callback_handle (:: std :: sync :: Arc :: from (__boltffi_result)) } })"
         ));
         assert!(!rendered.contains("boltffi_create_callback_4demo8Listener (__boltffi_success)"));
     }
 
     #[test]
+    fn native_callback_method_crosses_a_custom_as_its_representation() {
+        let source = custom_listener_contract();
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
+        let expansion = Expansion::new(&lowered);
+
+        let tokens =
+            expand_native_callback(&expansion, &source.traits[0]).expect("expanded callback");
+        let rendered = tokens.to_string();
+        syn::parse2::<syn::File>(tokens.clone()).expect("expanded callback parses");
+
+        assert!(rendered.contains("pub moved : extern \"C\" fn (handle : u64 , :: boltffi :: __private :: crossing :: OutOfRustParam < Timestamp , { < Timestamp as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: crossing :: IntoRustReturn < Timestamp , { < Timestamp as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"));
+        assert!(rendered.contains(&format!("{} :: lend (at)", crosses_as("Timestamp"))));
+        assert!(!rendered.contains("timestamp_into_ffi"));
+        assert!(!rendered.contains("timestamp_try_from_ffi"));
+        assert!(!rendered.contains("wire_encode"));
+    }
+
+    #[test]
     fn wasm_nullable_arc_callback_param_expansion_recovers_optional_shared_trait_object() {
         let source = nullable_arc_callback_param_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn maybe(listener: Option<std::sync::Arc<dyn Listener>>) -> u32 {
@@ -7960,11 +8330,10 @@ mod tests {
                 pub fn maybe(listener: Option<std::sync::Arc<dyn Listener> >) -> u32 {
                     listener.is_some() as u32
                 }
-                #[cfg(target_arch = "wasm32")]
                 #[unsafe(no_mangle)]
                 pub unsafe extern "C" fn boltffi_function_4demo5maybe(
                     listener: u32
-                ) -> u32 {
+                ) -> ::boltffi::__private::crossing::OutOfRustReturn<u32, { <u32 as ::boltffi::__private::crossing::Crosses<_>>::KIND }> {
                     let __boltffi_listener_handle =
                         ::boltffi::__private::CallbackHandle::from_wasm_handle(listener);
                     let listener: Option<::std::sync::Arc<dyn Listener> > =
@@ -7975,7 +8344,8 @@ mod tests {
                                 ::boltffi::__private::callback_arc(Listener, __boltffi_listener_handle) as _
                             })
                         };
-                    self::maybe(listener)
+                    let __boltffi_result = self::maybe(listener);
+                    <u32 as ::boltffi::__private::crossing::Crosses<_>>::send_return(__boltffi_result)
                 }
             }
             .to_string()
@@ -7985,7 +8355,8 @@ mod tests {
     #[test]
     fn native_boxed_callback_return_expansion_creates_callback_handle() {
         let source = boxed_callback_return_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn make_listener() -> Box<dyn Listener> {
@@ -8002,13 +8373,12 @@ mod tests {
                 pub fn make_listener() -> Box<dyn Listener> {
                     unimplemented!()
                 }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
-                pub extern "C" fn boltffi_function_4demo13make_listener()
-                    -> ::boltffi::__private::CallbackHandle
-                {
-                    let __boltffi_result: Box<dyn Listener> = self::make_listener();
-                    <dyn Listener as ::boltffi::__private::CallbackLocalHandle>::local_callback_handle(::std::sync::Arc::from(__boltffi_result))
+                pub extern "C" fn boltffi_function_4demo13make_listener() -> ::boltffi::__private::CallbackHandle {
+                    let __boltffi_result = self::make_listener();
+                    <dyn Listener as ::boltffi::__private::CallbackLocalHandle>::local_callback_handle(
+                        ::std::sync::Arc::from(__boltffi_result)
+                    )
                 }
             }
             .to_string()
@@ -8018,7 +8388,8 @@ mod tests {
     #[test]
     fn native_arc_callback_return_expansion_reuses_shared_callback_handle() {
         let source = arc_callback_return_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn shared_listener() -> std::sync::Arc<dyn Listener> {
@@ -8035,13 +8406,13 @@ mod tests {
                 pub fn shared_listener() -> std::sync::Arc<dyn Listener> {
                     unimplemented!()
                 }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
-                pub extern "C" fn boltffi_function_4demo15shared_listener()
-                    -> ::boltffi::__private::CallbackHandle
+                pub extern "C" fn boltffi_function_4demo15shared_listener() -> ::boltffi::__private::CallbackHandle
                 {
-                    let __boltffi_result: ::std::sync::Arc<dyn Listener> = self::shared_listener();
-                    <dyn Listener as ::boltffi::__private::CallbackLocalHandle>::local_callback_handle(__boltffi_result)
+                    let __boltffi_result = self::shared_listener();
+                    <dyn Listener as ::boltffi::__private::CallbackLocalHandle>::local_callback_handle(
+                        __boltffi_result
+                    )
                 }
             }
             .to_string()
@@ -8051,7 +8422,8 @@ mod tests {
     #[test]
     fn wasm_nullable_arc_callback_return_expansion_creates_optional_callback_handle() {
         let source = nullable_arc_callback_return_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn maybe_listener() -> Option<std::sync::Arc<dyn Listener>> {
@@ -8065,19 +8437,12 @@ mod tests {
         assert_eq!(
             expansion_string(&tokens),
             quote! {
-                pub fn maybe_listener() -> Option<std::sync::Arc<dyn Listener> > {
-                    None
-                }
-                #[cfg(target_arch = "wasm32")]
-                #[unsafe(no_mangle)]
-                pub extern "C" fn boltffi_function_4demo14maybe_listener() -> u32 {
-                    let __boltffi_result: Option<::std::sync::Arc<dyn Listener> > =
-                        self::maybe_listener();
-                    __boltffi_result
-                        .map(|__boltffi_callback|
-                            <dyn Listener as ::boltffi::__private::CallbackLocalHandle>::local_callback_handle(__boltffi_callback).handle() as u32
-                        )
-                        .unwrap_or(0)
+                pub fn maybe_listener () -> Option < std :: sync :: Arc < dyn Listener > > {
+                None }
+                # [unsafe (no_mangle)] pub extern "C" fn boltffi_function_4demo14maybe_listener () -> u32 {
+                let __boltffi_result = self :: maybe_listener () ;
+                match __boltffi_result {
+                :: core :: option :: Option :: Some (__boltffi_callback) => < dyn Listener as :: boltffi :: __private :: CallbackLocalHandle > :: local_callback_handle (__boltffi_callback) . handle () as u32 , :: core :: option :: Option :: None => 0 , }
                 }
             }
             .to_string()
@@ -8087,7 +8452,8 @@ mod tests {
     #[test]
     fn wasm_nullable_boxed_callback_return_expansion_creates_optional_callback_handle() {
         let source = nullable_boxed_callback_return_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn maybe_boxed_listener() -> Option<Box<dyn Listener>> {
@@ -8101,20 +8467,12 @@ mod tests {
         assert_eq!(
             expansion_string(&tokens),
             quote! {
-                pub fn maybe_boxed_listener() -> Option<Box<dyn Listener> > {
-                    None
-                }
-                #[cfg(target_arch = "wasm32")]
-                #[unsafe(no_mangle)]
-                pub extern "C" fn boltffi_function_4demo20maybe_boxed_listener() -> u32 {
-                    let __boltffi_result: Option<Box<dyn Listener> > = self::maybe_boxed_listener();
-                    __boltffi_result
-                        .map(|__boltffi_callback| {
-                            <dyn Listener as ::boltffi::__private::CallbackLocalHandle>::local_callback_handle(
-                                ::std::sync::Arc::from(__boltffi_callback)
-                            ).handle() as u32
-                        })
-                        .unwrap_or(0)
+                pub fn maybe_boxed_listener () -> Option < Box < dyn Listener > > {
+                None }
+                # [unsafe (no_mangle)] pub extern "C" fn boltffi_function_4demo20maybe_boxed_listener () -> u32 {
+                let __boltffi_result = self :: maybe_boxed_listener () ;
+                match __boltffi_result {
+                :: core :: option :: Option :: Some (__boltffi_callback) => < dyn Listener as :: boltffi :: __private :: CallbackLocalHandle > :: local_callback_handle (:: std :: sync :: Arc :: from (__boltffi_callback)) . handle () as u32 , :: core :: option :: Option :: None => 0 , }
                 }
             }
             .to_string()
@@ -8122,9 +8480,10 @@ mod tests {
     }
 
     #[test]
-    fn native_result_boxed_callback_return_expansion_writes_callback_success_out_pointer() {
+    fn native_result_boxed_callback_return_expansion_returns_handle_in_fallible_slot() {
         let source = result_boxed_callback_return_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn try_make_listener() -> Result<Box<dyn Listener>, String> {
@@ -8138,33 +8497,16 @@ mod tests {
         assert_eq!(
             expansion_string(&tokens),
             quote! {
-                pub fn try_make_listener() -> Result<Box<dyn Listener>, String> {
-                    unimplemented!()
-                }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
-                #[unsafe(no_mangle)]
-                pub unsafe extern "C" fn boltffi_function_4demo17try_make_listener(
-                    __boltffi_return_out: *mut ::boltffi::__private::CallbackHandle
-                ) -> ::boltffi::__private::FfiBuf {
-                    match self::try_make_listener() {
-                        Ok(__boltffi_success) => {
-                            if !__boltffi_return_out.is_null() {
-                                unsafe {
-                                    ::core::ptr::write(
-                                        __boltffi_return_out,
-                                        <dyn Listener as ::boltffi::__private::CallbackLocalHandle>::local_callback_handle(
-                                            ::std::sync::Arc::from(__boltffi_success)
-                                        )
-                                    );
-                                }
-                            }
-                            ::boltffi::__private::FfiBuf::default()
-                        }
-                        Err(__boltffi_error) => {
-                            ::boltffi::__private::FfiBuf::wire_encode_owned_string(__boltffi_error)
-                        }
-                    }
-                }
+                pub fn try_make_listener () -> Result < Box < dyn Listener > , String > {
+                unimplemented ! () }
+                # [unsafe (no_mangle)] pub extern "C" fn boltffi_function_4demo17try_make_listener () -> :: boltffi :: __private :: FfiFallible < :: boltffi :: __private :: CallbackHandle > {
+                let __boltffi_result = self :: try_make_listener () ;
+                match __boltffi_result {
+                :: core :: result :: Result :: Ok (__boltffi_success) => {
+                :: boltffi :: __private :: FfiFallible :: succeeded (< dyn Listener as :: boltffi :: __private :: CallbackLocalHandle > :: local_callback_handle (:: std :: sync :: Arc :: from (__boltffi_success))) }
+                :: core :: result :: Result :: Err (__boltffi_error) => {
+                :: boltffi :: __private :: FfiFallible :: failed (:: boltffi :: __private :: FfiBuf :: from_vec (:: boltffi :: __private :: wire :: WireEncode :: < _ > :: into_wire_bytes (__boltffi_error))) }
+                } }
             }
             .to_string()
         );
@@ -8173,7 +8515,8 @@ mod tests {
     #[test]
     fn native_closure_param_expansion_builds_invoke_context_closure() {
         let source = closure_param_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn render(callback: impl Fn(u32) -> u32) -> u32 {
@@ -8190,27 +8533,38 @@ mod tests {
                 pub fn render(callback: impl Fn(u32) -> u32) -> u32 {
                     callback(41)
                 }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
                 pub unsafe extern "C" fn boltffi_function_4demo5apply(
-                    __boltffi_callback_call: unsafe extern "C" fn(*mut ::core::ffi::c_void, u32) -> u32,
-                    __boltffi_callback_context: *mut ::core::ffi::c_void,
-                    __boltffi_callback_release: unsafe extern "C" fn(*mut ::core::ffi::c_void)
-                ) -> u32 {
-                    let __boltffi_callback_owner =
-                        ::boltffi::__private::NativeCallbackOwner::new(
-                            __boltffi_callback_context,
-                            __boltffi_callback_release
-                        );
-                    let callback = move |__boltffi_arg0: u32| {
-                        unsafe {
+                    __boltffi_callback_closure: ::boltffi::__private::FfiClosure<
+                        unsafe extern "C" fn(
+                            *mut ::core::ffi::c_void,
+                            ::boltffi::__private::crossing::OutOfRustParam<u32, { <u32 as ::boltffi::__private::crossing::Crosses<_>>::KIND }>
+                        ) -> ::boltffi::__private::crossing::IntoRustReturn<u32, { <u32 as ::boltffi::__private::crossing::Crosses<_>>::KIND }>
+                    >
+                ) -> ::boltffi::__private::crossing::OutOfRustReturn<u32, { <u32 as ::boltffi::__private::crossing::Crosses<_>>::KIND }> {
+                    let (__boltffi_callback_call, __boltffi_callback_owner) =
+                        __boltffi_callback_closure.into_owned();
+                    let callback = move |__boltffi_arg0: u32| { {
+                        let __boltffi_returned = unsafe {
+                            let ____boltffi_boltffi_arg0_lent =
+                                <u32 as ::boltffi::__private::crossing::Crosses<_>>::lend(__boltffi_arg0);
                             __boltffi_callback_call(
                                 __boltffi_callback_owner.context(),
-                                __boltffi_arg0
+                                <u32 as ::boltffi::__private::crossing::Crosses<_>>::lent_param(&____boltffi_boltffi_arg0_lent)
                             )
+                        };
+                        match unsafe {
+                            <u32 as ::boltffi::__private::crossing::Crosses<_>>::receive_return(__boltffi_returned)
+                        } {
+                            Ok(value) => value,
+                            Err(rejected) => {
+                                rejected.record("closure return");
+                                panic!("boltffi: a foreign closure returned a value Rust rejected")
+                            }
                         }
-                    };
-                    self::apply(callback)
+                    } };
+                    let __boltffi_result = self::apply(callback);
+                    <u32 as ::boltffi::__private::crossing::Crosses<_>>::send_return(__boltffi_result)
                 }
             }
             .to_string()
@@ -8220,7 +8574,8 @@ mod tests {
     #[test]
     fn wasm_closure_param_expansion_builds_import_backed_closure() {
         let source = closure_param_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn render(callback: impl Fn(u32) -> u32) -> u32 {
@@ -8237,9 +8592,8 @@ mod tests {
                 pub fn render(callback: impl Fn(u32) -> u32) -> u32 {
                     callback(41)
                 }
-                #[cfg(target_arch = "wasm32")]
                 #[unsafe(no_mangle)]
-                pub unsafe extern "C" fn boltffi_function_4demo5apply(callback: u32) -> u32 {
+                pub unsafe extern "C" fn boltffi_function_4demo5apply(callback: u32) -> ::boltffi::__private::crossing::OutOfRustReturn<u32, { <u32 as ::boltffi::__private::crossing::Crosses<_>>::KIND }> {
                     let __boltffi_callback_owner = (callback != 0).then(|| {
                         ::boltffi::__private::WasmCallbackOwner::new(
                             callback,
@@ -8250,23 +8604,35 @@ mod tests {
                     unsafe extern "C" {
                         fn __boltffi_callback_closure____closure__u32_to_u32_call(
                             handle: u32,
-                            __boltffi_ffi_arg0: u32
-                        ) -> u32;
+                            __boltffi_ffi_arg0: ::boltffi::__private::crossing::OutOfRustParam<u32, { <u32 as ::boltffi::__private::crossing::Crosses<_>>::KIND }>
+                        ) -> ::boltffi::__private::crossing::IntoRustReturn<u32, { <u32 as ::boltffi::__private::crossing::Crosses<_>>::KIND }>;
                         fn __boltffi_callback_closure____closure__u32_to_u32_free(handle: u32);
                     }
                     let Some(__boltffi_callback_owner) = __boltffi_callback_owner else {
                         ::boltffi::__private::set_last_error(concat!(stringify!(callback), ": null closure handle"));
-                        return <u32 as ::core::default::Default>::default();
+                        return <u32 as ::boltffi::__private::crossing::Crosses<_>>::rejected_return();
                     };
-                    let callback = move |__boltffi_arg0: u32| {
-                        unsafe {
+                    let callback = move |__boltffi_arg0: u32| { {
+                        let __boltffi_returned = unsafe {
+                            let ____boltffi_boltffi_arg0_lent =
+                                <u32 as ::boltffi::__private::crossing::Crosses<_>>::lend(__boltffi_arg0);
                             __boltffi_callback_closure____closure__u32_to_u32_call(
                                 __boltffi_callback_owner.handle(),
-                                __boltffi_arg0
+                                <u32 as ::boltffi::__private::crossing::Crosses<_>>::lent_param(&____boltffi_boltffi_arg0_lent)
                             )
+                        };
+                        match unsafe {
+                            <u32 as ::boltffi::__private::crossing::Crosses<_>>::receive_return(__boltffi_returned)
+                        } {
+                            Ok(value) => value,
+                            Err(rejected) => {
+                                rejected.record("closure return");
+                                panic!("boltffi: a foreign closure returned a value Rust rejected")
+                            }
                         }
-                    };
-                    self::apply(callback)
+                    } };
+                    let __boltffi_result = self::apply(callback);
+                    <u32 as ::boltffi::__private::crossing::Crosses<_>>::send_return(__boltffi_result)
                 }
             }
             .to_string()
@@ -8274,9 +8640,106 @@ mod tests {
     }
 
     #[test]
+    fn native_closure_param_hands_a_custom_argument_over_as_its_representation() {
+        let source = custom_argument_closure_param_contract();
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
+        let expansion = Expansion::new(&lowered);
+        let syntax = syn::parse_quote! {
+            pub fn apply(callback: impl Fn(Timestamp) -> u32) -> u32 {
+                callback(Timestamp(7))
+            }
+        };
+
+        let tokens =
+            expand_function(&expansion, &source.functions[0], syntax).expect("expanded function");
+        let rendered = tokens.to_string();
+
+        assert!(rendered.contains(&format!(
+            "{} :: lend (__boltffi_arg0)",
+            crosses_as("Timestamp")
+        )));
+        assert!(!rendered.contains("timestamp_into_ffi"));
+        let registration = timestamp_registration();
+        assert_generated_crate_checks(
+            "native_closure_param_custom_argument",
+            quote! {
+                pub struct Timestamp(i64);
+
+                pub fn timestamp_into_ffi(value: &Timestamp) -> i64 {
+                    value.0
+                }
+
+                pub fn timestamp_try_from_ffi(value: i64) -> Result<Timestamp, ()> {
+                    Ok(Timestamp(value))
+                }
+
+                const _: () = assert!(
+                    <Timestamp as ::boltffi::__private::crossing::Crosses<_>>::KIND
+                        == <i64 as ::boltffi::__private::crossing::Crosses<_>>::KIND
+                );
+
+                #registration
+                #tokens
+            },
+        );
+    }
+
+    #[test]
+    fn native_closure_return_receives_a_custom_argument_as_its_representation() {
+        let source = custom_argument_closure_return_contract();
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
+        let expansion = Expansion::new(&lowered);
+        let syntax = syn::parse_quote! {
+            pub fn make_reader() -> impl Fn(Timestamp) -> u32 {
+                |value| value.year()
+            }
+        };
+
+        let tokens =
+            expand_function(&expansion, &source.functions[0], syntax).expect("expanded function");
+        let rendered = tokens.to_string();
+
+        assert!(rendered.contains(
+            "__boltffi_arg0 : :: boltffi :: __private :: crossing :: IntoRustParam < Timestamp , { < Timestamp as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"
+        ));
+        assert!(rendered.contains(&format!(
+            "{} :: receive_param (__boltffi_arg0)",
+            crosses_as("Timestamp")
+        )));
+        assert!(!rendered.contains("timestamp_try_from_ffi"));
+        let registration = timestamp_registration();
+        assert_generated_crate_checks(
+            "native_closure_return_custom_argument",
+            quote! {
+                pub struct Timestamp(i64);
+
+                pub fn timestamp_into_ffi(value: &Timestamp) -> i64 {
+                    value.0
+                }
+
+                pub fn timestamp_try_from_ffi(value: i64) -> Result<Timestamp, ()> {
+                    Ok(Timestamp(value))
+                }
+
+                impl Timestamp {
+                    fn year(&self) -> u32 {
+                        self.0 as u32
+                    }
+                }
+
+                #registration
+                #tokens
+            },
+        );
+    }
+
+    #[test]
     fn native_closure_param_expansion_decodes_encoded_invoke_return() {
         let source = string_closure_param_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn render(callback: impl Fn(String) -> String) -> u32 {
@@ -8289,23 +8752,24 @@ mod tests {
         let rendered = tokens.to_string();
         syn::parse2::<syn::File>(tokens.clone()).expect("expanded closure param parses");
 
-        assert!(rendered.contains("extern \"C\" fn (* mut :: core :: ffi :: c_void , * const u8 , usize) -> :: boltffi :: __private :: FfiBuf"));
+        assert!(rendered.contains("extern \"C\" fn (* mut :: core :: ffi :: c_void , :: boltffi :: __private :: crossing :: OutOfRustParam < String , { < String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: crossing :: IntoRustReturn < String , { < String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"));
         assert!(rendered.contains(
-            ":: boltffi :: __private :: FfiBuf :: wire_encode_owned_string (__boltffi_arg0)"
+            "< String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: lend (__boltffi_arg0)"
         ));
         assert!(rendered.contains(
-            ":: boltffi :: __private :: wire :: decode :: < String > (__boltffi_result_bytes)"
+            "< String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_return ("
         ));
         assert!(rendered.contains("apply (callback)"));
     }
 
     #[test]
-    fn native_closure_param_expansion_decodes_custom_invoke_return_through_repr() {
+    fn native_closure_param_receives_a_custom_invoke_return_as_its_representation() {
         let source = custom_closure_param_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
-            pub fn render(callback: impl Fn() -> Timestamp) -> u32 {
+            pub fn apply(callback: impl Fn() -> Timestamp) -> u32 {
                 callback().year()
             }
         };
@@ -8313,64 +8777,47 @@ mod tests {
         let tokens =
             expand_function(&expansion, &source.functions[0], syntax).expect("expanded function");
         let rendered = tokens.to_string();
-        syn::parse2::<syn::File>(tokens.clone()).expect("expanded custom closure param parses");
 
         assert!(rendered.contains(
-            ":: boltffi :: __private :: wire :: decode :: < i64 > (__boltffi_result_bytes)"
+            "let __boltffi_returned = unsafe { __boltffi_callback_call (__boltffi_callback_owner . context ()) } ;"
         ));
-        assert!(rendered.contains("(timestamp_try_from_ffi) (__boltffi_value)"));
-        assert!(rendered.contains("(__boltffi_decoded)"));
-        assert!(!rendered.contains("wire :: decode :: < Timestamp >"));
-    }
+        assert!(rendered.contains(&format!(
+            "{} :: receive_return (__boltffi_returned)",
+            crosses_as("Timestamp")
+        )));
+        assert!(!rendered.contains("timestamp_try_from_ffi"));
+        assert!(!rendered.contains("wire :: decode"));
+        let registration = timestamp_registration();
+        assert_generated_crate_checks(
+            "native_closure_param_custom_return",
+            quote! {
+                pub struct Timestamp(i64);
 
-    #[test]
-    fn native_closure_param_expansion_decodes_fallible_custom_sequence_return_through_repr() {
-        let source = fallible_custom_sequence_closure_param_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
-        let expansion = Expansion::new(&lowered);
-        let syntax = syn::parse_quote! {
-            pub fn apply(callback: impl Fn() -> Result<Vec<Timestamp>, String>) -> u32 {
-                callback()
-                    .map(|values| values.into_iter().map(|value| value.year()).sum())
-                    .unwrap_or_default()
-            }
-        };
-
-        let tokens =
-            expand_function(&expansion, &source.functions[0], syntax).expect("expanded function");
-        let generated = quote! {
-            pub struct Timestamp(i64);
-
-            impl Timestamp {
-                fn year(&self) -> u32 {
-                    self.0 as u32
+                pub fn timestamp_into_ffi(value: &Timestamp) -> i64 {
+                    value.0
                 }
-            }
 
-            pub fn timestamp_into_ffi(value: &Timestamp) -> i64 {
-                value.0
-            }
+                pub fn timestamp_try_from_ffi(value: i64) -> Result<Timestamp, ()> {
+                    Ok(Timestamp(value))
+                }
 
-            pub fn timestamp_try_from_ffi(value: i64) -> Result<Timestamp, ()> {
-                Ok(Timestamp(value))
-            }
+                impl Timestamp {
+                    fn year(&self) -> u32 {
+                        self.0 as u32
+                    }
+                }
 
-            #tokens
-        };
-
-        assert_generated_crate_checks("native_custom_sequence_closure_param", generated);
-        let rendered = tokens.to_string();
-        assert!(rendered.contains(
-            ":: boltffi :: __private :: wire :: decode :: < Vec < i64 > > (__boltffi_success_bytes)"
-        ));
-        assert!(rendered.contains("(timestamp_try_from_ffi) (value)"));
-        assert!(!rendered.contains("wire :: decode :: < Vec < Timestamp > >"));
+                #registration
+                #tokens
+            },
+        );
     }
 
     #[test]
-    fn wasm_closure_param_expansion_decodes_fallible_custom_sequence_return_through_repr() {
+    fn native_closure_param_receives_a_fallible_custom_sequence_through_the_custom_codec() {
         let source = fallible_custom_sequence_closure_param_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn apply(callback: impl Fn() -> Result<Vec<Timestamp>, String>) -> u32 {
@@ -8385,20 +8832,189 @@ mod tests {
         let rendered = tokens.to_string();
         syn::parse2::<syn::File>(tokens.clone()).expect("expanded function parses");
 
-        assert!(rendered.contains(
-            ":: boltffi :: __private :: take_packed_bytes (__boltffi_success . assume_init ())"
-        ));
-        assert!(rendered.contains(
-            ":: boltffi :: __private :: wire :: decode :: < Vec < i64 > > (__boltffi_packed_bytes . as_slice ())"
-        ));
-        assert!(rendered.contains("(timestamp_try_from_ffi) (value)"));
-        assert!(!rendered.contains("wire :: decode :: < Vec < Timestamp > >"));
+        assert!(rendered.contains("match __boltffi_fallible . settle ()"));
+        assert!(rendered.contains(&format!(
+            "{} :: receive_return (__boltffi_success)",
+            crosses_as("Vec < Timestamp >")
+        )));
+        assert!(!rendered.contains("timestamp_try_from_ffi"));
+        assert!(!rendered.contains("Vec < i64 >"));
+        let registration = timestamp_registration();
+        assert_generated_crate_checks(
+            "native_custom_sequence_closure_param",
+            quote! {
+                pub struct Timestamp(i64);
+
+                pub fn timestamp_into_ffi(value: &Timestamp) -> i64 {
+                    value.0
+                }
+
+                pub fn timestamp_try_from_ffi(value: i64) -> Result<Timestamp, ()> {
+                    Ok(Timestamp(value))
+                }
+
+                impl Timestamp {
+                    fn year(&self) -> u32 {
+                        self.0 as u32
+                    }
+                }
+
+                #registration
+                #tokens
+            },
+        );
     }
 
     #[test]
-    fn wasm_closure_param_expansion_decodes_packed_string_invoke_return() {
+    fn wasm_closure_param_receives_a_fallible_custom_sequence_through_the_custom_codec() {
+        let source = fallible_custom_sequence_closure_param_contract();
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
+        let expansion = Expansion::new(&lowered);
+        let syntax = syn::parse_quote! {
+            pub fn apply(callback: impl Fn() -> Result<Vec<Timestamp>, String>) -> u32 {
+                callback()
+                    .map(|values| values.into_iter().map(|value| value.year()).sum())
+                    .unwrap_or_default()
+            }
+        };
+
+        let tokens =
+            expand_function(&expansion, &source.functions[0], syntax).expect("expanded function");
+        let rendered = tokens.to_string();
+        syn::parse2::<syn::File>(tokens.clone()).expect("expanded function parses");
+
+        assert!(rendered.contains("match __boltffi_fallible . settle ()"));
+        assert!(rendered.contains(&format!(
+            "{} :: receive_return (__boltffi_success)",
+            crosses_as("Vec < Timestamp >")
+        )));
+        assert!(!rendered.contains("timestamp_try_from_ffi"));
+        assert!(!rendered.contains("Vec < i64 >"));
+        assert!(!rendered.contains("take_packed_bytes"));
+    }
+
+    #[test]
+    fn native_closure_param_receives_a_fallible_custom_invoke_return_as_its_representation() {
+        let source = fallible_custom_closure_param_contract();
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
+        let expansion = Expansion::new(&lowered);
+        let syntax = syn::parse_quote! {
+            pub fn apply(callback: impl Fn() -> Result<Timestamp, String>) -> u32 {
+                callback().map(|value| value.year()).unwrap_or_default()
+            }
+        };
+
+        let tokens =
+            expand_function(&expansion, &source.functions[0], syntax).expect("expanded function");
+        let rendered = tokens.to_string();
+
+        assert!(rendered.contains(":: boltffi :: __private :: FfiFallible < :: boltffi :: __private :: crossing :: IntoRustReturn < Timestamp , { < Timestamp as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > >"));
+        assert!(!rendered.contains("timestamp_try_from_ffi"));
+        let registration = timestamp_registration();
+        assert_generated_crate_checks(
+            "native_closure_param_fallible_custom_return",
+            quote! {
+                pub struct Timestamp(i64);
+
+                pub fn timestamp_into_ffi(value: &Timestamp) -> i64 {
+                    value.0
+                }
+
+                pub fn timestamp_try_from_ffi(value: i64) -> Result<Timestamp, ()> {
+                    Ok(Timestamp(value))
+                }
+
+                impl Timestamp {
+                    fn year(&self) -> u32 {
+                        self.0 as u32
+                    }
+                }
+
+                #registration
+                #tokens
+            },
+        );
+    }
+
+    #[test]
+    fn wasm_closure_param_receives_a_fallible_custom_invoke_return_as_its_representation() {
+        let source = fallible_custom_closure_param_contract();
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
+        let expansion = Expansion::new(&lowered);
+        let syntax = syn::parse_quote! {
+            pub fn apply(callback: impl Fn() -> Result<Timestamp, String>) -> u32 {
+                callback().map(|value| value.year()).unwrap_or_default()
+            }
+        };
+
+        let tokens =
+            expand_function(&expansion, &source.functions[0], syntax).expect("expanded function");
+        let rendered = tokens.to_string();
+        syn::parse2::<syn::File>(tokens.clone()).expect("expanded function parses");
+
+        assert!(rendered.contains(
+            "-> :: boltffi :: __private :: FfiFallible < :: boltffi :: __private :: crossing :: IntoRustReturn < Timestamp , { < Timestamp as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > >"
+        ));
+        assert!(rendered.contains(&format!(
+            "{} :: receive_return (__boltffi_success)",
+            crosses_as("Timestamp")
+        )));
+        assert!(!rendered.contains("timestamp_try_from_ffi"));
+        assert!(!rendered.contains("wire :: decode :: < i64 , _ >"));
+        assert!(!rendered.contains("MaybeUninit"));
+    }
+
+    #[test]
+    fn native_async_function_hands_back_a_custom_as_its_representation() {
+        let source = async_custom_return_contract();
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
+        let expansion = Expansion::new(&lowered);
+        let syntax = syn::parse_quote! {
+            pub async fn stamp() -> Timestamp {
+                Timestamp(7)
+            }
+        };
+
+        let tokens =
+            expand_function(&expansion, &source.functions[0], syntax).expect("expanded function");
+        let rendered = tokens.to_string();
+
+        assert!(rendered.contains(&format!("{} :: send_return", crosses_as("Timestamp"))));
+        assert!(!rendered.contains("timestamp_into_ffi"));
+        let registration = timestamp_registration();
+        assert_generated_crate_checks(
+            "native_async_custom_return",
+            quote! {
+                pub struct Timestamp(i64);
+
+                pub fn timestamp_into_ffi(value: &Timestamp) -> i64 {
+                    value.0
+                }
+
+                pub fn timestamp_try_from_ffi(value: i64) -> Result<Timestamp, ()> {
+                    Ok(Timestamp(value))
+                }
+
+                const _: () = assert!(
+                    <Timestamp as ::boltffi::__private::crossing::Crosses<_>>::KIND
+                        == <i64 as ::boltffi::__private::crossing::Crosses<_>>::KIND
+                );
+
+                #registration
+                #tokens
+            },
+        );
+    }
+
+    #[test]
+    fn wasm_closure_param_expansion_decodes_string_invoke_return_from_its_buffer() {
         let source = string_closure_param_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn render(callback: impl Fn(String) -> String) -> u32 {
@@ -8412,22 +9028,22 @@ mod tests {
         syn::parse2::<syn::File>(tokens.clone()).expect("expanded wasm closure param parses");
 
         assert!(rendered.contains(
+            "fn __boltffi_callback_closure____closure__string_to_string_call (handle : u32 , __boltffi_ffi_arg0 : :: boltffi :: __private :: crossing :: OutOfRustParam < String , { < String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: crossing :: IntoRustReturn < String , { < String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"
+        ));
+        assert!(rendered.contains(
             "__boltffi_callback_closure____closure__string_to_string_call (__boltffi_callback_owner . handle ()"
         ));
-        assert!(
-            rendered
-                .contains(":: boltffi :: __private :: take_packed_bytes (__boltffi_result_packed)")
-        );
         assert!(rendered.contains(
-            ":: boltffi :: __private :: wire :: decode :: < String > (__boltffi_packed_bytes . as_slice ())"
+            "< String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_return ("
         ));
-        assert!(!rendered.contains("take_packed_utf8_string"));
+        assert!(!rendered.contains("take_packed"));
     }
 
     #[test]
-    fn native_closure_param_expansion_decodes_optional_scalar_return() {
+    fn native_closure_param_expansion_receives_optional_scalar_return() {
         let source = optional_scalar_closure_param_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn apply(callback: impl Fn() -> Option<i32>) -> i32 {
@@ -8441,17 +9057,18 @@ mod tests {
         syn::parse2::<syn::File>(tokens.clone()).expect("expanded closure param parses");
 
         assert!(rendered.contains(
-            "extern \"C\" fn (* mut :: core :: ffi :: c_void) -> :: boltffi :: __private :: FfiBuf"
+            "extern \"C\" fn (* mut :: core :: ffi :: c_void) -> :: boltffi :: __private :: crossing :: IntoRustReturn < Option < i32 > , { < Option < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"
         ));
-        assert!(
-            rendered.contains(":: boltffi :: __private :: wire :: decode :: < Option < i32 > >")
-        );
+        assert!(rendered.contains(
+            "< Option < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_return"
+        ));
     }
 
     #[test]
     fn wasm_closure_param_expansion_decodes_optional_scalar_return() {
         let source = optional_scalar_closure_param_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn apply(callback: impl Fn() -> Option<i32>) -> i32 {
@@ -8464,14 +9081,19 @@ mod tests {
         let rendered = tokens.to_string();
         syn::parse2::<syn::File>(tokens.clone()).expect("expanded closure param parses");
 
-        assert!(rendered.contains(") -> f64"));
-        assert!(rendered.contains("if __boltffi_result . is_nan ()"));
+        assert!(rendered.contains(
+            "fn __boltffi_callback_closure____closure__to_opt_i32_call (handle : u32) -> :: boltffi :: __private :: crossing :: IntoRustReturn < Option < i32 > , { < Option < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"
+        ));
+        assert!(rendered.contains(
+            "< Option < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_return (__boltffi_result_value)"
+        ));
     }
 
     #[test]
     fn native_closure_param_expansion_decodes_direct_vector_return() {
         let source = direct_vector_closure_param_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn apply(callback: impl Fn() -> Vec<u32>) -> u32 {
@@ -8487,15 +9109,16 @@ mod tests {
         assert!(rendered.contains(
             "extern \"C\" fn (* mut :: core :: ffi :: c_void) -> :: boltffi :: __private :: FfiBuf"
         ));
-        assert!(
-            rendered.contains("< u32 as :: boltffi :: __private :: VecTransport > :: unpack_vec")
-        );
+        assert!(rendered.contains(
+            ":: boltffi :: __private :: crossing :: DirectVec :: < u32 > :: receive_bytes (__boltffi_bytes)"
+        ));
     }
 
     #[test]
     fn native_closure_param_expansion_passes_direct_vector_argument() {
         let source = direct_vector_argument_closure_param_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn apply(callback: impl Fn(Vec<u32>) -> u32) -> u32 {
@@ -8509,19 +9132,21 @@ mod tests {
         syn::parse2::<syn::File>(tokens.clone()).expect("expanded closure param parses");
 
         assert!(rendered.contains(
-            "extern \"C\" fn (* mut :: core :: ffi :: c_void , * const u32 , usize) -> u32"
+            "extern \"C\" fn (* mut :: core :: ffi :: c_void , :: boltffi :: __private :: crossing :: OutOfRustParam < Vec < u32 > , { < Vec < u32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: crossing :: IntoRustReturn < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"
         ));
-        assert!(rendered.contains("let __boltffi_arg0_ptr = __boltffi_arg0 . as_ptr ()"));
-        assert!(rendered.contains("let __boltffi_arg0_len = __boltffi_arg0 . len ()"));
         assert!(rendered.contains(
-            "__boltffi_callback_call (__boltffi_callback_owner . context () , __boltffi_arg0_ptr , __boltffi_arg0_len)"
+            "let ____boltffi_boltffi_arg0_lent = < Vec < u32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: lend (__boltffi_arg0) ;"
+        ));
+        assert!(rendered.contains(
+            "__boltffi_callback_call (__boltffi_callback_owner . context () , < Vec < u32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: lent_param (& ____boltffi_boltffi_arg0_lent))"
         ));
     }
 
     #[test]
     fn wasm_closure_param_expansion_decodes_direct_vector_return() {
         let source = direct_vector_closure_param_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn apply(callback: impl Fn() -> Vec<u32>) -> u32 {
@@ -8534,13 +9159,20 @@ mod tests {
         let rendered = tokens.to_string();
         syn::parse2::<syn::File>(tokens.clone()).expect("expanded closure param parses");
 
-        assert!(rendered.contains("take_return_slot_vec :: < u32 >"));
+        assert!(rendered.contains(
+            "fn __boltffi_callback_closure____closure__to_vec_u32_call (handle : u32) -> :: boltffi :: __private :: FfiBuf"
+        ));
+        assert!(rendered.contains(
+            ":: boltffi :: __private :: crossing :: DirectVec :: < u32 > :: receive_bytes (__boltffi_bytes)"
+        ));
+        assert!(!rendered.contains("take_return_slot_vec"));
     }
 
     #[test]
     fn native_closure_param_expansion_returns_fallible_void_result() {
         let source = fallible_closure_param_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn render(callback: impl Fn() -> Result<(), String>) {
@@ -8556,16 +9188,22 @@ mod tests {
         assert!(
             rendered.contains("__boltffi_callback_call (__boltffi_callback_owner . context ())")
         );
-        assert!(rendered.contains("if __boltffi_error_buf . is_empty () { Ok (()) }"));
         assert!(rendered.contains(
-            ":: boltffi :: __private :: wire :: decode :: < String > (__boltffi_error_bytes)"
+            "unsafe extern \"C\" fn (* mut :: core :: ffi :: c_void) -> :: boltffi :: __private :: FfiFallible < () >"
+        ));
+        assert!(rendered.contains(
+            "match __boltffi_fallible . settle () { Ok (Ok (__boltffi_success)) => Ok (())"
+        ));
+        assert!(rendered.contains(
+            ":: boltffi :: __private :: wire :: decode :: < String , _ > (__boltffi_error_bytes)"
         ));
     }
 
     #[test]
     fn wasm_closure_param_expansion_returns_fallible_void_result() {
         let source = fallible_closure_param_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn render(callback: impl Fn() -> Result<(), String>) {
@@ -8579,22 +9217,23 @@ mod tests {
         syn::parse2::<syn::File>(tokens.clone()).expect("expanded fallible closure param parses");
 
         assert!(rendered.contains(
+            "fn __boltffi_callback_closure____closure__to_result_void_err_string_call (handle : u32) -> :: boltffi :: __private :: FfiFallible < () >"
+        ));
+        assert!(rendered.contains(
             "__boltffi_callback_closure____closure__to_result_void_err_string_call (__boltffi_callback_owner . handle ())"
         ));
-        assert!(rendered.contains("if __boltffi_error_packed == 0 { Ok (()) }"));
-        assert!(
-            rendered
-                .contains(":: boltffi :: __private :: take_packed_bytes (__boltffi_error_packed)")
-        );
+        assert!(rendered.contains("Ok (Ok (__boltffi_success)) => Ok (())"));
         assert!(rendered.contains(
-            ":: boltffi :: __private :: wire :: decode :: < String > (__boltffi_error_bytes . as_slice ())"
+            ":: boltffi :: __private :: wire :: decode :: < String , _ > (__boltffi_error_bytes)"
         ));
+        assert!(!rendered.contains("take_packed_bytes"));
     }
 
     #[test]
-    fn native_closure_param_expansion_writes_fallible_direct_success_out_pointer() {
+    fn native_closure_param_expansion_receives_fallible_direct_success_slot() {
         let source = fallible_i32_closure_param_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn render(callback: impl Fn() -> Result<i32, String>) {
@@ -8607,16 +9246,18 @@ mod tests {
         let rendered = tokens.to_string();
         syn::parse2::<syn::File>(tokens.clone()).expect("expanded fallible closure param parses");
 
-        assert!(rendered.contains("extern \"C\" fn (* mut :: core :: ffi :: c_void , * mut i32) -> :: boltffi :: __private :: FfiBuf"));
-        assert!(rendered.contains("MaybeUninit :: < i32 > :: uninit ()"));
-        assert!(rendered.contains("Ok (unsafe { __boltffi_success . assume_init () })"));
-        assert!(rendered.contains(":: boltffi :: __private :: wire :: decode :: < String >"));
+        assert!(rendered.contains(
+            "extern \"C\" fn (* mut :: core :: ffi :: c_void) -> :: boltffi :: __private :: FfiFallible < :: boltffi :: __private :: crossing :: IntoRustReturn < i32 , { < i32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > >"
+        ));
+        assert!(rendered.contains("Ok (Ok (__boltffi_success)) => Ok (match unsafe { < i32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_return (__boltffi_success) }"));
+        assert!(rendered.contains(":: boltffi :: __private :: wire :: decode :: < String , _ >"));
     }
 
     #[test]
-    fn wasm_closure_param_expansion_writes_fallible_encoded_success_out_pointer() {
+    fn wasm_closure_param_expansion_settles_fallible_encoded_success_from_one_slot() {
         let source = fallible_string_closure_param_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn render(callback: impl Fn() -> Result<String, String>) {
@@ -8629,24 +9270,23 @@ mod tests {
         let rendered = tokens.to_string();
         syn::parse2::<syn::File>(tokens.clone()).expect("expanded fallible closure param parses");
 
-        assert!(rendered.contains("fn __boltffi_callback_closure____closure__to_result_string_err_string_call (handle : u32 , __boltffi_ffi_arg0 : * mut u64) -> u64"));
-        assert!(rendered.contains("MaybeUninit :: < u64 > :: uninit ()"));
         assert!(rendered.contains(
-            ":: boltffi :: __private :: take_packed_bytes (__boltffi_success . assume_init ())"
+            "fn __boltffi_callback_closure____closure__to_result_string_err_string_call (handle : u32) -> :: boltffi :: __private :: FfiFallible < :: boltffi :: __private :: crossing :: IntoRustReturn < String , { < String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > >"
         ));
-        assert!(
-            rendered
-                .contains(":: boltffi :: __private :: take_packed_bytes (__boltffi_error_packed)")
-        );
+        assert!(rendered.contains("match __boltffi_fallible . settle ()"));
+        assert!(rendered.contains("Ok (Ok (__boltffi_success)) => Ok (match unsafe { < String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_return (__boltffi_success) }"));
         assert!(rendered.contains(
-            ":: boltffi :: __private :: wire :: decode :: < String > (__boltffi_error_bytes . as_slice ())"
+            ":: boltffi :: __private :: wire :: decode :: < String , _ > (__boltffi_error_bytes)"
         ));
+        assert!(!rendered.contains("MaybeUninit"));
+        assert!(!rendered.contains("take_packed_bytes"));
     }
 
     #[test]
     fn native_closure_return_expansion_writes_owned_context_out_pointer() {
         let source = closure_return_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn make_callback() -> impl Fn(u32) -> u32 {
@@ -8660,20 +9300,18 @@ mod tests {
         let rendered = tokens.to_string();
 
         assert!(rendered.contains(
-            "pub unsafe extern \"C\" fn boltffi_function_4demo13make_callback (__boltffi_return_out : * mut :: core :: ffi :: c_void) -> :: boltffi :: __private :: FfiStatus"
+            "pub extern \"C\" fn boltffi_function_4demo13make_callback () -> :: boltffi :: __private :: FfiClosure < Option < unsafe extern \"C\" fn (* mut :: core :: ffi :: c_void , :: boltffi :: __private :: crossing :: IntoRustParam < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: crossing :: OutOfRustReturn < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > > , Option < :: boltffi :: __private :: FfiRelease >>"
         ));
         assert!(rendered.contains(
-            "struct __BoltffiClosureReturn__boltffi_closure { invoke : Option < unsafe extern \"C\" fn (* mut :: core :: ffi :: c_void , u32) -> u32 > , context : * mut :: core :: ffi :: c_void , release : Option < unsafe extern \"C\" fn (* mut :: core :: ffi :: c_void) > , }"
-        ));
-        assert!(rendered.contains(
-            "* __boltffi_return_out = __BoltffiClosureReturn__boltffi_closure { invoke : Some (__boltffi_make_callback_closure_call) , context : __boltffi_closure_context , release : Some (__boltffi_make_callback_closure_release) , }"
+            ":: boltffi :: __private :: FfiClosure :: present (:: boltffi :: __private :: FfiClosure :: new (__boltffi_make_callback_closure_call as unsafe extern \"C\" fn (* mut :: core :: ffi :: c_void , :: boltffi :: __private :: crossing :: IntoRustParam < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: crossing :: OutOfRustReturn < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > , __boltffi_closure_context , __boltffi_make_callback_closure_release) ,)"
         ));
     }
 
     #[test]
-    fn wasm_closure_return_expansion_exports_call_free_and_writes_handle() {
+    fn wasm_closure_return_expansion_exports_call_free_and_returns_handle() {
         let source = closure_return_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn make_callback() -> impl Fn(u32) -> u32 {
@@ -8686,24 +9324,27 @@ mod tests {
         syn::parse2::<syn::File>(tokens.clone()).expect("expanded closure return parses");
         let rendered = tokens.to_string();
 
+        assert!(
+            rendered
+                .contains("pub extern \"C\" fn boltffi_function_4demo13make_callback () -> u32")
+        );
         assert!(rendered.contains(
-            "pub unsafe extern \"C\" fn boltffi_function_4demo13make_callback (__boltffi_return_out : * mut u32) -> :: boltffi :: __private :: FfiStatus"
-        ));
-        assert!(rendered.contains(
-            "# [cfg (target_arch = \"wasm32\")] # [unsafe (no_mangle)] pub unsafe extern \"C\" fn boltffi_closure_function_4demo13make_callback_0_call (__boltffi_context : u32 , __boltffi_arg0 : u32) -> u32"
+            "# [cfg (target_arch = \"wasm32\")] # [unsafe (no_mangle)] pub unsafe extern \"C\" fn boltffi_closure_function_4demo13make_callback_0_call (__boltffi_context : u32 , __boltffi_arg0 : :: boltffi :: __private :: crossing :: IntoRustParam < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: crossing :: OutOfRustReturn < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"
         ));
         assert!(rendered.contains(
             "# [cfg (target_arch = \"wasm32\")] # [unsafe (no_mangle)] pub unsafe extern \"C\" fn boltffi_closure_function_4demo13make_callback_0_free (__boltffi_context : u32)"
         ));
         assert!(rendered.contains(
-            "* __boltffi_return_out = Box :: into_raw (Box :: new (Box :: new (__boltffi_closure) as Box < dyn Fn (u32) -> u32 + 'static >)) as usize as u32"
+            "let __boltffi_result = self :: make_callback () ; Box :: into_raw (Box :: new (Box :: new (__boltffi_result) as Box < dyn Fn (u32) -> u32 + 'static >)) as usize as u32 }"
         ));
+        assert!(!rendered.contains("__boltffi_return_out"));
     }
 
     #[test]
     fn native_async_boxed_closure_return_expansion_writes_owned_context_out_pointer() {
         let source = async_boxed_closure_return_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub async fn make_callback() -> Box<dyn Fn(u32) -> u32> {
@@ -8719,17 +9360,18 @@ mod tests {
         assert!(rendered.contains(
             "pub unsafe extern \"C\" fn boltffi_async_function_4demo13make_callback_complete"
         ));
-        assert!(rendered.contains("__boltffi_return_out : * mut :: core :: ffi :: c_void"));
-        assert!(rendered.contains("-> :: boltffi :: __private :: FfiStatus"));
-        assert!(rendered.contains("closure return out pointer is null"));
+        assert!(rendered.contains(
+            "out_status : * mut :: boltffi :: __private :: FfiStatus ,) -> :: boltffi :: __private :: FfiClosure < Option < unsafe extern \"C\" fn (* mut :: core :: ffi :: c_void , :: boltffi :: __private :: crossing :: IntoRustParam < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: crossing :: OutOfRustReturn < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > > , Option < :: boltffi :: __private :: FfiRelease >>"
+        ));
         assert!(rendered.contains("__boltffi_make_callback_closure_call"));
-        assert!(rendered.contains("* __boltffi_return_out = __BoltffiClosureReturn"));
+        assert!(rendered.contains(":: boltffi :: __private :: FfiClosure :: absent ()"));
     }
 
     #[test]
-    fn wasm_async_boxed_closure_return_expansion_writes_wasm_handle_out_pointer() {
+    fn wasm_async_boxed_closure_return_expansion_completes_with_the_wasm_handle() {
         let source = async_boxed_closure_return_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub async fn make_callback() -> Box<dyn Fn(u32) -> u32> {
@@ -8743,19 +9385,21 @@ mod tests {
         let rendered = tokens.to_string();
 
         assert!(rendered.contains(
-            "pub unsafe extern \"C\" fn boltffi_async_function_4demo13make_callback_complete"
+            "pub unsafe extern \"C\" fn boltffi_async_function_4demo13make_callback_complete (handle : :: boltffi :: __private :: RustFutureHandle , out_status : * mut :: boltffi :: __private :: FfiStatus ,) -> u32"
         ));
-        assert!(rendered.contains("__boltffi_return_out : * mut u32"));
-        assert!(rendered.contains("-> :: boltffi :: __private :: FfiStatus"));
-        assert!(rendered.contains("closure return out pointer is null"));
         assert!(rendered.contains("boltffi_closure_"));
-        assert!(rendered.contains("* __boltffi_return_out = Box :: into_raw"));
+        assert!(
+            rendered.contains("Box :: into_raw (Box :: new (__boltffi_result as Box < dyn Fn (u32) -> u32 + 'static >)) as usize as u32")
+        );
+        assert!(rendered.contains("* out_status = status ; } } 0u32"));
+        assert!(!rendered.contains("__boltffi_return_out"));
     }
 
     #[test]
     fn wasm_closure_return_invoke_reads_direct_record_param_from_pointer() {
         let source = closure_return_with_record_param_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn make_callback() -> impl Fn(Point) -> u32 {
@@ -8769,22 +9413,18 @@ mod tests {
         let rendered = tokens.to_string();
 
         assert!(rendered.contains(
-            "pub unsafe extern \"C\" fn boltffi_closure_function_4demo13make_callback_0_call (__boltffi_context : u32 , __boltffi_arg0 : * const u8) -> u32"
+            "pub unsafe extern \"C\" fn boltffi_closure_function_4demo13make_callback_0_call (__boltffi_context : u32 , __boltffi_arg0 : :: boltffi :: __private :: crossing :: IntoRustParam < Point , { < Point as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: crossing :: OutOfRustReturn < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"
         ));
         assert!(rendered.contains(
-            "let __boltffi_arg0 : Point = unsafe { let __boltffi_value = :: core :: ptr :: read_unaligned (__boltffi_arg0 as * const < Point as :: boltffi :: __private :: Passable > :: In) ; < Point as :: boltffi :: __private :: Passable > :: unpack (__boltffi_value) }"
+            "let __boltffi_arg0 = unsafe { < Point as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_param (__boltffi_arg0) }"
         ));
-        assert!(
-            !rendered.contains(
-                "__boltffi_arg0 : < Point as :: boltffi :: __private :: Passable > :: In"
-            )
-        );
     }
 
     #[test]
     fn native_function_pointer_closure_return_expansion_boxes_pointer_context() {
         let source = function_pointer_closure_return_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn make_callback() -> fn(u32) -> u32 {
@@ -8801,22 +9441,20 @@ mod tests {
         let rendered = tokens.to_string();
 
         assert!(rendered.contains(
-            "unsafe extern \"C\" fn __boltffi_make_callback_closure_call (__boltffi_context : * mut :: core :: ffi :: c_void , __boltffi_arg0 : u32) -> u32"
+            "unsafe extern \"C\" fn __boltffi_make_callback_closure_call (__boltffi_context : * mut :: core :: ffi :: c_void , __boltffi_arg0 : :: boltffi :: __private :: crossing :: IntoRustParam < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: crossing :: OutOfRustReturn < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"
         ));
         assert!(
-            rendered.contains(
-                "Box :: new (__boltffi_closure) as Box < dyn Fn (u32) -> u32 + 'static >"
-            )
+            rendered
+                .contains("Box :: new (__boltffi_result) as Box < dyn Fn (u32) -> u32 + 'static >")
         );
-        assert!(rendered.contains(
-            "struct __BoltffiClosureReturn__boltffi_closure { invoke : Option < unsafe extern \"C\" fn (* mut :: core :: ffi :: c_void , u32) -> u32 > , context : * mut :: core :: ffi :: c_void , release : Option < unsafe extern \"C\" fn (* mut :: core :: ffi :: c_void) > , }"
-        ));
+        assert!(rendered.contains("-> :: boltffi :: __private :: FfiClosure < Option < unsafe extern \"C\" fn (* mut :: core :: ffi :: c_void , :: boltffi :: __private :: crossing :: IntoRustParam < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: crossing :: OutOfRustReturn < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > > , Option < :: boltffi :: __private :: FfiRelease >>"));
     }
 
     #[test]
     fn wasm_function_pointer_closure_return_expansion_boxes_pointer_context() {
         let source = function_pointer_closure_return_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn make_callback() -> fn(u32) -> u32 {
@@ -8833,17 +9471,18 @@ mod tests {
         let rendered = tokens.to_string();
 
         assert!(rendered.contains(
-            "# [cfg (target_arch = \"wasm32\")] # [unsafe (no_mangle)] pub unsafe extern \"C\" fn boltffi_closure_function_4demo13make_callback_0_call (__boltffi_context : u32 , __boltffi_arg0 : u32) -> u32"
+            "# [cfg (target_arch = \"wasm32\")] # [unsafe (no_mangle)] pub unsafe extern \"C\" fn boltffi_closure_function_4demo13make_callback_0_call (__boltffi_context : u32 , __boltffi_arg0 : :: boltffi :: __private :: crossing :: IntoRustParam < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: crossing :: OutOfRustReturn < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"
         ));
         assert!(rendered.contains(
-            "* __boltffi_return_out = Box :: into_raw (Box :: new (Box :: new (__boltffi_closure) as Box < dyn Fn (u32) -> u32 + 'static >)) as usize as u32"
+            "pub extern \"C\" fn boltffi_function_4demo13make_callback () -> u32 { let __boltffi_result = self :: make_callback () ; Box :: into_raw (Box :: new (Box :: new (__boltffi_result) as Box < dyn Fn (u32) -> u32 + 'static >)) as usize as u32 }"
         ));
     }
 
     #[test]
     fn native_closure_return_invoke_accepts_closure_parameter() {
         let source = closure_return_with_closure_param_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn make_runner() -> impl Fn(Box<dyn Fn(u32) -> u32>) -> u32 {
@@ -8857,14 +9496,14 @@ mod tests {
         let rendered = tokens.to_string();
 
         assert!(rendered.contains(
-            "unsafe extern \"C\" fn __boltffi_make_runner_closure_call (__boltffi_context : * mut :: core :: ffi :: c_void , __boltffi_arg0_call : unsafe extern \"C\" fn (* mut :: core :: ffi :: c_void , u32) -> u32 , __boltffi_arg0_context : * mut :: core :: ffi :: c_void , __boltffi_arg0_release : unsafe extern \"C\" fn (* mut :: core :: ffi :: c_void)) -> u32"
+            "unsafe extern \"C\" fn __boltffi_make_runner_closure_call (__boltffi_context : * mut :: core :: ffi :: c_void , __boltffi_arg0_closure : :: boltffi :: __private :: FfiClosure < unsafe extern \"C\" fn (* mut :: core :: ffi :: c_void , :: boltffi :: __private :: crossing :: OutOfRustParam < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: crossing :: IntoRustReturn < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > >) -> :: boltffi :: __private :: crossing :: OutOfRustReturn < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"
         ));
         assert!(rendered.contains(
             "let __boltffi_arg0 : Box < dyn Fn (u32) -> u32 > = Box :: new (move | __boltffi_arg0 : u32 |"
         ));
         assert!(
             rendered.contains(
-                "__boltffi_arg0_call (__boltffi_arg0_owner . context () , __boltffi_arg0)"
+                "__boltffi_arg0_call (__boltffi_arg0_owner . context () , < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: lent_param (& ____boltffi_boltffi_arg0_lent))"
             )
         );
     }
@@ -8872,7 +9511,8 @@ mod tests {
     #[test]
     fn wasm_closure_return_invoke_accepts_closure_parameter() {
         let source = closure_return_with_closure_param_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn make_runner() -> impl Fn(Box<dyn Fn(u32) -> u32>) -> u32 {
@@ -8886,20 +9526,21 @@ mod tests {
         let rendered = tokens.to_string();
 
         assert!(rendered.contains(
-            "pub unsafe extern \"C\" fn boltffi_closure_function_4demo11make_runner_0_call (__boltffi_context : u32 , __boltffi_arg0 : u32) -> u32"
+            "pub unsafe extern \"C\" fn boltffi_closure_function_4demo11make_runner_0_call (__boltffi_context : u32 , __boltffi_arg0 : u32) -> :: boltffi :: __private :: crossing :: OutOfRustReturn < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"
         ));
         assert!(rendered.contains(
-            "unsafe extern \"C\" { fn __boltffi_callback_closure____closure__u32_to_u32_call (handle : u32 , __boltffi_ffi_arg0 : u32) -> u32 ; fn __boltffi_callback_closure____closure__u32_to_u32_free (handle : u32) ; }"
+            "unsafe extern \"C\" { fn __boltffi_callback_closure____closure__u32_to_u32_call (handle : u32 , __boltffi_ffi_arg0 : :: boltffi :: __private :: crossing :: OutOfRustParam < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: crossing :: IntoRustReturn < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > ; fn __boltffi_callback_closure____closure__u32_to_u32_free (handle : u32) ; }"
         ));
         assert!(rendered.contains(
-            "__boltffi_callback_closure____closure__u32_to_u32_call (__boltffi_arg0_owner . handle () , __boltffi_arg0)"
+            "__boltffi_callback_closure____closure__u32_to_u32_call (__boltffi_arg0_owner . handle () , < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: lent_param (& ____boltffi_boltffi_arg0_lent))"
         ));
     }
 
     #[test]
     fn native_encoded_closure_return_invoke_decodes_arg_and_returns_buffer() {
         let source = string_closure_return_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn make_mapper() -> impl Fn(String) -> String {
@@ -8913,23 +9554,19 @@ mod tests {
         let rendered = tokens.to_string();
 
         assert!(rendered.contains(
-            "unsafe extern \"C\" fn __boltffi_make_mapper_closure_call (__boltffi_context : * mut :: core :: ffi :: c_void , __boltffi_arg0_ptr : * const u8 , __boltffi_arg0_len : usize) -> :: boltffi :: __private :: FfiBuf"
+            "unsafe extern \"C\" fn __boltffi_make_mapper_closure_call (__boltffi_context : * mut :: core :: ffi :: c_void , __boltffi_arg0 : :: boltffi :: __private :: crossing :: IntoRustParam < String , { < String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: crossing :: OutOfRustReturn < String , { < String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"
         ));
-        assert!(rendered.contains("let __boltffi_arg0 : String = {"));
-        assert!(
-            rendered.contains(
-                ":: boltffi :: __private :: wire :: decode :: < String > (__boltffi_bytes)"
-            )
-        );
+        assert!(rendered.contains("let __boltffi_arg0 = unsafe { < String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_param (__boltffi_arg0) } ;"));
         assert!(rendered.contains(
-            ":: boltffi :: __private :: FfiBuf :: wire_encode_owned_string (__boltffi_result)"
+            "< String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return ("
         ));
     }
 
     #[test]
-    fn native_closure_return_invoke_encodes_custom_return_through_repr() {
+    fn native_closure_return_invoke_hands_back_a_custom_as_its_representation() {
         let source = custom_closure_return_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn make_clock() -> impl Fn() -> Timestamp {
@@ -8942,20 +9579,19 @@ mod tests {
         let rendered = tokens.to_string();
         syn::parse2::<syn::File>(tokens.clone()).expect("expanded custom closure return parses");
 
-        assert!(
-            rendered.contains("let __boltffi_wire = (timestamp_into_ffi) (& __boltffi_result)")
-        );
-        assert!(
-            rendered
-                .contains(":: boltffi :: __private :: FfiBuf :: wire_encode (& __boltffi_wire)")
-        );
-        assert!(!rendered.contains("FfiBuf :: wire_encode (& __boltffi_result)"));
+        assert!(rendered.contains(
+            "fn __boltffi_make_clock_closure_call (__boltffi_context : * mut :: core :: ffi :: c_void ,) -> :: boltffi :: __private :: crossing :: OutOfRustReturn < Timestamp , { < Timestamp as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"
+        ));
+        assert!(rendered.contains(&format!("{} :: send_return (", crosses_as("Timestamp"))));
+        assert!(!rendered.contains("timestamp_into_ffi"));
+        assert!(!rendered.contains("wire_encode"));
     }
 
     #[test]
-    fn wasm_encoded_closure_return_invoke_decodes_arg_and_returns_packed_buffer() {
+    fn wasm_encoded_closure_return_invoke_decodes_arg_and_returns_buffer_by_value() {
         let source = string_closure_return_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn make_mapper() -> impl Fn(String) -> String {
@@ -8969,23 +9605,18 @@ mod tests {
         let rendered = tokens.to_string();
 
         assert!(rendered.contains(
-            "# [cfg (target_arch = \"wasm32\")] # [unsafe (no_mangle)] pub unsafe extern \"C\" fn boltffi_closure_function_4demo11make_mapper_0_call (__boltffi_context : u32 , __boltffi_arg0_ptr : * const u8 , __boltffi_arg0_len : usize) -> u64"
+            "# [cfg (target_arch = \"wasm32\")] # [unsafe (no_mangle)] pub unsafe extern \"C\" fn boltffi_closure_function_4demo11make_mapper_0_call (__boltffi_context : u32 , __boltffi_arg0 : :: boltffi :: __private :: crossing :: IntoRustParam < String , { < String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: crossing :: OutOfRustReturn < String , { < String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"
         ));
-        assert!(rendered.contains("let __boltffi_arg0 : String = {"));
-        assert!(
-            rendered.contains(
-                ":: boltffi :: __private :: wire :: decode :: < String > (__boltffi_bytes)"
-            )
-        );
-        assert!(rendered.contains(
-            ":: boltffi :: __private :: FfiBuf :: wire_encode_owned_string (__boltffi_result) . into_packed ()"
-        ));
+        assert!(rendered.contains("let __boltffi_arg0 = unsafe { < String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_param (__boltffi_arg0) } ;"));
+        assert!(rendered.contains("let __boltffi_result = __boltffi_closure (__boltffi_arg0) ; < String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return (__boltffi_result)"));
+        assert!(!rendered.contains("into_packed"));
     }
 
     #[test]
-    fn native_result_closure_return_expansion_writes_closure_success_and_encoded_error() {
+    fn native_result_closure_return_expansion_writes_closure_in_fallible_slot() {
         let source = result_closure_return_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn try_make_callback() -> Result<Box<dyn Fn(u32) -> u32>, String> {
@@ -8999,28 +9630,24 @@ mod tests {
         let rendered = tokens.to_string();
 
         assert!(rendered.contains(
-            "pub unsafe extern \"C\" fn boltffi_function_4demo17try_make_callback (__boltffi_return_out : * mut :: core :: ffi :: c_void) -> :: boltffi :: __private :: FfiBuf"
+            "pub extern \"C\" fn boltffi_function_4demo17try_make_callback () -> :: boltffi :: __private :: FfiFallible < :: boltffi :: __private :: FfiClosure < Option < unsafe extern \"C\" fn (* mut :: core :: ffi :: c_void , :: boltffi :: __private :: crossing :: IntoRustParam < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: crossing :: OutOfRustReturn < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > > , Option < :: boltffi :: __private :: FfiRelease >> >"
         ));
         assert!(rendered.contains(
-            "Ok (__boltffi_success) => { # [repr (C)] struct __BoltffiClosureReturn__boltffi_success"
+            ":: core :: result :: Result :: Ok (__boltffi_success) => { :: boltffi :: __private :: FfiFallible :: succeeded ({ let __boltffi_closure_context = Box :: into_raw (Box :: new (Box :: new (__boltffi_success) as Box < dyn Fn (u32) -> u32 + 'static >))"
         ));
-        assert!(
-            rendered.contains("invoke : Some (__boltffi_try_make_callback_success_closure_call)")
-        );
-        assert!(
-            rendered
-                .contains("release : Some (__boltffi_try_make_callback_success_closure_release)")
-        );
         assert!(rendered.contains(
-            "Err (__boltffi_error) => { :: boltffi :: __private :: FfiBuf :: wire_encode_owned_string (__boltffi_error) }"
+            ":: boltffi :: __private :: FfiClosure :: new (__boltffi_try_make_callback_closure_call as unsafe extern \"C\" fn (* mut :: core :: ffi :: c_void , :: boltffi :: __private :: crossing :: IntoRustParam < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: crossing :: OutOfRustReturn < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > , __boltffi_closure_context , __boltffi_try_make_callback_closure_release)"
         ));
-        assert!(rendered.contains(":: boltffi :: __private :: FfiBuf :: default ()"));
+        assert!(rendered.contains(
+            ":: core :: result :: Result :: Err (__boltffi_error) => { :: boltffi :: __private :: FfiFallible :: failed (:: boltffi :: __private :: FfiBuf :: from_vec (:: boltffi :: __private :: wire :: WireEncode :: < _ > :: into_wire_bytes (__boltffi_error))) }"
+        ));
     }
 
     #[test]
-    fn native_closure_return_invoke_writes_fallible_direct_success_out_pointer() {
+    fn native_closure_return_invoke_returns_fallible_direct_success_slot() {
         let source = fallible_i32_closure_return_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn make_callback() -> impl Fn() -> Result<i32, String> {
@@ -9034,20 +9661,25 @@ mod tests {
         let rendered = tokens.to_string();
 
         assert!(rendered.contains(
-            "unsafe extern \"C\" fn __boltffi_make_callback_closure_call (__boltffi_context : * mut :: core :: ffi :: c_void , __boltffi_success_out : * mut i32) -> :: boltffi :: __private :: FfiBuf"
+            "unsafe extern \"C\" fn __boltffi_make_callback_closure_call (__boltffi_context : * mut :: core :: ffi :: c_void ,) -> :: boltffi :: __private :: FfiFallible < :: boltffi :: __private :: crossing :: OutOfRustReturn < i32 , { < i32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > >"
         ));
-        assert!(rendered.contains("match __boltffi_closure ()"));
-        assert!(rendered.contains("* __boltffi_success_out = __boltffi_success"));
-        assert!(rendered.contains(":: boltffi :: __private :: FfiBuf :: default ()"));
+        assert!(
+            rendered
+                .contains("let __boltffi_result = __boltffi_closure () ; match __boltffi_result")
+        );
         assert!(rendered.contains(
-            "Err (__boltffi_error) => { :: boltffi :: __private :: FfiBuf :: wire_encode_owned_string (__boltffi_error) }"
+            ":: core :: result :: Result :: Ok (__boltffi_success) => { :: boltffi :: __private :: FfiFallible :: succeeded (< i32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return (__boltffi_success)) }"
+        ));
+        assert!(rendered.contains(
+            ":: core :: result :: Result :: Err (__boltffi_error) => { :: boltffi :: __private :: FfiFallible :: failed (:: boltffi :: __private :: FfiBuf :: from_vec (:: boltffi :: __private :: wire :: WireEncode :: < _ > :: into_wire_bytes (__boltffi_error))) }"
         ));
     }
 
     #[test]
-    fn wasm_closure_return_invoke_writes_fallible_encoded_success_out_pointer() {
+    fn wasm_closure_return_invoke_returns_fallible_encoded_success_in_one_slot() {
         let source = fallible_string_closure_return_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn make_mapper() -> impl Fn() -> Result<String, String> {
@@ -9061,21 +9693,27 @@ mod tests {
         let rendered = tokens.to_string();
 
         assert!(rendered.contains(
-            "# [cfg (target_arch = \"wasm32\")] # [unsafe (no_mangle)] pub unsafe extern \"C\" fn boltffi_closure_function_4demo11make_mapper_0_call (__boltffi_context : u32 , __boltffi_success_out : * mut u64) -> u64"
+            "# [cfg (target_arch = \"wasm32\")] # [unsafe (no_mangle)] pub unsafe extern \"C\" fn boltffi_closure_function_4demo11make_mapper_0_call (__boltffi_context : u32 ,) -> :: boltffi :: __private :: FfiFallible < :: boltffi :: __private :: crossing :: OutOfRustReturn < String , { < String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > >"
         ));
-        assert!(rendered.contains("match __boltffi_closure ()"));
+        assert!(
+            rendered
+                .contains("let __boltffi_result = __boltffi_closure () ; match __boltffi_result")
+        );
         assert!(rendered.contains(
-            "* __boltffi_success_out = :: boltffi :: __private :: FfiBuf :: wire_encode_owned_string (__boltffi_success) . into_packed ()"
+            ":: core :: result :: Result :: Ok (__boltffi_success) => { :: boltffi :: __private :: FfiFallible :: succeeded (< String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return (__boltffi_success)) }"
         ));
         assert!(rendered.contains(
-            "Err (__boltffi_error) => { :: boltffi :: __private :: FfiBuf :: wire_encode_owned_string (__boltffi_error) . into_packed () }"
+            ":: core :: result :: Result :: Err (__boltffi_error) => { :: boltffi :: __private :: FfiFallible :: failed (:: boltffi :: __private :: FfiBuf :: from_vec (:: boltffi :: __private :: wire :: WireEncode :: < _ > :: into_wire_bytes (__boltffi_error))) }"
         ));
+        assert!(!rendered.contains("__boltffi_success_out"));
+        assert!(!rendered.contains("into_packed"));
     }
 
     #[test]
     fn wasm_borrowed_class_param_expansion_borrows_required_handle() {
         let source = borrowed_class_param_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn engine_id(engine: &Engine) -> u32 {
@@ -9092,19 +9730,25 @@ mod tests {
                 pub fn engine_id(engine: &Engine) -> u32 {
                     7
                 }
-                #[cfg(target_arch = "wasm32")]
                 #[unsafe(no_mangle)]
                 pub unsafe extern "C" fn boltffi_function_4demo9engine_id(
-                    engine: u32
-                ) -> u32 {
-                    if engine == 0 {
-                        ::boltffi::__private::set_last_error(concat!(stringify!(engine), ": null class handle"));
-                        return <u32 as ::core::default::Default>::default();
-                    }
-                    let engine: &Engine = unsafe {
-                        <Engine as ::boltffi::__private::ClassHandle>::Handle::shared(engine as usize as *mut <Engine as ::boltffi::__private::ClassHandle>::Handle)
+                    engine: ::boltffi::__private::crossing::IntoRustRefParam<Engine, { <Engine as ::boltffi::__private::crossing::CrossesByRef<_>>::KIND }>
+                ) -> ::boltffi::__private::crossing::OutOfRustReturn<u32, { <u32 as ::boltffi::__private::crossing::Crosses<_>>::KIND }> {
+                    let __boltffi_engine_storage = unsafe {
+                        <Engine as ::boltffi::__private::crossing::CrossesByRef<_>>::hold(engine)
                     };
-                    self::engine_id(engine)
+                    let __boltffi_engine_storage = match __boltffi_engine_storage {
+                        Ok(value) => value,
+                        Err(rejected) => {
+                            rejected.record(stringify!(engine));
+                            return < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: rejected_return () ;
+                        }
+                    };
+                    let __boltffi_result =
+                        self::engine_id(<Engine as ::boltffi::__private::crossing::CrossesByRef<_>>::borrow(&__boltffi_engine_storage));
+                    <u32 as ::boltffi::__private::crossing::Crosses<_>>::send_return(
+                        __boltffi_result
+                    )
                 }
             }
             .to_string()
@@ -9112,9 +9756,10 @@ mod tests {
     }
 
     #[test]
-    fn native_result_class_string_expansion_writes_success_handle_out_pointer() {
+    fn native_result_class_string_expansion_returns_handle_in_fallible_slot() {
         let source = result_class_string_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn try_open() -> Result<Engine, String> {
@@ -9128,31 +9773,18 @@ mod tests {
         assert_eq!(
             expansion_string(&tokens),
             quote! {
-                pub fn try_open() -> Result<Engine, String> {
-                    Ok(Engine)
-                }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
-                #[unsafe(no_mangle)]
-                pub unsafe extern "C" fn boltffi_function_4demo8try_open(
-                    __boltffi_return_out: *mut u64
-                ) -> ::boltffi::__private::FfiBuf {
-                    match self::try_open() {
-                        Ok(__boltffi_success) => {
-                            if !__boltffi_return_out.is_null() {
-                                unsafe {
-                                    ::core::ptr::write(
-                                        __boltffi_return_out,
-                                        <Engine as ::boltffi::__private::ClassHandle>::Handle::new(__boltffi_success) as usize as u64
-                                    );
-                                }
-                            }
-                            ::boltffi::__private::FfiBuf::default()
-                        }
-                        Err(__boltffi_error) => {
-                            ::boltffi::__private::FfiBuf::wire_encode_owned_string(__boltffi_error)
-                        }
-                    }
-                }
+                pub fn try_open () -> Result < Engine , String > {
+                Ok (Engine) }
+                # [unsafe (no_mangle)] pub extern "C" fn boltffi_function_4demo8try_open () -> :: boltffi :: __private :: FfiFallible < :: boltffi :: __private :: crossing :: OutOfRustReturn < Engine , {
+                < Engine as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND }
+                > > {
+                let __boltffi_result = self :: try_open () ;
+                match __boltffi_result {
+                :: core :: result :: Result :: Ok (__boltffi_success) => {
+                :: boltffi :: __private :: FfiFallible :: succeeded (< Engine as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return (__boltffi_success)) }
+                :: core :: result :: Result :: Err (__boltffi_error) => {
+                :: boltffi :: __private :: FfiFallible :: failed (:: boltffi :: __private :: FfiBuf :: from_vec (:: boltffi :: __private :: wire :: WireEncode :: < _ > :: into_wire_bytes (__boltffi_error))) }
+                } }
             }
             .to_string()
         );
@@ -9161,7 +9793,8 @@ mod tests {
     #[test]
     fn wasm_option_i32_param_expansion_decodes_nan_sentinel_scalar() {
         let source = option_i32_param_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn set_count(count: Option<i32>) {}
@@ -9174,15 +9807,19 @@ mod tests {
             expansion_string(&tokens),
             quote! {
                 pub fn set_count(count: Option<i32>) {}
-                #[cfg(target_arch = "wasm32")]
                 #[unsafe(no_mangle)]
                 pub unsafe extern "C" fn boltffi_function_4demo9set_count(
-                    count: f64
+                    count: ::boltffi::__private::crossing::IntoRustParam<Option<i32>, { <Option<i32> as ::boltffi::__private::crossing::Crosses<_>>::KIND }>
                 ) -> ::boltffi::__private::FfiStatus {
-                    let count: Option<i32> = if count.is_nan() {
-                        None
-                    } else {
-                        Some(count as _)
+                    let count = unsafe {
+                        <Option<i32> as ::boltffi::__private::crossing::Crosses<_>>::receive_param(count)
+                    };
+                    let count = match count {
+                        Ok(value) => value,
+                        Err(rejected) => {
+                            rejected.record(stringify!(count));
+                            return ::boltffi::__private::FfiStatus::INVALID_ARG;
+                        }
                     };
                     self::set_count(count);
                     ::boltffi::__private::FfiStatus::OK
@@ -9193,9 +9830,10 @@ mod tests {
     }
 
     #[test]
-    fn native_vec_u32_param_expansion_decodes_direct_vector() {
+    fn native_vec_u32_param_expansion_receives_one_span() {
         let source = vec_u32_param_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn sum(values: Vec<u32>) -> u32 {
@@ -9212,23 +9850,26 @@ mod tests {
                 pub fn sum(values: Vec<u32>) -> u32 {
                     values.into_iter().sum()
                 }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
                 pub unsafe extern "C" fn boltffi_function_4demo3sum(
-                    __boltffi_values_ptr: *const u32,
-                    __boltffi_values_len: usize
-                ) -> u32 {
-                    let values: Vec<u32> = if __boltffi_values_ptr.is_null() {
-                        Vec::new()
-                    } else {
-                        unsafe {
-                            ::core::slice::from_raw_parts(
-                                __boltffi_values_ptr,
-                                __boltffi_values_len
-                            )
-                        }.to_vec()
+                    values: ::boltffi::__private::crossing::IntoRustParam<Vec<u32>, { <Vec<u32> as ::boltffi::__private::crossing::Crosses<_>>::KIND }>
+                ) -> ::boltffi::__private::crossing::OutOfRustReturn<u32, { <u32 as ::boltffi::__private::crossing::Crosses<_>>::KIND }> {
+                    let values = unsafe {
+                        <Vec<u32> as ::boltffi::__private::crossing::Crosses<_>>::receive_param(
+                            values
+                        )
                     };
-                    self::sum(values)
+                    let values = match values {
+                        Ok(value) => value,
+                        Err(rejected) => {
+                            rejected.record(stringify!(values));
+                            return < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: rejected_return () ;
+                        }
+                    };
+                    let __boltffi_result = self::sum(values);
+                    <u32 as ::boltffi::__private::crossing::Crosses<_>>::send_return(
+                        __boltffi_result
+                    )
                 }
             }
             .to_string()
@@ -9236,9 +9877,10 @@ mod tests {
     }
 
     #[test]
-    fn native_vec_record_param_expansion_decodes_passable_vector() {
+    fn native_vec_record_param_expansion_receives_one_span() {
         let source = vec_point_param_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn count_points(points: Vec<Point>) -> u32 {
@@ -9255,36 +9897,26 @@ mod tests {
                 pub fn count_points(points: Vec<Point>) -> u32 {
                     points.len() as u32
                 }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
                 pub unsafe extern "C" fn boltffi_function_4demo12count_points(
-                    __boltffi_points_ptr: *const u8,
-                    __boltffi_points_len: usize
-                ) -> u32 {
-                    let points: Vec<Point> = if __boltffi_points_ptr.is_null() {
-                        Vec::new()
-                    } else {
-                        let raw_byte_len = __boltffi_points_len;
-                        let element_size =
-                            ::core::mem::size_of::<<Point as ::boltffi::__private::Passable>::In>();
-                        if raw_byte_len % element_size == 0 {
-                            unsafe {
-                                <Point as ::boltffi::__private::VecTransport>::unpack_vec(
-                                    __boltffi_points_ptr,
-                                    raw_byte_len
-                                )
-                            }
-                        } else {
-                            ::boltffi::__private::set_last_error(format!(
-                                "invalid byte length {} for Vec<{}>: not divisible by element size {}",
-                                raw_byte_len,
-                                ::core::any::type_name::<Point>(),
-                                element_size
-                            ));
-                            return <u32 as ::core::default::Default>::default();
+                    points: ::boltffi::__private::crossing::IntoRustParam<Vec<Point>, { <Vec<Point> as ::boltffi::__private::crossing::Crosses<_>>::KIND }>
+                ) -> ::boltffi::__private::crossing::OutOfRustReturn<u32, { <u32 as ::boltffi::__private::crossing::Crosses<_>>::KIND }> {
+                    let points = unsafe {
+                        <Vec<Point> as ::boltffi::__private::crossing::Crosses<_>>::receive_param(
+                            points
+                        )
+                    };
+                    let points = match points {
+                        Ok(value) => value,
+                        Err(rejected) => {
+                            rejected.record(stringify!(points));
+                            return < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: rejected_return () ;
                         }
                     };
-                    self::count_points(points)
+                    let __boltffi_result = self::count_points(points);
+                    <u32 as ::boltffi::__private::crossing::Crosses<_>>::send_return(
+                        __boltffi_result
+                    )
                 }
             }
             .to_string()
@@ -9294,7 +9926,8 @@ mod tests {
     #[test]
     fn direct_record_return_expansion_packs_passable_output() {
         let source = direct_record_return_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn origin() -> Point {
@@ -9311,10 +9944,13 @@ mod tests {
                 pub fn origin() -> Point {
                     Point { x: 0.0 }
                 }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
-                pub extern "C" fn boltffi_function_4demo6origin() -> <Point as ::boltffi::__private::Passable>::Out {
-                    <Point as ::boltffi::__private::Passable>::pack(self::origin())
+                pub extern "C" fn boltffi_function_4demo6origin()
+                -> ::boltffi::__private::crossing::OutOfRustReturn<Point, { <Point as ::boltffi::__private::crossing::Crosses<_>>::KIND }> {
+                    let __boltffi_result = self::origin();
+                    <Point as ::boltffi::__private::crossing::Crosses<_>>::send_return(
+                        __boltffi_result
+                    )
                 }
             }
             .to_string()
@@ -9322,9 +9958,10 @@ mod tests {
     }
 
     #[test]
-    fn wasm_direct_record_return_expansion_writes_explicit_out_pointer() {
+    fn wasm_direct_record_return_expansion_returns_the_record_by_value() {
         let source = direct_record_return_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn origin() -> Point {
@@ -9341,20 +9978,11 @@ mod tests {
                 pub fn origin() -> Point {
                     Point { x: 0.0 }
                 }
-                #[cfg(target_arch = "wasm32")]
                 #[unsafe(no_mangle)]
-                pub unsafe extern "C" fn boltffi_function_4demo6origin(
-                    __boltffi_return_out: *mut <Point as ::boltffi::__private::Passable>::Out
-                ) {
-                    let __boltffi_result: Point = self::origin();
-                    if !__boltffi_return_out.is_null() {
-                        unsafe {
-                            ::core::ptr::write(
-                                __boltffi_return_out,
-                                <Point as ::boltffi::__private::Passable>::pack(__boltffi_result),
-                            );
-                        }
-                    }
+                pub extern "C" fn boltffi_function_4demo6origin(
+                ) -> ::boltffi::__private::crossing::OutOfRustReturn<Point, { <Point as ::boltffi::__private::crossing::Crosses<_>>::KIND }> {
+                    let __boltffi_result = self::origin();
+                    <Point as ::boltffi::__private::crossing::Crosses<_>>::send_return(__boltffi_result)
                 }
             }
             .to_string()
@@ -9362,9 +9990,10 @@ mod tests {
     }
 
     #[test]
-    fn native_result_i32_string_expansion_writes_success_out_pointer() {
+    fn native_result_i32_string_expansion_returns_one_fallible_slot() {
         let source = result_i32_string_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn try_count() -> Result<i32, String> {
@@ -9378,40 +10007,28 @@ mod tests {
         assert_eq!(
             expansion_string(&tokens),
             quote! {
-                pub fn try_count() -> Result<i32, String> {
-                    Ok(7)
-                }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
-                #[unsafe(no_mangle)]
-                pub unsafe extern "C" fn boltffi_function_4demo9try_count(
-                    __boltffi_return_out: *mut i32
-                ) -> ::boltffi::__private::FfiBuf {
-                    match self::try_count() {
-                        Ok(__boltffi_success) => {
-                            if !__boltffi_return_out.is_null() {
-                                unsafe {
-                                    ::core::ptr::write(
-                                        __boltffi_return_out,
-                                        __boltffi_success
-                                    );
-                                }
-                            }
-                            ::boltffi::__private::FfiBuf::default()
-                        }
-                        Err(__boltffi_error) => {
-                            ::boltffi::__private::FfiBuf::wire_encode_owned_string(__boltffi_error)
-                        }
-                    }
-                }
+                pub fn try_count () -> Result < i32 , String > {
+                Ok (7) }
+                # [unsafe (no_mangle)] pub extern "C" fn boltffi_function_4demo9try_count () -> :: boltffi :: __private :: FfiFallible < :: boltffi :: __private :: crossing :: OutOfRustReturn < i32 , {
+                < i32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND }
+                > > {
+                let __boltffi_result = self :: try_count () ;
+                match __boltffi_result {
+                :: core :: result :: Result :: Ok (__boltffi_success) => {
+                :: boltffi :: __private :: FfiFallible :: succeeded (< i32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return (__boltffi_success)) }
+                :: core :: result :: Result :: Err (__boltffi_error) => {
+                :: boltffi :: __private :: FfiFallible :: failed (:: boltffi :: __private :: FfiBuf :: from_vec (:: boltffi :: __private :: wire :: WireEncode :: < _ > :: into_wire_bytes (__boltffi_error))) }
+                } }
             }
             .to_string()
         );
     }
 
     #[test]
-    fn wasm_result_unit_string_expansion_returns_encoded_error_status() {
+    fn wasm_result_unit_string_expansion_returns_a_unit_fallible_slot() {
         let source = result_unit_string_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn try_ping() -> Result<(), String> {
@@ -9425,30 +10042,28 @@ mod tests {
         assert_eq!(
             expansion_string(&tokens),
             quote! {
-                pub fn try_ping() -> Result<(), String> {
-                    Ok(())
-                }
-                #[cfg(target_arch = "wasm32")]
-                #[unsafe(no_mangle)]
-                pub extern "C" fn boltffi_function_4demo8try_ping() -> u64 {
-                    match self::try_ping() {
-                        Ok(()) => {
-                            ::boltffi::__private::FfiBuf::EMPTY_PACKED
-                        }
-                        Err(__boltffi_error) => {
-                            ::boltffi::__private::FfiBuf::wire_encode_owned_string(__boltffi_error).into_packed()
-                        }
-                    }
-                }
+                pub fn try_ping () -> Result < () , String > {
+                Ok (()) }
+                # [unsafe (no_mangle)] pub extern "C" fn boltffi_function_4demo8try_ping () -> :: boltffi :: __private :: FfiFallible < :: boltffi :: __private :: crossing :: OutOfRustReturn < () , {
+                < () as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND }
+                > > {
+                let __boltffi_result = self :: try_ping () ;
+                match __boltffi_result {
+                :: core :: result :: Result :: Ok (__boltffi_success) => {
+                :: boltffi :: __private :: FfiFallible :: succeeded (< () as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return (__boltffi_success)) }
+                :: core :: result :: Result :: Err (__boltffi_error) => {
+                :: boltffi :: __private :: FfiFallible :: failed (:: boltffi :: __private :: FfiBuf :: from_vec (:: boltffi :: __private :: wire :: WireEncode :: < _ > :: into_wire_bytes (__boltffi_error))) }
+                } }
             }
             .to_string()
         );
     }
 
     #[test]
-    fn wasm_result_string_string_expansion_writes_encoded_success_out_pointer() {
+    fn wasm_result_string_string_expansion_returns_one_fallible_slot() {
         let source = result_string_string_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn try_greet() -> Result<String, String> {
@@ -9462,42 +10077,28 @@ mod tests {
         assert_eq!(
             expansion_string(&tokens),
             quote! {
-                pub fn try_greet() -> Result<String, String> {
-                    Ok(String::from("hello"))
-                }
-                #[cfg(target_arch = "wasm32")]
-                #[unsafe(no_mangle)]
-                pub unsafe extern "C" fn boltffi_function_4demo9try_greet(
-                    __boltffi_return_out: *mut u64
-                ) -> u64 {
-                    match self::try_greet() {
-                        Ok(__boltffi_success) => {
-                            if !__boltffi_return_out.is_null() {
-                                unsafe {
-                                    ::core::ptr::write(
-                                        __boltffi_return_out,
-                                        ::boltffi::__private::FfiBuf::from_vec(
-                                            __boltffi_success.into_bytes()
-                                        ).into_packed()
-                                    );
-                                }
-                            }
-                            ::boltffi::__private::FfiBuf::EMPTY_PACKED
-                        }
-                        Err(__boltffi_error) => {
-                            ::boltffi::__private::FfiBuf::wire_encode_owned_string(__boltffi_error).into_packed()
-                        }
-                    }
-                }
+                pub fn try_greet () -> Result < String , String > {
+                Ok (String :: from ("hello")) }
+                # [unsafe (no_mangle)] pub extern "C" fn boltffi_function_4demo9try_greet () -> :: boltffi :: __private :: FfiFallible < :: boltffi :: __private :: crossing :: OutOfRustReturn < String , {
+                < String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND }
+                > > {
+                let __boltffi_result = self :: try_greet () ;
+                match __boltffi_result {
+                :: core :: result :: Result :: Ok (__boltffi_success) => {
+                :: boltffi :: __private :: FfiFallible :: succeeded (< String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return (__boltffi_success)) }
+                :: core :: result :: Result :: Err (__boltffi_error) => {
+                :: boltffi :: __private :: FfiFallible :: failed (:: boltffi :: __private :: FfiBuf :: from_vec (:: boltffi :: __private :: wire :: WireEncode :: < _ > :: into_wire_bytes (__boltffi_error))) }
+                } }
             }
             .to_string()
         );
     }
 
     #[test]
-    fn native_option_i32_return_expansion_returns_encoded_option_buffer() {
+    fn native_option_i32_return_expansion_returns_one_option_slot() {
         let source = option_i32_return_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn maybe_count() -> Option<i32> {
@@ -9514,11 +10115,10 @@ mod tests {
                 pub fn maybe_count() -> Option<i32> {
                     Some(7)
                 }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
-                pub extern "C" fn boltffi_function_4demo11maybe_count() -> ::boltffi::__private::FfiBuf {
-                    let __boltffi_result: Option<i32> = self::maybe_count();
-                    ::boltffi::__private::FfiBuf::wire_encode(&__boltffi_result)
+                pub extern "C" fn boltffi_function_4demo11maybe_count() -> ::boltffi::__private::crossing::OutOfRustReturn<Option<i32>, { <Option<i32> as ::boltffi::__private::crossing::Crosses<_>>::KIND }> {
+                    let __boltffi_result = self::maybe_count();
+                    <Option<i32> as ::boltffi::__private::crossing::Crosses<_>>::send_return(__boltffi_result)
                 }
             }
             .to_string()
@@ -9526,9 +10126,10 @@ mod tests {
     }
 
     #[test]
-    fn wasm_async_option_c_style_enum_return_packs_the_discriminant() {
+    fn wasm_async_option_c_style_enum_return_crosses_as_the_enum_declares() {
         let source = async_option_status_return_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub async fn maybe_status() -> Option<Status> {
@@ -9536,20 +10137,32 @@ mod tests {
             }
         };
 
-        let tokens =
+        let function =
             expand_function(&expansion, &source.functions[0], syntax).expect("expanded function");
-        let rendered = tokens.to_string();
+        let enumeration = expand_enumeration(&source, &expansion, &source.enums[0])
+            .expect("expanded enum")
+            .to_string();
+        let function = function.to_string();
 
         assert!(
-            rendered.contains("Passable :: pack"),
-            "async optional enum return must pack the discriminant: {rendered}"
+            function.contains(
+                "< Option < Status > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return (__boltffi_result)"
+            ),
+            "async optional enum return must cross through the option: {function}"
+        );
+        assert!(
+            enumeration.contains(
+                "impl :: boltffi :: __private :: crossing :: CrossesInOption < Status > for Status { type As = :: boltffi :: __private :: crossing :: OptionalEnum < Status > ; }"
+            ),
+            "a C-style enum must return its option in the slot of its discriminant on wasm32: {enumeration}"
         );
     }
 
     #[test]
     fn wasm_option_i32_return_expansion_returns_nan_sentinel_scalar() {
         let source = option_i32_return_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn maybe_count() -> Option<i32> {
@@ -9566,14 +10179,11 @@ mod tests {
                 pub fn maybe_count() -> Option<i32> {
                     Some(7)
                 }
-                #[cfg(target_arch = "wasm32")]
                 #[unsafe(no_mangle)]
-                pub extern "C" fn boltffi_function_4demo11maybe_count() -> f64 {
-                    let __boltffi_result: Option<i32> = self::maybe_count();
-                    match __boltffi_result {
-                        Some(__boltffi_value) => __boltffi_value as f64,
-                        None => f64::NAN,
-                    }
+                pub extern "C" fn boltffi_function_4demo11maybe_count(
+                ) -> ::boltffi::__private::crossing::OutOfRustReturn<Option<i32>, { <Option<i32> as ::boltffi::__private::crossing::Crosses<_>>::KIND }> {
+                    let __boltffi_result = self::maybe_count();
+                    <Option<i32> as ::boltffi::__private::crossing::Crosses<_>>::send_return(__boltffi_result)
                 }
             }
             .to_string()
@@ -9583,7 +10193,8 @@ mod tests {
     #[test]
     fn wasm_option_f64_return_expansion_tracks_nan_presence() {
         let source = option_f64_return_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn maybe_ratio() -> Option<f64> {
@@ -9595,16 +10206,19 @@ mod tests {
             expand_function(&expansion, &source.functions[0], syntax).expect("expanded function");
         let rendered = tokens.to_string();
 
-        assert!(rendered.contains("extern \"C\" fn boltffi_function_4demo11maybe_ratio () -> f64"));
-        assert!(rendered.contains("if __boltffi_value . is_nan ()"));
-        assert!(rendered.contains("write_option_f64_presence (true)"));
-        assert!(rendered.contains("write_option_f64_presence (false)"));
+        assert!(rendered.contains(
+            "extern \"C\" fn boltffi_function_4demo11maybe_ratio () -> :: boltffi :: __private :: crossing :: OutOfRustReturn < Option < f64 > , { < Option < f64 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"
+        ));
+        assert!(rendered.contains(
+            "< Option < f64 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return (__boltffi_result)"
+        ));
     }
 
     #[test]
-    fn native_vec_i32_return_expansion_returns_direct_vector_buffer() {
+    fn native_vec_i32_return_expansion_sends_direct_vector_buffer() {
         let source = vec_i32_return_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn numbers() -> Vec<i32> {
@@ -9621,11 +10235,13 @@ mod tests {
                 pub fn numbers() -> Vec<i32> {
                     vec![1, 2, 3]
                 }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
-                pub extern "C" fn boltffi_function_4demo7numbers() -> ::boltffi::__private::FfiBuf {
+                pub extern "C" fn boltffi_function_4demo7numbers()
+                    -> ::boltffi::__private::crossing::OutOfRustReturn<Vec<i32>, { <Vec<i32> as ::boltffi::__private::crossing::Crosses<_>>::KIND }> {
                     let __boltffi_result = self::numbers();
-                    <i32 as ::boltffi::__private::VecTransport>::pack_vec(__boltffi_result)
+                    <Vec<i32> as ::boltffi::__private::crossing::Crosses<_>>::send_return(
+                        __boltffi_result
+                    )
                 }
             }
             .to_string()
@@ -9633,9 +10249,10 @@ mod tests {
     }
 
     #[test]
-    fn wasm_vec_i32_return_expansion_writes_direct_vector_return_slot() {
+    fn wasm_vec_i32_return_expansion_returns_the_vector_buffer_by_value() {
         let source = vec_i32_return_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn numbers() -> Vec<i32> {
@@ -9652,19 +10269,11 @@ mod tests {
                 pub fn numbers() -> Vec<i32> {
                     vec![1, 2, 3]
                 }
-                #[cfg(target_arch = "wasm32")]
                 #[unsafe(no_mangle)]
-                pub extern "C" fn boltffi_function_4demo7numbers() {
+                pub extern "C" fn boltffi_function_4demo7numbers(
+                ) -> ::boltffi::__private::crossing::OutOfRustReturn<Vec<i32>, { <Vec<i32> as ::boltffi::__private::crossing::Crosses<_>>::KIND }> {
                     let __boltffi_result = self::numbers();
-                    let __boltffi_buf =
-                        <i32 as ::boltffi::__private::VecTransport>::pack_vec(__boltffi_result);
-                    ::boltffi::__private::write_return_slot(
-                        __boltffi_buf.as_ptr() as u32,
-                        __boltffi_buf.len() as u32,
-                        __boltffi_buf.cap() as u32,
-                        __boltffi_buf.align() as u32
-                    );
-                    core::mem::forget(__boltffi_buf);
+                    <Vec<i32> as ::boltffi::__private::crossing::Crosses<_>>::send_return(__boltffi_result)
                 }
             }
             .to_string()
@@ -9674,7 +10283,8 @@ mod tests {
     #[test]
     fn native_string_return_expansion_returns_buffer() {
         let source = string_return_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn greet() -> String {
@@ -9691,11 +10301,13 @@ mod tests {
                 pub fn greet() -> String {
                     String::from("hello")
                 }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
-                pub extern "C" fn boltffi_function_4demo5greet() -> ::boltffi::__private::FfiBuf {
-                    let __boltffi_result: String = self::greet();
-                    ::boltffi::__private::FfiBuf::wire_encode_owned_string(__boltffi_result)
+                pub extern "C" fn boltffi_function_4demo5greet()
+                -> ::boltffi::__private::crossing::OutOfRustReturn<String, { <String as ::boltffi::__private::crossing::Crosses<_>>::KIND }> {
+                    let __boltffi_result = self::greet();
+                    <String as ::boltffi::__private::crossing::Crosses<_>>::send_return(
+                        __boltffi_result
+                    )
                 }
             }
             .to_string()
@@ -9703,9 +10315,10 @@ mod tests {
     }
 
     #[test]
-    fn wasm_string_return_expansion_returns_packed_buffer() {
+    fn wasm_string_return_expansion_returns_the_buffer_by_value() {
         let source = string_return_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn greet() -> String {
@@ -9722,11 +10335,11 @@ mod tests {
                 pub fn greet() -> String {
                     String::from("hello")
                 }
-                #[cfg(target_arch = "wasm32")]
                 #[unsafe(no_mangle)]
-                pub extern "C" fn boltffi_function_4demo5greet() -> u64 {
-                    let __boltffi_result: String = self::greet();
-                    ::boltffi::__private::FfiBuf::from_vec(__boltffi_result.into_bytes()).into_packed()
+                pub extern "C" fn boltffi_function_4demo5greet(
+                ) -> ::boltffi::__private::crossing::OutOfRustReturn<String, { <String as ::boltffi::__private::crossing::Crosses<_>>::KIND }> {
+                    let __boltffi_result = self::greet();
+                    <String as ::boltffi::__private::crossing::Crosses<_>>::send_return(__boltffi_result)
                 }
             }
             .to_string()
@@ -9736,7 +10349,8 @@ mod tests {
     #[test]
     fn native_bytes_return_expansion_keeps_wire_framing() {
         let source = bytes_return_contract();
-        let lowered = lower_with_declarations::<Native>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn payload() -> Vec<u8> {
@@ -9753,11 +10367,13 @@ mod tests {
                 pub fn payload() -> Vec<u8> {
                     vec![1, 2, 3]
                 }
-                #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
                 #[unsafe(no_mangle)]
-                pub extern "C" fn boltffi_function_4demo7payload() -> ::boltffi::__private::FfiBuf {
-                    let __boltffi_result: Vec<u8> = self::payload();
-                    ::boltffi::__private::FfiBuf::wire_encode_owned_bytes(__boltffi_result)
+                pub extern "C" fn boltffi_function_4demo7payload()
+                -> ::boltffi::__private::crossing::OutOfRustReturn<Vec<u8>, { <Vec<u8> as ::boltffi::__private::crossing::Crosses<_>>::KIND }> {
+                    let __boltffi_result = self::payload();
+                    <Vec<u8> as ::boltffi::__private::crossing::Crosses<_>>::send_return(
+                        __boltffi_result
+                    )
                 }
             }
             .to_string()
@@ -9767,7 +10383,8 @@ mod tests {
     #[test]
     fn wasm_bytes_return_expansion_hands_back_the_buffer_unframed() {
         let source = bytes_return_contract();
-        let lowered = lower_with_declarations::<Wasm32>(&source).expect("lowered bindings");
+        let lowered = lower_with_declarations::<Wasm32>(&boltffi_testing::compiled(source.clone()))
+            .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
         let syntax = syn::parse_quote! {
             pub fn payload() -> Vec<u8> {
@@ -9784,11 +10401,11 @@ mod tests {
                 pub fn payload() -> Vec<u8> {
                     vec![1, 2, 3]
                 }
-                #[cfg(target_arch = "wasm32")]
                 #[unsafe(no_mangle)]
-                pub extern "C" fn boltffi_function_4demo7payload() -> u64 {
-                    let __boltffi_result: Vec<u8> = self::payload();
-                    ::boltffi::__private::FfiBuf::from_vec(__boltffi_result).into_packed()
+                pub extern "C" fn boltffi_function_4demo7payload(
+                ) -> ::boltffi::__private::crossing::OutOfRustReturn<Vec<u8>, { <Vec<u8> as ::boltffi::__private::crossing::Crosses<_>>::KIND }> {
+                    let __boltffi_result = self::payload();
+                    <Vec<u8> as ::boltffi::__private::crossing::Crosses<_>>::send_return(__boltffi_result)
                 }
             }
             .to_string()

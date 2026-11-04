@@ -24,7 +24,6 @@ impl CarrierTokens {
                 ty: quote! { ::boltffi::__private::CallbackHandle },
                 zero: quote! { ::boltffi::__private::CallbackHandle::NULL },
             }),
-            _ => Err(Error::UnsupportedExpansion("unknown native handle carrier")),
         }
     }
 
@@ -34,7 +33,6 @@ impl CarrierTokens {
                 ty: quote! { u32 },
                 zero: quote! { 0 },
             }),
-            _ => Err(Error::UnsupportedExpansion("unknown wasm handle carrier")),
         }
     }
 

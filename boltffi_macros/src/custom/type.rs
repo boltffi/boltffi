@@ -16,13 +16,6 @@ struct CustomTypeExpansion {
     spec: CustomTypeSpec,
 }
 
-impl CustomTypeSpec {
-    /// Whether the remote is the declared name itself, unqualified, which needs no alias.
-    pub(crate) fn names_remote(&self) -> bool {
-        names_remote(&self.name, &self.remote)
-    }
-}
-
 fn names_remote(name: &syn::Ident, remote: &syn::Type) -> bool {
     matches!(
         remote,
@@ -122,6 +115,7 @@ impl CustomTypeExpansion {
             try_from_ffi,
         } = self.spec;
 
+        let crossing = super::crossing::tokens(&remote, &repr);
         let snake = boltffi_ast::CanonicalName::from(name.to_string().as_str()).to_string();
         let alias = (!names_remote(&name, &remote)).then(|| quote! { #vis type #name = #remote; });
         let into_fn_name = format_ident!("__boltffi_custom_type_{}_into_ffi", snake);
@@ -152,6 +146,8 @@ impl CustomTypeExpansion {
                     #try_from_fn_name(repr)
                 }
             }
+
+            #crossing
         }
     }
 }
