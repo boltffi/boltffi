@@ -1,52 +1,41 @@
-use boltffi_binding::Receive;
+use boltffi_binding::{Native, Receive, SurfaceLower, native};
 
-use crate::core::Result;
+use crate::core::{Error, Result};
 
-use super::{Parameter, Type};
+use super::{C_BRIDGE_LAYER, Parameter, Type};
 
+/// The C parameter a method's receiver crosses as, chosen per receive mode.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ReceiverAbi {
-    input: Vec<Parameter>,
-    writeback: Option<Parameter>,
+pub enum ReceiverParameter {
+    /// A class handle, the same for every receive mode.
+    Handle(Parameter),
+    /// A direct record or C-style enum: the value itself, or one pointer to
+    /// it when the method borrows it mutably.
+    Direct(Type),
+    /// An encoded record or data enum, in the shape lowering gives an encoded
+    /// receiver.
+    Encoded,
 }
 
-impl ReceiverAbi {
-    pub fn plain(params: impl IntoIterator<Item = Parameter>) -> Self {
-        Self {
-            input: params.into_iter().collect(),
-            writeback: None,
-        }
-    }
-
-    pub fn direct(name: &str, ty: Type) -> Result<Self> {
-        Ok(Self {
-            input: vec![Parameter::new(name, ty.clone())?],
-            writeback: Some(Parameter::new(
-                format!("{name}_out"),
-                Type::MutPointer(Box::new(ty)),
-            )?),
-        })
-    }
-
-    pub fn encoded(name: &str) -> Result<Self> {
-        Ok(Self {
-            input: vec![
-                Parameter::byte_pointer(name)?,
-                Parameter::byte_length(name)?,
-            ],
-            writeback: Some(Parameter::encoded_writeback(name)?),
-        })
-    }
-
-    pub fn parameters(&self, receive: Receive) -> Vec<Parameter> {
-        self.input
-            .iter()
-            .cloned()
-            .chain(
-                matches!(receive, Receive::ByMutRef)
-                    .then(|| self.writeback.clone())
-                    .flatten(),
-            )
-            .collect()
+impl ReceiverParameter {
+    pub fn parameters(&self, receive: Receive) -> Result<Vec<Parameter>> {
+        let receiver = match self {
+            Self::Handle(handle) => return Ok(vec![handle.clone()]),
+            Self::Direct(value) => match receive {
+                Receive::ByMutRef => Type::MutPointer(Box::new(value.clone())),
+                _ => value.clone(),
+            },
+            Self::Encoded => match <Native as SurfaceLower>::received_encoded_shape(receive) {
+                native::BufferShape::Span => Type::Span,
+                native::BufferShape::Writeback => Type::MutPointer(Box::new(Type::Writeback)),
+                _ => {
+                    return Err(Error::UnexpectedBindingShape {
+                        layer: C_BRIDGE_LAYER,
+                        shape: "encoded receiver shape",
+                    });
+                }
+            },
+        };
+        Ok(vec![Parameter::new("receiver", receiver)?])
     }
 }

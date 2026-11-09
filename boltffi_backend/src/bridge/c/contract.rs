@@ -1,7 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use boltffi_binding::{
-    Bindings, CallbackId, DeclarationRef, EnumDecl, EnumId, Native, RecordDecl, RecordId, StreamId,
+    Bindings, CallbackId, ClosureSignature, DeclarationRef, EnumDecl, EnumId, Native, RecordDecl,
+    RecordId, StreamId,
 };
 
 use crate::core::{
@@ -10,7 +11,8 @@ use crate::core::{
 
 use super::names::Names;
 use super::{
-    C_BRIDGE_CONTRACT, C_BRIDGE_LAYER, Callback, Enum, Function, Record, Stream, SupportFunctions,
+    C_BRIDGE_CONTRACT, Callback, CallbackSlot, ClosureCall, Enum, Field, Function, Parameter,
+    ParameterGroup, Record, Stream, SupportFunctions, Type,
 };
 
 /// C ABI contract produced for native bindings.
@@ -29,6 +31,7 @@ pub struct CBridgeContract {
     streams: Vec<Stream>,
     source_streams: BTreeMap<StreamId, Stream>,
     functions: Vec<Function>,
+    carriers: BTreeSet<Type>,
 }
 
 impl CBridgeContract {
@@ -45,12 +48,6 @@ impl CBridgeContract {
                             records.insert(record.id(), Record::direct(record, &names)?);
                         }
                         DeclarationRef::Record(RecordDecl::Encoded(_)) => {}
-                        DeclarationRef::Record(_) => {
-                            return Err(Error::UnexpectedBindingShape {
-                                layer: C_BRIDGE_LAYER,
-                                shape: "unknown record declaration",
-                            });
-                        }
                         DeclarationRef::Enum(_)
                         | DeclarationRef::Function(_)
                         | DeclarationRef::Class(_)
@@ -59,7 +56,7 @@ impl CBridgeContract {
                         | DeclarationRef::Constant(_)
                         | DeclarationRef::CustomType(_) => {}
                     }
-                    Ok(records)
+                    Ok::<_, Error>(records)
                 })?;
         let direct_records = source_direct_records.values().cloned().collect();
         let enums = bindings
@@ -83,7 +80,6 @@ impl CBridgeContract {
             .filter_map(|decl| match DeclarationRef::from(decl) {
                 DeclarationRef::Enum(EnumDecl::CStyle(enumeration)) => Some(enumeration),
                 DeclarationRef::Enum(EnumDecl::Data(_))
-                | DeclarationRef::Enum(_)
                 | DeclarationRef::Record(_)
                 | DeclarationRef::Function(_)
                 | DeclarationRef::Class(_)
@@ -144,6 +140,29 @@ impl CBridgeContract {
             .collect::<Result<Vec<_>>>()?
             .into_iter()
             .flatten()
+            .collect::<Vec<_>>();
+        let carriers = functions
+            .iter()
+            .flat_map(|function| {
+                function
+                    .params()
+                    .iter()
+                    .map(Parameter::ty)
+                    .chain([function.returns()])
+            })
+            .chain(
+                callbacks
+                    .iter()
+                    .flat_map(|callback| callback.vtable().fields().iter().map(Field::ty)),
+            )
+            .flat_map(Type::parts)
+            .filter(|ty| {
+                matches!(
+                    ty,
+                    Type::Option(_) | Type::Fallible(_) | Type::Closure { .. }
+                )
+            })
+            .cloned()
             .collect();
 
         Ok(Self {
@@ -159,6 +178,7 @@ impl CBridgeContract {
             streams,
             source_streams,
             functions,
+            carriers,
         })
     }
 
@@ -235,6 +255,48 @@ impl CBridgeContract {
     /// Returns C function declarations.
     pub fn functions(&self) -> &[Function] {
         &self.functions
+    }
+
+    /// Returns the `FfiOption_*` types the declarations cross through.
+    pub fn options(&self) -> impl Iterator<Item = &Type> {
+        self.carriers
+            .iter()
+            .filter(|ty| matches!(ty, Type::Option(_)))
+    }
+
+    /// Returns the call shape of closures of `signature`.
+    pub fn closure(&self, signature: &ClosureSignature) -> Option<&ClosureCall> {
+        let slots = self.callbacks.iter().flat_map(Callback::methods);
+        self.functions
+            .iter()
+            .flat_map(Function::parameter_groups)
+            .chain(slots.clone().flat_map(CallbackSlot::parameter_groups))
+            .filter_map(|group| match group {
+                ParameterGroup::Closure(closure) => Some(closure.call()),
+                _ => None,
+            })
+            .chain(self.functions.iter().filter_map(Function::returned_closure))
+            .chain(slots.filter_map(CallbackSlot::returned_closure))
+            .find(|call| call.signature() == signature)
+    }
+
+    /// Returns the `FfiFallible_*` and `FfiClosure_*` types, each after the
+    /// carriers it contains.
+    pub fn composite_carriers(&self) -> Vec<&Type> {
+        let mut carriers = self
+            .carriers
+            .iter()
+            .filter(|ty| matches!(ty, Type::Fallible(_) | Type::Closure { .. }))
+            .collect::<Vec<_>>();
+        carriers.sort_by_key(|ty| ty.parts().count());
+        carriers
+    }
+
+    /// Returns the `FfiFallible_*` types the declarations cross through.
+    pub fn fallibles(&self) -> impl Iterator<Item = &Type> {
+        self.carriers
+            .iter()
+            .filter(|ty| matches!(ty, Type::Fallible(_)))
     }
 }
 

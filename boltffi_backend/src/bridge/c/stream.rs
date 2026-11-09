@@ -23,7 +23,8 @@ pub struct Stream {
 #[non_exhaustive]
 /// C ABI shape of the stream batch function.
 pub enum StreamBatch {
-    /// A batch copied into a caller-provided direct item buffer.
+    /// A batch copied into a span of direct items the caller lends, whose
+    /// length counts items.
     Direct(DirectStreamBatch),
     /// A batch returned as an owned encoded buffer.
     Encoded(Function),
@@ -214,8 +215,7 @@ impl<'plan> StreamItemPlanRender<'plan, Native> for StreamBatchBuilder<'_> {
             self.symbol,
             vec![
                 Parameter::new("subscription", self.subscription.clone())?,
-                Parameter::new("output_ptr", Type::MutPointer(Box::new(item.clone())))?,
-                Parameter::new("output_capacity", Type::PointerWidth)?,
+                Parameter::new("output", Type::SpanMut)?,
             ],
             Type::PointerWidth,
         )
