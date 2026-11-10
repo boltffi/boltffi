@@ -69,7 +69,6 @@ impl host::HostBackend for CHost {
     }
 
     fn bridge_capabilities(&self) -> CapabilityRequirements<BridgeCapability> {
-        // C calls the ABI directly; only the C ABI surface is required.
         CapabilityRequirements::new().require(BridgeCapability::CAbi)
     }
 
@@ -220,10 +219,6 @@ impl host::HostBackend for CHost {
             .into_iter()
             .map(|declaration| declaration.into_parts().1)
             .collect::<Vec<_>>();
-        // The host appends its ergonomic wrappers to the same `boltffi.h`
-        // header the C ABI bridge produced, so both layers combine into one
-        // consumable header. The bridge closes its own C++ linkage block before
-        // this appended layer, so open a second block for the facade.
         let file = crate::core::FilePlan::all(crate::core::FilePath::new("boltffi.h")?)
             .with_preamble(format!(
                 "\n{}\n#ifdef __cplusplus\nextern \"C\" {{\n#endif\n",
@@ -255,7 +250,7 @@ mod tests {
             PackageInfo::new("demo", None),
         )
         .expect("source should scan");
-        lower::<Native>(&source).expect("source should lower")
+        lower::<Native>(&boltffi_testing::compiled(source)).expect("source should lower")
     }
 
     fn render_header(output: &crate::core::GeneratedOutput) -> String {
@@ -748,13 +743,8 @@ mod tests {
             .find(|file| file.path().as_path() == std::path::Path::new("boltffi.h"))
             .expect("boltffi.h")
             .contents();
-        // "total" takes Vec<direct record>: a packed direct vector, whose
-        // pointer crosses the ABI as opaque bytes with a byte count. The facade
-        // must cast the typed slice pointer and scale the element count; either
-        // half missing fails the compile below. "measure" takes a shared slice
-        // of the same record, which packs through an encoded slice instead.
         assert!(header.contains(
-            "boltffi_function_4demo5total((const uint8_t *)pairs.ptr, pairs.len * sizeof(DemoPair))"
+            "boltffi_function_4demo5total(boltffi_span((const uint8_t *)pairs.ptr, pairs.len))"
         ));
 
         let dir = std::env::temp_dir().join(format!("boltffi_c_test_{}", std::process::id()));
@@ -898,8 +888,6 @@ mod tests {
             std::env::temp_dir().join(format!("boltffi_c_callback_test_{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         std::fs::write(dir.join("boltffi.h"), header).expect("write header");
-        // This file is link-only ABI plumbing. The caller below deliberately
-        // never includes or invokes an unergonomic callback API spelling.
         let abi_shim = r#"
 #include "boltffi.h"
 
@@ -920,8 +908,6 @@ int64_t boltffi_function_4demo7install(BoltFFICallbackHandle listener, uint32_t 
     return vtable->on_value(listener.handle, value);
 }
 "#;
-        // This is the consumer-facing C program. It uses only ergonomic types
-        // and helpers; the raw callback carrier stays confined to abi_shim.c.
         let source = r#"
 #include "boltffi.h"
 #include <stdio.h>
@@ -1016,8 +1002,9 @@ int main(void) {
             header.contains("static inline DemoDivideResult demo_divide(int32_t value, int32_t b)")
         );
         assert!(header.contains(
-            "FfiBuf_u8 boltffi_error = boltffi_function_4demo6divide(value, b, &boltffi_success);"
+            "FfiFallible_int32_t boltffi_fallible = boltffi_function_4demo6divide(value, b);"
         ));
+        assert!(header.contains("boltffi_result.data.value=boltffi_fallible.success;"));
         assert!(!header.contains("boltffi_status_t"));
     }
 
@@ -1062,7 +1049,9 @@ int main(void) {
         assert!(
             header.contains("static inline DemoEngineNewResult demo_engine_new(uint32_t seed)")
         );
-        assert!(header.contains("boltffi_result.data.value._boltffi_handle=boltffi_success;"));
+        assert!(
+            header.contains("boltffi_result.data.value._boltffi_handle=boltffi_fallible.success;")
+        );
         assert!(header.contains("&(boltffi_result.data.error)"));
     }
 
@@ -1138,29 +1127,27 @@ FfiBuf_u8 boltffi_buf_with_len(uintptr_t len) {
     FfiBuf_u8 b = {(uint8_t *)malloc(len), len, len, 1}; return b;
 }
 void boltffi_free_buf(FfiBuf_u8 b) { free(b.ptr); }
-FfiBuf_u8 boltffi_function_4demo12echo_payload(const uint8_t *ptr, uintptr_t len) {
-    FfiBuf_u8 b=boltffi_buf_with_len(len); if (len) memcpy(b.ptr,ptr,len); return b;
+FfiBuf_u8 boltffi_function_4demo12echo_payload(FfiSpan value) {
+    FfiBuf_u8 b=boltffi_buf_with_len(value.len); if (value.len) memcpy(b.ptr,value.ptr,value.len); return b;
 }
-FfiBuf_u8 boltffi_function_4demo11echo_string(const uint8_t *ptr, uintptr_t len) {
-    FfiBuf_u8 b=boltffi_buf_with_len(len); if (len) memcpy(b.ptr,ptr,len); return b;
+FfiBuf_u8 boltffi_function_4demo11echo_string(FfiSpan value) {
+    FfiBuf_u8 b=boltffi_buf_with_len(value.len); if (value.len) memcpy(b.ptr,value.ptr,value.len); return b;
 }
-FfiStatus boltffi_function_4demo12replace_text(const uint8_t *ptr, uintptr_t len, FfiBuf_u8 *out) {
-    (void)ptr; (void)len;
-    *out = boltffi_buf_with_len(11);
+FfiStatus boltffi_function_4demo12replace_text(FfiWriteback *value) {
+    value->output = boltffi_buf_with_len(11);
     uint8_t encoded[] = {7, 0, 0, 0, 'u', 'p', 'd', 'a', 't', 'e', 'd'};
-    memcpy(out->ptr, encoded, sizeof(encoded));
+    memcpy(value->output.ptr, encoded, sizeof(encoded));
     return FFI_STATUS_OK;
 }
-FfiStatus boltffi_function_4demo10fill_bytes(uint8_t *ptr, uintptr_t len) {
-    memset(ptr, 7, len);
+FfiStatus boltffi_function_4demo10fill_bytes(FfiSpanMut value) {
+    memset(value.ptr, 7, value.len);
     return FFI_STATUS_OK;
 }
-FfiStatus boltffi_method_record_4demo7Payload6rename(const uint8_t *ptr, uintptr_t len, FfiBuf_u8 *out) {
-    (void)ptr; (void)len;
+FfiStatus boltffi_method_data_4demo7Payload6rename(FfiWriteback *receiver) {
     DemoPayloadView replacement = {0};
     replacement.name = demo_string_view("updated", 7);
-    *out = boltffi_buf_with_len(boltffi_c_demo_size_payload(&replacement));
-    BoltFFICWireWriter writer = {out->ptr, out->len, 0, true};
+    receiver->output = boltffi_buf_with_len(boltffi_c_demo_size_payload(&replacement));
+    BoltFFICWireWriter writer = {receiver->output.ptr, receiver->output.len, 0, true};
     boltffi_c_demo_encode_payload(&writer, &replacement);
     return FFI_STATUS_OK;
 }

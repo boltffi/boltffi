@@ -7,8 +7,8 @@ use crate::{
     target::c::name_style::Name,
 };
 use boltffi_binding::{
-    ErrorChannel, ErrorPlacement, ExportedCallable, HandlePresence, HandleTarget, Native,
-    ParamPlan, Primitive, Receive, ReturnPlan, TypeRef,
+    ErrorChannel, ExportedCallable, HandlePresence, HandleTarget, Native, ParamPlan, Primitive,
+    Receive, ReturnPlan, SurfaceLower, TypeRef, native,
 };
 
 pub enum Receiver<'a> {
@@ -74,21 +74,13 @@ pub fn render(
         ErrorChannel::None => {
             state.render_infallible(callable.returns().plan(), wrapper_name, &params, &args)?
         }
-        ErrorChannel::Status => return unsupported("status-channel semantic callable"),
-        ErrorChannel::Encoded {
-            placement: ErrorPlacement::ReturnSlot,
-            ty,
-            codec,
-            ..
-        } => state.render_result(
+        ErrorChannel::Encoded { ty, codec, .. } => state.render_result(
             callable.returns().plan(),
             wrapper_name,
             result_stem,
             ty,
             codec,
         )?,
-        ErrorChannel::Encoded { .. } => return unsupported("fallible callable error shape"),
-        _ => return unsupported("unknown callable error channel"),
     };
     Ok(Emitted::primary(output))
 }
@@ -159,16 +151,22 @@ impl<'a> State<'a> {
             }
             Receiver::Encoded { ty, codec, receive } => {
                 if receive == Receive::ByMutRef {
-                    return self.mutable_encoded("receiver", &ty, &codec.write_self_value());
+                    return self.mutable_encoded(
+                        "receiver",
+                        &ty,
+                        &codec.write_self_value(),
+                        <Native as SurfaceLower>::received_encoded_shape(receive),
+                    );
                 }
                 let c_type = surface::value_type(&ty, self.context, surface::ValueUse::Param)?;
                 self.params.push(format!("const {c_type} *receiver"));
                 self.param_names.push("receiver".to_owned());
-                self.pack_encoded(
+                let (pointer, length) = self.pack_encoded(
                     "(*receiver)",
                     &codec.write_self_value(),
                     surface::ValueUse::Param,
                 )?;
+                self.args.push(Self::span(&pointer, &length));
             }
             Receiver::DirectValue { c_type, receive } => match receive {
                 Receive::ByRef => {
@@ -184,10 +182,8 @@ impl<'a> State<'a> {
                 Receive::ByMutRef => {
                     self.params.push(format!("{c_type} *receiver"));
                     self.param_names.push("receiver".to_owned());
-                    self.args.push("*receiver".to_owned());
                     self.args.push("receiver".to_owned());
                 }
-                _ => return unsupported("unknown receiver"),
             },
         }
         Ok(())
@@ -205,7 +201,7 @@ impl<'a> State<'a> {
                         self.params.push(format!("const {c} *{name}"));
                         self.args.push(name)
                     }
-                    (boltffi_binding::DirectValueType::Record(_), Receive::ByMutRef) => {
+                    (_, Receive::ByMutRef) => {
                         self.params.push(format!("{c} *{name}"));
                         self.args.push(name);
                     }
@@ -216,10 +212,13 @@ impl<'a> State<'a> {
                 }
             }
             ParamPlan::Encoded {
-                ty, codec, receive, ..
+                ty,
+                codec,
+                receive,
+                shape,
             } => {
                 if *receive == Receive::ByMutRef {
-                    return self.mutable_encoded(&name, ty, codec);
+                    return self.mutable_encoded(&name, ty, codec, *shape);
                 }
                 let c_type = surface::value_type(ty, self.context, surface::ValueUse::Param)?;
                 let borrowed_record =
@@ -231,7 +230,9 @@ impl<'a> State<'a> {
                     self.params.push(format!("{c_type} {name}"));
                     name
                 };
-                self.pack_encoded(&value, codec, surface::ValueUse::Param)?;
+                let (pointer, length) =
+                    self.pack_encoded(&value, codec, surface::ValueUse::Param)?;
+                self.args.push(Self::span(&pointer, &length));
             }
             ParamPlan::ScalarOption { primitive } => {
                 let c = surface::value_type(
@@ -240,9 +241,13 @@ impl<'a> State<'a> {
                     surface::ValueUse::Param,
                 )?;
                 self.params.push(format!("{c} {name}"));
-                self.pack_scalar_option(&name, *primitive);
+                self.pack_scalar_option(&name, *primitive)?;
             }
-            ParamPlan::DirectVec { element, receive } => {
+            ParamPlan::DirectVec {
+                element,
+                receive,
+                shape,
+            } => {
                 let mutable = *receive == Receive::ByMutRef;
                 let use_ = if mutable {
                     surface::ValueUse::ParamMut
@@ -251,27 +256,15 @@ impl<'a> State<'a> {
                 };
                 let c = surface::direct_vector_type(element, self.context, use_)?;
                 self.params.push(format!("{c} {name}"));
-                match element {
-                    // Packed direct-record vectors cross the C ABI as opaque bytes with a
-                    // byte count, so the typed slice pointer needs a byte-pointer cast: the
-                    // bridge parameter is a const/non-const uint8_t pointer, never the
-                    // element pointer this facade slice type carries.
-                    boltffi_binding::DirectVectorElementType::Record(_) => {
-                        self.args.push(format!(
-                            "({}uint8_t *){name}.ptr",
-                            if mutable { "" } else { "const " }
-                        ));
-                        self.args.push(format!(
-                            "{name}.len * sizeof({})",
-                            surface::direct_vector_element_type(element, self.context)?
-                        ));
-                    }
-                    // Typed primitive vectors carry an element pointer and an element count,
-                    // matching the typed bridge parameter.
-                    _ => {
-                        self.args.push(format!("{name}.ptr"));
-                        self.args.push(format!("{name}.len"));
-                    }
+                let count = format!("{name}.len");
+                match shape {
+                    native::BufferShape::Span => self
+                        .args
+                        .push(Self::span(&format!("(const uint8_t *){name}.ptr"), &count)),
+                    native::BufferShape::SpanMut => self
+                        .args
+                        .push(Self::span_mut(&format!("(uint8_t *){name}.ptr"), &count)),
+                    _ => return unsupported("direct-vector parameter shape"),
                 }
             }
             ParamPlan::Handle {
@@ -327,6 +320,15 @@ impl<'a> State<'a> {
                     self.params.push(format!("const {c} *{name}"));
                 }
             }
+            ParamPlan::Custom { id, .. } => {
+                let c = surface::value_type(
+                    &TypeRef::Custom(*id),
+                    self.context,
+                    surface::ValueUse::Param,
+                )?;
+                self.params.push(format!("{c} {name}"));
+                self.args.push(name);
+            }
             _ => return unsupported("callable parameter plan"),
         }
         Ok(())
@@ -336,33 +338,39 @@ impl<'a> State<'a> {
         name: &str,
         ty: &TypeRef,
         codec: &boltffi_binding::WritePlan,
+        shape: native::BufferShape,
     ) -> Result<()> {
-        if self
-            .abi
-            .params()
-            .get(self.args.len())
-            .is_some_and(|parameter| matches!(parameter.ty(), c::Type::MutPointer(_)))
-        {
-            let slice = surface::direct_vector_type(
-                &boltffi_binding::DirectVectorElementType::Primitive(
-                    boltffi_binding::DirectVectorPrimitive::writable_bytes(),
-                ),
-                self.context,
-                surface::ValueUse::ParamMut,
-            )?;
-            self.params.push(format!("{slice} {name}"));
-            self.args.push(format!("{name}.ptr"));
-            self.args.push(format!("{name}.len"));
-            return Ok(());
+        match shape {
+            native::BufferShape::SpanMut => {
+                let slice = surface::direct_vector_type(
+                    &boltffi_binding::DirectVectorElementType::Primitive(
+                        boltffi_binding::DirectVectorPrimitive::writable_bytes(),
+                    ),
+                    self.context,
+                    surface::ValueUse::ParamMut,
+                )?;
+                self.params.push(format!("{slice} {name}"));
+                self.args.push(Self::span_mut(
+                    &format!("(uint8_t *){name}.ptr"),
+                    &format!("{name}.len"),
+                ));
+                return Ok(());
+            }
+            native::BufferShape::Writeback => {}
+            _ => return unsupported("mutable encoded parameter shape"),
         }
         let owned_type = surface::value_type(ty, self.context, surface::ValueUse::Return)?;
         self.params.push(format!("{owned_type} *{name}"));
-        self.pack_encoded(&format!("(*{name})"), codec, surface::ValueUse::Return)?;
-        let raw = self.local("writeback");
+        let (pointer, length) =
+            self.pack_encoded(&format!("(*{name})"), codec, surface::ValueUse::Return)?;
+        let writeback = self.local("writeback");
+        let raw = format!("{writeback}.output");
         let updated = self.local("updated");
         let reader_name = self.local("reader");
-        self.setup.push(format!("FfiBuf_u8 {raw} = {{0}};"));
-        self.args.push(format!("&{raw}"));
+        self.setup.push(format!(
+            "FfiWriteback {writeback} = boltffi_writeback({pointer}, {length});"
+        ));
+        self.args.push(format!("&{writeback}"));
         let mut reader =
             crate::target::c::codec::read::Reader::new(self.context, format!("&{reader_name}"));
         let decode = reader.decode(&codec.read_plan(), &updated)?;
@@ -378,20 +386,29 @@ impl<'a> State<'a> {
         ));
         Ok(())
     }
+    fn span_mut(pointer: &str, length: &str) -> String {
+        format!("boltffi_span_mut({pointer}, {length})")
+    }
+
+    fn span(pointer: &str, length: &str) -> String {
+        format!("boltffi_span({pointer}, {length})")
+    }
+
     fn pack_encoded(
         &mut self,
         value: &str,
         codec: &boltffi_binding::WritePlan,
         usage: surface::ValueUse,
-    ) -> Result<()> {
+    ) -> Result<(String, String)> {
         if matches!(
             codec.root().owned_wire_encoding(),
             boltffi_binding::OwnedWireEncoding::Utf8String
                 | boltffi_binding::OwnedWireEncoding::RawBytes
         ) {
-            self.args.push(format!("(const uint8_t *)({value}).ptr"));
-            self.args.push(format!("({value}).len"));
-            return Ok(());
+            return Ok((
+                format!("(const uint8_t *)({value}).ptr"),
+                format!("({value}).len"),
+            ));
         }
         let size = self.local("size");
         let buffer = self.local("buffer");
@@ -411,30 +428,17 @@ impl<'a> State<'a> {
              BoltFFICWireWriter {writer_name} = {{{buffer}.ptr, {buffer}.len, 0, true}};\n\
              {{\n{encode}\n}}"
         ));
-        self.args.push(format!("{buffer}.ptr"));
-        self.args.push(format!("{buffer}.len"));
         self.cleanup.push(format!("boltffi_free_buf({buffer});"));
-        Ok(())
+        Ok((format!("{buffer}.ptr"), format!("{buffer}.len")))
     }
-    fn pack_scalar_option(&mut self, name: &str, primitive: Primitive) {
-        let buf = self.local("buf");
-        let writer = self.local("writer");
-        let p = package_member(self.context);
-        let present_size = 1 + primitive.wire_size().get();
-        self.setup
-            .push(format!("    uint8_t {buf}[{present_size}];"));
+    fn pack_scalar_option(&mut self, name: &str, primitive: Primitive) -> Result<()> {
+        let carrier = c::TypeFragment::anonymous(&c::Type::option(primitive)?)?;
+        let option = self.local("option");
         self.setup.push(format!(
-            "    BoltFFICWireWriter {writer}={{{buf},sizeof({buf}),0,true}};"
+            "    {carrier} {option}; memset(&{option},0,sizeof({option})); if ({name}.has_value) {{ {option}.is_some = true; {option}.value = {name}.value; }}"
         ));
-        self.setup.push(format!(
-            "    boltffi_c_{p}_write_u8(&{writer},{name}.has_value ? 1 : 0);"
-        ));
-        let value_write = surface::wire_write_stmt(primitive, &format!("{name}.value"), &p)
-            .replace("boltffi_writer", &format!("&{writer}"));
-        self.setup
-            .push(format!("    if ({name}.has_value) {value_write}"));
-        self.args.push(buf);
-        self.args.push(format!("{writer}.offset"));
+        self.args.push(option);
+        Ok(())
     }
     fn render_infallible(
         &mut self,
@@ -457,7 +461,7 @@ impl<'a> State<'a> {
                     b.push('\n')
                 }
             }
-            ReturnPlan::DirectViaReturnSlot { .. } => {
+            ReturnPlan::DirectViaReturnSlot { .. } | ReturnPlan::Custom { .. } => {
                 let result = self.reserved_local("result");
                 b.push_str(&format!(
                     "    {semantic} {result} = {}({args});\n",
@@ -472,10 +476,8 @@ impl<'a> State<'a> {
             ReturnPlan::HandleViaReturnSlot { carrier, .. } => {
                 let result = self.reserved_local("result");
                 let field = match carrier {
-                    boltffi_binding::native::HandleCarrier::U64
-                    | boltffi_binding::native::HandleCarrier::USize => "_boltffi_handle",
-                    boltffi_binding::native::HandleCarrier::CallbackHandle => "raw",
-                    _ => return unsupported("returned handle carrier"),
+                    native::HandleCarrier::U64 | native::HandleCarrier::USize => "_boltffi_handle",
+                    native::HandleCarrier::CallbackHandle => "raw",
                 };
                 b.push_str(&format!(
                     "    {semantic} {result}; {result}.{field} = {}({args});\n",
@@ -505,29 +507,29 @@ impl<'a> State<'a> {
                 primitive: scalar,
                 enum_target,
             } => {
-                let p = package_member(self.context);
+                let carrier = c::TypeFragment::anonymous(&c::Type::option(*scalar)?)?;
                 let raw = self.reserved_local("raw");
                 let result = self.reserved_local("result");
-                let reader = self.reserved_local("reader");
-                let tag = self.reserved_local("tag");
                 b.push_str(&format!(
-                    "    FfiBuf_u8 {raw} = {}({args});\n",
+                    "    {carrier} {raw} = {}({args});\n",
                     self.abi.name()
                 ));
                 for l in &self.cleanup {
                     b.push_str(l);
                     b.push('\n');
                 }
-                let mut value_read = surface::wire_read_expr(*scalar, &p)
-                    .replace("boltffi_reader", &format!("&{reader}"));
-                if let Some(target) = enum_target {
-                    let enum_type =
-                        surface::value_type(target, self.context, surface::ValueUse::Return)?;
-                    value_read = format!("({enum_type}){value_read}");
-                }
-                b.push_str(&format!("    {semantic} {result}; memset(&{result},0,sizeof({result})); BoltFFICWireReader {reader}={{{raw}.ptr,{raw}.len,0,true}}; uint8_t {tag}=boltffi_c_{p}_read_u8(&{reader}); if ({tag}==1) {{ {result}.has_value=true; {result}.value={value_read}; }} boltffi_free_buf({raw}); return {result};\n"));
+                b.push_str(&format!("    {semantic} {result};\n"));
+                b.push_str(&self.decode_success(
+                    &ReturnPlan::ScalarOptionViaReturnSlot {
+                        primitive: *scalar,
+                        enum_target: enum_target.clone(),
+                    },
+                    &raw,
+                    &result,
+                )?);
+                b.push_str(&format!("    return {result};\n"));
             }
-            ReturnPlan::DirectVecViaReturnSlot { element } => {
+            ReturnPlan::DirectVecViaReturnSlot { .. } => {
                 let raw = self.reserved_local("raw");
                 let result = self.reserved_local("result");
                 b.push_str(&format!(
@@ -538,16 +540,9 @@ impl<'a> State<'a> {
                     b.push_str(l);
                     b.push('\n')
                 }
-                let elem = surface::direct_vector_element_type(element, self.context)?;
-                b.push_str(&format!(
-                    "    {semantic} {result} = {{0}};\n\
-                    if ({raw}.len != 0 && {raw}.len % sizeof({elem}) == 0) {{\n\
-                        {result}.ptr = ({elem} *)malloc({raw}.len);\n\
-                        if ({result}.ptr != NULL) {{\n\
-                            memcpy({result}.ptr, {raw}.ptr, {raw}.len);\n\
-                            {result}.len = {raw}.len / sizeof({elem});\n\
-                        }}\n}}\nboltffi_free_buf({raw});\nreturn {result};\n"
-                ));
+                b.push_str(&format!("    {semantic} {result};\n"));
+                b.push_str(&self.decode_success(plan, &raw, &result)?);
+                b.push_str(&format!("    return {result};\n"));
             }
             _ => return unsupported("callable return plan"),
         }
@@ -572,25 +567,12 @@ impl<'a> State<'a> {
         let error_c_type =
             surface::value_type(error_type, self.context, surface::ValueUse::Return)?;
         let result_ty = format!("{stem}Result");
-        let raw_decl = raw_success_decl(plan, self.context)?;
-        let success = self.reserved_local("success");
-        let error = self.reserved_local("error");
+        let outcome_ty = c::TypeFragment::anonymous(self.abi.returns())?;
+        let fallible = self.reserved_local("fallible");
         let result = self.reserved_local("result");
-        let mut call_args = args.to_owned();
-        let success_field = if raw_decl.is_some() {
-            format!("{ok} value;")
-        } else {
-            String::new()
-        };
-        let success_declaration = match raw_decl {
-            Some(raw_type) => {
-                if !call_args.is_empty() {
-                    call_args.push_str(", ");
-                }
-                call_args.push_str(&format!("&{success}"));
-                format!("{raw_type} {success};")
-            }
-            None => String::new(),
+        let success_field = match plan {
+            ReturnPlan::Void => String::new(),
+            _ => format!("{ok} value;"),
         };
         let mut b = format!(
             "typedef struct {{ bool ok; union {{ {success_field} {error_c_type} error; }} data; }} {result_ty};\nstatic inline {result_ty} {name}({params}) {{\n"
@@ -600,22 +582,26 @@ impl<'a> State<'a> {
             b.push('\n')
         }
         b.push_str(&format!(
-            "    {success_declaration}\n    FfiBuf_u8 {error} = {}({call_args});\n",
+            "    {outcome_ty} {fallible} = {}({args});\n",
             self.abi.name()
         ));
         for l in &self.cleanup {
             b.push_str(l);
             b.push('\n')
         }
-        b.push_str(&format!("    {result_ty} {result}; memset(&{result},0,sizeof({result}));\n    if ({error}.len == 0) {{ {result}.ok=true;\n"));
-        b.push_str(&self.decode_success(plan, &success, &format!("{result}.data.value"))?);
+        b.push_str(&format!("    {result_ty} {result}; memset(&{result},0,sizeof({result}));\n    if ({fallible}.outcome == 0) {{ {result}.ok=true;\n"));
+        b.push_str(&self.decode_success(
+            plan,
+            &format!("{fallible}.success"),
+            &format!("{result}.data.value"),
+        )?);
         b.push_str(&format!(
-            "        return {result};\n    }}\n    {result}.ok=false;\n"
+            "        return {result};\n    }}\n    {result}.ok=false;\n    if ({fallible}.outcome != 1) {{ boltffi_free_buf({fallible}.error); return {result}; }}\n"
         ));
         b.push_str(&self.decode_owned(
             error_type,
             error_codec,
-            &error,
+            &format!("{fallible}.error"),
             &format!("{result}.data.error"),
             false,
         )?);
@@ -633,18 +619,42 @@ impl<'a> State<'a> {
     ) -> Result<String> {
         match plan {
             ReturnPlan::Void => Ok(String::new()),
-            ReturnPlan::DirectViaOutPointer { .. } => Ok(format!("        {out}={raw};\n")),
-            ReturnPlan::HandleViaOutPointer { carrier, .. } => {
+            ReturnPlan::DirectViaReturnSlot { .. } | ReturnPlan::Custom { .. } => {
+                Ok(format!("        {out}={raw};\n"))
+            }
+            ReturnPlan::HandleViaReturnSlot { carrier, .. } => {
                 let field = match carrier {
-                    boltffi_binding::native::HandleCarrier::U64
-                    | boltffi_binding::native::HandleCarrier::USize => "_boltffi_handle",
-                    boltffi_binding::native::HandleCarrier::CallbackHandle => "raw",
-                    _ => return unsupported("returned handle carrier"),
+                    native::HandleCarrier::U64 | native::HandleCarrier::USize => "_boltffi_handle",
+                    native::HandleCarrier::CallbackHandle => "raw",
                 };
                 Ok(format!("        {out}.{field}={raw};\n"))
             }
-            ReturnPlan::EncodedViaOutPointer { ty, codec, .. } => {
+            ReturnPlan::EncodedViaReturnSlot { ty, codec, .. } => {
                 self.decode_owned(ty, codec, raw, out, false)
+            }
+            ReturnPlan::ScalarOptionViaReturnSlot { enum_target, .. } => {
+                let value = match enum_target {
+                    Some(target) => format!(
+                        "({}){raw}.value",
+                        surface::value_type(target, self.context, surface::ValueUse::Return)?
+                    ),
+                    None => format!("{raw}.value"),
+                };
+                Ok(format!(
+                    "        memset(&{out},0,sizeof({out})); if ({raw}.is_some) {{ {out}.has_value=true; {out}.value={value}; }}\n"
+                ))
+            }
+            ReturnPlan::DirectVecViaReturnSlot { element } => {
+                let elem = surface::direct_vector_element_type(element, self.context)?;
+                Ok(format!(
+                    "    memset(&{out},0,sizeof({out}));\n\
+                    if ({raw}.len != 0 && {raw}.len % sizeof({elem}) == 0) {{\n\
+                        {out}.ptr = ({elem} *)malloc({raw}.len);\n\
+                        if ({out}.ptr != NULL) {{\n\
+                            memcpy({out}.ptr, {raw}.ptr, {raw}.len);\n\
+                            {out}.len = {raw}.len / sizeof({elem});\n\
+                        }}\n}}\nboltffi_free_buf({raw});\n"
+                ))
             }
             _ => unsupported("fallible success decode"),
         }
@@ -685,18 +695,14 @@ fn return_type(
 ) -> Result<String> {
     match plan {
         ReturnPlan::Void => Ok("void".into()),
-        ReturnPlan::DirectViaReturnSlot { ty } | ReturnPlan::DirectViaOutPointer { ty } => {
-            surface::direct_value_type(ty, context)
+        ReturnPlan::DirectViaReturnSlot { ty } => surface::direct_value_type(ty, context),
+        ReturnPlan::Custom { id, .. } => {
+            surface::value_type(&TypeRef::Custom(*id), context, surface::ValueUse::Return)
         }
-        ReturnPlan::EncodedViaReturnSlot { ty, .. }
-        | ReturnPlan::EncodedViaOutPointer { ty, .. } => {
+        ReturnPlan::EncodedViaReturnSlot { ty, .. } => {
             surface::value_type(ty, context, surface::ValueUse::Return)
         }
         ReturnPlan::HandleViaReturnSlot {
-            target: HandleTarget::Class(id),
-            ..
-        }
-        | ReturnPlan::HandleViaOutPointer {
             target: HandleTarget::Class(id),
             ..
         } => {
@@ -707,10 +713,6 @@ fn return_type(
             Ok(PackagePrefix::from_context(context).type_name(c.name()))
         }
         ReturnPlan::HandleViaReturnSlot {
-            target: HandleTarget::Callback(id),
-            ..
-        }
-        | ReturnPlan::HandleViaOutPointer {
             target: HandleTarget::Callback(id),
             ..
         } => super::callback::handle_type_name(*id, context),
@@ -732,32 +734,16 @@ fn return_type(
         _ => unsupported("semantic return type"),
     }
 }
-fn raw_success_decl(
-    plan: &ReturnPlan<Native, boltffi_binding::OutOfRust>,
-    context: &RenderContext<Native>,
-) -> Result<Option<String>> {
-    match plan {
-        ReturnPlan::Void => Ok(None),
-        ReturnPlan::DirectViaOutPointer { ty } => surface::direct_value_type(ty, context).map(Some),
-        ReturnPlan::EncodedViaOutPointer { .. } => Ok(Some("FfiBuf_u8".to_owned())),
-        ReturnPlan::HandleViaOutPointer {
-            target, carrier, ..
-        } => c::TypeFragment::anonymous(&c::Type::handle_target(target, *carrier)?)
-            .map(|ty| Some(ty.to_string())),
-        _ => unsupported("fallible success transport"),
-    }
-}
-
 fn free_success_stmt(
     plan: &ReturnPlan<Native, boltffi_binding::OutOfRust>,
     field: &str,
     context: &RenderContext<Native>,
 ) -> Result<String> {
     match plan {
-        ReturnPlan::EncodedViaOutPointer { ty, .. } => {
+        ReturnPlan::EncodedViaReturnSlot { ty, .. } => {
             surface::free_owned(ty, &format!("value->data.{field}"), context)
         }
-        ReturnPlan::HandleViaOutPointer {
+        ReturnPlan::HandleViaReturnSlot {
             target: HandleTarget::Class(id),
             ..
         } => {
@@ -767,7 +753,7 @@ fn free_success_stmt(
                 class.release().name().as_str()
             ))
         }
-        ReturnPlan::HandleViaOutPointer {
+        ReturnPlan::HandleViaReturnSlot {
             target: HandleTarget::Callback(id),
             ..
         } => {
@@ -779,12 +765,14 @@ fn free_success_stmt(
                 .member(&format!("{}_free", Name::new(callback.name()).member()));
             Ok(format!("{free}(&value->data.{field});"))
         }
-        ReturnPlan::Void | ReturnPlan::DirectViaOutPointer { .. } => Ok(String::new()),
+        ReturnPlan::DirectVecViaReturnSlot { .. } => {
+            Ok(format!("free((void *)value->data.{field}.ptr);"))
+        }
+        ReturnPlan::Void
+        | ReturnPlan::DirectViaReturnSlot { .. }
+        | ReturnPlan::ScalarOptionViaReturnSlot { .. } => Ok(String::new()),
         _ => unsupported("result success free"),
     }
-}
-fn package_member(context: &RenderContext<Native>) -> String {
-    Name::new(context.bindings().package().name()).member()
 }
 fn unsupported<T>(shape: &'static str) -> Result<T> {
     Err(Error::UnsupportedTarget { target: "c", shape })
