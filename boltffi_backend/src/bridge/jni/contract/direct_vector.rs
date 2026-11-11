@@ -10,10 +10,13 @@
 //! stack-copy path used for small primitive arrays. Templates consume this
 //! prepared contract. They do not decide which vectors are primitive, which ones
 //! are packed record bytes, or which JNI array function should be called.
+//!
+//! [`VectorArray`] is the one place that maps a span's element count to the
+//! length of the Java array holding the elements, in both directions.
 
 use crate::{
     bridge::{
-        c::{self, DirectVectorElementAbi, Expression, Identifier, TypeFragment},
+        c::{self, Expression, Identifier, TypeFragment},
         jni::JniType,
     },
     core::Result,
@@ -33,9 +36,19 @@ pub struct DirectVectorParameter {
     pointer: Identifier,
     length: Identifier,
     pointer_type: TypeFragment,
-    jni_type: JniType,
+    array: VectorArray,
     access: ArrayAccess,
     stack_copy: Option<DirectVectorStackCopy>,
+}
+
+/// The Java array that holds a direct vector's elements: one array element
+/// for each vector element, or the packed bytes of a vector of records.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct VectorArray {
+    jni_type: JniType,
+    c_element: TypeFragment,
+    packed_record: Option<TypeFragment>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -80,27 +93,27 @@ impl DirectVectorParameter {
 
     /// Returns the JNI array type.
     pub fn array_type(&self) -> TypeFragment {
-        self.jni_type.as_array_type_fragment()
+        self.array.jni_type.as_array_type_fragment()
     }
 
     /// Returns the JNI primitive element type.
     pub fn jni_type(&self) -> JniType {
-        self.jni_type
+        self.array.jni_type
     }
 
     /// Returns the JNI array element type.
     pub fn element_type(&self) -> TypeFragment {
-        self.jni_type.as_type_fragment()
+        self.array.jni_type.as_type_fragment()
     }
 
     /// Returns the `Get*ArrayElements` JNI function table member.
     pub fn getter(&self) -> &'static str {
-        self.jni_type.array_elements_getter()
+        self.array.jni_type.array_elements_getter()
     }
 
     /// Returns the `Release*ArrayElements` JNI function table member.
     pub fn releaser(&self) -> &'static str {
-        self.jni_type.array_elements_releaser()
+        self.array.jni_type.array_elements_releaser()
     }
 
     /// Returns the JNI array release mode.
@@ -118,37 +131,96 @@ impl DirectVectorParameter {
 
     /// Returns C bridge call arguments produced from this Java array.
     pub fn c_arguments(&self) -> Vec<Expression> {
-        vec![
-            Expression::cast(
-                self.pointer_type.clone(),
-                Expression::identifier(self.pointer.clone()),
+        let count = self.array.count_in(Expression::cast(
+            TypeFragment::new("uintptr_t"),
+            Expression::identifier(self.length.clone()),
+        ));
+        let pointer = Expression::identifier(self.pointer.clone());
+        vec![match self.access {
+            ArrayAccess::ReadWrite => Expression::span_mut(
+                Expression::cast(TypeFragment::new("uint8_t *"), pointer),
+                count,
             ),
-            Expression::cast(
-                TypeFragment::new("uintptr_t"),
-                Expression::identifier(self.length.clone()),
+            ArrayAccess::Read => Expression::span(
+                Expression::cast(TypeFragment::new("const uint8_t *"), pointer),
+                count,
             ),
-        ]
+        }]
     }
 
-    /// Creates a direct-vector JNI parameter from a C direct-vector parameter group.
-    pub fn from_c_group(vector: &c::DirectVectorParameter, function: &c::Function) -> Result<Self> {
-        let pointer = function.parameter(vector.pointer());
-        let access = match pointer.ty() {
-            c::Type::MutPointer(_) => ArrayAccess::ReadWrite,
+    /// Creates a direct-vector JNI parameter from a C direct-vector span.
+    pub fn from_c_span(
+        vector: &c::DirectVectorSpanParameter,
+        function: &c::Function,
+    ) -> Result<Self> {
+        let access = match function.parameter(vector.span()).ty() {
+            c::Type::SpanMut => ArrayAccess::ReadWrite,
             _ => ArrayAccess::Read,
         };
-        let jni_type = JniType::from_direct_vector_element(vector.element())?;
+        let array = VectorArray::of(vector.element())?;
+        let element = &array.c_element;
         Ok(Self {
             pointer: Identifier::parse(format!("__boltffi_{}_ptr", vector.name()))?,
             length: Identifier::parse(format!("__boltffi_{}_len", vector.name()))?,
-            pointer_type: TypeFragment::anonymous(pointer.ty())?,
-            stack_copy: (access == ArrayAccess::Read
-                && matches!(vector.element(), DirectVectorElementAbi::Typed(_)))
-            .then(|| DirectVectorStackCopy::for_primitive(jni_type)),
-            jni_type,
+            pointer_type: match access {
+                ArrayAccess::ReadWrite => TypeFragment::new(format!("{element} *")),
+                ArrayAccess::Read => TypeFragment::new(format!("const {element} *")),
+            },
+            stack_copy: match access {
+                ArrayAccess::Read => array.stack_copy(),
+                ArrayAccess::ReadWrite => None,
+            },
+            array,
             access,
             name: Identifier::escape(vector.name())?,
         })
+    }
+}
+
+impl VectorArray {
+    /// Creates the Java array for a vector whose elements have the C type
+    /// `element`.
+    pub fn of(element: &c::Type) -> Result<Self> {
+        match element {
+            c::Type::DirectRecord(_) => Ok(Self {
+                jni_type: JniType::from_c_type(&c::Type::Uint8)?,
+                c_element: TypeFragment::anonymous(&c::Type::Uint8)?,
+                packed_record: Some(TypeFragment::anonymous(element)?),
+            }),
+            element => Ok(Self {
+                jni_type: JniType::from_c_type(element)?,
+                c_element: TypeFragment::anonymous(element)?,
+                packed_record: None,
+            }),
+        }
+    }
+
+    /// Returns the JNI type of one array element.
+    pub const fn jni_type(&self) -> JniType {
+        self.jni_type
+    }
+
+    /// Returns the Java array length that holds `count` elements.
+    pub fn length_of(&self, count: Expression) -> Expression {
+        match &self.packed_record {
+            Some(record) => Expression::new(format!("({count} * sizeof({record}))")),
+            None => count,
+        }
+    }
+
+    /// Returns how many elements a Java array of `length` holds.
+    pub fn count_in(&self, length: Expression) -> Expression {
+        match &self.packed_record {
+            Some(record) => Expression::new(format!("({length} / sizeof({record}))")),
+            None => length,
+        }
+    }
+
+    /// Returns the stack-copy path, which only arrays of primitives take.
+    pub fn stack_copy(&self) -> Option<DirectVectorStackCopy> {
+        self.packed_record
+            .is_none()
+            .then(|| DirectVectorStackCopy::for_primitive(self.jni_type))
     }
 }
 

@@ -13,12 +13,12 @@
 use crate::{
     bridge::{
         c::{self, Identifier, TypeFragment},
-        jni::{JniType, JvmMethodReturn},
+        jni::{JniType, JvmMethodReturn, OptionArray},
     },
     core::{Error, Result},
 };
 
-const JNI_BRIDGE: &str = "jni";
+use crate::bridge::jni::JNI_BRIDGE;
 
 impl JvmMethodReturn {
     /// Creates a JVM method return contract from one C ABI return type.
@@ -31,6 +31,9 @@ impl JvmMethodReturn {
                 c_type: TypeFragment::anonymous(ty)?,
             }),
             c::Type::DirectRecord(_) => Ok(Self::Record {
+                c_type: TypeFragment::anonymous(ty)?,
+            }),
+            c::Type::Closure { .. } => Ok(Self::Closure {
                 c_type: TypeFragment::anonymous(ty)?,
             }),
             c::Type::CallbackHandle(callback) => {
@@ -69,19 +72,26 @@ impl JvmMethodReturn {
                 c_type: TypeFragment::anonymous(ty)?,
                 jni_type: JniType::from_c_type(ty)?,
             }),
-            c::Type::Status | c::Type::String | c::Type::Span | c::Type::Named(_) => {
-                Err(Error::UnsupportedBridge {
+            c::Type::Status
+            | c::Type::String
+            | c::Type::Span
+            | c::Type::SpanMut
+            | c::Type::Writeback
+            | c::Type::Fallible(_)
+            | c::Type::Named(_) => Err(Error::UnsupportedBridge {
+                bridge: JNI_BRIDGE,
+                shape: "JVM method return",
+            }),
+            c::Type::Option(_) => {
+                let value = OptionArray::from_c_type(ty)?.ok_or(Error::BrokenBridgeContract {
                     bridge: JNI_BRIDGE,
-                    shape: "JVM method return",
+                    invariant: "C option type has no JNI option carrier",
+                })?;
+                Ok(Self::Option {
+                    c_type: value.c_type().clone(),
+                    value,
                 })
             }
         }
-    }
-
-    /// Creates the return contract for closure-return callback methods.
-    pub fn closure_status() -> Result<Self> {
-        Ok(Self::Closure {
-            c_type: TypeFragment::anonymous(&c::Type::Status)?,
-        })
     }
 }

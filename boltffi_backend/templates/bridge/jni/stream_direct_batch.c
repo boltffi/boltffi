@@ -19,7 +19,7 @@ JNIEXPORT jbyteArray JNICALL {{ batch.symbol }}(JNIEnv *env, jclass cls, jlong {
             return NULL;
         }
     }
-    uintptr_t {{ batch.count }} = {{ batch.c_function }}(({{ batch.subscription_type }}){{ batch.subscription }}, ({{ batch.item_type }} *){{ batch.items }}, {{ batch.capacity }});
+    uintptr_t {{ batch.count }} = {{ batch.c_function }}(({{ batch.subscription_type }}){{ batch.subscription }}, boltffi_span_mut({{ batch.items }}, {{ batch.capacity }}));
     if ({{ batch.count }} > {{ batch.capacity }}) {
         free({{ batch.items }});
         boltffi_jni_throw_runtime(env, "BoltFFI stream returned more items than requested");

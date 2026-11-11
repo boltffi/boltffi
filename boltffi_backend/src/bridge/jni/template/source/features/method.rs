@@ -29,7 +29,7 @@ impl MethodFeatures {
             checks_status: methods
                 .iter()
                 .any(|method| method.checks_status || method.checks_completion_status),
-            checks_error_buffer: methods.iter().any(|method| method.checks_error_buffer),
+            checks_error_buffer: methods.iter().any(|method| method.fallible.is_some()),
             uses_continuations: methods.iter().any(|method| method.uses_continuations),
             returns_byte_arrays: methods.iter().any(|method| method.returns_bytes),
             uses_record_arrays: methods.iter().any(|method| method.returns_record),
@@ -39,7 +39,7 @@ impl MethodFeatures {
             uses_exceptions: methods.iter().any(|method| {
                 method.checks_status
                     || method.checks_completion_status
-                    || method.checks_error_buffer
+                    || method.fallible.is_some()
                     || method.returns_bytes
                     || method.returns_record
                     || method.returns_callback

@@ -9,6 +9,13 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
     if (!boltffi_jni_lookup_global_class_with_diagnostic(env, {{ class_name.lookup() }}, {{ class_name.diagnostic() }}, &boltffi_jni_native_class)) {
         return JNI_ERR;
     }
+{%- if catches_error_buffers %}
+    if (!boltffi_jni_lookup_global_class_with_diagnostic(env, {{ error_buffer_exception_class }}, {{ error_buffer_exception_class }}, &boltffi_jni_error_buffer_class)) {
+        (*env)->DeleteGlobalRef(env, boltffi_jni_native_class);
+        boltffi_jni_native_class = NULL;
+        return JNI_ERR;
+    }
+{%- endif %}
 {%- if uses_continuations %}
     if (!boltffi_jni_continuation_load(env)) {
         (*env)->DeleteGlobalRef(env, boltffi_jni_native_class);

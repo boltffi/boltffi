@@ -23,6 +23,7 @@ pub struct RecordValue {
 enum RecordPassing {
     Value,
     Pointer,
+    MutablePointer,
 }
 
 impl RecordValue {
@@ -41,8 +42,13 @@ impl RecordValue {
         let local = Expression::identifier(local);
         match self.passing {
             RecordPassing::Value => local,
-            RecordPassing::Pointer => Expression::address_of(local),
+            RecordPassing::Pointer | RecordPassing::MutablePointer => Expression::address_of(local),
         }
+    }
+
+    /// Whether Rust writes into the record through its pointer.
+    pub fn mutated(&self) -> bool {
+        self.passing == RecordPassing::MutablePointer
     }
 
     /// Creates a direct-record JNI value from a C ABI type.
@@ -52,10 +58,17 @@ impl RecordValue {
                 c_type: c_type.clone(),
                 passing: RecordPassing::Value,
             }),
-            c::Type::ConstPointer(inner) | c::Type::MutPointer(inner) => match inner.as_ref() {
+            c::Type::ConstPointer(inner) => match inner.as_ref() {
                 c::Type::DirectRecord(c_type) => Some(Self {
                     c_type: c_type.clone(),
                     passing: RecordPassing::Pointer,
+                }),
+                _ => None,
+            },
+            c::Type::MutPointer(inner) => match inner.as_ref() {
+                c::Type::DirectRecord(c_type) => Some(Self {
+                    c_type: c_type.clone(),
+                    passing: RecordPassing::MutablePointer,
                 }),
                 _ => None,
             },

@@ -16,6 +16,7 @@
 mod callback;
 mod closure;
 mod method;
+mod option;
 mod source;
 mod stream;
 

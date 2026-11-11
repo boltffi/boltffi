@@ -19,7 +19,7 @@ use crate::{
     core::{Error, Result},
 };
 
-const JNI_BRIDGE: &str = "jni";
+use crate::bridge::jni::JNI_BRIDGE;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
@@ -29,7 +29,6 @@ pub struct DirectStreamBatchMethod {
     symbol: JniSymbolName,
     c_function: c::Function,
     subscription_type: TypeFragment,
-    item_type: TypeFragment,
     item_size: u64,
 }
 
@@ -58,7 +57,6 @@ impl DirectStreamBatchMethod {
             symbol: JniSymbolName::native_method(class, batch.function().name())?,
             c_function: batch.function().clone(),
             subscription_type: TypeFragment::anonymous(subscription.ty())?,
-            item_type: TypeFragment::anonymous(batch.item())?,
             item_size: batch.item_size().get(),
         })
     }
@@ -81,11 +79,6 @@ impl DirectStreamBatchMethod {
     /// Returns the C subscription handle type.
     pub fn subscription_type(&self) -> &TypeFragment {
         &self.subscription_type
-    }
-
-    /// Returns the C type stored in the native batch buffer.
-    pub fn item_type(&self) -> &TypeFragment {
-        &self.item_type
     }
 
     /// Returns the byte size of one direct stream item.
