@@ -13,7 +13,7 @@ use crate::bridge::{
     jni::{
         CallbackArgument, CallbackBytesArgument, CallbackCParameter, CallbackClosureArgument,
         CallbackCompletionArgument, CallbackDirectVectorArgument, CallbackHandleArgument,
-        CallbackRecordArgument,
+        CallbackOptionArgument, CallbackRecordArgument,
     },
 };
 
@@ -61,6 +61,14 @@ impl CallbackMethod {
         self.arguments
             .iter()
             .filter_map(CallbackArgument::record)
+            .collect()
+    }
+
+    /// Returns optional-scalar callback arguments.
+    pub fn option_arrays(&self) -> Vec<CallbackOptionArgument<'_>> {
+        self.arguments
+            .iter()
+            .filter_map(CallbackArgument::option)
             .collect()
     }
 

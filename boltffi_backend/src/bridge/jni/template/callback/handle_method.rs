@@ -12,10 +12,10 @@
 
 use crate::{
     bridge::{
-        c::{ArgumentList, Expression, Identifier, Statement, TypeFragment},
+        c::{ArgumentList, Expression, Identifier, TypeFragment},
         jni::{
             CallbackCompletionPayload, CallbackHandleClosureReturn, CallbackHandleCompletion,
-            CallbackHandleMethod, SuccessOutReturn,
+            CallbackHandleMethod, FallibleReturn,
             name::LookupText,
             template::method::{
                 BorrowedArrayParameterView, DirectBufferParameterView, NativeParameterView,
@@ -47,8 +47,7 @@ pub struct CallbackHandleMethodView {
     pub return_value: Expression,
     pub checks_status: bool,
     pub checks_completion_status: bool,
-    pub checks_error_buffer: bool,
-    pub success_out: Option<SuccessOutReturn>,
+    pub fallible: Option<FallibleReturn>,
     pub closure_return: Option<CallbackHandleClosureReturnView>,
 }
 
@@ -93,12 +92,12 @@ impl CallbackHandleMethodView {
             returns_record: method.returns_record(),
             returns_callback: method.returns_callback(),
             returns_closure: method.returns_closure(),
-            return_value: method
-                .return_value(Expression::identifier(Identifier::parse("result")?))?,
+            return_value: method.return_value(Expression::identifier(Identifier::parse(
+                "__boltffi_result",
+            )?))?,
             checks_status: method.checks_status(),
             checks_completion_status: false,
-            checks_error_buffer: method.checks_error_buffer(),
-            success_out: method.success_out().cloned(),
+            fallible: method.fallible().cloned(),
             closure_return: method
                 .closure_return()
                 .map(CallbackHandleClosureReturnView::from_return),
@@ -121,19 +120,18 @@ pub struct CallbackHandleCompletionView {
     pub payload_bytes: bool,
     pub payload_record: bool,
     pub payload_callback_handle: bool,
+    pub fallible: Option<TypeFragment>,
 }
 
 pub struct CallbackHandleClosureReturnView {
-    pub storage: Identifier,
-    pub invoke_field: Statement,
+    pub carrier: TypeFragment,
     pub local: Identifier,
 }
 
 impl CallbackHandleClosureReturnView {
     pub fn from_return(returned: &CallbackHandleClosureReturn) -> Self {
         Self {
-            storage: returned.storage().clone(),
-            invoke_field: returned.invoke_field().clone(),
+            carrier: returned.carrier().clone(),
             local: returned.local().clone(),
         }
     }
@@ -165,6 +163,7 @@ impl CallbackHandleCompletionView {
             payload_callback_handle: payload
                 .and_then(CallbackCompletionPayload::callback_handle_constructor)
                 .is_some(),
+            fallible: completion.fallible().cloned(),
         }
     }
 }

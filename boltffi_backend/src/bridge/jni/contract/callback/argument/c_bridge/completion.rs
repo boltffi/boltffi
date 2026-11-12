@@ -20,7 +20,7 @@ use crate::{
 
 use super::super::{CallbackArgument, CallbackArgumentKind};
 
-const JNI_BRIDGE: &str = "jni";
+use crate::bridge::jni::JNI_BRIDGE;
 
 pub fn from_group(
     slot: &c::CallbackSlot,
@@ -28,17 +28,17 @@ pub fn from_group(
     callbacks: &[c::Callback],
 ) -> Result<CallbackArgument> {
     let callback = slot.parameter(completion.callback());
-    let payload = match callback.ty() {
+    let (fallible, payload) = match callback.ty() {
         c::Type::FunctionPointer { params, .. } => match params.as_slice() {
             [c::Type::MutPointer(context), c::Type::Status]
                 if matches!(context.as_ref(), c::Type::Void) =>
             {
-                None
+                (None, None)
             }
             [c::Type::MutPointer(context), c::Type::Status, payload]
                 if matches!(context.as_ref(), c::Type::Void) =>
             {
-                Some(CallbackCompletionPayload::from_c_type(payload, callbacks)?)
+                CallbackCompletionPayload::from_completion_type(payload, callbacks)?
             }
             _ => {
                 return Err(Error::BrokenBridgeContract {
@@ -59,6 +59,7 @@ pub fn from_group(
             callback: CallbackCParameter::from_parameter(callback)?,
             context: CallbackCParameter::from_parameter(slot.parameter(completion.context()))?,
             payload,
+            fallible,
         },
     })
 }

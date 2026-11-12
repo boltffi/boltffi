@@ -18,15 +18,14 @@ use crate::{
     core::{Error, Result},
 };
 
-const JNI_BRIDGE: &str = "jni";
+use crate::bridge::jni::JNI_BRIDGE;
 
 /// JNI parameter carrying a foreign closure handle.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct ClosureParameter {
     name: Identifier,
-    call: Expression,
-    release: Expression,
+    closure: Expression,
 }
 
 impl ClosureParameter {
@@ -42,14 +41,7 @@ impl ClosureParameter {
 
     /// Returns the C bridge arguments for this closure parameter.
     pub fn c_arguments(&self) -> Vec<Expression> {
-        vec![
-            self.call.clone(),
-            Expression::cast(
-                TypeFragment::new("void *"),
-                Expression::identifier(self.name.clone()),
-            ),
-            self.release.clone(),
-        ]
+        vec![self.closure.clone()]
     }
 
     /// Creates a JNI closure parameter from one C closure parameter group.
@@ -59,7 +51,7 @@ impl ClosureParameter {
     ) -> Result<Self> {
         let registration = registrations
             .iter()
-            .find(|registration| registration.signature() == group.signature())
+            .find(|registration| registration.signature() == group.call().signature())
             .ok_or(Error::BrokenBridgeContract {
                 bridge: JNI_BRIDGE,
                 invariant: "closure parameter has no JNI closure registration",
@@ -74,17 +66,19 @@ impl ClosureParameter {
                 Expression::new(format!("({name} == 0 ? NULL : {})", registration.call())),
                 Expression::new(format!("({name} == 0 ? NULL : {})", registration.release())),
             ),
-            _ => {
-                return Err(Error::UnsupportedTarget {
-                    target: JNI_BRIDGE,
-                    shape: "closure handle presence",
-                });
-            }
         };
+        let context = Expression::cast(
+            TypeFragment::new("void *"),
+            Expression::identifier(name.clone()),
+        );
         Ok(Self {
+            closure: Expression::closure(
+                &TypeFragment::anonymous(group.call().carrier())?,
+                call,
+                context,
+                release,
+            ),
             name,
-            call,
-            release,
         })
     }
 }

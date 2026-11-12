@@ -16,8 +16,7 @@ mod slot;
 use crate::bridge::{
     c::{self, Identifier, TypeFragment},
     jni::{
-        CallbackArgument, CallbackCParameter, CallbackClosureReturn, JvmMethodReturn,
-        SuccessOutArgument,
+        CallbackArgument, CallbackCParameter, CallbackClosureReturn, JvmMethodReturn, OptionArray,
     },
 };
 
@@ -30,7 +29,7 @@ pub struct CallbackMethod {
     method_id: Identifier,
     signature: String,
     returns: JvmMethodReturn,
-    return_channel: c::ReturnChannel,
+    fallible: Option<TypeFragment>,
     c_parameters: Vec<CallbackCParameter>,
     closure_return: Option<CallbackClosureReturn>,
     arguments: Vec<CallbackArgument>,
@@ -43,7 +42,12 @@ impl CallbackMethod {
     }
 
     pub(crate) fn returns_error(&self) -> bool {
-        self.return_channel == c::ReturnChannel::EncodedError
+        self.fallible.is_some()
+    }
+
+    /// Returns the C `FfiFallible_T` type when the vtable slot returns a `Result`.
+    pub fn fallible(&self) -> Option<&TypeFragment> {
+        self.fallible.as_ref()
     }
 
     /// Returns the generated C vtable method implementation.
@@ -68,6 +72,11 @@ impl CallbackMethod {
 
     /// Returns the C return type for the vtable slot implementation.
     pub fn c_return_type(&self) -> &TypeFragment {
+        self.fallible.as_ref().unwrap_or(self.returns.c_type())
+    }
+
+    /// Returns the C type of the value the JVM callback method returns.
+    pub fn c_value_type(&self) -> &TypeFragment {
         self.returns.c_type()
     }
 
@@ -91,6 +100,11 @@ impl CallbackMethod {
         self.returns.returns_record()
     }
 
+    /// Returns the option carrier when the JVM callback method returns an optional scalar.
+    pub fn option_return(&self) -> Option<&OptionArray> {
+        self.returns.option()
+    }
+
     /// Returns whether the JVM callback method returns a callback handle token.
     pub fn returns_callback_handle(&self) -> bool {
         self.returns.returns_callback_handle()
@@ -106,7 +120,7 @@ impl CallbackMethod {
         self.returns.callback_handle_constructor()
     }
 
-    /// Returns the returned closure out-pointer contract.
+    /// Returns the returned closure contract.
     pub fn closure_return(&self) -> Option<&CallbackClosureReturn> {
         self.closure_return.as_ref()
     }
@@ -119,12 +133,5 @@ impl CallbackMethod {
     /// Returns the C value returned when dispatch fails.
     pub fn failure_value(&self) -> Option<c::Expression> {
         self.returns.failure_value()
-    }
-
-    /// Returns the hidden success pointer argument for fallible callback methods.
-    pub fn success_out(&self) -> Option<SuccessOutArgument> {
-        self.arguments
-            .iter()
-            .find_map(CallbackArgument::success_out)
     }
 }

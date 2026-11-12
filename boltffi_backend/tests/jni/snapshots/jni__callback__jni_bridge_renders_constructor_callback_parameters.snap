@@ -144,7 +144,7 @@ static void ___NotifierVTable_notify(uint64_t handle, uint32_t code) {
     }
 
     (*env)->CallStaticVoidMethod(env, g____NotifierVTable_class, g____NotifierVTable_notify_method, (jlong)handle, (jint)code);
-    if (boltffi_jni_clear_exception(env)) {
+    if ((*env)->ExceptionCheck(env)) {
         goto __boltffi_fail;
     }
 
@@ -224,9 +224,13 @@ JNIEXPORT void JNICALL JNI_OnUnload(JavaVM *vm, void *reserved) {
         if (boltffi_jni_native_class != NULL) {
             (*env)->DeleteGlobalRef(env, boltffi_jni_native_class);
         }
+        if (boltffi_jni_error_buffer_class != NULL) {
+            (*env)->DeleteGlobalRef(env, boltffi_jni_error_buffer_class);
+        }
     }
     boltffi_jni_vm = NULL;
     boltffi_jni_native_class = NULL;
+    boltffi_jni_error_buffer_class = NULL;
 }
 
 JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1release_1class_14demo6Engine(JNIEnv *env, jclass cls, jlong handle) {

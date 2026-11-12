@@ -11,7 +11,7 @@
 //! It only prepares the fields that the callback templates print.
 
 use crate::bridge::{
-    c::{ArgumentList, Identifier},
+    c::{ArgumentList, Expression, Identifier},
     jni::{
         CallbackBytesArgument, CallbackClosureArgument, CallbackCompletionArgument,
         CallbackHandleArgument, CallbackRecordArgument,
@@ -20,8 +20,8 @@ use crate::bridge::{
 
 pub struct CallbackBytesArgumentView {
     pub name: Identifier,
-    pub pointer: Identifier,
-    pub length: Identifier,
+    pub pointer: Expression,
+    pub length: Expression,
 }
 
 pub struct CallbackRecordArgumentView {
@@ -36,9 +36,7 @@ pub struct CallbackHandleArgumentView {
 
 pub struct CallbackClosureArgumentView {
     pub handle: Identifier,
-    pub call: Identifier,
-    pub context: Identifier,
-    pub release: Identifier,
+    pub closure: Identifier,
     pub handle_new: Identifier,
     pub handle_release: Identifier,
 }
@@ -52,8 +50,8 @@ impl CallbackBytesArgumentView {
     pub fn from_argument(argument: &CallbackBytesArgument) -> Self {
         Self {
             name: argument.name().clone(),
-            pointer: argument.pointer().clone(),
-            length: argument.length().clone(),
+            pointer: argument.pointer(),
+            length: argument.length(),
         }
     }
 }
@@ -80,9 +78,7 @@ impl CallbackClosureArgumentView {
     pub fn from_argument(argument: &CallbackClosureArgument) -> Self {
         Self {
             handle: argument.handle().clone(),
-            call: argument.call().clone(),
-            context: argument.context().clone(),
-            release: argument.release().clone(),
+            closure: argument.closure().clone(),
             handle_new: argument.handle_new().clone(),
             handle_release: argument.handle_release().clone(),
         }

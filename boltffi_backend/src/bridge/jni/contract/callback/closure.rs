@@ -1,9 +1,8 @@
 //! Rust-owned closures passed into JVM callback methods.
 //!
 //! Callback trait methods can receive inline closure parameters. Native code
-//! owns the closure call pointer, context, and release hook, but the JVM method
-//! should receive one handle token that can be called or released through
-//! generated native methods.
+//! owns the `FfiClosure_*` value, but the JVM method should receive one handle
+//! token that can be called or released through generated native methods.
 //!
 //! This contract ties that JVM handle to the native closure pieces and the
 //! registered closure signature. It lets callback templates expose closures to
@@ -16,9 +15,7 @@ use crate::bridge::c::Identifier;
 #[non_exhaustive]
 pub struct CallbackClosureArgument<'argument> {
     handle: &'argument Identifier,
-    call: &'argument Identifier,
-    context: &'argument Identifier,
-    release: &'argument Identifier,
+    closure: &'argument Identifier,
     handle_new: &'argument Identifier,
     handle_release: &'argument Identifier,
 }
@@ -26,17 +23,13 @@ pub struct CallbackClosureArgument<'argument> {
 impl<'argument> CallbackClosureArgument<'argument> {
     pub(in crate::bridge::jni::contract::callback) fn new(
         handle: &'argument Identifier,
-        call: &'argument Identifier,
-        context: &'argument Identifier,
-        release: &'argument Identifier,
+        closure: &'argument Identifier,
         handle_new: &'argument Identifier,
         handle_release: &'argument Identifier,
     ) -> Self {
         Self {
             handle,
-            call,
-            context,
-            release,
+            closure,
             handle_new,
             handle_release,
         }
@@ -47,19 +40,9 @@ impl<'argument> CallbackClosureArgument<'argument> {
         self.handle
     }
 
-    /// Returns the C closure call function parameter.
-    pub fn call(&self) -> &Identifier {
-        self.call
-    }
-
-    /// Returns the C closure context parameter.
-    pub fn context(&self) -> &Identifier {
-        self.context
-    }
-
-    /// Returns the C closure release function parameter.
-    pub fn release(&self) -> &Identifier {
-        self.release
+    /// Returns the `FfiClosure_*` parameter.
+    pub fn closure(&self) -> &Identifier {
+        self.closure
     }
 
     /// Returns the helper that stores this closure behind a JNI handle.

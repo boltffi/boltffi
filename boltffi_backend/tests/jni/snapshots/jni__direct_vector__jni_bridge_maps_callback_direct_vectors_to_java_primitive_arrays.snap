@@ -7,7 +7,7 @@ expression: "rendered_fixture(\"direct_vector/callback_vector_parameter\")"
 typedef struct {
     void (*free)(uint64_t);
     uint64_t (*clone)(uint64_t);
-    void (*on_values)(uint64_t, const int32_t *, uintptr_t);
+    void (*on_values)(uint64_t, FfiSpan);
 } ___CollectorVTable;
 void boltffi_register_callback_4demo9Collector(const ___CollectorVTable *vtable);
 BoltFFICallbackHandle boltffi_create_callback_4demo9Collector(uint64_t handle);
@@ -47,45 +47,45 @@ static uint64_t ___CollectorVTable_clone(uint64_t handle) {
     return (uint64_t)result;
 }
 
-static void ___CollectorVTable_on_values(uint64_t handle, const int32_t *values_ptr, uintptr_t values_len) {
+static void ___CollectorVTable_on_values(uint64_t handle, FfiSpan values) {
     JNIEnv *env = NULL;
     int attached = 0;
 
-    jintArray values = NULL;
+    jintArray __boltffi_values_array = NULL;
     if (!boltffi_jni_enter(&env, &attached)) {
         return;
     }
 
-    if (values_len > (uintptr_t)INT32_MAX) {
+    if (values.len > (uintptr_t)INT32_MAX) {
         boltffi_jni_throw_runtime(env, "BoltFFI vector argument too large for Java array");
         goto __boltffi_fail;
     }
-    values = (*env)->NewIntArray(env, (jsize)values_len);
-    if (values == NULL) {
+    __boltffi_values_array = (*env)->NewIntArray(env, (jsize)values.len);
+    if (__boltffi_values_array == NULL) {
         goto __boltffi_fail;
     }
-    (*env)->SetIntArrayRegion(env, values, 0, (jsize)values_len, (const jint *)values_ptr);
+    (*env)->SetIntArrayRegion(env, __boltffi_values_array, 0, (jsize)values.len, (const jint *)values.ptr);
     if ((*env)->ExceptionCheck(env)) {
         goto __boltffi_fail;
     }
 
-    (*env)->CallStaticVoidMethod(env, g____CollectorVTable_class, g____CollectorVTable_on_values_method, (jlong)handle, values);
-    if (boltffi_jni_clear_exception(env)) {
+    (*env)->CallStaticVoidMethod(env, g____CollectorVTable_class, g____CollectorVTable_on_values_method, (jlong)handle, __boltffi_values_array);
+    if ((*env)->ExceptionCheck(env)) {
         goto __boltffi_fail;
     }
 
-    if (values != NULL) {
-        (*env)->DeleteLocalRef(env, values);
-        values = NULL;
+    if (__boltffi_values_array != NULL) {
+        (*env)->DeleteLocalRef(env, __boltffi_values_array);
+        __boltffi_values_array = NULL;
     }
 
     boltffi_jni_exit(env, attached);
     return;
 __boltffi_fail:;
 
-    if (values != NULL) {
-        (*env)->DeleteLocalRef(env, values);
-        values = NULL;
+    if (__boltffi_values_array != NULL) {
+        (*env)->DeleteLocalRef(env, __boltffi_values_array);
+        __boltffi_values_array = NULL;
     }
 
     boltffi_jni_clear_exception(env);
@@ -160,7 +160,11 @@ JNIEXPORT void JNICALL JNI_OnUnload(JavaVM *vm, void *reserved) {
         if (boltffi_jni_native_class != NULL) {
             (*env)->DeleteGlobalRef(env, boltffi_jni_native_class);
         }
+        if (boltffi_jni_error_buffer_class != NULL) {
+            (*env)->DeleteGlobalRef(env, boltffi_jni_error_buffer_class);
+        }
     }
     boltffi_jni_vm = NULL;
     boltffi_jni_native_class = NULL;
+    boltffi_jni_error_buffer_class = NULL;
 }

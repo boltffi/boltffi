@@ -18,9 +18,9 @@ impl CallbackArgument {
     pub fn jni_signature(&self) -> &'static str {
         match &self.kind {
             CallbackArgumentKind::Value { jni_type, .. } => jni_type.signature(),
-            CallbackArgumentKind::SuccessOut { argument, .. } => argument.jni_type().signature(),
             CallbackArgumentKind::Bytes { .. } | CallbackArgumentKind::Record { .. } => "[B",
-            CallbackArgumentKind::DirectVector { jni_type, .. } => jni_type.array_signature(),
+            CallbackArgumentKind::DirectVector { array, .. } => array.jni_type().array_signature(),
+            CallbackArgumentKind::Option { value, .. } => value.signature(),
             CallbackArgumentKind::CallbackHandle { .. } | CallbackArgumentKind::Closure { .. } => {
                 "J"
             }
@@ -38,20 +38,14 @@ impl CallbackArgument {
                 jni_type.as_type_fragment(),
                 Expression::identifier(parameter.name().clone()),
             )],
-            CallbackArgumentKind::SuccessOut {
-                parameter,
-                argument,
-            } => vec![Expression::cast(
-                argument.jni_type().as_type_fragment(),
-                Expression::identifier(parameter.name().clone()),
-            )],
             CallbackArgumentKind::Bytes { name, .. } => {
                 vec![Expression::identifier(name.clone())]
             }
-            CallbackArgumentKind::DirectVector { array, .. } => {
-                vec![Expression::identifier(array.clone())]
+            CallbackArgumentKind::DirectVector { name, .. } => {
+                vec![Expression::identifier(name.clone())]
             }
-            CallbackArgumentKind::Record { array, .. } => {
+            CallbackArgumentKind::Record { array, .. }
+            | CallbackArgumentKind::Option { array, .. } => {
                 vec![Expression::identifier(array.clone())]
             }
             CallbackArgumentKind::CallbackHandle { handle, .. } => {

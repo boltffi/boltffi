@@ -58,10 +58,6 @@ impl ClosureNames {
         Identifier::parse(format!("boltffi_jni_{}_release", self.stem))
     }
 
-    pub fn handle_type(&self) -> Result<Identifier> {
-        Identifier::parse(format!("BoltFFIJniClosure{}", self.stem))
-    }
-
     pub fn handle_new(&self) -> Result<Identifier> {
         Identifier::parse(format!("boltffi_jni_{}_handle_new", self.stem))
     }

@@ -1,5 +1,6 @@
 ---
 source: boltffi_backend/tests/jni/callback.rs
+assertion_line: 163
 expression: "rendered_fixture(\"callback/callback_handle_return\")"
 ---
 ===== jni/demo.h =====
@@ -8,7 +9,7 @@ typedef struct {
     void (*free)(uint64_t);
     uint64_t (*clone)(uint64_t);
     uint32_t (*on_value)(uint64_t, uint32_t);
-    void (*on_name)(uint64_t, const uint8_t *, uintptr_t);
+    void (*on_name)(uint64_t, FfiSpan);
 } ___ListenerVTable;
 void boltffi_register_callback_4demo8Listener(const ___ListenerVTable *vtable);
 BoltFFICallbackHandle boltffi_create_callback_4demo8Listener(uint64_t handle);
@@ -185,37 +186,37 @@ __boltffi_fail:;
     return 0;
 }
 
-static void ___ListenerVTable_on_name(uint64_t handle, const uint8_t *name_ptr, uintptr_t name_len) {
+static void ___ListenerVTable_on_name(uint64_t handle, FfiSpan name) {
     JNIEnv *env = NULL;
     int attached = 0;
 
-    jbyteArray name = NULL;
+    jbyteArray __boltffi_name_bytes = NULL;
     if (!boltffi_jni_enter(&env, &attached)) {
         return;
     }
 
-    name = boltffi_jni_bytes_to_byte_array(env, name_ptr, name_len);
-    if (name == NULL) {
+    __boltffi_name_bytes = boltffi_jni_bytes_to_byte_array(env, name.ptr, name.len);
+    if (__boltffi_name_bytes == NULL) {
         goto __boltffi_fail;
     }
 
-    (*env)->CallStaticVoidMethod(env, g____ListenerVTable_class, g____ListenerVTable_on_name_method, (jlong)handle, name);
-    if (boltffi_jni_clear_exception(env)) {
+    (*env)->CallStaticVoidMethod(env, g____ListenerVTable_class, g____ListenerVTable_on_name_method, (jlong)handle, __boltffi_name_bytes);
+    if ((*env)->ExceptionCheck(env)) {
         goto __boltffi_fail;
     }
 
-    if (name != NULL) {
-        (*env)->DeleteLocalRef(env, name);
-        name = NULL;
+    if (__boltffi_name_bytes != NULL) {
+        (*env)->DeleteLocalRef(env, __boltffi_name_bytes);
+        __boltffi_name_bytes = NULL;
     }
 
     boltffi_jni_exit(env, attached);
     return;
 __boltffi_fail:;
 
-    if (name != NULL) {
-        (*env)->DeleteLocalRef(env, name);
-        name = NULL;
+    if (__boltffi_name_bytes != NULL) {
+        (*env)->DeleteLocalRef(env, __boltffi_name_bytes);
+        __boltffi_name_bytes = NULL;
     }
 
     boltffi_jni_clear_exception(env);
@@ -234,9 +235,9 @@ JNIEXPORT jint JNICALL Java_com_boltffi_demo_Native_boltffi_1callback_1handle_14
         goto __boltffi_error;
     }
 
-    uint32_t result = vtable->on_value(callback_handle->handle, value);
+    uint32_t __boltffi_result = vtable->on_value(callback_handle->handle, value);
 
-    return (jint)result;
+    return (jint)__boltffi_result;
 __boltffi_error:
     return 0;
 }
@@ -256,7 +257,7 @@ JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1callback_1handle_14
         goto __boltffi_error;
     }
 
-    vtable->on_name(callback_handle->handle, (const uint8_t *)__boltffi_name_ptr, (uintptr_t)__boltffi_name_len);
+    vtable->on_name(callback_handle->handle, boltffi_span((const uint8_t *)__boltffi_name_ptr, (uintptr_t)__boltffi_name_len));
 
     return;
 __boltffi_error:
@@ -334,9 +335,13 @@ JNIEXPORT void JNICALL JNI_OnUnload(JavaVM *vm, void *reserved) {
         if (boltffi_jni_native_class != NULL) {
             (*env)->DeleteGlobalRef(env, boltffi_jni_native_class);
         }
+        if (boltffi_jni_error_buffer_class != NULL) {
+            (*env)->DeleteGlobalRef(env, boltffi_jni_error_buffer_class);
+        }
     }
     boltffi_jni_vm = NULL;
     boltffi_jni_native_class = NULL;
+    boltffi_jni_error_buffer_class = NULL;
 }
 
 JNIEXPORT jlong JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14demo13make_1listener(JNIEnv *env, jclass cls) {

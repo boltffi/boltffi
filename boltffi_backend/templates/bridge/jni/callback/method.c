@@ -15,10 +15,10 @@ static {{ method.c_return_type }} {{ method.function }}({% for parameter in meth
 {%- for completion in method.completions %}
         {{ completion.callback }}({{ completion.failure_arguments }});
 {%- endfor %}
-{%- if method.returns_void %}
+{%- if let Some(fallible) = method.fallible %}
+        return ({{ fallible }}){ .outcome = 1, .error = {{ callback_error }}(NULL, 0) };
+{%- else if method.returns_void %}
         return;
-{%- else if method.returns_error %}
-        return {{ callback_error }}(NULL, 0);
 {%- else %}
         return {{ method.failure_value }};
 {%- endif %}
@@ -30,6 +30,7 @@ static {{ method.c_return_type }} {{ method.function }}({% for parameter in meth
 {% include "bridge/jni/callback/method/byte_arrays.c" %}
 {% include "bridge/jni/callback/method/direct_vectors.c" %}
 {% include "bridge/jni/callback/method/record_arrays.c" %}
+{% include "bridge/jni/callback/method/option_arrays.c" %}
 {% include "bridge/jni/callback/method/callback_handles.c" %}
 {% include "bridge/jni/callback/method/closure_handles.c" %}
 {% include "bridge/jni/callback/method/invoke.c" %}

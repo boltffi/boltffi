@@ -31,6 +31,12 @@
         {{ record.array }} = NULL;
     }
 {% endfor %}
+{%- for option in method.option_arrays %}
+    if ({{ option.array }} != NULL) {
+        (*env)->DeleteLocalRef(env, {{ option.array }});
+        {{ option.array }} = NULL;
+    }
+{% endfor %}
 {%- for handle in method.callback_handles %}
     if ({{ handle.handle }} != 0) {
         boltffi_jni_callback_handle_release(boltffi_jni_callback_handle_ref({{ handle.handle }}));

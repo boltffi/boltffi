@@ -1,6 +1,6 @@
 //! Source fields for direct vectors delivered to JVM callbacks.
 //!
-//! Rust passes direct vectors through C as pointer plus element count. The JVM
+//! Rust passes direct vectors through C as one span of element bytes. The JVM
 //! method receives a Java primitive array instead, so the generated C must
 //! allocate the right array type and copy the native elements with the matching
 //! `Set*ArrayRegion` function.
@@ -10,14 +10,14 @@
 //! then printed by the callback template without re-reading the original type.
 
 use crate::bridge::{
-    c::{Identifier, TypeFragment},
+    c::{Expression, Identifier, TypeFragment},
     jni::CallbackDirectVectorArgument,
 };
 
 pub struct CallbackDirectVectorArgumentView {
     pub array: Identifier,
-    pub pointer: Identifier,
-    pub length: Identifier,
+    pub pointer: Expression,
+    pub length: Expression,
     pub array_type: TypeFragment,
     pub element_type: TypeFragment,
     pub new_array: &'static str,
@@ -28,8 +28,8 @@ impl CallbackDirectVectorArgumentView {
     pub fn from_argument(argument: &CallbackDirectVectorArgument<'_>) -> Self {
         Self {
             array: argument.array().clone(),
-            pointer: argument.pointer().clone(),
-            length: argument.length().clone(),
+            pointer: argument.pointer(),
+            length: argument.length(),
             array_type: argument.array_type(),
             element_type: argument.element_type(),
             new_array: argument.new_array(),

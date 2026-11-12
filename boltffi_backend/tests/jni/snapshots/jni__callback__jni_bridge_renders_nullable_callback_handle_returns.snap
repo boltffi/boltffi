@@ -167,9 +167,9 @@ JNIEXPORT jint JNICALL Java_com_boltffi_demo_Native_boltffi_1callback_1handle_14
         goto __boltffi_error;
     }
 
-    uint32_t result = vtable->on_value(callback_handle->handle, value);
+    uint32_t __boltffi_result = vtable->on_value(callback_handle->handle, value);
 
-    return (jint)result;
+    return (jint)__boltffi_result;
 __boltffi_error:
     return 0;
 }
@@ -240,9 +240,13 @@ JNIEXPORT void JNICALL JNI_OnUnload(JavaVM *vm, void *reserved) {
         if (boltffi_jni_native_class != NULL) {
             (*env)->DeleteGlobalRef(env, boltffi_jni_native_class);
         }
+        if (boltffi_jni_error_buffer_class != NULL) {
+            (*env)->DeleteGlobalRef(env, boltffi_jni_error_buffer_class);
+        }
     }
     boltffi_jni_vm = NULL;
     boltffi_jni_native_class = NULL;
+    boltffi_jni_error_buffer_class = NULL;
 }
 
 JNIEXPORT jlong JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14demo23optional_1boxed_1listener(JNIEnv *env, jclass cls) {
