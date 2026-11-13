@@ -100,7 +100,6 @@ impl Record {
             RecordDecl::Encoded(record) => {
                 Self::from_encoded(record, bridge, native_owner, version, context)
             }
-            _ => Err(JavaHost::unsupported("unknown record declaration")),
         }
     }
 

@@ -56,10 +56,7 @@ enum InvocationReturnConversion {
         ty: TypeName,
         codec: WritePlan,
     },
-    ScalarOption {
-        source: Name,
-        primitive: Primitive,
-    },
+    ScalarOption(ScalarOption),
     ClassHandle(ClassHandle),
     CallbackHandle(CallbackHandle),
 }
@@ -76,20 +73,12 @@ struct InvocationReturnRender<'context> {
     source: Name,
     version: JavaVersion,
     context: &'context RenderContext<'context, Native>,
-    fallible: bool,
 }
 
 struct FallibleReturn {
     source: Name,
     error_ty: TypeRef,
     error_codec: WritePlan,
-    success_out: Option<SuccessOutArgument>,
-}
-
-#[derive(Clone, Copy)]
-enum SuccessOutOrder {
-    First,
-    Last,
 }
 
 struct MethodPlan {
@@ -97,8 +86,6 @@ struct MethodPlan {
     source: Name,
     name: Identifier,
     jvm_name: Identifier,
-    success_out: Option<SuccessOutArgument>,
-    success_out_order: SuccessOutOrder,
     doc: Option<Javadoc>,
     completion: Option<Completion>,
 }
@@ -124,7 +111,6 @@ impl Method {
             ExecutionDecl::Asynchronous(_) => {
                 return Err(JavaHost::unsupported("asynchronous callback protocol"));
             }
-            _ => return Err(JavaHost::unsupported("callback method execution")),
         };
         Self::build(
             source.callable(),
@@ -133,8 +119,6 @@ impl Method {
                 source: Name::new(source.name()),
                 name: Name::new(source.name()).function(version)?,
                 jvm_name: Identifier::parse_for(method.method().as_str(), version)?,
-                success_out: method.success_out(),
-                success_out_order: SuccessOutOrder::First,
                 doc: source.meta().doc().map(Javadoc::new),
                 completion,
             },
@@ -164,8 +148,6 @@ impl Method {
                 source: Name::new(&CanonicalName::single("closure")),
                 name: Identifier::known("invoke"),
                 jvm_name: Identifier::known("call"),
-                success_out: registration.success_out(),
-                success_out_order: SuccessOutOrder::Last,
                 doc: None,
                 completion: None,
             },
@@ -185,13 +167,10 @@ impl Method {
             source,
             name,
             jvm_name,
-            success_out,
-            success_out_order,
             doc,
             completion,
         } = plan;
-        let fallible =
-            FallibleReturn::from_channel(source.clone(), callable.error().channel(), success_out)?;
+        let fallible = FallibleReturn::from_channel(source.clone(), callable.error().channel())?;
         let mut parameters = callable
             .params()
             .iter()
@@ -220,7 +199,6 @@ impl Method {
                 source,
                 version,
                 context,
-                fallible: fallible.is_some(),
             })?;
         let implementation = Expression::identifier(Identifier::known("implementation"));
         let call = implementation.call(
@@ -230,29 +208,9 @@ impl Method {
                 .map(|parameter| parameter.argument.clone())
                 .collect(),
         );
-        let success_out = fallible
-            .as_ref()
-            .and_then(|fallible| fallible.success_out.as_ref())
-            .map(|success_out| -> Result<_> {
-                Ok(Parameter::new(
-                    Identifier::parse_for(success_out.name().as_str(), version)?,
-                    ValueType::Primitive(Primitive::from(success_out.jni_type())),
-                ))
-            })
-            .transpose()?;
-        let jvm_parameters: Vec<_> = match success_out_order {
-            SuccessOutOrder::First => success_out
-                .into_iter()
-                .chain(parameters.iter().map(|parameter| parameter.jvm.clone()))
-                .collect(),
-            SuccessOutOrder::Last => parameters
-                .iter()
-                .map(|parameter| parameter.jvm.clone())
-                .chain(success_out)
-                .collect(),
-        };
-        let jvm_parameters = jvm_parameters
-            .into_iter()
+        let jvm_parameters = parameters
+            .iter()
+            .map(|parameter| parameter.jvm.clone())
             .chain(
                 completion
                     .as_ref()
@@ -287,12 +245,9 @@ impl Method {
                 Some(_) => returned.public.future(version),
                 None => returned.public.clone(),
             },
-            jvm_return: match (&completion, &fallible) {
-                (Some(_), _) => ReturnType::Void,
-                (None, Some(_)) => {
-                    ReturnType::Value(ValueType::Reference(InvocationParameterRender::byte_array()))
-                }
-                (None, None) => returned.jvm.clone(),
+            jvm_return: match &completion {
+                Some(_) => ReturnType::Void,
+                None => returned.jvm.clone(),
             },
             setup: parameters
                 .iter()
@@ -407,13 +362,19 @@ impl AsyncBody {
         let error = Expression::identifier(Identifier::known("__boltffi_error"));
         Ok(Self {
             call,
-            success: returned
-                .completion_statements(result, fallible, completion, version, context)?,
+            success: returned.completion_statements(result, completion, version, context)?,
             error_type: fallible
                 .map(|fallible| fallible.catch_type(version, context))
                 .transpose()?,
             error: fallible
-                .map(|fallible| fallible.completion_statements(error, completion, version, context))
+                .map(|fallible| {
+                    fallible.raise(
+                        error,
+                        |exception| completion.failure(exception),
+                        version,
+                        context,
+                    )
+                })
                 .transpose()?
                 .unwrap_or_default(),
             completion: completion.clone(),
@@ -505,7 +466,6 @@ impl<'plan> ParamPlanRender<'plan, Native, OutOfRust> for InvocationParameterRen
                     direct_vector_runtime: false,
                 })
             }
-            _ => Err(JavaHost::unsupported("callback direct parameter")),
         }
     }
 
@@ -601,44 +561,13 @@ impl<'plan> ParamPlanRender<'plan, Native, OutOfRust> for InvocationParameterRen
     }
 
     fn scalar_option(&mut self, primitive: BindingPrimitive) -> Self::Output {
-        let primitive = Primitive::try_from(primitive)?;
-        let reader = self.source.generated("reader", self.version)?;
-        let decoded = self.source.generated("value", self.version)?;
-        let reader_value = Expression::identifier(reader.clone());
-        let value = reader_value.clone().call(
-            Identifier::known("readOptional"),
-            [Expression::lambda(
-                [],
-                reader_value.call(
-                    Identifier::parse_for(
-                        format!("read{}", primitive.wire_method_suffix()),
-                        self.version,
-                    )?,
-                    ArgumentList::default(),
-                ),
-            )]
-            .into_iter()
-            .collect(),
-        );
-        let ty = JavaType::optional_primitive(primitive, self.version);
+        let option = ScalarOption::new(Primitive::try_from(primitive)?, self.version);
         Ok(InvocationParameter {
-            public: Parameter::new(self.name.clone(), ValueType::Reference(ty.clone())),
-            jvm: Parameter::new(self.name.clone(), ValueType::Reference(Self::byte_array())),
-            setup: vec![
-                Statement::value(
-                    TypeName::named(TypeIdentifier::known("WireReader", self.version)),
-                    reader,
-                    Expression::construct(
-                        TypeName::named(TypeIdentifier::known("WireReader", self.version)),
-                        [Expression::identifier(self.name.clone())]
-                            .into_iter()
-                            .collect(),
-                    ),
-                ),
-                Statement::value(ty, decoded.clone(), value),
-            ],
-            argument: Expression::identifier(decoded),
-            wire_runtime: true,
+            public: Parameter::new(self.name.clone(), ValueType::Reference(option.ty())),
+            jvm: Parameter::new(self.name.clone(), ValueType::Reference(option.carrier())),
+            setup: Vec::new(),
+            argument: option.value(self.name.clone()),
+            wire_runtime: false,
             direct_vector_runtime: false,
         })
     }
@@ -646,6 +575,7 @@ impl<'plan> ParamPlanRender<'plan, Native, OutOfRust> for InvocationParameterRen
     fn direct_vector(
         &mut self,
         element: &'plan boltffi_binding::DirectVectorElementType,
+        _: native::BufferShape,
         _: (),
     ) -> Self::Output {
         let vector = DirectVector::from_element(element, self.version, self.context)?;
@@ -660,6 +590,14 @@ impl<'plan> ParamPlanRender<'plan, Native, OutOfRust> for InvocationParameterRen
             wire_runtime: false,
             direct_vector_runtime: true,
         })
+    }
+
+    fn custom(
+        &mut self,
+        _: CustomTypeId,
+        representation: &'plan ParamPlan<Native, OutOfRust>,
+    ) -> Self::Output {
+        representation.render_with(self)
     }
 }
 
@@ -684,12 +622,7 @@ impl<'plan> ReturnPlanRender<'plan, Native, boltffi_binding::IntoRust>
         })
     }
 
-    fn direct(&mut self, slot: ReturnValueSlot, ty: &'plan DirectValueType) -> Self::Output {
-        if slot != ReturnValueSlot::ReturnSlot
-            && !(self.fallible && slot == ReturnValueSlot::OutPointer)
-        {
-            return Err(JavaHost::unsupported("callback out-pointer return"));
-        }
+    fn direct(&mut self, ty: &'plan DirectValueType) -> Self::Output {
         match ty {
             DirectValueType::Primitive(primitive) => {
                 let value =
@@ -725,22 +658,15 @@ impl<'plan> ReturnPlanRender<'plan, Native, boltffi_binding::IntoRust>
                     direct_vector_runtime: false,
                 })
             }
-            _ => Err(JavaHost::unsupported("callback direct return")),
         }
     }
 
     fn encoded(
         &mut self,
-        slot: ReturnValueSlot,
         ty: &'plan TypeRef,
         codec: &'plan <IntoRust as Direction>::Codec,
         _: native::BufferShape,
     ) -> Self::Output {
-        if slot != ReturnValueSlot::ReturnSlot
-            && !(self.fallible && slot == ReturnValueSlot::OutPointer)
-        {
-            return Err(JavaHost::unsupported("callback encoded return slot"));
-        }
         let ty = JavaType::type_ref(ty, self.version, self.context)?;
         Ok(InvocationReturn {
             public: ReturnType::Value(ValueType::Reference(ty.clone())),
@@ -757,16 +683,10 @@ impl<'plan> ReturnPlanRender<'plan, Native, boltffi_binding::IntoRust>
 
     fn handle(
         &mut self,
-        slot: ReturnValueSlot,
         target: &'plan HandleTarget,
         carrier: native::HandleCarrier,
         presence: HandlePresence,
     ) -> Self::Output {
-        if slot != ReturnValueSlot::ReturnSlot
-            && !(self.fallible && slot == ReturnValueSlot::OutPointer)
-        {
-            return Err(JavaHost::unsupported("callback handle return slot"));
-        }
         match target {
             HandleTarget::Class(class) => {
                 let handle =
@@ -801,18 +721,12 @@ impl<'plan> ReturnPlanRender<'plan, Native, boltffi_binding::IntoRust>
     }
 
     fn scalar_option(&mut self, primitive: BindingPrimitive) -> Self::Output {
-        let primitive = Primitive::try_from(primitive)?;
+        let option = ScalarOption::new(Primitive::try_from(primitive)?, self.version);
         Ok(InvocationReturn {
-            public: ReturnType::Value(ValueType::Reference(JavaType::optional_primitive(
-                primitive,
-                self.version,
-            ))),
-            jvm: ReturnType::Value(ValueType::Reference(InvocationParameterRender::byte_array())),
-            conversion: InvocationReturnConversion::ScalarOption {
-                source: self.source.clone(),
-                primitive,
-            },
-            wire_runtime: true,
+            public: ReturnType::Value(ValueType::Reference(option.ty())),
+            jvm: ReturnType::Value(ValueType::Reference(option.carrier())),
+            conversion: InvocationReturnConversion::ScalarOption(option),
+            wire_runtime: false,
             direct_vector_runtime: false,
         })
     }
@@ -837,30 +751,26 @@ impl<'plan> ReturnPlanRender<'plan, Native, boltffi_binding::IntoRust>
     ) -> Self::Output {
         Err(JavaHost::unsupported("callback closure return"))
     }
+
+    fn custom(
+        &mut self,
+        _: CustomTypeId,
+        representation: &'plan ReturnPlan<Native, IntoRust>,
+    ) -> Self::Output {
+        representation.render_with(self)
+    }
 }
 
 impl InvocationReturn {
     fn completion_statements(
         &self,
         value: Expression,
-        fallible: Option<&FallibleReturn>,
         completion: &Completion,
         version: JavaVersion,
         context: &RenderContext<Native>,
     ) -> Result<Vec<Statement>> {
-        if fallible.is_some()
-            && matches!(
-                completion.payload(),
-                Some(CallbackCompletionPayloadValue::Bytes)
-            )
-        {
-            return self.fallible_completion_statements(value, completion, version, context);
-        }
         let statements = match (&self.conversion, completion.payload()) {
             (InvocationReturnConversion::Void, None) => vec![completion.success(None)],
-            (InvocationReturnConversion::Void, Some(CallbackCompletionPayloadValue::Bytes)) => {
-                vec![completion.success(Some(Self::empty_bytes()))]
-            }
             (
                 InvocationReturnConversion::Direct,
                 Some(CallbackCompletionPayloadValue::Scalar(_)),
@@ -897,41 +807,14 @@ impl InvocationReturn {
                 completion,
             ),
             (
-                InvocationReturnConversion::ScalarOption { source, primitive },
-                Some(CallbackCompletionPayloadValue::Bytes),
+                InvocationReturnConversion::ScalarOption(option),
+                Some(CallbackCompletionPayloadValue::Option(_)),
             ) => {
-                let writer = source.generated("writer", version)?;
-                let payload = source.generated("value", version)?;
-                let present = value
-                    .clone()
-                    .call(Identifier::known("isPresent"), ArgumentList::default());
-                let write = WireBuffer::new(source, version)?.write_statements(
-                    Expression::integer(1).add(present.conditional(
-                        Expression::integer(primitive.wire_size()),
-                        Expression::integer(0),
-                    )),
-                    vec![Statement::expression(
-                        Expression::identifier(writer.clone()).call(
-                            Identifier::known("writeOptional"),
-                            [
-                                value,
-                                Expression::lambda_statement(
-                                    [payload.clone()],
-                                    Statement::expression(Expression::identifier(writer).call(
-                                        Identifier::parse_for(
-                                            format!("write{}", primitive.wire_method_suffix()),
-                                            version,
-                                        )?,
-                                        [Expression::identifier(payload)].into_iter().collect(),
-                                    )),
-                                ),
-                            ]
-                            .into_iter()
-                            .collect(),
-                        ),
-                    )],
-                )?;
-                Self::completion_bytes(write, completion)
+                let optional = Identifier::known("__boltffi_optional");
+                vec![
+                    Statement::value(option.ty(), optional.clone(), value),
+                    completion.success(Some(option.argument(optional))),
+                ]
             }
             _ => {
                 return Err(JavaHost::broken_bridge_contract(
@@ -940,95 +823,6 @@ impl InvocationReturn {
             }
         };
         Ok(statements)
-    }
-
-    fn fallible_completion_statements(
-        &self,
-        value: Expression,
-        completion: &Completion,
-        version: JavaVersion,
-        context: &RenderContext<Native>,
-    ) -> Result<Vec<Statement>> {
-        match &self.conversion {
-            InvocationReturnConversion::Void => {
-                Ok(vec![completion.success(Some(Self::empty_bytes()))])
-            }
-            InvocationReturnConversion::Direct => {
-                let ReturnType::Value(ValueType::Primitive(primitive)) = &self.public else {
-                    return Err(JavaHost::broken_bridge_contract(
-                        "direct callback return has a primitive Java type",
-                    ));
-                };
-                Self::primitive_completion_bytes(
-                    &Name::new(&CanonicalName::single("callback_result")),
-                    *primitive,
-                    value,
-                    completion,
-                    version,
-                )
-            }
-            InvocationReturnConversion::DirectEnum => {
-                let ReturnType::Value(ValueType::Primitive(primitive)) = &self.jvm else {
-                    return Err(JavaHost::broken_bridge_contract(
-                        "direct enum callback return has a primitive JNI type",
-                    ));
-                };
-                Self::primitive_completion_bytes(
-                    &Name::new(&CanonicalName::single("callback_result")),
-                    *primitive,
-                    value.call(Identifier::known("nativeValue"), ArgumentList::default()),
-                    completion,
-                    version,
-                )
-            }
-            InvocationReturnConversion::DirectRecord => Ok(vec![completion.success(Some(
-                value.call(Identifier::known("toByteArray"), ArgumentList::default()),
-            ))]),
-            InvocationReturnConversion::DirectVector(vector) => Ok(vec![
-                completion.success(Some(vector.callback_return_expression(value))),
-            ]),
-            InvocationReturnConversion::Encoded { source, codec, .. } => {
-                Ok(Self::completion_bytes(
-                    WireBuffer::new(source, version)?.write(codec, value, context)?,
-                    completion,
-                ))
-            }
-            InvocationReturnConversion::ScalarOption { .. } => {
-                self.completion_statements(value, None, completion, version, context)
-            }
-            InvocationReturnConversion::ClassHandle(handle) => Self::primitive_completion_bytes(
-                &Name::new(&CanonicalName::single("callback_result")),
-                handle.carrier(),
-                handle.native_argument(value)?,
-                completion,
-                version,
-            ),
-            InvocationReturnConversion::CallbackHandle(handle) => Self::primitive_completion_bytes(
-                &Name::new(&CanonicalName::single("callback_result")),
-                handle.carrier(),
-                handle.native_argument(value)?,
-                completion,
-                version,
-            ),
-        }
-    }
-
-    fn primitive_completion_bytes(
-        source: &Name,
-        primitive: Primitive,
-        value: Expression,
-        completion: &Completion,
-        version: JavaVersion,
-    ) -> Result<Vec<Statement>> {
-        let writer = source.generated("writer", version)?;
-        let write = WireBuffer::new(source, version)?.write_statements(
-            Expression::integer(primitive.wire_size()),
-            vec![Statement::expression(Expression::identifier(writer).call(
-                Identifier::parse_for(format!("write{}", primitive.wire_method_suffix()), version)?,
-                [value].into_iter().collect(),
-            ))],
-        )?;
-        Ok(Self::completion_bytes(write, completion))
     }
 
     fn completion_bytes(
@@ -1055,125 +849,19 @@ impl InvocationReturn {
         version: JavaVersion,
         context: &RenderContext<Native>,
     ) -> Result<Vec<Statement>> {
-        let success = self.fallible_success(call, fallible, version, context)?;
         let error = Identifier::known("__boltffi_error");
-        let recovery =
-            fallible.error_statements(Expression::identifier(error.clone()), version, context)?;
+        let raise = fallible.raise(
+            Expression::identifier(error.clone()),
+            Statement::throw_value,
+            version,
+            context,
+        )?;
         Ok(vec![Statement::try_catch(
-            success,
+            self.statements(call, version, context)?,
             fallible.catch_type(version, context)?,
             error,
-            recovery,
+            raise,
         )])
-    }
-
-    fn fallible_success(
-        &self,
-        call: Expression,
-        fallible: &FallibleReturn,
-        version: JavaVersion,
-        context: &RenderContext<Native>,
-    ) -> Result<Vec<Statement>> {
-        let Some(success_out) = fallible.success_out.as_ref() else {
-            return match self.conversion {
-                InvocationReturnConversion::Void => Ok(vec![
-                    Statement::expression(call),
-                    Statement::return_value(Self::empty_bytes()),
-                ]),
-                _ => Err(JavaHost::broken_bridge_contract(
-                    "fallible callback value return has a success out-pointer",
-                )),
-            };
-        };
-        let result = Identifier::known("__boltffi_result");
-        let result_value = Expression::identifier(result.clone());
-        let writer_method = Identifier::parse_for(success_out.writer().as_str(), version)?;
-        let success_name = Identifier::parse_for(success_out.name().as_str(), version)?;
-        let write = |payload| {
-            Statement::expression(Expression::static_call(
-                TypeName::named(TypeIdentifier::known("Native", version)),
-                writer_method.clone(),
-                [Expression::identifier(success_name.clone()), payload]
-                    .into_iter()
-                    .collect(),
-            ))
-        };
-        let direct = |payload| {
-            Ok(vec![
-                Statement::value(self.public_type()?, result.clone(), call.clone()),
-                write(payload),
-                Statement::return_value(Self::empty_bytes()),
-            ])
-        };
-        match &self.conversion {
-            InvocationReturnConversion::Direct => direct(result_value),
-            InvocationReturnConversion::DirectRecord => {
-                direct(result_value.call(Identifier::known("toByteArray"), ArgumentList::default()))
-            }
-            InvocationReturnConversion::DirectEnum => {
-                direct(result_value.call(Identifier::known("nativeValue"), ArgumentList::default()))
-            }
-            InvocationReturnConversion::DirectVector(vector) => {
-                direct(vector.callback_return_expression(result_value))
-            }
-            InvocationReturnConversion::ClassHandle(handle) => {
-                direct(handle.native_argument(result_value)?)
-            }
-            InvocationReturnConversion::CallbackHandle(handle) => {
-                direct(handle.native_argument(result_value)?)
-            }
-            InvocationReturnConversion::Encoded { source, ty, codec } => {
-                let write_buffer =
-                    WireBuffer::new(source, version)?.write(codec, result_value, context)?;
-                Ok(std::iter::once(Statement::value(ty.clone(), result, call))
-                    .chain(Self::bytes_write(write_buffer, write))
-                    .collect())
-            }
-            InvocationReturnConversion::ScalarOption { source, primitive } => {
-                let writer = source.generated("writer", version)?;
-                let payload = source.generated("value", version)?;
-                let result_value = Expression::identifier(result.clone());
-                let write_buffer = WireBuffer::new(source, version)?.write_statements(
-                    Expression::integer(1).add(
-                        result_value
-                            .clone()
-                            .call(Identifier::known("isPresent"), ArgumentList::default())
-                            .conditional(
-                                Expression::integer(primitive.wire_size()),
-                                Expression::integer(0),
-                            ),
-                    ),
-                    vec![Statement::expression(
-                        Expression::identifier(writer.clone()).call(
-                            Identifier::known("writeOptional"),
-                            [
-                                result_value,
-                                Expression::lambda_statement(
-                                    [payload.clone()],
-                                    Statement::expression(Expression::identifier(writer).call(
-                                        Identifier::parse_for(
-                                            format!("write{}", primitive.wire_method_suffix()),
-                                            version,
-                                        )?,
-                                        [Expression::identifier(payload)].into_iter().collect(),
-                                    )),
-                                ),
-                            ]
-                            .into_iter()
-                            .collect(),
-                        ),
-                    )],
-                )?;
-                Ok(
-                    std::iter::once(Statement::value(self.public_type()?, result, call))
-                        .chain(Self::bytes_write(write_buffer, write))
-                        .collect(),
-                )
-            }
-            InvocationReturnConversion::Void => Err(JavaHost::broken_bridge_contract(
-                "fallible void callback has a success out-pointer",
-            )),
-        }
     }
 
     fn statements(
@@ -1197,47 +885,12 @@ impl InvocationReturn {
             InvocationReturnConversion::Encoded { source, ty, codec } => {
                 self.encoded_statements(source, ty.clone(), codec, call, version, context)
             }
-            InvocationReturnConversion::ScalarOption { source, primitive } => {
-                let value = Identifier::known("__boltffi_result");
-                let writer = source.generated("writer", version)?;
-                let payload = source.generated("value", version)?;
-                let result = Expression::identifier(value.clone());
-                let write = WireBuffer::new(source, version)?.write_statements(
-                    Expression::integer(1).add(
-                        result
-                            .clone()
-                            .call(Identifier::known("isPresent"), ArgumentList::default())
-                            .conditional(
-                                Expression::integer(primitive.wire_size()),
-                                Expression::integer(0),
-                            ),
-                    ),
-                    vec![Statement::expression(
-                        Expression::identifier(writer.clone()).call(
-                            Identifier::known("writeOptional"),
-                            [
-                                result,
-                                Expression::lambda_statement(
-                                    [payload.clone()],
-                                    Statement::expression(Expression::identifier(writer).call(
-                                        Identifier::parse_for(
-                                            format!("write{}", primitive.wire_method_suffix()),
-                                            version,
-                                        )?,
-                                        [Expression::identifier(payload)].into_iter().collect(),
-                                    )),
-                                ),
-                            ]
-                            .into_iter()
-                            .collect(),
-                        ),
-                    )],
-                )?;
-                Ok(
-                    std::iter::once(Statement::value(self.public_type()?, value, call))
-                        .chain(Self::bytes_return(write))
-                        .collect(),
-                )
+            InvocationReturnConversion::ScalarOption(option) => {
+                let result = Identifier::known("__boltffi_result");
+                Ok(vec![
+                    Statement::value(option.ty(), result.clone(), call),
+                    Statement::return_value(option.argument(result)),
+                ])
             }
             InvocationReturnConversion::ClassHandle(handle) => handle
                 .native_argument(call)
@@ -1283,67 +936,20 @@ impl InvocationReturn {
             )))
             .collect()
     }
-
-    fn bytes_write(
-        write: crate::target::java::codec::EncodedWrite,
-        consume: impl FnOnce(Expression) -> Statement,
-    ) -> Vec<Statement> {
-        let (acquire, prepare, bytes, cleanup) = write.into_bytes_parts();
-        acquire
-            .into_iter()
-            .chain(std::iter::once(Statement::try_finally(
-                prepare
-                    .into_iter()
-                    .chain([consume(bytes), Statement::return_value(Self::empty_bytes())])
-                    .collect(),
-                cleanup,
-            )))
-            .collect()
-    }
-
-    fn empty_bytes() -> Expression {
-        Expression::array(TypeName::primitive(Primitive::Byte), Expression::integer(0))
-    }
-
-    fn public_type(&self) -> Result<TypeName> {
-        match &self.public {
-            ReturnType::Value(ValueType::Primitive(primitive)) => {
-                Ok(TypeName::primitive(*primitive))
-            }
-            ReturnType::Value(ValueType::Record(record)) => Ok(TypeName::named(record.clone())),
-            ReturnType::Value(ValueType::Reference(ty)) => Ok(ty.clone()),
-            _ => Err(JavaHost::broken_bridge_contract(
-                "encoded callback return has a reference API type",
-            )),
-        }
-    }
 }
 
 impl FallibleReturn {
     fn from_channel(
         source: Name,
         channel: ErrorChannel<'_, Native, IntoRust>,
-        success_out: Option<SuccessOutArgument>,
     ) -> Result<Option<Self>> {
         match channel {
             ErrorChannel::None => Ok(None),
-            ErrorChannel::Encoded {
-                placement: ErrorPlacement::ReturnSlot,
-                ty,
-                codec,
-                ..
-            } => Ok(Some(Self {
+            ErrorChannel::Encoded { ty, codec, .. } => Ok(Some(Self {
                 source,
                 error_ty: ty.clone(),
                 error_codec: codec.clone(),
-                success_out,
             })),
-            ErrorChannel::Encoded { .. } | ErrorChannel::Status => {
-                Err(JavaHost::unsupported("callback method error return"))
-            }
-            _ => Err(JavaHost::unsupported(
-                "unknown callback method error return",
-            )),
         }
     }
 
@@ -1383,53 +989,38 @@ impl FallibleReturn {
                         ))
                     }
                     boltffi_binding::EnumDecl::Data(_) => Ok(name),
-                    _ => Err(JavaHost::unsupported("callback enum error type")),
                 }
             }
             _ => Err(JavaHost::unsupported("callback error type")),
         }
     }
 
-    fn error_statements(
+    fn raise(
         &self,
         error: Expression,
+        raise: impl FnOnce(Expression) -> Statement,
         version: JavaVersion,
         context: &RenderContext<Native>,
     ) -> Result<Vec<Statement>> {
-        WireBuffer::new(&self.source, version)
-            .and_then(|buffer| {
-                buffer.write(&self.error_codec, self.payload(error, context)?, context)
-            })
-            .map(InvocationReturn::bytes_return)
-    }
-
-    fn completion_statements(
-        &self,
-        error: Expression,
-        completion: &Completion,
-        version: JavaVersion,
-        context: &RenderContext<Native>,
-    ) -> Result<Vec<Statement>> {
-        if !matches!(
-            completion.payload(),
-            Some(CallbackCompletionPayloadValue::Bytes)
-        ) {
-            return Err(JavaHost::broken_bridge_contract(
-                "fallible async callback completion carries encoded bytes",
-            ));
-        }
         let write = WireBuffer::new(&self.source, version)?.write(
             &self.error_codec,
             self.payload(error, context)?,
             context,
         )?;
         let (acquire, prepare, bytes, cleanup) = write.into_bytes_parts();
+        let exception = Expression::construct(
+            TypeName::named(TypeIdentifier::known(
+                "BoltFfiErrorBufferException",
+                version,
+            )),
+            [bytes].into_iter().collect(),
+        );
         Ok(acquire
             .into_iter()
             .chain(std::iter::once(Statement::try_finally(
                 prepare
                     .into_iter()
-                    .chain(std::iter::once(completion.error(bytes)?))
+                    .chain(std::iter::once(raise(exception)))
                     .collect(),
                 cleanup,
             )))
@@ -1457,7 +1048,6 @@ impl FallibleReturn {
                         error.call(Identifier::known("getError"), ArgumentList::default())
                     }
                     boltffi_binding::EnumDecl::Data(_) => error,
-                    _ => return Err(JavaHost::unsupported("callback enum error type")),
                 }
             }
             _ => return Err(JavaHost::unsupported("callback error type")),

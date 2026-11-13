@@ -434,7 +434,6 @@ impl ClassHandle {
                 Expression::long(0),
                 value.call(Identifier::known("rawHandle"), ArgumentList::default()),
             )),
-            _ => Err(JavaHost::unsupported("class handle presence")),
         }
     }
 
@@ -450,7 +449,6 @@ impl ClassHandle {
                     Statement::return_value(self.value_expression(Expression::identifier(handle))?),
                 ])
             }
-            _ => Err(JavaHost::unsupported("class handle presence")),
         }
     }
 
@@ -465,7 +463,6 @@ impl ClassHandle {
             HandlePresence::Nullable => Ok(value
                 .equal(Expression::long(0))
                 .conditional(Expression::null(), wrapped)),
-            _ => Err(JavaHost::unsupported("class handle presence")),
         }
     }
 }
