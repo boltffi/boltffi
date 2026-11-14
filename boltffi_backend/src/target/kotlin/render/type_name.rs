@@ -1,7 +1,7 @@
 use boltffi_binding::{
     BuiltinType, CallbackId, ClassId, CustomTypeId, DirectValueType, DirectVectorElementType,
-    Direction, EnumId, HandlePresence, HandleTarget, IntoRust, Native, ParamPlanRender, Primitive,
-    Receive, RecordId, Surface, TypeRef, TypeRefRender,
+    Direction, EnumId, HandlePresence, HandleTarget, IntoRust, Native, ParamPlan, ParamPlanRender,
+    Primitive, Receive, RecordId, Surface, TypeRef, TypeRefRender,
 };
 
 use crate::{
@@ -16,7 +16,7 @@ use crate::{
             callback::CallbackHandle, class::ClassHandle, direct_vector::DirectVector,
             enumeration::Enumeration, record::Record,
         },
-        syntax::TypeName,
+        syntax::{Identifier, TypeName},
         tuple::Arity,
     },
 };
@@ -61,18 +61,30 @@ impl KotlinType {
         }
     }
 
+    pub fn jni_array_of(jni_type: JniType) -> Result<Identifier> {
+        Identifier::parse(match jni_type {
+            JniType::Boolean => "booleanArrayOf",
+            JniType::Byte => "byteArrayOf",
+            JniType::Short => "shortArrayOf",
+            JniType::Int => "intArrayOf",
+            JniType::Long => "longArrayOf",
+            JniType::Float => "floatArrayOf",
+            JniType::Double => "doubleArrayOf",
+        })
+    }
+
     pub fn native_return(return_value: &NativeReturn) -> Result<TypeName> {
         match return_value {
-            NativeReturn::Void | NativeReturn::Status | NativeReturn::EncodedError => {
-                Ok(TypeName::unit())
-            }
+            NativeReturn::Void | NativeReturn::Status => Ok(TypeName::unit()),
             NativeReturn::Value(scalar) => Self::jni(scalar.jni_type()),
+            NativeReturn::Option(option) => {
+                Self::jni_array(option.element()).map(TypeName::nullable)
+            }
             NativeReturn::Bytes | NativeReturn::Record(_) | NativeReturn::StatusWriteback(_) => {
                 Ok(TypeName::byte_array(true))
             }
             NativeReturn::Callback(_) => Ok(TypeName::long()),
-            NativeReturn::StatusValue(value) => Self::native_return(value.value()),
-            NativeReturn::EncodedErrorValue(value) => Self::native_return(value.success().value()),
+            NativeReturn::Fallible(fallible) => Self::native_return(fallible.success()),
         }
     }
 
@@ -284,7 +296,6 @@ impl<'plan> ParamPlanRender<'plan, Native, IntoRust> for ParameterType<'_> {
                 Enumeration::type_name_from_id(*enumeration, self.context)
                     .map(|enumeration| self.qualify(enumeration))
             }
-            _ => Err(KotlinHost::unsupported("unknown direct function parameter")),
         }
     }
 
@@ -317,7 +328,6 @@ impl<'plan> ParamPlanRender<'plan, Native, IntoRust> for ParameterType<'_> {
                     .and_then(|handle| handle.ty())
             }
             HandleTarget::Stream(_) => Err(KotlinHost::unsupported("handle function parameter")),
-            _ => Err(KotlinHost::unsupported("unknown handle function parameter")),
         }
     }
 
@@ -328,8 +338,18 @@ impl<'plan> ParamPlanRender<'plan, Native, IntoRust> for ParameterType<'_> {
     fn direct_vector(
         &mut self,
         element: &'plan DirectVectorElementType,
+        _: <Native as Surface>::BufferShape,
         _: Receive,
     ) -> Self::Output {
         KotlinType::direct_vector_element(element, self.context)
+    }
+
+    fn custom(&mut self, id: CustomTypeId, _: &'plan ParamPlan<Native, IntoRust>) -> Self::Output {
+        match &self.package {
+            Some(package) => {
+                KotlinType::type_ref_with_package(&TypeRef::Custom(id), self.context, package)
+            }
+            None => KotlinType::type_ref(&TypeRef::Custom(id), self.context),
+        }
     }
 }

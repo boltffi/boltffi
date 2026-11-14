@@ -292,7 +292,6 @@ impl<'bindings> KmpAdmission<'bindings> {
         let execution = match callable.execution() {
             ExecutionDecl::Synchronous(_) => KmpCapability::SyncCallables,
             ExecutionDecl::Asynchronous(_) => KmpCapability::AsyncCallables,
-            _ => KmpCapability::UnknownBindingShapes,
         };
         let capabilities = std::iter::once(execution)
             .chain(self.receiver_capabilities(callable.receiver()))
@@ -311,7 +310,6 @@ impl<'bindings> KmpAdmission<'bindings> {
         match receiver {
             Some(Receive::ByMutRef) => vec![KmpCapability::MutatingReceivers],
             Some(Receive::ByValue | Receive::ByRef) | None => Vec::new(),
-            _ => vec![KmpCapability::UnknownBindingShapes],
         }
     }
 
@@ -324,10 +322,6 @@ impl<'bindings> KmpAdmission<'bindings> {
             ConstantValueDecl::Accessor { callable, .. } => {
                 union(required, self.callable_capabilities(callable))
             }
-            _ => union(
-                required,
-                KmpCapabilitySet::from_iter([KmpCapability::UnknownBindingShapes]),
-            ),
         }
     }
 
@@ -352,7 +346,6 @@ impl<'bindings> KmpAdmission<'bindings> {
                 boltffi_binding::DirectVectorElementType::Record(_) => {
                     vec![KmpCapability::DirectRecords]
                 }
-                _ => vec![KmpCapability::UnknownBindingShapes],
             },
             _ => vec![KmpCapability::UnknownBindingShapes],
         }
@@ -364,22 +357,16 @@ impl<'bindings> KmpAdmission<'bindings> {
     ) -> Vec<KmpCapability> {
         match plan {
             ReturnPlan::Void => Vec::new(),
-            ReturnPlan::DirectViaReturnSlot { ty } | ReturnPlan::DirectViaOutPointer { ty } => {
-                self.direct_value_capabilities(ty)
-            }
-            ReturnPlan::EncodedViaReturnSlot { ty, .. }
-            | ReturnPlan::EncodedViaOutPointer { ty, .. } => self.type_ref_capabilities(ty),
-            ReturnPlan::HandleViaReturnSlot { target, .. }
-            | ReturnPlan::HandleViaOutPointer { target, .. } => handle_capability(target),
+            ReturnPlan::DirectViaReturnSlot { ty } => self.direct_value_capabilities(ty),
+            ReturnPlan::EncodedViaReturnSlot { ty, .. } => self.type_ref_capabilities(ty),
+            ReturnPlan::HandleViaReturnSlot { target, .. } => handle_capability(target),
             ReturnPlan::ScalarOptionViaReturnSlot { .. } => Vec::new(),
             ReturnPlan::DirectVecViaReturnSlot { element } => match element {
                 boltffi_binding::DirectVectorElementType::Primitive(_) => Vec::new(),
                 boltffi_binding::DirectVectorElementType::Record(_) => {
                     vec![KmpCapability::DirectRecords]
                 }
-                _ => vec![KmpCapability::UnknownBindingShapes],
             },
-            ReturnPlan::ClosureViaOutPointer(_) => vec![KmpCapability::Callbacks],
             _ => vec![KmpCapability::UnknownBindingShapes],
         }
     }
@@ -389,9 +376,8 @@ impl<'bindings> KmpAdmission<'bindings> {
         error: &ErrorDecl<Native, boltffi_binding::OutOfRust>,
     ) -> Vec<KmpCapability> {
         match error.channel() {
-            ErrorChannel::None | ErrorChannel::Status => Vec::new(),
+            ErrorChannel::None => Vec::new(),
             ErrorChannel::Encoded { ty, .. } => self.type_ref_capabilities(ty),
-            _ => vec![KmpCapability::UnknownBindingShapes],
         }
     }
 
@@ -400,7 +386,6 @@ impl<'bindings> KmpAdmission<'bindings> {
             DirectValueType::Primitive(_) => Vec::new(),
             DirectValueType::Record(_) => vec![KmpCapability::DirectRecords],
             DirectValueType::Enum(_) => vec![KmpCapability::CStyleEnums],
-            _ => vec![KmpCapability::UnknownBindingShapes],
         }
     }
 
@@ -503,7 +488,6 @@ impl<'bindings> KmpAdmission<'bindings> {
             RecordDecl::Encoded(record) => {
                 self.encoded_record_capabilities(record.fields().iter().collect(), visiting)
             }
-            _ => vec![KmpCapability::UnknownBindingShapes],
         }
     }
 
@@ -523,7 +507,6 @@ impl<'bindings> KmpAdmission<'bindings> {
             EnumDecl::Data(enumeration) => {
                 self.data_enum_capabilities(enumeration.variants().iter().collect(), visiting)
             }
-            _ => vec![KmpCapability::UnknownBindingShapes],
         }
     }
 
@@ -564,7 +547,6 @@ impl<'bindings> KmpAdmission<'bindings> {
                 .iter()
                 .flat_map(|field| self.type_ref_capabilities_inner(field.ty(), visiting))
                 .collect(),
-            _ => vec![KmpCapability::UnknownBindingShapes],
         }
     }
 
@@ -712,7 +694,6 @@ fn handle_capability(target: &boltffi_binding::HandleTarget) -> Vec<KmpCapabilit
         boltffi_binding::HandleTarget::Class(_) => vec![KmpCapability::Classes],
         boltffi_binding::HandleTarget::Callback(_) => vec![KmpCapability::Callbacks],
         boltffi_binding::HandleTarget::Stream(_) => vec![KmpCapability::Streams],
-        _ => vec![KmpCapability::UnknownBindingShapes],
     }
 }
 

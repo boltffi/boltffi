@@ -43,15 +43,9 @@ object ListenerCallbacks {
     }
 
     @JvmStatic
-    fun next(handle: Long): ByteArray {
+    fun next(handle: Long): IntArray? {
         val impl = ListenerMap.get(handle) ?: error("ListenerMap: invalid handle $handle")
-        val __boltffi_next_result = impl.next()
-        val __boltffi_next_wire = WireWriterPool.acquire(if (__boltffi_next_result == null) 1 else 5)
-        val __boltffi_next_writer = __boltffi_next_wire.writer
-        __boltffi_next_writer.writeOptionalU32(__boltffi_next_result)
-        val __boltffi_next_bytes = __boltffi_next_wire.bytes()
-        __boltffi_next_wire.close()
-        return __boltffi_next_bytes
+        return impl.next()?.let({ present -> intArrayOf(present.toInt()) })
     }
 }
 

@@ -65,7 +65,6 @@ fn guarded_handle(receiver: impl fmt::Display, presence: HandlePresence) -> Resu
                     .or_else(Expression::long(0)),
             )
         }
-        _ => Err(KotlinHost::unsupported("unknown class handle presence")),
     }
 }
 
@@ -313,7 +312,6 @@ impl ClassHandle {
         match self.presence {
             HandlePresence::Required => Ok(self.ty.clone()),
             HandlePresence::Nullable => Ok(self.ty.clone().nullable()),
-            _ => Err(KotlinHost::unsupported("unknown class handle presence")),
         }
     }
 
@@ -338,7 +336,6 @@ impl ClassHandle {
                 Expression::null(),
                 owned_handle,
             )),
-            _ => Err(KotlinHost::unsupported("unknown class handle presence")),
         }
     }
 
@@ -357,7 +354,6 @@ impl ClassHandle {
                     ))?),
                 ])
             }
-            _ => Err(KotlinHost::unsupported("unknown class handle presence")),
         }
     }
 }

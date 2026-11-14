@@ -24,7 +24,6 @@ impl DefaultExpression {
         if let TypeRef::Custom(custom_type) = ty {
             return Self::custom(*custom_type, value, context);
         }
-        // a present value of an `Option<T>` is spelled as the `T` it holds
         if let (TypeRef::Optional(inner), false) = (ty, matches!(value, DefaultValue::Null)) {
             return Self::render(inner, value, context);
         }
@@ -50,7 +49,6 @@ impl DefaultExpression {
                         let variant = match enumeration {
                             EnumDecl::CStyle(_) => Name::new(variant_name).enum_entry()?,
                             EnumDecl::Data(_) => Name::new(variant_name).variant()?,
-                            _ => return Err(KotlinHost::unsupported("enum default declaration")),
                         };
                         Ok(Expression::property(
                             Name::new(enum_name).type_name(),
@@ -60,7 +58,6 @@ impl DefaultExpression {
                 _ => Err(KotlinHost::unsupported("enum default type")),
             },
             DefaultValue::Null => Ok(Expression::null()),
-            _ => Err(KotlinHost::unsupported("unknown default literal")),
         }
     }
 

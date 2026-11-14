@@ -45,7 +45,9 @@ fn kotlin_target_renders_callback_result_returns() {
 
     assert!(rendered.contains("catch (__boltffi_mapStatus_error: Throwable)"));
     assert!(!rendered.contains("catch (__boltffi_mapStatus_error: String)"));
-    assert!(rendered.contains("val __boltffi_mapStatus_result = impl.mapStatus(status)"));
+    assert!(rendered.contains(
+        "return try { impl.mapStatus(status) } catch (__boltffi_mapStatus_error: Throwable) { throw BoltFfiErrorBufferException("
+    ));
     assert_eq!(rendered.matches("impl.mapStatus(status)").count(), 1);
 
     insta::assert_snapshot!(rendered);
@@ -57,7 +59,9 @@ fn kotlin_target_renders_callback_encoded_result_returns() {
 
     assert!(rendered.contains("catch (__boltffi_mapMessage_error: Throwable)"));
     assert!(!rendered.contains("catch (__boltffi_mapMessage_error: String)"));
-    assert!(rendered.contains("val __boltffi_mapMessage_result = impl.mapMessage(key)"));
+    assert!(rendered.contains(
+        "val __boltffi_mapMessage_result = try { impl.mapMessage(key) } catch (__boltffi_mapMessage_error: Throwable) { throw BoltFfiErrorBufferException("
+    ));
     assert_eq!(rendered.matches("impl.mapMessage(key)").count(), 1);
 
     insta::assert_snapshot!(rendered);
@@ -123,10 +127,10 @@ fn kotlin_target_renders_async_callback_return_shapes() {
 fn kotlin_target_renders_async_callback_unit_results() {
     let rendered = rendered_fixture("callback/async_callback_unit_result");
 
-    assert!(
-        rendered
-            .contains("impl.remove(key.toUInt()); Native.boltffi_async_callback_complete_Bytes(")
-    );
+    assert!(rendered.contains("try { impl.remove(key.toUInt()) } catch (__boltffi_remove_error: LoadError) { throw BoltFfiErrorBufferException("));
+    assert!(rendered.contains(
+        "Native.boltffi_async_callback_complete_Fallible_Void(callbackToken, callbackContext)"
+    ));
 
     insta::assert_snapshot!(rendered);
 }
