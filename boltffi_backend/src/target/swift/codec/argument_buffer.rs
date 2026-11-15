@@ -38,25 +38,28 @@ impl ArgumentBuffer {
         self
     }
 
-    pub fn with_statement(mut self, statement: Statement) -> Self {
-        self.statements.push(statement);
-        self
-    }
-
     pub fn writer(&self) -> &Identifier {
         &self.writer
     }
 
-    pub fn arguments(&self) -> Vec<Expression> {
-        vec![
-            Expression::forced(Expression::member(&self.buffer, "baseAddress")),
-            Expression::call(
-                TypeName::uint(),
-                [Expression::member(&self.buffer, "count")]
-                    .into_iter()
-                    .collect::<ArgumentList>(),
-            ),
-        ]
+    pub fn span_argument(&self) -> Expression {
+        Expression::call(
+            "FfiSpan",
+            [
+                Expression::labeled("ptr", Expression::member(&self.buffer, "baseAddress")),
+                Expression::labeled(
+                    "len",
+                    Expression::call(
+                        TypeName::uint(),
+                        [Expression::member(&self.buffer, "count")]
+                            .into_iter()
+                            .collect::<ArgumentList>(),
+                    ),
+                ),
+            ]
+            .into_iter()
+            .collect::<ArgumentList>(),
+        )
     }
 
     pub fn bytes_statement(&self) -> Statement {

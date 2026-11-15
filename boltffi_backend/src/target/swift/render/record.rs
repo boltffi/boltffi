@@ -82,7 +82,6 @@ impl Record {
         match declaration {
             RecordDecl::Direct(record) => Self::from_direct(record, bridge, context),
             RecordDecl::Encoded(record) => Self::from_encoded(record, bridge, context),
-            _ => Err(SwiftHost::unsupported("unknown record declaration")),
         }
     }
 
@@ -508,7 +507,6 @@ impl Field {
         match key {
             FieldKey::Named(name) => Name::new(name).field(),
             FieldKey::Position(position) => Identifier::parse(format!("field{position}")),
-            _ => Err(SwiftHost::unsupported("unknown record field key")),
         }
     }
 }

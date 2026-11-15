@@ -17,7 +17,7 @@ fn bindings(source: &str) -> boltffi_binding::Bindings<Native> {
     let file = syn::parse_str(source).expect("valid source fixture");
     let source =
         boltffi_scan::scan_file(file, PackageInfo::new("demo", None)).expect("fixture should scan");
-    lower::<Native>(&source).expect("fixture should lower")
+    lower::<Native>(&boltffi_testing::compiled(source)).expect("fixture should lower")
 }
 
 fn rendered_fixture(name: &str) -> String {
@@ -408,7 +408,12 @@ fn swift_target_uses_the_native_unexpected_callback_error_encoder() {
 fn swift_target_renders_async_callback_unit_results() {
     let rendered = rendered_fixture("callback/async_callback_unit_result");
 
-    assert!(rendered.contains("completion?(completionContext, FfiStatus(code: 0), FfiBuf_u8())"));
+    assert!(rendered.contains(
+        "completion?(completionContext, FfiStatus(code: 0), FfiFallible_void.succeeded)"
+    ));
+    assert!(rendered.contains(
+        "guard handle != 0 else { completion?(completionContext, FfiStatus(code: 0), FfiFallible_void.failed(boltffi_callback_error(nil, 0))); return }"
+    ));
 
     insta::assert_snapshot!(rendered);
 }
@@ -432,7 +437,7 @@ fn swift_target_propagates_errors_through_unit_vector_calls() {
     [
         "_ = try ids.withUnsafeBufferPointer",
         "_ = try weights.withUnsafeBufferPointer",
-        "_ = try boltffiPointsStorage.withUnsafeBytes",
+        "_ = try boltffiPointsStorage.withUnsafeBufferPointer",
         "_ = try ids.withUnsafeMutableBufferPointer",
     ]
     .into_iter()
@@ -463,16 +468,12 @@ fn swift_target_renders_documented_record_and_enum_methods() {
 }
 
 #[test]
-fn swift_target_writes_mutable_direct_record_receivers_back() {
+fn swift_target_lends_mutable_direct_record_receivers_by_pointer() {
     let rendered = rendered_fixture("associated/mutable_record_receiver");
 
     assert!(rendered.contains("public mutating func moveBy(dx: Double)"));
     assert!(rendered.contains("var boltffiPointOut: ___Point = self.cValue"));
-    assert!(
-        rendered.contains(
-            "boltffi_method_record_4demo5Point7move_by(self.cValue, &boltffiPointOut, dx)"
-        )
-    );
+    assert!(rendered.contains("boltffi_method_data_4demo5Point7move_by(&boltffiPointOut, dx)"));
     assert!(rendered.contains("self = Point(fromC: boltffiPointOut)"));
 }
 

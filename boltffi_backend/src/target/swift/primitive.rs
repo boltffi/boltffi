@@ -2,10 +2,7 @@ use boltffi_binding::Primitive;
 
 use crate::{
     core::Result,
-    target::swift::{
-        SwiftHost,
-        syntax::{ArgumentList, Expression, Identifier, Statement, TypeName},
-    },
+    target::swift::syntax::{ArgumentList, Expression, Identifier, Statement, TypeName},
 };
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -33,7 +30,6 @@ impl SwiftPrimitive {
             Primitive::USize => Ok(TypeName::uint()),
             Primitive::F32 => Ok(TypeName::float()),
             Primitive::F64 => Ok(TypeName::double()),
-            _ => Err(SwiftHost::unsupported("unknown primitive")),
         }
     }
 
@@ -87,7 +83,6 @@ impl SwiftPrimitive {
             Primitive::U64 | Primitive::USize => Ok("U64"),
             Primitive::F32 => Ok("F32"),
             Primitive::F64 => Ok("F64"),
-            _ => Err(SwiftHost::unsupported("unknown primitive wire method")),
         }
     }
 }

@@ -1,20 +1,23 @@
 use boltffi_binding::{
     CallableDecl, ClosureParameter as BindingClosureParameter,
-    ClosureReturn as BindingClosureReturn, DirectValueType, DirectVectorElementType, Direction,
-    ErrorChannel, ErrorPlacement, ForeignBody, HandlePresence, HandleTarget, IntoRust, Native,
-    OutOfRust, ParamDecl, ParamPlanRender, Primitive, ReturnPlanRender, ReturnValueSlot, Surface,
-    TypeRef, native,
+    ClosureReturn as BindingClosureReturn, CustomTypeId, DirectValueType, DirectVectorElementType,
+    Direction, ErrorChannel, ForeignBody, HandlePresence, HandleTarget, IntoRust, Native,
+    OutOfRust, ParamDecl, ParamPlan, ParamPlanRender, Primitive, ReturnPlan as BindingReturnPlan,
+    ReturnPlanRender, Surface, TypeRef, native,
 };
 
 use crate::{
-    bridge::c::CBridgeContract,
-    core::{RenderContext, Result},
+    bridge::c::{CBridgeContract, Type as CType},
+    core::{Error, RenderContext, Result},
     target::swift::{
         SwiftHost,
         c_abi::{CopiedVector, DirectValue, DirectVector},
-        codec::{ArgumentBuffer, Reader, ScalarOption, WriteStatement, Writer},
+        codec::{ArgumentBuffer, Reader, WriteStatement, Writer},
         name_style::{GeneratedLocal, Name},
-        render::{SwiftType, callback::CallbackHandle},
+        render::{
+            SwiftType,
+            callback::{CallbackHandle, failed, succeeded},
+        },
         syntax::{ArgumentList, Expression, Identifier, Statement, TypeName},
     },
 };
@@ -23,6 +26,7 @@ use crate::{
 pub struct ClosureArgument {
     source: Identifier,
     ty: TypeName,
+    carrier: TypeName,
     presence: HandlePresence,
     box_binding: Identifier,
     context: Identifier,
@@ -52,21 +56,13 @@ struct ClosureReturn {
     c_ty: TypeName,
     public_ty: Option<TypeName>,
     conversion: ClosureReturnConversion,
-    success: Option<ClosureSuccess>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct ClosureSuccess {
-    binding: Identifier,
-    value: Identifier,
-    ty: TypeName,
+    outcome: Option<TypeName>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum ClosureReturnConversion {
     Void,
-    Direct,
-    FromC,
+    Direct(DirectValue),
     Encoded(EncodedClosureReturn),
     DirectVector(CopiedVector),
     CallbackHandle(CallbackHandle),
@@ -88,6 +84,7 @@ enum ClosureError {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct EncodedClosureError {
     public_ty: TypeName,
+    outcome: TypeName,
     success: Identifier,
     value: Identifier,
     buffer: ArgumentBuffer,
@@ -103,7 +100,7 @@ struct ClosureParameterType<'context> {
 struct ClosureReturnType<'context> {
     bridge: &'context CBridgeContract,
     context: &'context RenderContext<'context, Native>,
-    fallible: bool,
+    outcome: Option<TypeName>,
 }
 
 impl ClosureArgument {
@@ -121,7 +118,22 @@ impl ClosureArgument {
             return Err(SwiftHost::unsupported("closure parameter presence"));
         }
         let callable = closure.invoke();
-        let error = ClosureError::from_channel(callable.error().channel(), bridge, context)?;
+        let call = bridge
+            .closure(closure.signature())
+            .ok_or(Error::BrokenBridgeContract {
+                bridge: SwiftHost::TARGET,
+                invariant: "closure parameter has no C closure group",
+            })?;
+        let outcome = match call.returns() {
+            outcome @ CType::Fallible(_) => Some(SwiftType::c_type(outcome)?),
+            _ => None,
+        };
+        let error = ClosureError::from_channel(
+            callable.error().channel(),
+            outcome.clone(),
+            bridge,
+            context,
+        )?;
         let parameters = callable
             .params()
             .iter()
@@ -130,11 +142,12 @@ impl ClosureArgument {
                 ClosureParameter::from_declaration(index, parameter, bridge, context)
             })
             .collect::<Result<Vec<_>>>()?;
-        let returns = ClosureReturn::from_callable(callable, error.fallible(), bridge, context)?;
+        let returns = ClosureReturn::from_callable(callable, outcome, bridge, context)?;
         let ty = Self::closure_type(&parameters, &returns, &error);
         Ok(Self {
             source,
             ty,
+            carrier: SwiftType::c_type(call.carrier())?,
             presence: closure.presence(),
             box_binding: source_name.generated("box")?,
             context: source_name.generated("context")?,
@@ -166,7 +179,16 @@ impl ClosureArgument {
             }
             _ => (call, release),
         };
-        vec![call, Expression::identifier(self.context.clone()), release]
+        vec![Expression::call(
+            &self.carrier,
+            [
+                Expression::labeled("call", call),
+                Expression::labeled("context", Expression::identifier(self.context.clone())),
+                Expression::labeled("release", release),
+            ]
+            .into_iter()
+            .collect(),
+        )]
     }
 
     pub fn wrap(&self, body: String, indent: &str) -> String {
@@ -246,7 +268,6 @@ impl ClosureArgument {
                     .flat_map(ClosureParameter::bindings)
                     .map(ToString::to_string),
             )
-            .chain(self.returns.bindings().map(ToString::to_string))
             .collect::<Vec<_>>()
             .join(", ");
         [
@@ -266,7 +287,6 @@ impl ClosureArgument {
     fn c_parameter_types(&self) -> String {
         std::iter::once(TypeName::new("UnsafeMutableRawPointer?"))
             .chain(self.parameters.iter().flat_map(ClosureParameter::c_types))
-            .chain(self.returns.c_types())
             .map(|ty| ty.to_string())
             .collect::<Vec<_>>()
             .join(", ")
@@ -372,7 +392,7 @@ impl ClosureParameterBinding {
 impl ClosureReturn {
     fn from_callable(
         callable: &CallableDecl<Native, ForeignBody>,
-        fallible: bool,
+        outcome: Option<TypeName>,
         bridge: &CBridgeContract,
         context: &RenderContext<Native>,
     ) -> Result<Self> {
@@ -382,145 +402,79 @@ impl ClosureReturn {
             .render_with(&mut ClosureReturnType {
                 bridge,
                 context,
-                fallible,
+                outcome,
             })
     }
 
     fn statement(&self, call: Expression) -> Statement {
-        self.success_statement(call)
+        self.returning_statement(call, |value| value)
     }
 
-    fn success_statement(&self, call: Expression) -> Statement {
-        let Some(success) = &self.success else {
-            return match &self.conversion {
-                ClosureReturnConversion::Void => Statement::expression(call),
-                ClosureReturnConversion::Direct => Statement::returns(call),
-                ClosureReturnConversion::FromC => {
-                    Statement::returns(Expression::member(call, "cValue"))
-                }
-                ClosureReturnConversion::Encoded(encoded) => encoded.statement(call),
-                ClosureReturnConversion::DirectVector(vector) => vector.statement(call),
-                ClosureReturnConversion::CallbackHandle(handle) => {
-                    Statement::returns(handle.c_handle(call))
-                }
-            };
-        };
+    fn returning_statement(
+        &self,
+        call: Expression,
+        wrap: impl FnOnce(Expression) -> Expression,
+    ) -> Statement {
+        match &self.conversion {
+            ClosureReturnConversion::Void => Statement::expression(call),
+            ClosureReturnConversion::Direct(direct) => {
+                Statement::returns(wrap(direct.c_value(call)))
+            }
+            ClosureReturnConversion::Encoded(encoded) => encoded.returning_statement(call, wrap),
+            ClosureReturnConversion::DirectVector(vector) => vector.returning_statement(call, wrap),
+            ClosureReturnConversion::CallbackHandle(handle) => {
+                Statement::returns(wrap(handle.c_handle(call)))
+            }
+        }
+    }
+
+    fn success_statement(&self, call: Expression, outcome: &TypeName) -> Statement {
         match &self.conversion {
             ClosureReturnConversion::Void => Statement::new(
                 [
                     Statement::expression(call).to_string(),
-                    Statement::returns(Self::empty_error()).to_string(),
+                    Statement::returns(succeeded(outcome, None)).to_string(),
                 ]
                 .join("\n"),
             ),
-            ClosureReturnConversion::Direct => self.success_out_statement(
-                call,
-                success,
-                Expression::identifier(success.value.clone()),
-            ),
-            ClosureReturnConversion::FromC => self.success_out_statement(
-                call,
-                success,
-                Expression::member(Expression::identifier(success.value.clone()), "cValue"),
-            ),
-            ClosureReturnConversion::Encoded(encoded) => encoded.success_statement(call, success),
-            ClosureReturnConversion::DirectVector(vector) => {
-                vector.success_statement(call, &success.binding, Self::empty_error())
-            }
-            ClosureReturnConversion::CallbackHandle(handle) => self.success_out_statement(
-                call,
-                success,
-                handle.c_handle(Expression::identifier(success.value.clone())),
-            ),
-        }
-    }
-
-    fn fallible_success_statement(&self, call: Expression) -> Statement {
-        match &self.conversion {
-            ClosureReturnConversion::Void => Statement::returns(Self::empty_error()),
-            _ => self.success_statement(call),
+            _ => self.returning_statement(call, |value| succeeded(outcome, Some(value))),
         }
     }
 
     fn public_ty(&self) -> TypeName {
         self.public_ty.clone().unwrap_or_else(TypeName::void)
     }
-
-    fn c_types(&self) -> impl Iterator<Item = TypeName> + '_ {
-        self.success
-            .iter()
-            .map(|success| success.ty.clone().mutable_pointer())
-    }
-
-    fn bindings(&self) -> impl Iterator<Item = &Identifier> {
-        self.success.iter().map(|success| &success.binding)
-    }
-
-    fn success_out_statement(
-        &self,
-        call: Expression,
-        success: &ClosureSuccess,
-        value: Expression,
-    ) -> Statement {
-        Statement::new(
-            [
-                Statement::let_value(success.value(), call).to_string(),
-                Statement::assign(
-                    Expression::optional_chain_member(&success.binding, "pointee"),
-                    value,
-                )
-                .to_string(),
-                Statement::returns(Self::empty_error()).to_string(),
-            ]
-            .join("\n"),
-        )
-    }
-
-    fn empty_error() -> Expression {
-        Expression::call("FfiBuf_u8", ArgumentList::default())
-    }
-}
-
-impl ClosureSuccess {
-    fn new(ty: TypeName) -> Result<Self> {
-        Ok(Self {
-            binding: Identifier::parse("return_out")?,
-            value: Identifier::parse("boltffiClosureSuccess")?,
-            ty,
-        })
-    }
-
-    fn value(&self) -> &Identifier {
-        &self.value
-    }
 }
 
 impl ClosureError {
     fn from_channel(
         channel: ErrorChannel<'_, Native, IntoRust>,
+        outcome: Option<TypeName>,
         bridge: &CBridgeContract,
         context: &RenderContext<Native>,
     ) -> Result<Self> {
-        match channel {
-            ErrorChannel::None => Ok(Self::None),
-            ErrorChannel::Encoded {
-                placement: ErrorPlacement::ReturnSlot,
-                ty,
-                codec,
-                shape: native::BufferShape::Buffer,
-            } => EncodedClosureError::new(ty, codec, bridge, context)
+        match (channel, outcome) {
+            (ErrorChannel::None, None) => Ok(Self::None),
+            (
+                ErrorChannel::Encoded {
+                    ty,
+                    codec,
+                    shape: native::BufferShape::Buffer,
+                },
+                Some(outcome),
+            ) => EncodedClosureError::new(ty, codec, outcome, bridge, context)
                 .map(Box::new)
                 .map(Self::Encoded),
-            ErrorChannel::Encoded { .. } => {
+            (ErrorChannel::None, Some(_)) | (ErrorChannel::Encoded { .. }, None) => {
+                Err(Error::BrokenBridgeContract {
+                    bridge: SwiftHost::TARGET,
+                    invariant: "closure error channel does not match its C outcome",
+                })
+            }
+            (ErrorChannel::Encoded { .. }, _) => {
                 Err(SwiftHost::unsupported("closure encoded error channel"))
             }
-            ErrorChannel::Status => Err(SwiftHost::unsupported("closure status error channel")),
-            _ => Err(SwiftHost::unsupported("unknown closure error channel")),
         }
-    }
-
-    fn fallible(&self) -> bool {
-        !matches!(self, Self::None)
     }
 
     fn public_type(&self) -> Option<&TypeName> {
@@ -542,6 +496,7 @@ impl EncodedClosureError {
     fn new(
         ty: &TypeRef,
         codec: &<IntoRust as Direction>::Codec,
+        outcome: TypeName,
         bridge: &CBridgeContract,
         context: &RenderContext<Native>,
     ) -> Result<Self> {
@@ -564,6 +519,7 @@ impl EncodedClosureError {
             .collect::<Vec<_>>();
         Ok(Self {
             public_ty: SwiftType::type_ref(ty, context)?,
+            outcome,
             success: Identifier::parse("boltffiClosureSuccess")?,
             value,
             buffer: buffer.with_statements(write),
@@ -580,7 +536,7 @@ impl EncodedClosureError {
             "switch {call} {{\ncase .success(let {}):\n{}\ncase .failure(let {}):\n{}\n}}",
             self.success_binding(returns),
             returns
-                .fallible_success_statement(self.success_expression(returns))
+                .success_statement(self.success_expression(returns), &self.outcome)
                 .indented("    "),
             self.value,
             self.failure_statement().indented("    ")
@@ -592,7 +548,10 @@ impl EncodedClosureError {
             [
                 self.buffer.bytes_statement().to_string(),
                 self.buffer.returning_scope(
-                    Statement::new(Statement::expression(self.copy_expression()).indented("    ")),
+                    Statement::new(
+                        Statement::expression(failed(&self.outcome, self.copy_expression()))
+                            .indented("    "),
+                    ),
                     "",
                     false,
                 ),
@@ -632,16 +591,7 @@ impl<'plan> ParamPlanRender<'plan, Native, OutOfRust> for ClosureParameterType<'
     type Output = Result<ClosureParameter>;
 
     fn direct(&mut self, ty: &'plan DirectValueType, _: ()) -> Self::Output {
-        let direct = DirectValue::new(ty, self.bridge, self.context)?;
-        Ok(ClosureParameter {
-            bindings: vec![ClosureParameterBinding::new(
-                self.binding.clone(),
-                direct.storage_type().clone(),
-            )],
-            public_ty: direct.api_type().clone(),
-            setup: Vec::new(),
-            argument: direct.swift_value(Expression::identifier(self.binding.clone())),
-        })
+        self.direct_value(DirectValue::new(ty, self.bridge, self.context)?)
     }
 
     fn encoded(
@@ -651,42 +601,17 @@ impl<'plan> ParamPlanRender<'plan, Native, OutOfRust> for ClosureParameterType<'
         shape: <Native as Surface>::BufferShape,
         _: (),
     ) -> Self::Output {
-        if shape != native::BufferShape::Slice {
+        if shape != native::BufferShape::Span {
             return Err(SwiftHost::unsupported("encoded closure parameter shape"));
         }
-        let pointer = self.suffixed("ptr")?;
-        let length = self.suffixed("len")?;
-        let reader = self.suffixed("reader")?;
-        let decode = codec.render_with(&mut Reader::new(reader.clone(), self.context))?;
-        let decode = decode.into_expression();
+        let span = self.suffixed("span")?;
+        let mut reader = Reader::new(self.suffixed("reader")?, self.context);
+        let open = reader.over_span(&span);
+        let decode = codec.render_with(&mut reader)?.into_expression();
         Ok(ClosureParameter {
-            bindings: vec![
-                ClosureParameterBinding::new(
-                    pointer.clone(),
-                    TypeName::new("UnsafePointer<UInt8>?"),
-                ),
-                ClosureParameterBinding::new(length.clone(), TypeName::uint()),
-            ],
+            bindings: vec![ClosureParameterBinding::new(span, TypeName::new("FfiSpan"))],
             public_ty: SwiftType::type_ref(ty, self.context)?,
-            setup: vec![Statement::var_value(
-                &reader,
-                "WireReader",
-                Expression::call(
-                    "WireReader",
-                    [
-                        Expression::labeled("ptr", Expression::forced(&pointer)),
-                        Expression::labeled(
-                            "len",
-                            Expression::call(
-                                TypeName::int(),
-                                [Expression::identifier(length)].into_iter().collect(),
-                            ),
-                        ),
-                    ]
-                    .into_iter()
-                    .collect(),
-                ),
-            )],
+            setup: vec![open],
             argument: decode,
         })
     }
@@ -702,65 +627,57 @@ impl<'plan> ParamPlanRender<'plan, Native, OutOfRust> for ClosureParameterType<'
     }
 
     fn scalar_option(&mut self, primitive: Primitive) -> Self::Output {
-        let pointer = self.suffixed("ptr")?;
-        let length = self.suffixed("len")?;
-        let reader = self.suffixed("reader")?;
-        Ok(ClosureParameter {
-            bindings: vec![
-                ClosureParameterBinding::new(
-                    pointer.clone(),
-                    TypeName::new("UnsafePointer<UInt8>?"),
-                ),
-                ClosureParameterBinding::new(length.clone(), TypeName::uint()),
-            ],
-            public_ty: ScalarOption::new(primitive).ty()?,
-            setup: vec![Statement::var_value(
-                &reader,
-                "WireReader",
-                Expression::call(
-                    "WireReader",
-                    [
-                        Expression::labeled("ptr", Expression::forced(&pointer)),
-                        Expression::labeled(
-                            "len",
-                            Expression::call(
-                                TypeName::int(),
-                                [Expression::identifier(length)].into_iter().collect(),
-                            ),
-                        ),
-                    ]
-                    .into_iter()
-                    .collect(),
-                ),
-            )],
-            argument: ScalarOption::new(primitive).read(reader)?,
-        })
+        self.direct_value(DirectValue::scalar_option(primitive)?)
     }
 
-    fn direct_vector(&mut self, element: &'plan DirectVectorElementType, _: ()) -> Self::Output {
+    fn direct_vector(
+        &mut self,
+        element: &'plan DirectVectorElementType,
+        _: <Native as Surface>::BufferShape,
+        _: (),
+    ) -> Self::Output {
         let vector = DirectVector::from_element(element, self.bridge, self.context)?;
-        let pointer = self.suffixed("ptr")?;
-        let length = self.suffixed("len")?;
+        let span = self.suffixed("span")?;
         let received = vector.received_with(
-            pointer.clone(),
-            length.clone(),
+            span.clone(),
             self.suffixed("count")?,
             self.suffixed("value")?,
             self.suffixed("raw")?,
         )?;
         Ok(ClosureParameter {
-            bindings: vec![
-                ClosureParameterBinding::new(pointer, vector.pointer_ty()),
-                ClosureParameterBinding::new(length, TypeName::uint()),
-            ],
+            bindings: vec![ClosureParameterBinding::new(span, TypeName::new("FfiSpan"))],
             public_ty: vector.ty().clone(),
             setup: received.setup(),
             argument: received.value(),
         })
     }
+
+    fn custom(
+        &mut self,
+        id: CustomTypeId,
+        representation: &'plan ParamPlan<Native, OutOfRust>,
+    ) -> Self::Output {
+        let parameter = representation.render_with(self)?;
+        Ok(ClosureParameter {
+            public_ty: SwiftType::type_ref(&TypeRef::Custom(id), self.context)?,
+            ..parameter
+        })
+    }
 }
 
 impl ClosureParameterType<'_> {
+    fn direct_value(&self, direct: DirectValue) -> Result<ClosureParameter> {
+        Ok(ClosureParameter {
+            bindings: vec![ClosureParameterBinding::new(
+                self.binding.clone(),
+                direct.storage_type().clone(),
+            )],
+            public_ty: direct.api_type().clone(),
+            setup: Vec::new(),
+            argument: direct.swift_value(Expression::identifier(self.binding.clone())),
+        })
+    }
+
     fn suffixed(&self, suffix: &str) -> Result<Identifier> {
         Identifier::parse(format!("{}_{}", self.binding.as_str(), suffix))
     }
@@ -774,34 +691,20 @@ impl<'plan> ReturnPlanRender<'plan, Native, IntoRust> for ClosureReturnType<'_> 
             c_ty: self.c_return_type(TypeName::void()),
             public_ty: None,
             conversion: ClosureReturnConversion::Void,
-            success: None,
+            outcome: self.outcome.clone(),
         })
     }
 
-    fn direct(&mut self, slot: ReturnValueSlot, ty: &'plan DirectValueType) -> Self::Output {
-        let direct = DirectValue::new(ty, self.bridge, self.context)?;
-        let conversion = match direct.converts_from_c() {
-            true => ClosureReturnConversion::FromC,
-            false => ClosureReturnConversion::Direct,
-        };
-        Ok(ClosureReturn {
-            c_ty: self.c_return_type(direct.storage_type().clone()),
-            public_ty: Some(direct.api_type().clone()),
-            conversion,
-            success: self.success(slot, direct.storage_type().clone())?,
-        })
+    fn direct(&mut self, ty: &'plan DirectValueType) -> Self::Output {
+        self.direct_value(DirectValue::new(ty, self.bridge, self.context)?)
     }
 
     fn encoded(
         &mut self,
-        slot: ReturnValueSlot,
         ty: &'plan TypeRef,
         codec: &'plan <IntoRust as Direction>::Codec,
         shape: <Native as Surface>::BufferShape,
     ) -> Self::Output {
-        if slot != ReturnValueSlot::ReturnSlot && !self.fallible {
-            return Err(SwiftHost::unsupported("closure encoded out-pointer return"));
-        }
         if shape != native::BufferShape::Buffer {
             return Err(SwiftHost::unsupported("encoded closure return shape"));
         }
@@ -813,13 +716,12 @@ impl<'plan> ReturnPlanRender<'plan, Native, IntoRust> for ClosureReturnType<'_> 
                 self.bridge,
                 self.context,
             )?),
-            success: self.success(slot, TypeName::new("FfiBuf_u8"))?,
+            outcome: self.outcome.clone(),
         })
     }
 
     fn handle(
         &mut self,
-        slot: ReturnValueSlot,
         target: &'plan HandleTarget,
         carrier: <Native as Surface>::HandleCarrier,
         presence: HandlePresence,
@@ -833,7 +735,7 @@ impl<'plan> ReturnPlanRender<'plan, Native, IntoRust> for ClosureReturnType<'_> 
                     c_ty: self.c_return_type(TypeName::new("BoltFFICallbackHandle")),
                     public_ty: Some(handle.api_type()),
                     conversion: ClosureReturnConversion::CallbackHandle(handle),
-                    success: self.success(slot, TypeName::new("BoltFFICallbackHandle"))?,
+                    outcome: self.outcome.clone(),
                 })
             }
             HandleTarget::Callback(_) => {
@@ -844,23 +746,10 @@ impl<'plan> ReturnPlanRender<'plan, Native, IntoRust> for ClosureReturnType<'_> 
     }
 
     fn scalar_option(&mut self, primitive: Primitive) -> Self::Output {
-        Ok(ClosureReturn {
-            c_ty: self.c_return_type(TypeName::new("FfiBuf_u8")),
-            public_ty: Some(ScalarOption::new(primitive).ty()?),
-            conversion: ClosureReturnConversion::Encoded(EncodedClosureReturn::scalar_option(
-                primitive,
-                self.bridge,
-            )?),
-            success: None,
-        })
+        self.direct_value(DirectValue::scalar_option(primitive)?)
     }
 
     fn direct_vector(&mut self, element: &'plan DirectVectorElementType) -> Self::Output {
-        if self.fallible {
-            return Err(SwiftHost::unsupported(
-                "fallible direct-vector closure return",
-            ));
-        }
         let vector = DirectVector::from_element(element, self.bridge, self.context)?;
         Ok(ClosureReturn {
             c_ty: self.c_return_type(TypeName::new("FfiBuf_u8")),
@@ -869,12 +758,24 @@ impl<'plan> ReturnPlanRender<'plan, Native, IntoRust> for ClosureReturnType<'_> 
                 GeneratedLocal::ReturnBuffer.identifier()?,
                 Identifier::parse(self.bridge.support().buffer_from_bytes()?.name())?,
             )?),
-            success: None,
+            outcome: self.outcome.clone(),
         })
     }
 
     fn closure(&mut self, _: &'plan BindingClosureReturn<Native, IntoRust>) -> Self::Output {
         Err(SwiftHost::unsupported("closure return from closure"))
+    }
+
+    fn custom(
+        &mut self,
+        id: CustomTypeId,
+        representation: &'plan BindingReturnPlan<Native, IntoRust>,
+    ) -> Self::Output {
+        let returned = representation.render_with(self)?;
+        Ok(ClosureReturn {
+            public_ty: Some(SwiftType::type_ref(&TypeRef::Custom(id), self.context)?),
+            ..returned
+        })
     }
 }
 
@@ -908,27 +809,19 @@ impl EncodedClosureReturn {
         })
     }
 
-    fn scalar_option(primitive: Primitive, bridge: &CBridgeContract) -> Result<Self> {
-        let result = Identifier::parse("boltffiClosureResult")?;
-        let buffer = Self::buffer()?;
-        let write = vec![ScalarOption::new(primitive).write_statement(
-            buffer.writer().clone(),
-            Expression::identifier(result.clone()),
-        )?];
-        Ok(Self {
-            result,
-            buffer: buffer.with_statements(write),
-            copy: Identifier::parse(bridge.support().buffer_from_bytes()?.name())?,
-        })
-    }
-
-    fn statement(&self, call: Expression) -> Statement {
+    fn returning_statement(
+        &self,
+        call: Expression,
+        wrap: impl FnOnce(Expression) -> Expression,
+    ) -> Statement {
         Statement::new(
             [
                 Statement::let_value(&self.result, call).to_string(),
                 self.buffer.bytes_statement().to_string(),
                 self.buffer.returning_scope(
-                    Statement::new(Statement::expression(self.copy_expression()).indented("    ")),
+                    Statement::new(
+                        Statement::expression(wrap(self.copy_expression())).indented("    "),
+                    ),
                     "",
                     false,
                 ),
@@ -937,55 +830,22 @@ impl EncodedClosureReturn {
         )
     }
 
-    fn success_statement(&self, call: Expression, success: &ClosureSuccess) -> Statement {
-        let store = Statement::assign(
-            Expression::optional_chain_member(&success.binding, "pointee"),
-            self.copy_expression(),
-        );
-        Statement::new(
-            [
-                Statement::let_value(&self.result, call).to_string(),
-                self.buffer.bytes_statement().to_string(),
-                self.buffer
-                    .unsafe_buffer_scope(Statement::new(store.indented("    ")), ""),
-                Statement::returns(ClosureReturn::empty_error()).to_string(),
-            ]
-            .join("\n"),
-        )
-    }
-
     fn copy_expression(&self) -> Expression {
         self.buffer.copy_expression(&self.copy)
-    }
-
-    fn buffer() -> Result<ArgumentBuffer> {
-        Ok(ArgumentBuffer::from_parts(
-            Identifier::parse("boltffiClosureResultBytes")?,
-            Identifier::parse("boltffiClosureResultBuffer")?,
-            Identifier::parse("boltffiClosureResultWriter")?,
-        ))
     }
 }
 
 impl ClosureReturnType<'_> {
-    fn c_return_type(&self, success: TypeName) -> TypeName {
-        match self.fallible {
-            true => TypeName::new("FfiBuf_u8"),
-            false => success,
-        }
+    fn direct_value(&self, direct: DirectValue) -> Result<ClosureReturn> {
+        Ok(ClosureReturn {
+            c_ty: self.c_return_type(direct.storage_type().clone()),
+            public_ty: Some(direct.api_type().clone()),
+            outcome: self.outcome.clone(),
+            conversion: ClosureReturnConversion::Direct(direct),
+        })
     }
 
-    fn success(&self, slot: ReturnValueSlot, ty: TypeName) -> Result<Option<ClosureSuccess>> {
-        match (self.fallible, slot) {
-            (false, ReturnValueSlot::ReturnSlot) => Ok(None),
-            (true, ReturnValueSlot::OutPointer) => ClosureSuccess::new(ty).map(Some),
-            (true, ReturnValueSlot::ReturnSlot) => {
-                Err(SwiftHost::unsupported("fallible closure return slot"))
-            }
-            (false, ReturnValueSlot::OutPointer) => {
-                Err(SwiftHost::unsupported("closure out-pointer return"))
-            }
-            _ => Err(SwiftHost::unsupported("unknown closure return slot")),
-        }
+    fn c_return_type(&self, success: TypeName) -> TypeName {
+        self.outcome.clone().unwrap_or(success)
     }
 }

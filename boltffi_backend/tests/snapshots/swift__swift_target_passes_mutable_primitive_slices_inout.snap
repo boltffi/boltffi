@@ -20,6 +20,6 @@ public struct FfiError: Error {
 
 public func increment(values: inout [UInt64]) {
     _ = values.withUnsafeMutableBufferPointer { boltffiValuesBuffer in
-        boltffi_function_4demo9increment(boltffiValuesBuffer.baseAddress, UInt(boltffiValuesBuffer.count))
+        boltffi_function_4demo9increment(FfiSpanMut(ptr: UnsafeMutableRawPointer(boltffiValuesBuffer.baseAddress)?.assumingMemoryBound(to: UInt8.self), len: UInt(boltffiValuesBuffer.count)))
     }
 }

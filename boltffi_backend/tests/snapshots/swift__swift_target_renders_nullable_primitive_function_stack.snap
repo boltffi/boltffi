@@ -18,11 +18,32 @@ public struct FfiError: Error {
     }
 }
 
-public func maybeAdd(value: Int32?) -> UInt32? {
-    let boltffiValueBytes = boltffiEncode { boltffiValueWriter in boltffiValueWriter.writeOptional(value) { writer, value in writer.writeI32(value) } }
-    return boltffiValueBytes.withUnsafeBufferPointer { boltffiValueBuffer in
-        let boltffiResult = boltffi_function_4demo9maybe_add(boltffiValueBuffer.baseAddress!, UInt(boltffiValueBuffer.count))
-        defer { boltffi_free_buf(boltffiResult) }
-        return boltffiDecodeOwnedBuf(boltffiResult.ptr, Int(boltffiResult.len)) { boltffiReader in boltffiReader.readOptional { reader in reader.readU32() } }
+protocol BoltFFIOption {
+    associatedtype Value
+    init()
+    var is_some: Bool { get set }
+    var value: Value { get set }
+}
+
+extension BoltFFIOption {
+    init(_ optional: Value?) {
+        self.init()
+        if let optional = optional {
+            is_some = true
+            value = optional
+        }
     }
+}
+
+extension Optional {
+    init<Carried: BoltFFIOption>(fromC carried: Carried) where Carried.Value == Wrapped {
+        self = carried.is_some ? carried.value : nil
+    }
+}
+
+extension FfiOption_int32_t: BoltFFIOption {}
+extension FfiOption_uint32_t: BoltFFIOption {}
+
+public func maybeAdd(value: Int32?) -> UInt32? {
+    return UInt32?(fromC: boltffi_function_4demo9maybe_add(FfiOption_int32_t(value)))
 }

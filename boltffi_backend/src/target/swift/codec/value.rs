@@ -55,7 +55,6 @@ impl ValueExpression {
                 self.value.path(),
                 PositionAccess::TupleElements,
             ),
-            _ => Err(SwiftHost::unsupported("unknown codec value root")),
         }
     }
 
@@ -83,7 +82,6 @@ impl ValueExpression {
                 expression,
                 Self::position_field(*position, positions, index),
             )),
-            _ => Err(SwiftHost::unsupported("unknown codec value field")),
         }
     }
 
