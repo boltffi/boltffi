@@ -1,7 +1,7 @@
 use askama::Template;
 use boltffi_binding::{
     CanonicalName, ConstantOwner, DirectRecordDecl, DirectValueType, EncodedRecordDecl, FieldKey,
-    Native, RecordDecl,
+    Native, Primitive, RecordDecl,
 };
 
 use crate::{
@@ -67,10 +67,6 @@ impl Record {
         match declaration {
             RecordDecl::Direct(record) => Self::from_direct(record, namespace, bridge, context),
             RecordDecl::Encoded(record) => Self::from_encoded(record, namespace, bridge, context),
-            _ => Err(Error::UnexpectedBindingShape {
-                layer: "csharp record",
-                shape: "unknown record declaration",
-            }),
         }
     }
 
@@ -113,7 +109,7 @@ impl Record {
                     ),
                     name: field_name(field.key())?,
                     ty: primitive_type(primitive),
-                    marshal_i1: matches!(primitive, boltffi_binding::Primitive::Bool),
+                    marshal_i1: Field::marshals_as_i1(primitive),
                     default: field
                         .meta()
                         .default()
@@ -349,6 +345,15 @@ impl Record {
 }
 
 impl Record {
+    pub(in crate::target::csharp) fn is_blittable(declaration: &DirectRecordDecl<Native>) -> bool {
+        declaration
+            .fields()
+            .iter()
+            .all(|field| !Field::marshals_as_i1(field.ty().primitive()))
+    }
+}
+
+impl Record {
     fn default_constructors(fields: &[Field]) -> Vec<Overload> {
         let trailing_defaults = fields
             .iter()
@@ -385,6 +390,12 @@ impl Record {
     }
 }
 
+impl Field {
+    fn marshals_as_i1(primitive: Primitive) -> bool {
+        matches!(primitive, Primitive::Bool)
+    }
+}
+
 fn collect_associated(
     methods: &mut Vec<Function>,
     diagnostics: &mut Vec<Diagnostic>,
@@ -409,9 +420,5 @@ fn field_name(key: &FieldKey) -> Result<Identifier> {
     match key {
         FieldKey::Named(name) => Name::new(name).pascal(),
         FieldKey::Position(position) => Identifier::parse(format!("Field{position}")),
-        _ => Err(Error::UnexpectedBindingShape {
-            layer: "csharp record",
-            shape: "unknown field key",
-        }),
     }
 }

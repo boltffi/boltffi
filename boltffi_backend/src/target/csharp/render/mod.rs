@@ -16,21 +16,18 @@ pub(in crate::target::csharp) use enumeration::Enumeration;
 pub(in crate::target::csharp) use record::Record;
 pub(in crate::target::csharp) use stream::Stream;
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt};
 
 use askama::Template;
 use boltffi_binding::{
     CanonicalName, ClassId, DeclarationRef, DirectValueType, DirectVectorElementType, DocComment,
-    ErrorChannel, ErrorPlacement, ExecutionDecl, ExportedCallable, ExportedMethodDecl,
-    FunctionDecl, HandlePresence, HandleTarget, IncomingParam, InitializerDecl, Native,
-    NativeSymbol, OutOfRust, ParamPlan, Primitive, ReadPlan, Receive, ReturnPlan, TypeRef,
-    WritePlan, native,
+    ErrorChannel, ExecutionDecl, ExportedCallable, ExportedMethodDecl, FunctionDecl,
+    HandlePresence, HandleTarget, IncomingParam, InitializerDecl, Native, NativeSymbol, OutOfRust,
+    ParamPlan, Primitive, ReadPlan, Receive, RecordDecl, ReturnPlan, TypeRef, WritePlan, native,
 };
 
 use crate::{
-    bridge::c::{
-        CBridgeContract, Function as CFunction, ParameterGroup, ReturnChannel, Type as CBridgeType,
-    },
+    bridge::c::{CBridgeContract, Function as CFunction, ParameterGroup, Type as CBridgeType},
     core::{
         AuxChunk, Diagnostic, Emitted, Error, FilePath, GeneratedFile, GeneratedOutput, HelperId,
         RenderContext, RenderedDeclaration, Result,
@@ -39,7 +36,7 @@ use crate::{
 };
 
 use super::{
-    codec::{ReadExpression, Reader, Writer, primitive_read_method, primitive_write_method},
+    codec::{ReadExpression, Reader, Writer},
     name_style::{Name, Namespace},
     syntax::{ArgumentList, Expression, Identifier, Literal, Statement, Syntax, TypeFragment},
     type_name,
@@ -234,6 +231,14 @@ struct WireTemplate;
 #[derive(Template)]
 #[template(path = "target/csharp/async.cs", escape = "none")]
 struct AsyncRuntimeTemplate;
+
+#[derive(Template)]
+#[template(path = "target/csharp/option.cs", escape = "none")]
+struct OptionRuntimeTemplate;
+
+#[derive(Template)]
+#[template(path = "target/csharp/fallible.cs", escape = "none")]
+struct FallibleRuntimeTemplate;
 
 #[derive(Template)]
 #[template(path = "target/csharp/callback_runtime.cs", escape = "none")]
@@ -558,7 +563,6 @@ impl Function {
                 }),
             ),
             ExecutionDecl::Asynchronous(_) => return unsupported("async function protocol"),
-            _ => return unsupported("unknown function execution"),
         };
         if async_symbols.is_some() && c_function.returns() != &CBridgeType::FutureHandle {
             return broken_contract("async start function does not return a future handle");
@@ -578,7 +582,7 @@ impl Function {
         let mut requires_callback_runtime = false;
         let mut requires_copy_buffer = false;
         let mut closure_helpers = Vec::new();
-        let encoded_error = lower_error(
+        let mut encoded_error = lower_error(
             callable.error().channel(),
             type_namespace,
             return_function,
@@ -635,8 +639,12 @@ impl Function {
             parameter_group_index += 1;
             let name = Name::new(parameter.name()).camel()?;
             let default = Parameter::default_for(parameter, type_namespace, context)?;
-            match parameter.payload() {
-                IncomingParam::Value(ParamPlan::Direct { ty, receive }) => {
+            let crossing = match parameter.payload() {
+                IncomingParam::Value(plan) => Some(plan.crossing()),
+                IncomingParam::Closure(_) => None,
+            };
+            match (crossing, parameter.payload()) {
+                (Some(ParamPlan::Direct { ty, receive }), _) => {
                     let ParameterGroup::Value(index) = group else {
                         return unsupported("mutable direct function parameters");
                     };
@@ -661,33 +669,27 @@ impl Function {
                     });
                     invocation_arguments.push(Expression::identifier(name));
                 }
-                IncomingParam::Value(ParamPlan::Encoded {
-                    ty,
-                    codec,
-                    shape,
-                    receive,
-                }) => {
-                    if *shape != native::BufferShape::Slice {
-                        return unsupported("encoded function parameter shape");
-                    }
-                    let (slice, writeback) = match (receive, group) {
-                        (Receive::ByValue | Receive::ByRef, ParameterGroup::ByteSlice(slice)) => {
-                            (slice, None)
-                        }
-                        (Receive::ByMutRef, ParameterGroup::EncodedWriteback(writeback)) => {
-                            (writeback.bytes(), Some(writeback.output()))
-                        }
-                        _ => {
-                            return broken_contract(
-                                "encoded function parameter does not use the expected C group",
-                            );
-                        }
+                (
+                    Some(ParamPlan::Encoded {
+                        ty, codec, shape, ..
+                    }),
+                    _,
+                ) => {
+                    let ParameterGroup::Value(index) = group else {
+                        return broken_contract(
+                            "encoded function parameter does not use one C slot",
+                        );
                     };
-                    if !matches!(
-                        c_function.parameter(slice.pointer()).ty(),
-                        CBridgeType::ConstPointer(inner) if inner.as_ref() == &CBridgeType::Uint8
-                    ) || c_function.parameter(slice.length()).ty() != &CBridgeType::PointerWidth
-                    {
+                    let slot = c_function.parameter(*index).ty();
+                    let slot_matches = match shape {
+                        native::BufferShape::Span => slot == &CBridgeType::Span,
+                        native::BufferShape::SpanMut => slot == &CBridgeType::SpanMut,
+                        native::BufferShape::Writeback => {
+                            slot == &CBridgeType::MutPointer(Box::new(CBridgeType::Writeback))
+                        }
+                        _ => return unsupported("encoded function parameter shape"),
+                    };
+                    if !slot_matches {
                         return broken_contract(
                             "encoded function parameter does not match the C bridge",
                         );
@@ -697,93 +699,81 @@ impl Function {
                         ty: render_type_ref(ty, type_namespace, context)?,
                         default,
                     });
-                    let writer = generated_identifier(&name, "Writer")?;
-                    let bytes = generated_identifier(&name, "Bytes")?;
-                    let writes = codec
-                        .render_with(&mut Writer::new(
-                            writer.clone(),
-                            Expression::identifier(name.clone()),
-                            context,
-                        ))
-                        .into_iter()
-                        .collect::<Result<Vec<_>>>()?;
-                    setup.push(Statement::new(format!(
-                        "WireWriter {writer} = new WireWriter();"
-                    )));
-                    setup.push(scoped_statements(&writes));
-                    setup.push(Statement::new(format!(
-                        "byte[] {bytes} = {writer}.ToArray();"
-                    )));
-                    native_parameters.extend([
-                        NativeParameter {
-                            name: bytes.clone(),
-                            ty: TypeFragment::new("byte[]"),
-                            modifier: "",
-                            marshal_i1: false,
-                            marshal_bool_array: false,
-                            array_out: false,
-                            byte_array: true,
-                        },
-                        NativeParameter {
-                            name: generated_identifier(&name, "Length")?,
-                            ty: TypeFragment::new("nuint"),
-                            modifier: "",
-                            marshal_i1: false,
-                            marshal_bool_array: false,
-                            array_out: false,
-                            byte_array: false,
-                        },
-                    ]);
-                    invocation_arguments.extend([
-                        Expression::identifier(bytes.clone()),
-                        Expression::new(format!("(nuint){bytes}.Length")),
-                    ]);
-                    if let Some(output) = writeback {
-                        if c_function.parameter(output).ty()
-                            != &CBridgeType::MutPointer(Box::new(CBridgeType::Buffer))
-                        {
-                            return broken_contract(
-                                "mutable encoded parameter writeback does not match the C bridge",
-                            );
+                    let pinned = generated_identifier(&name, "Pinned")?;
+                    let (native_type, slot, modifier, argument) = match shape {
+                        native::BufferShape::SpanMut => {
+                            setup.push(Statement::new(format!(
+                                "using PinnedArray<byte> {pinned} = new PinnedArray<byte>({name});"
+                            )));
+                            (
+                                "FfiSpan",
+                                "Span",
+                                "",
+                                Expression::new(format!("{pinned}.Span")),
+                            )
                         }
-                        if !matches!(ty, TypeRef::Bytes | TypeRef::Sequence(_)) {
-                            return unsupported("mutable encoded non-array parameter");
+                        native::BufferShape::Writeback => {
+                            if !matches!(ty, TypeRef::Sequence(_)) {
+                                return unsupported("mutable encoded non-array parameter");
+                            }
+                            let bytes = encoded_bytes(&name, codec, context, &mut setup)?;
+                            let reader = generated_identifier(&name, "Reader")?;
+                            let (writeback, decode) = lent_writeback(
+                                &name,
+                                &bytes,
+                                &reader,
+                                &codec.read_plan(),
+                                type_namespace,
+                                context,
+                                &mut setup,
+                            )?;
+                            parameter_writebacks.push(MutableParameterWriteback {
+                                target: name.clone(),
+                                buffer: Expression::new(format!("{writeback}.output")),
+                                reader,
+                                decode,
+                            });
+                            (
+                                "FfiWriteback",
+                                "Writeback",
+                                "ref ",
+                                Expression::new(format!("ref {writeback}")),
+                            )
                         }
-                        let buffer = generated_identifier(&name, "Out")?;
-                        native_parameters.push(NativeParameter {
-                            name: buffer.clone(),
-                            ty: TypeFragment::new("FfiBuf"),
-                            modifier: "out ",
-                            marshal_i1: false,
-                            marshal_bool_array: false,
-                            array_out: false,
-                            byte_array: false,
-                        });
-                        invocation_arguments.push(Expression::new(format!("out FfiBuf {buffer}")));
-                        let reader = generated_identifier(&name, "Reader")?;
-                        let mut codec_reader = Reader::new(reader.clone(), context);
-                        if let Some(namespace) = type_namespace {
-                            codec_reader = codec_reader.qualified(namespace);
+                        _ => {
+                            let bytes = encoded_bytes(&name, codec, context, &mut setup)?;
+                            setup.push(Statement::new(format!(
+                                "using PinnedArray<byte> {pinned} = new PinnedArray<byte>({bytes});"
+                            )));
+                            (
+                                "FfiSpan",
+                                "Span",
+                                "",
+                                Expression::new(format!("{pinned}.Span")),
+                            )
                         }
-                        let decode = codec
-                            .read_plan()
-                            .render_with(&mut codec_reader)
-                            .map(ReadExpression::into_expression)?;
-                        parameter_writebacks.push(MutableParameterWriteback {
-                            target: name.clone(),
-                            buffer,
-                            reader,
-                            decode,
-                        });
-                    }
+                    };
+                    native_parameters.push(NativeParameter {
+                        name: generated_identifier(&name, slot)?,
+                        ty: TypeFragment::new(native_type),
+                        modifier,
+                        marshal_i1: false,
+                        marshal_bool_array: false,
+                        array_out: false,
+                        byte_array: false,
+                    });
+                    invocation_arguments.push(argument);
                     requires_wire_runtime = true;
                 }
-                IncomingParam::Value(ParamPlan::Handle {
-                    target,
-                    carrier,
-                    presence,
-                    receive,
-                }) => {
+                (
+                    Some(ParamPlan::Handle {
+                        target,
+                        carrier,
+                        presence,
+                        receive,
+                    }),
+                    _,
+                ) => {
                     let ParameterGroup::Value(index) = group else {
                         return broken_contract("handle parameter does not use one C value slot");
                     };
@@ -816,9 +806,7 @@ impl Function {
                                 Receive::ByRef | Receive::ByMutRef => match presence {
                                     HandlePresence::Required => format!("{name}.Handle"),
                                     HandlePresence::Nullable => format!("{name}?.Handle ?? 0"),
-                                    _ => return unsupported("unknown handle presence"),
                                 },
-                                _ => return unsupported("unknown class handle receive mode"),
                             };
                             (public_type, argument)
                         }
@@ -835,7 +823,6 @@ impl Function {
                                     HandlePresence::Nullable => {
                                         format!("{bridge}.Create({name})")
                                     }
-                                    _ => return unsupported("unknown handle presence"),
                                 },
                             )
                         }
@@ -844,7 +831,6 @@ impl Function {
                     let public_type = match presence {
                         HandlePresence::Required => public_type,
                         HandlePresence::Nullable => TypeFragment::new(format!("{public_type}?")),
-                        _ => return unsupported("unknown handle presence"),
                     };
                     parameters.push(Parameter {
                         name: name.clone(),
@@ -862,151 +848,77 @@ impl Function {
                     });
                     invocation_arguments.push(Expression::new(argument));
                 }
-                IncomingParam::Value(ParamPlan::ScalarOption { primitive }) => {
-                    let ParameterGroup::ByteSlice(slice) = group else {
-                        return broken_contract(
-                            "scalar option parameter does not use a C byte slice",
-                        );
+                (Some(ParamPlan::ScalarOption { primitive }), _) => {
+                    let ParameterGroup::Value(index) = group else {
+                        return broken_contract("scalar option parameter does not use one C value");
                     };
-                    if !matches!(
-                        c_function.parameter(slice.pointer()).ty(),
-                        CBridgeType::ConstPointer(inner) if inner.as_ref() == &CBridgeType::Uint8
-                    ) || c_function.parameter(slice.length()).ty() != &CBridgeType::PointerWidth
-                    {
-                        return broken_contract(
-                            "scalar option parameter does not match the C bridge",
-                        );
-                    }
                     parameters.push(Parameter {
                         name: name.clone(),
                         ty: TypeFragment::new(format!("{}?", primitive_type(*primitive))),
                         default,
                     });
-                    let writer = generated_identifier(&name, "Writer")?;
-                    let bytes = generated_identifier(&name, "Bytes")?;
-                    setup.push(Statement::new(format!(
-                        "WireWriter {writer} = new WireWriter();"
-                    )));
-                    setup.push(Statement::new(format!(
-                        "if ({name}.HasValue)\n{{\n    {writer}.WriteU8(1);\n    {writer}.{}({name}.Value);\n}}\nelse\n{{\n    {writer}.WriteU8(0);\n}}",
-                        primitive_write_method(*primitive)
-                    )));
-                    setup.push(Statement::new(format!(
-                        "byte[] {bytes} = {writer}.ToArray();"
-                    )));
-                    native_parameters.extend([
-                        NativeParameter {
-                            name: bytes.clone(),
-                            ty: TypeFragment::new("byte[]"),
-                            modifier: "",
-                            marshal_i1: false,
-                            marshal_bool_array: false,
-                            array_out: false,
-                            byte_array: true,
-                        },
-                        NativeParameter {
-                            name: generated_identifier(&name, "Length")?,
-                            ty: TypeFragment::new("nuint"),
-                            modifier: "",
-                            marshal_i1: false,
-                            marshal_bool_array: false,
-                            array_out: false,
-                            byte_array: false,
-                        },
-                    ]);
-                    invocation_arguments.extend([
-                        Expression::identifier(bytes.clone()),
-                        Expression::new(format!("(nuint){bytes}.Length")),
-                    ]);
-                    requires_wire_runtime = true;
+                    native_parameters.push(NativeParameter {
+                        name: name.clone(),
+                        ty: callback::c_type(c_function.parameter(*index).ty(), bridge, context)?,
+                        modifier: "",
+                        marshal_i1: false,
+                        marshal_bool_array: false,
+                        array_out: false,
+                        byte_array: false,
+                    });
+                    invocation_arguments.push(Expression::identifier(name.clone()));
                 }
-                IncomingParam::Value(ParamPlan::DirectVec { element, receive }) => {
-                    let ParameterGroup::DirectVector(vector) = group else {
-                        return broken_contract(
-                            "direct-vector parameter does not use a C vector group",
-                        );
+                (Some(ParamPlan::DirectVec { element, shape, .. }), _) => {
+                    let ParameterGroup::DirectVectorSpan(vector) = group else {
+                        return broken_contract("direct-vector parameter does not use one C span");
                     };
-                    if c_function.parameter(vector.length()).ty() != &CBridgeType::PointerWidth {
-                        return broken_contract(
-                            "direct-vector parameter length does not match the C bridge",
-                        );
-                    }
-                    let pointer_matches = match (
-                        receive,
-                        element,
-                        c_function.parameter(vector.pointer()).ty(),
-                    ) {
-                        (
-                            Receive::ByMutRef,
-                            DirectVectorElementType::Primitive(primitive),
-                            CBridgeType::MutPointer(inner),
-                        )
-                        | (
-                            Receive::ByValue | Receive::ByRef,
-                            DirectVectorElementType::Primitive(primitive),
-                            CBridgeType::ConstPointer(inner),
-                        ) => inner.as_ref() == &CBridgeType::primitive(primitive.primitive())?,
-                        (
-                            Receive::ByMutRef,
-                            DirectVectorElementType::Record(_),
-                            CBridgeType::MutPointer(inner),
-                        )
-                        | (
-                            Receive::ByValue | Receive::ByRef,
-                            DirectVectorElementType::Record(_),
-                            CBridgeType::ConstPointer(inner),
-                        ) => inner.as_ref() == &CBridgeType::Uint8,
-                        _ => false,
-                    };
-                    if !pointer_matches {
-                        return broken_contract(
-                            "direct-vector parameter pointer does not match the C bridge",
-                        );
+                    match (shape, c_function.parameter(vector.span()).ty()) {
+                        (native::BufferShape::Span, CBridgeType::Span)
+                        | (native::BufferShape::SpanMut, CBridgeType::SpanMut) => {}
+                        _ => {
+                            return broken_contract(
+                                "direct-vector parameter span does not match the C bridge",
+                            );
+                        }
                     }
                     let element_type =
                         direct_vector_element_type(element, type_namespace, context)?;
-                    let array_type = TypeFragment::new(format!("{element_type}[]"));
                     parameters.push(Parameter {
                         name: name.clone(),
-                        ty: array_type.clone(),
+                        ty: TypeFragment::new(format!("{element_type}[]")),
                         default,
                     });
-                    native_parameters.extend([
-                        NativeParameter {
-                            name: name.clone(),
-                            ty: array_type,
-                            modifier: "",
-                            marshal_i1: false,
-                            marshal_bool_array: matches!(
-                                element,
-                                DirectVectorElementType::Primitive(primitive)
-                                    if primitive.primitive() == Primitive::Bool
-                            ),
-                            array_out: *receive == Receive::ByMutRef,
-                            byte_array: true,
+                    let lent_memory = match element {
+                        DirectVectorElementType::Record(id) => match context.record(*id) {
+                            Some(RecordDecl::Direct(record)) if Record::is_blittable(record) => {
+                                "PinnedArray"
+                            }
+                            Some(RecordDecl::Direct(_)) => "MarshalledArray",
+                            _ => {
+                                return broken_contract(
+                                    "direct-vector record element is not a direct record",
+                                );
+                            }
                         },
-                        NativeParameter {
-                            name: generated_identifier(&name, "Length")?,
-                            ty: TypeFragment::new("nuint"),
-                            modifier: "",
-                            marshal_i1: false,
-                            marshal_bool_array: false,
-                            array_out: false,
-                            byte_array: false,
-                        },
-                    ]);
-                    invocation_arguments.push(Expression::identifier(name.clone()));
-                    invocation_arguments.push(match element {
-                        DirectVectorElementType::Primitive(_) => {
-                            Expression::new(format!("(nuint){name}.Length"))
-                        }
-                        DirectVectorElementType::Record(_) => Expression::new(format!(
-                            "(nuint)({name}.Length * global::System.Runtime.InteropServices.Marshal.SizeOf<{element_type}>())"
-                        )),
-                        _ => return unsupported("direct-vector element type"),
+                        _ => "PinnedArray",
+                    };
+                    let pinned = generated_identifier(&name, "Pinned")?;
+                    setup.push(Statement::new(format!(
+                        "using {lent_memory}<{element_type}> {pinned} = new {lent_memory}<{element_type}>({name});"
+                    )));
+                    native_parameters.push(NativeParameter {
+                        name: generated_identifier(&name, "Span")?,
+                        ty: TypeFragment::new("FfiSpan"),
+                        modifier: "",
+                        marshal_i1: false,
+                        marshal_bool_array: false,
+                        array_out: false,
+                        byte_array: false,
                     });
+                    invocation_arguments.push(Expression::new(format!("{pinned}.Span")));
+                    requires_wire_runtime = true;
                 }
-                IncomingParam::Closure(declaration) => {
+                (None, IncomingParam::Closure(declaration)) => {
                     let ParameterGroup::Closure(closure_group) = group else {
                         return broken_contract("closure parameter does not match the C bridge");
                     };
@@ -1019,6 +931,7 @@ impl Function {
                         helper_name,
                         declaration,
                         closure_group,
+                        bridge,
                         context,
                     )?;
                     closure.parameter.default = default;
@@ -1079,27 +992,27 @@ impl Function {
         {
             return unsupported("mutable value method returns");
         }
+        let c_return = match (encoded_error.is_some(), return_function.returns()) {
+            (true, CBridgeType::Fallible(success)) => success.as_ref(),
+            (true, _) => return broken_contract("encoded error does not return an outcome"),
+            (false, returns) => returns,
+        };
+        let return_crossing = return_plan.crossing();
         let mut encoded_return = None;
         let mut handle_return = None;
         let (public_return_type, native_return_type, return_marshal_i1, checks_status) =
-            match return_plan {
+            match return_crossing {
                 ReturnPlan::Void => {
-                    let (native_return_type, checks_status) = match (
-                        encoded_error.is_some(),
-                        async_symbols.is_some(),
-                        return_function.returns(),
-                    ) {
-                        (true, _, CBridgeType::Buffer) => (TypeFragment::new("FfiBuf"), false),
-                        (false, true, CBridgeType::Void) | (false, false, CBridgeType::Void) => {
-                            (TypeFragment::void(), false)
-                        }
-                        (false, false, CBridgeType::Status) => {
-                            (TypeFragment::new("FfiStatus"), true)
-                        }
-                        _ => {
-                            return broken_contract("void return type does not match the C bridge");
-                        }
-                    };
+                    let (native_return_type, checks_status) =
+                        match (async_symbols.is_some(), c_return) {
+                            (_, CBridgeType::Void) => (TypeFragment::void(), false),
+                            (false, CBridgeType::Status) => (TypeFragment::new("FfiStatus"), true),
+                            _ => {
+                                return broken_contract(
+                                    "void return type does not match the C bridge",
+                                );
+                            }
+                        };
                     let public_return_type = match (
                         return_after_status.is_some() || encoded_writeback.is_some(),
                         &call_site,
@@ -1113,15 +1026,10 @@ impl Function {
                     (public_return_type, native_return_type, false, checks_status)
                 }
                 ReturnPlan::DirectViaReturnSlot { ty } => {
-                    if encoded_error.is_some() {
-                        return broken_contract(
-                            "fallible direct return does not use a success out-pointer",
-                        );
-                    }
                     if return_after_status.is_some() || encoded_writeback.is_some() {
                         return unsupported("mutable value method returns");
                     }
-                    if !c_direct_matches(ty, return_function.returns(), bridge)? {
+                    if !c_direct_matches(ty, c_return, bridge)? {
                         return broken_contract("function return type does not match the C bridge");
                     }
                     let rendered = direct_type_with(ty, type_namespace, context)?;
@@ -1133,14 +1041,7 @@ impl Function {
                     )
                 }
                 ReturnPlan::EncodedViaReturnSlot { ty, codec, shape } => {
-                    if encoded_error.is_some() {
-                        return broken_contract(
-                            "fallible encoded return does not use a success out-pointer",
-                        );
-                    }
-                    if *shape != native::BufferShape::Buffer
-                        || return_function.returns() != &CBridgeType::Buffer
-                    {
+                    if *shape != native::BufferShape::Buffer || c_return != &CBridgeType::Buffer {
                         return unsupported("encoded function return shape");
                     }
                     let reader = Identifier::parse("resultReader")?;
@@ -1151,28 +1052,21 @@ impl Function {
                     let decode = codec
                         .render_with(&mut codec_reader)
                         .map(ReadExpression::into_expression)?;
+                    let public_type = render_type_ref(ty, type_namespace, context)?;
                     encoded_return = Some(EncodedReturn {
-                        buffer: Identifier::parse("boltffiResultBuffer")?,
+                        buffer: Expression::new("boltffiResultBuffer"),
                         reader,
                         decode,
                     });
                     requires_wire_runtime = true;
-                    (
-                        render_type_ref(ty, type_namespace, context)?,
-                        TypeFragment::new("FfiBuf"),
-                        false,
-                        false,
-                    )
+                    (public_type, TypeFragment::new("FfiBuf"), false, false)
                 }
                 ReturnPlan::HandleViaReturnSlot {
                     target,
                     carrier,
                     presence,
                 } => {
-                    if encoded_error.is_some()
-                        || return_function.returns()
-                            != &CBridgeType::handle_target(target, *carrier)?
-                    {
+                    if c_return != &CBridgeType::handle_target(target, *carrier)? {
                         return broken_contract("handle return slot does not match the C bridge");
                     }
                     let public_type = handle_public_type(target, *presence, context)?;
@@ -1185,36 +1079,14 @@ impl Function {
                     requires_callback_runtime |= matches!(target, HandleTarget::Callback(_));
                     (public_type, handle_carrier_type(*carrier)?, false, false)
                 }
-                ReturnPlan::ScalarOptionViaReturnSlot { primitive, .. } => {
-                    if encoded_error.is_some() {
-                        return broken_contract(
-                            "fallible scalar-option return does not use a success out-pointer",
-                        );
-                    }
-                    if return_function.returns() != &CBridgeType::Buffer {
-                        return broken_contract("scalar option return does not match the C bridge");
-                    }
-                    let reader = Identifier::parse("resultReader")?;
-                    let ty = TypeFragment::new(format!("{}?", primitive_type(*primitive)));
-                    let decode = Expression::new(format!(
-                        "{reader}.ReadU8() == 0 ? default({ty}) : {reader}.{}()",
-                        primitive_read_method(*primitive)
-                    ));
-                    encoded_return = Some(EncodedReturn {
-                        buffer: Identifier::parse("boltffiResultBuffer")?,
-                        reader,
-                        decode,
-                    });
-                    requires_wire_runtime = true;
-                    (ty, TypeFragment::new("FfiBuf"), false, false)
-                }
+                ReturnPlan::ScalarOptionViaReturnSlot { primitive, .. } => (
+                    TypeFragment::new(format!("{}?", primitive_type(*primitive))),
+                    callback::c_type(c_return, bridge, context)?,
+                    false,
+                    false,
+                ),
                 ReturnPlan::DirectVecViaReturnSlot { element } => {
-                    if encoded_error.is_some() {
-                        return broken_contract(
-                            "fallible direct-vector return does not use a success out-pointer",
-                        );
-                    }
-                    if return_function.returns() != &CBridgeType::Buffer {
+                    if c_return != &CBridgeType::Buffer {
                         return broken_contract("direct-vector return does not match the C bridge");
                     }
                     let element_type =
@@ -1226,159 +1098,31 @@ impl Function {
                         {
                             Expression::new(format!("{reader}.ReadRawBoolArray()"))
                         }
-                        DirectVectorElementType::Primitive(_)
-                        | DirectVectorElementType::Record(_) => {
+                        DirectVectorElementType::Record(id) => match context.record(*id) {
+                            Some(RecordDecl::Direct(record)) if Record::is_blittable(record) => {
+                                Expression::new(format!("{reader}.ReadRawArray<{element_type}>()"))
+                            }
+                            Some(RecordDecl::Direct(_)) => Expression::new(format!(
+                                "{reader}.ReadMarshalledArray<{element_type}>()"
+                            )),
+                            _ => {
+                                return broken_contract(
+                                    "direct-vector record element is not a direct record",
+                                );
+                            }
+                        },
+                        DirectVectorElementType::Primitive(_) => {
                             Expression::new(format!("{reader}.ReadRawArray<{element_type}>()"))
                         }
-                        _ => return unsupported("direct-vector return element type"),
                     };
                     encoded_return = Some(EncodedReturn {
-                        buffer: Identifier::parse("boltffiResultBuffer")?,
+                        buffer: Expression::new("boltffiResultBuffer"),
                         reader,
                         decode,
                     });
                     requires_wire_runtime = true;
                     (
                         TypeFragment::new(format!("{element_type}[]")),
-                        TypeFragment::new("FfiBuf"),
-                        false,
-                        false,
-                    )
-                }
-                ReturnPlan::DirectViaOutPointer { ty } => {
-                    if encoded_error.is_none() {
-                        return broken_contract(
-                            "direct success out-pointer is missing an error channel",
-                        );
-                    }
-                    let Some(ParameterGroup::SuccessOut(index)) = return_parameter_groups.next()
-                    else {
-                        return broken_contract(
-                            "direct success return is missing its C out-pointer",
-                        );
-                    };
-                    let matches = match return_function.parameter(*index).ty() {
-                        CBridgeType::MutPointer(inner) => c_direct_matches(ty, inner, bridge)?,
-                        _ => false,
-                    };
-                    if !matches {
-                        return broken_contract(
-                            "direct success out-pointer does not match the C bridge",
-                        );
-                    }
-                    let rendered = direct_type_with(ty, type_namespace, context)?;
-                    let result = Identifier::parse("boltffiResult")?;
-                    completion_native_parameters.push(NativeParameter {
-                        name: result.clone(),
-                        ty: rendered.clone(),
-                        modifier: "out ",
-                        marshal_i1: matches!(ty, DirectValueType::Primitive(Primitive::Bool)),
-                        marshal_bool_array: false,
-                        array_out: false,
-                        byte_array: false,
-                    });
-                    completion_invocation_arguments
-                        .push(Expression::new(format!("out {rendered} {result}")));
-                    return_after_status = Some(Expression::identifier(result));
-                    (rendered, TypeFragment::new("FfiBuf"), false, false)
-                }
-                ReturnPlan::EncodedViaOutPointer { ty, codec, shape } => {
-                    if encoded_error.is_none() || *shape != native::BufferShape::Buffer {
-                        return unsupported("encoded success out-pointer shape");
-                    }
-                    let Some(ParameterGroup::SuccessOut(index)) = return_parameter_groups.next()
-                    else {
-                        return broken_contract(
-                            "encoded success return is missing its C out-pointer",
-                        );
-                    };
-                    if return_function.parameter(*index).ty()
-                        != &CBridgeType::MutPointer(Box::new(CBridgeType::Buffer))
-                    {
-                        return broken_contract(
-                            "encoded success out-pointer does not match the C bridge",
-                        );
-                    }
-                    let buffer = Identifier::parse("boltffiResultBuffer")?;
-                    completion_native_parameters.push(NativeParameter {
-                        name: buffer.clone(),
-                        ty: TypeFragment::new("FfiBuf"),
-                        modifier: "out ",
-                        marshal_i1: false,
-                        marshal_bool_array: false,
-                        array_out: false,
-                        byte_array: false,
-                    });
-                    completion_invocation_arguments
-                        .push(Expression::new(format!("out FfiBuf {buffer}")));
-                    let reader = Identifier::parse("resultReader")?;
-                    let mut codec_reader = Reader::new(reader.clone(), context);
-                    if let Some(namespace) = type_namespace {
-                        codec_reader = codec_reader.qualified(namespace);
-                    }
-                    let decode = codec
-                        .render_with(&mut codec_reader)
-                        .map(ReadExpression::into_expression)?;
-                    encoded_return = Some(EncodedReturn {
-                        buffer,
-                        reader,
-                        decode,
-                    });
-                    requires_wire_runtime = true;
-                    (
-                        render_type_ref(ty, type_namespace, context)?,
-                        TypeFragment::new("FfiBuf"),
-                        false,
-                        false,
-                    )
-                }
-                ReturnPlan::HandleViaOutPointer {
-                    target,
-                    carrier,
-                    presence,
-                } => {
-                    if encoded_error.is_none() {
-                        return broken_contract(
-                            "handle success out-pointer is missing an error channel",
-                        );
-                    }
-                    let Some(ParameterGroup::SuccessOut(index)) = return_parameter_groups.next()
-                    else {
-                        return broken_contract(
-                            "handle success return is missing its C out-pointer",
-                        );
-                    };
-                    if return_function.parameter(*index).ty()
-                        != &CBridgeType::MutPointer(Box::new(CBridgeType::handle_target(
-                            target, *carrier,
-                        )?))
-                    {
-                        return broken_contract(
-                            "handle success out-pointer does not match the C bridge",
-                        );
-                    }
-                    let native_type = handle_carrier_type(*carrier)?;
-                    let result = Identifier::parse("boltffiHandle")?;
-                    completion_native_parameters.push(NativeParameter {
-                        name: result.clone(),
-                        ty: native_type.clone(),
-                        modifier: "out ",
-                        marshal_i1: false,
-                        marshal_bool_array: false,
-                        array_out: false,
-                        byte_array: false,
-                    });
-                    completion_invocation_arguments
-                        .push(Expression::new(format!("out {native_type} {result}")));
-                    return_after_status = Some(handle_value_expression(
-                        handle_target_type(target, context)?,
-                        &result,
-                        matches!(presence, HandlePresence::Nullable),
-                        matches!(target, HandleTarget::Callback(_)),
-                    ));
-                    requires_callback_runtime |= matches!(target, HandleTarget::Callback(_));
-                    (
-                        handle_public_type(target, *presence, context)?,
                         TypeFragment::new("FfiBuf"),
                         false,
                         false,
@@ -1391,6 +1135,21 @@ impl Function {
             return broken_contract("function parameter group count does not match the C bridge");
         }
 
+        let (native_return_type, return_marshal_i1) = match encoded_error.as_mut() {
+            Some(error) => {
+                error.success = (c_return != &CBridgeType::Void).then(|| match c_return {
+                    CBridgeType::Bool => {
+                        Expression::new(format!("{}.success != 0", error.fallible))
+                    }
+                    _ => Expression::new(format!("{}.success", error.fallible)),
+                });
+                (
+                    callback::c_type(return_function.returns(), bridge, context)?,
+                    false,
+                )
+            }
+            None => (native_return_type, return_marshal_i1),
+        };
         let complete_return_type = native_return_type.clone();
         let complete_return_marshal_i1 = return_marshal_i1;
         if async_symbols.is_none() {
@@ -1445,7 +1204,6 @@ impl Function {
                 returns_void,
                 &public_return_type,
                 &native_return_type,
-                return_after_status.as_ref(),
                 encoded_return.as_ref(),
                 encoded_writeback.as_ref(),
                 encoded_error.as_ref(),
@@ -1474,19 +1232,17 @@ impl Function {
             })
             .transpose()?,
         };
-        let free_buffer_entry = encoded_return
-            .as_ref()
-            .or(encoded_writeback.as_ref())
-            .map(|value| &value.buffer)
-            .or_else(|| encoded_error.as_ref().map(|value| &value.buffer))
-            .or_else(|| parameter_writebacks.first().map(|value| &value.buffer))
-            .map(|_| {
-                bridge
-                    .support()
-                    .buffer_free()
-                    .map(|function| Literal::string(function.name()))
-            })
-            .transpose()?;
+        let free_buffer_entry = (encoded_return.is_some()
+            || encoded_writeback.is_some()
+            || encoded_error.is_some()
+            || !parameter_writebacks.is_empty())
+        .then(|| {
+            bridge
+                .support()
+                .buffer_free()
+                .map(|function| Literal::string(function.name()))
+        })
+        .transpose()?;
         let is_asynchronous = asynchronous.is_some();
         let copy_buffer_entry = requires_copy_buffer
             .then(|| {
@@ -1607,14 +1363,14 @@ impl Function {
 }
 
 struct EncodedReturn {
-    buffer: Identifier,
+    buffer: Expression,
     reader: Identifier,
     decode: Expression,
 }
 
 struct MutableParameterWriteback {
     target: Identifier,
-    buffer: Identifier,
+    buffer: Expression,
     reader: Identifier,
     decode: Expression,
 }
@@ -1633,9 +1389,10 @@ fn render_parameter_writeback(writeback: &MutableParameterWriteback) -> String {
 }
 
 struct EncodedError {
-    buffer: Identifier,
+    fallible: Identifier,
     reader: Identifier,
     throw: Expression,
+    success: Option<Expression>,
 }
 
 struct HandleReturn {
@@ -1694,6 +1451,105 @@ impl AsyncCall {
     }
 }
 
+fn encoded_bytes(
+    name: &Identifier,
+    codec: &WritePlan,
+    context: &RenderContext<Native>,
+    setup: &mut Vec<Statement>,
+) -> Result<Identifier> {
+    encoded_bytes_of(
+        name,
+        codec,
+        Expression::identifier(name.clone()),
+        context,
+        setup,
+    )
+}
+
+fn encoded_bytes_of(
+    name: &Identifier,
+    codec: &WritePlan,
+    value: Expression,
+    context: &RenderContext<Native>,
+    setup: &mut Vec<Statement>,
+) -> Result<Identifier> {
+    let writer = generated_identifier(name, "Writer")?;
+    let bytes = generated_identifier(name, "Bytes")?;
+    let writes = codec
+        .render_with(&mut Writer::new(writer.clone(), value, context))
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+    setup.push(Statement::new(format!(
+        "WireWriter {writer} = new WireWriter();"
+    )));
+    setup.push(scoped_statements(&writes));
+    setup.push(Statement::new(format!(
+        "byte[] {bytes} = {writer}.ToArray();"
+    )));
+    Ok(bytes)
+}
+
+fn caught_error(
+    ty: &TypeRef,
+    codec: &WritePlan,
+    context: &RenderContext<Native>,
+    fail: impl FnOnce(String) -> String,
+) -> Result<(TypeFragment, Identifier, Vec<String>)> {
+    let error = Identifier::parse("boltffiError")?;
+    let writer = Identifier::parse("boltffiErrorWriter")?;
+    let (exception, value) = match ty {
+        TypeRef::String => (
+            TypeFragment::new("global::System.Exception"),
+            Expression::new(format!("{error}.Message")),
+        ),
+        TypeRef::Record(_) | TypeRef::Enum(_) => (
+            TypeFragment::new(format!("{}Exception", type_name::type_ref(ty, context)?)),
+            Expression::new(format!("{error}.Error")),
+        ),
+        _ => return unsupported("foreign error type"),
+    };
+    let writes = codec
+        .render_with(&mut Writer::new(writer.clone(), value, context))
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+    let body = std::iter::once(format!("WireWriter {writer} = new WireWriter();"))
+        .chain(writes.iter().map(ToString::to_string))
+        .chain(std::iter::once(fail(format!(
+            "FfiBuf.FromBytes({writer}.ToArray())"
+        ))))
+        .collect();
+    Ok((exception, error, body))
+}
+
+fn lent_writeback(
+    name: &Identifier,
+    bytes: impl fmt::Display,
+    reader: &Identifier,
+    read: &ReadPlan,
+    type_namespace: Option<&Namespace>,
+    context: &RenderContext<Native>,
+    setup: &mut Vec<Statement>,
+) -> Result<(Identifier, Expression)> {
+    let pinned = generated_identifier(name, "Pinned")?;
+    let writeback = generated_identifier(name, "Writeback")?;
+    setup.extend([
+        Statement::new(format!(
+            "using PinnedArray<byte> {pinned} = new PinnedArray<byte>({bytes});"
+        )),
+        Statement::new(format!(
+            "FfiWriteback {writeback} = new FfiWriteback {{ input = {pinned}.Span }};"
+        )),
+    ]);
+    let mut codec_reader = Reader::new(reader.clone(), context);
+    if let Some(namespace) = type_namespace {
+        codec_reader = codec_reader.qualified(namespace);
+    }
+    let decode = read
+        .render_with(&mut codec_reader)
+        .map(ReadExpression::into_expression)?;
+    Ok((writeback, decode))
+}
+
 fn generated_identifier(source: &Identifier, suffix: &str) -> Result<Identifier> {
     Identifier::escape(format!(
         "{}{}",
@@ -1708,33 +1564,24 @@ fn lower_error(
     c_function: &CFunction,
     context: &RenderContext<Native>,
 ) -> Result<Option<EncodedError>> {
-    let ErrorChannel::Encoded {
-        placement,
-        ty,
-        codec,
-        shape,
-    } = channel
-    else {
+    let ErrorChannel::Encoded { ty, codec, shape } = channel else {
         return match channel {
-            ErrorChannel::None if c_function.return_channel() != ReturnChannel::EncodedError => {
+            ErrorChannel::None if !matches!(c_function.returns(), CBridgeType::Fallible(_)) => {
                 Ok(None)
             }
-            ErrorChannel::None => broken_contract(
-                "infallible function unexpectedly uses the C encoded-error return channel",
-            ),
-            ErrorChannel::Status => unsupported("status error channel"),
+            ErrorChannel::None => {
+                broken_contract("infallible function unexpectedly returns a C outcome")
+            }
             _ => unsupported("unknown error channel"),
         };
     };
-    if placement != ErrorPlacement::ReturnSlot
-        || shape != native::BufferShape::Buffer
-        || c_function.return_channel() != ReturnChannel::EncodedError
-        || c_function.returns() != &CBridgeType::Buffer
+    if shape != native::BufferShape::Buffer
+        || !matches!(c_function.returns(), CBridgeType::Fallible(_))
     {
         return unsupported("encoded error channel shape");
     }
 
-    let buffer = Identifier::parse("boltffiErrorBuffer")?;
+    let fallible = Identifier::parse("boltffiFallible")?;
     let reader = Identifier::parse("boltffiErrorReader")?;
     let mut codec_reader = Reader::new(reader.clone(), context);
     if let Some(namespace) = type_namespace {
@@ -1752,9 +1599,10 @@ fn lower_error(
         _ => return unsupported("encoded error type"),
     };
     Ok(Some(EncodedError {
-        buffer,
+        fallible,
         reader,
         throw,
+        success: None,
     }))
 }
 
@@ -1772,24 +1620,17 @@ fn render_callable_body(
     status: &Identifier,
 ) -> Result<Statement> {
     let mut lines = setup.iter().map(ToString::to_string).collect::<Vec<_>>();
-    if let Some(error) = encoded_error {
-        lines.push(format!(
-            "FfiBuf {} = {invocation};\nif ({}.ptr != 0)\n{{\n    try\n    {{\n        WireReader {} = new WireReader({});\n        throw {};\n    }}\n    finally\n    {{\n        NativeMethods.FreeBuf({});\n    }}\n}}",
-            error.buffer,
-            error.buffer,
-            error.reader,
-            error.buffer,
-            error.throw,
-            error.buffer,
-        ));
-        if let Some(encoded) = encoded_return.or(encoded_writeback) {
-            lines.push(render_buffer_return(encoded));
-        } else if let Some(value) = return_after_status {
-            lines.push(format!("return {value};"));
+    let invocation = match encoded_error {
+        Some(error) => {
+            lines.push(format!("var {} = {invocation};", error.fallible));
+            lines.push(render_outcome_check(error));
+            match &error.success {
+                Some(success) => success.clone(),
+                None => return Ok(Statement::new(indent(&lines.join("\n"), 12))),
+            }
         }
-        return Ok(Statement::new(indent(&lines.join("\n"), 12)));
-    }
-
+        None => invocation.clone(),
+    };
     if let Some(handle) = handle_return {
         let local = Identifier::parse("boltffiHandle")?;
         lines.push(format!(
@@ -1831,7 +1672,6 @@ fn render_async_body(
     returns_void: bool,
     public_return_type: &TypeFragment,
     _: &TypeFragment,
-    return_after_completion: Option<&Expression>,
     encoded_return: Option<&EncodedReturn>,
     encoded_writeback: Option<&EncodedReturn>,
     encoded_error: Option<&EncodedError>,
@@ -1861,15 +1701,31 @@ fn render_async_body(
     let mut completion = Vec::new();
     match encoded_error {
         Some(error) => {
-            completion.push(format!("FfiBuf {} = {complete};", error.buffer));
+            completion.push(format!("var {} = {complete};", error.fallible));
             completion.push(format!(
                 "BoltFFIAsync.ThrowIfStatus({status}, {cancellation_token});"
             ));
-            completion.push(render_encoded_error_check(error));
-            if let Some(encoded) = encoded_return {
-                completion.push(render_buffer_return(encoded));
-            } else if let Some(value) = return_after_completion {
-                completion.push(format!("return {value};"));
+            completion.push(render_outcome_check(error));
+            match (&error.success, encoded_return, handle_return) {
+                (Some(success), Some(encoded), _) => {
+                    completion.push(format!("FfiBuf {} = {success};", encoded.buffer));
+                    completion.push(render_buffer_return(encoded));
+                }
+                (Some(success), None, Some(handle)) => {
+                    let local = &names.handle;
+                    completion.push(format!("{} {local} = {success};", handle.native_type));
+                    completion.push(format!(
+                        "return {};",
+                        handle_value_expression(
+                            handle.ty.clone(),
+                            local,
+                            handle.nullable,
+                            handle.callback,
+                        )
+                    ));
+                }
+                (Some(success), None, None) => completion.push(format!("return {success};")),
+                (None, _, _) => {}
             }
         }
         None if encoded_return.is_some() => {
@@ -1925,10 +1781,18 @@ fn render_async_body(
     Ok(Statement::new(indent(&lines.join("\n"), 12)))
 }
 
-fn render_encoded_error_check(error: &EncodedError) -> String {
+fn render_outcome_check(error: &EncodedError) -> String {
+    outcome_check(&error.fallible, &error.reader, &error.throw, "call")
+}
+
+fn outcome_check(
+    fallible: impl fmt::Display,
+    reader: impl fmt::Display,
+    throw: impl fmt::Display,
+    arguments: &str,
+) -> String {
     format!(
-        "if ({}.ptr != 0)\n{{\n    try\n    {{\n        WireReader {} = new WireReader({});\n        throw {};\n    }}\n    finally\n    {{\n        NativeMethods.FreeBuf({});\n    }}\n}}",
-        error.buffer, error.reader, error.buffer, error.throw, error.buffer,
+        "if ({fallible}.outcome != 0)\n{{\n    try\n    {{\n        if ({fallible}.outcome != 1)\n        {{\n            throw new global::System.InvalidOperationException(\"BoltFFI rejected the {arguments} arguments\");\n        }}\n        WireReader {reader} = new WireReader({fallible}.error);\n        throw {throw};\n    }}\n    finally\n    {{\n        NativeMethods.FreeBuf({fallible}.error);\n    }}\n}}"
     )
 }
 
@@ -1986,46 +1850,32 @@ fn lower_receiver(
         false => "this",
     });
     match (owner, receive, group) {
-        (DirectValueType::Record(_), Receive::ByMutRef, ParameterGroup::DirectWriteback(group)) => {
-            let input = c_function.parameter(group.input());
-            let output = c_function.parameter(group.output());
-            let output_matches = match output.ty() {
+        (DirectValueType::Record(_), Receive::ByMutRef, ParameterGroup::Value(index)) => {
+            let receiver_matches = match c_function.parameter(*index).ty() {
                 CBridgeType::MutPointer(inner) => c_direct_matches(owner, inner, bridge)?,
                 _ => false,
             };
-            if !c_direct_matches(owner, input.ty(), bridge)? || !output_matches {
+            if !receiver_matches {
                 return broken_contract("mutable record receiver does not match the C bridge");
             }
             let ty = TypeFragment::new(owner_name.to_string());
-            let output_name = Identifier::parse("receiverOut")?;
+            let receiver = Identifier::parse("boltffiReceiver")?;
             Ok(LoweredReceiver {
-                native_parameters: vec![
-                    NativeParameter {
-                        name: Identifier::parse("receiver")?,
-                        ty: ty.clone(),
-                        modifier: "",
-                        marshal_i1: false,
-                        marshal_bool_array: false,
-                        array_out: false,
-                        byte_array: false,
-                    },
-                    NativeParameter {
-                        name: output_name.clone(),
-                        ty: ty.clone(),
-                        modifier: "out ",
-                        marshal_i1: false,
-                        marshal_bool_array: false,
-                        array_out: false,
-                        byte_array: false,
-                    },
-                ],
-                arguments: vec![
-                    receiver_expression,
-                    Expression::new(format!("out {ty} {output_name}")),
-                ],
-                return_after_status: Some(Expression::identifier(output_name)),
+                native_parameters: vec![NativeParameter {
+                    name: Identifier::parse("receiver")?,
+                    ty: ty.clone(),
+                    modifier: "ref ",
+                    marshal_i1: false,
+                    marshal_bool_array: false,
+                    array_out: false,
+                    byte_array: false,
+                }],
+                arguments: vec![Expression::new(format!("ref {receiver}"))],
+                return_after_status: Some(Expression::identifier(receiver.clone())),
                 encoded_writeback: None,
-                setup: Vec::new(),
+                setup: vec![Statement::new(format!(
+                    "{ty} {receiver} = {receiver_expression};"
+                ))],
                 requires_wire_runtime: false,
             })
         }
@@ -2095,108 +1945,85 @@ fn lower_encoded_receiver(
     c_function: &CFunction,
     context: &RenderContext<Native>,
 ) -> Result<LoweredReceiver> {
-    let (pointer, length, output) = match (receive, group) {
-        (Receive::ByValue | Receive::ByRef, ParameterGroup::ByteSlice(group)) => {
-            (group.pointer(), group.length(), None)
+    if let (Receive::ByValue | Receive::ByRef, ParameterGroup::Value(index)) = (receive, group) {
+        if c_function.parameter(*index).ty() != &CBridgeType::Span {
+            return broken_contract("encoded receiver span does not match the C bridge");
         }
-        (Receive::ByMutRef, ParameterGroup::EncodedWriteback(group)) => {
-            (group.pointer(), group.length(), Some(group.output()))
-        }
-        _ => return broken_contract("encoded receiver does not match the C bridge"),
-    };
-    if !matches!(
-        c_function.parameter(pointer).ty(),
-        CBridgeType::ConstPointer(inner) if inner.as_ref() == &CBridgeType::Uint8
-    ) || c_function.parameter(length).ty() != &CBridgeType::PointerWidth
-    {
-        return broken_contract("encoded receiver byte slice does not match the C bridge");
-    }
-    if let Some(output) = output
-        && c_function.parameter(output).ty()
-            != &CBridgeType::MutPointer(Box::new(CBridgeType::Buffer))
-    {
-        return broken_contract("encoded receiver writeback does not match the C bridge");
-    }
-
-    let writer = Identifier::parse("boltffiReceiverWriter")?;
-    let bytes = Identifier::parse("boltffiReceiverBytes")?;
-    let mut setup = vec![Statement::new(format!(
-        "WireWriter {writer} = new WireWriter();"
-    ))];
-    let writes = plan
-        .write
-        .render_with(&mut Writer::new(
-            writer.clone(),
+        let receiver = Identifier::parse("boltffiReceiver")?;
+        let mut setup = Vec::new();
+        let bytes = encoded_bytes_of(
+            &receiver,
+            plan.write,
             Expression::new("this"),
             context,
-        ))
-        .into_iter()
-        .collect::<Result<Vec<_>>>()?;
-    setup.push(scoped_statements(&writes));
-    setup.push(Statement::new(format!(
-        "byte[] {bytes} = {writer}.ToArray();"
-    )));
-
-    let mut native_parameters = vec![
-        NativeParameter {
-            name: bytes.clone(),
-            ty: TypeFragment::new("byte[]"),
-            modifier: "",
-            marshal_i1: false,
-            marshal_bool_array: false,
-            array_out: false,
-            byte_array: true,
-        },
-        NativeParameter {
-            name: Identifier::parse("boltffiReceiverLength")?,
-            ty: TypeFragment::new("nuint"),
-            modifier: "",
-            marshal_i1: false,
-            marshal_bool_array: false,
-            array_out: false,
-            byte_array: false,
-        },
-    ];
-    let mut arguments = vec![
-        Expression::identifier(bytes.clone()),
-        Expression::new(format!("(nuint){bytes}.Length")),
-    ];
-
-    let encoded_writeback = output
-        .map(|_| -> Result<EncodedReturn> {
-            let buffer = Identifier::parse("boltffiReceiverOut")?;
-            native_parameters.push(NativeParameter {
-                name: buffer.clone(),
-                ty: TypeFragment::new("FfiBuf"),
-                modifier: "out ",
+            &mut setup,
+        )?;
+        let pinned = generated_identifier(&receiver, "Pinned")?;
+        setup.push(Statement::new(format!(
+            "using PinnedArray<byte> {pinned} = new PinnedArray<byte>({bytes});"
+        )));
+        return Ok(LoweredReceiver {
+            native_parameters: vec![NativeParameter {
+                name: generated_identifier(&receiver, "Span")?,
+                ty: TypeFragment::new("FfiSpan"),
+                modifier: "",
                 marshal_i1: false,
                 marshal_bool_array: false,
                 array_out: false,
                 byte_array: false,
-            });
-            arguments.push(Expression::new(format!("out FfiBuf {buffer}")));
-            let reader = Identifier::parse("boltffiReceiverReader")?;
-            let mut codec_reader = Reader::new(reader.clone(), context);
-            if let Some(namespace) = type_namespace {
-                codec_reader = codec_reader.qualified(namespace);
-            }
-            let decode = plan
-                .read
-                .render_with(&mut codec_reader)
-                .map(ReadExpression::into_expression)?;
-            Ok(EncodedReturn {
-                buffer,
-                reader,
-                decode,
-            })
-        })
-        .transpose()?;
-
+            }],
+            arguments: vec![Expression::new(format!("{pinned}.Span"))],
+            return_after_status: None,
+            encoded_writeback: None,
+            setup,
+            requires_wire_runtime: true,
+        });
+    }
+    let ParameterGroup::Value(index) = group else {
+        return broken_contract("encoded receiver does not use one C slot");
+    };
+    if receive != Receive::ByMutRef
+        || c_function.parameter(*index).ty()
+            != &CBridgeType::MutPointer(Box::new(CBridgeType::Writeback))
+    {
+        return broken_contract("encoded receiver writeback does not match the C bridge");
+    }
+    let receiver = Identifier::parse("boltffiReceiver")?;
+    let mut setup = Vec::new();
+    let bytes = encoded_bytes_of(
+        &receiver,
+        plan.write,
+        Expression::new("this"),
+        context,
+        &mut setup,
+    )?;
+    let reader = Identifier::parse("boltffiReceiverReader")?;
+    let (writeback, decode) = lent_writeback(
+        &receiver,
+        &bytes,
+        &reader,
+        plan.read,
+        type_namespace,
+        context,
+        &mut setup,
+    )?;
     Ok(LoweredReceiver {
-        native_parameters,
-        arguments,
+        native_parameters: vec![NativeParameter {
+            name: writeback.clone(),
+            ty: TypeFragment::new("FfiWriteback"),
+            modifier: "ref ",
+            marshal_i1: false,
+            marshal_bool_array: false,
+            array_out: false,
+            byte_array: false,
+        }],
+        arguments: vec![Expression::new(format!("ref {writeback}"))],
         return_after_status: None,
-        encoded_writeback,
+        encoded_writeback: Some(EncodedReturn {
+            buffer: Expression::new(format!("{writeback}.output")),
+            reader,
+            decode,
+        }),
         setup,
         requires_wire_runtime: true,
     })
@@ -2207,6 +2034,7 @@ pub(super) struct Module<'module> {
     class_name: Identifier,
     library: Literal,
     copy_buffer_entry: Literal,
+    bridge: &'module CBridgeContract,
 }
 
 impl<'module> Module<'module> {
@@ -2215,12 +2043,14 @@ impl<'module> Module<'module> {
         class_name: Identifier,
         library: Literal,
         copy_buffer_entry: Literal,
+        bridge: &'module CBridgeContract,
     ) -> Self {
         Self {
             namespace,
             class_name,
             library,
             copy_buffer_entry,
+            bridge,
         }
     }
 
@@ -2300,6 +2130,26 @@ impl<'module> Module<'module> {
             }
         }
 
+        let carriers = [
+            self.bridge
+                .options()
+                .next()
+                .map(|_| OptionRuntimeTemplate.render()),
+            self.bridge
+                .fallibles()
+                .next()
+                .map(|_| FallibleRuntimeTemplate.render()),
+        ];
+        carriers
+            .into_iter()
+            .flatten()
+            .try_for_each(|runtime| -> Result<()> {
+                let runtime = runtime?;
+                support
+                    .entry(runtime.clone())
+                    .or_insert_with(|| Statement::new(runtime));
+                Ok(())
+            })?;
         let wire_runtime = WireTemplate.render()?;
         if support.contains_key(&wire_runtime) {
             native_functions
@@ -2324,7 +2174,10 @@ impl<'module> Module<'module> {
                 CallbackRuntimeTemplate.render()?,
                 &["BoltFFICallbackHandle"][..],
             ),
-            (OwnedClosureTemplate.render()?, &["BoltFFIOwnedClosure"][..]),
+            (
+                OwnedClosureTemplate.render()?,
+                &["FfiClosure", "BoltFFIOwnedClosure"][..],
+            ),
         ] {
             if support.contains_key(&source)
                 && names.contains(&self.class_name.as_str().trim_start_matches('@'))
@@ -2399,7 +2252,6 @@ pub(in crate::target::csharp) fn primitive_type(primitive: Primitive) -> TypeFra
         Primitive::USize => "nuint",
         Primitive::F32 => "float",
         Primitive::F64 => "double",
-        _ => unreachable!("Primitive is exhaustively matched"),
     })
 }
 
@@ -2408,7 +2260,6 @@ fn handle_carrier_type(carrier: native::HandleCarrier) -> Result<TypeFragment> {
         native::HandleCarrier::U64 => Ok(TypeFragment::new("ulong")),
         native::HandleCarrier::USize => Ok(TypeFragment::new("nuint")),
         native::HandleCarrier::CallbackHandle => Ok(TypeFragment::new("BoltFFICallbackHandle")),
-        _ => unsupported("unknown handle carrier"),
     }
 }
 
@@ -2432,7 +2283,6 @@ fn handle_public_type(
     match presence {
         HandlePresence::Required => Ok(ty),
         HandlePresence::Nullable => Ok(TypeFragment::new(format!("{ty}?"))),
-        _ => unsupported("unknown handle presence"),
     }
 }
 
@@ -2475,7 +2325,6 @@ fn direct_type(ty: &DirectValueType, context: &RenderContext<Native>) -> Result<
                 layer: "csharp function",
                 shape: "missing C-style enum declaration",
             }),
-        _ => unsupported("unknown direct value type"),
     }
 }
 
@@ -2493,6 +2342,18 @@ fn direct_type_with(
     })
 }
 
+/// The statement that reads, as raw bytes, the `element_type` elements a
+/// span named `span` lends, whose length counts elements.
+fn lent_elements_reader(
+    reader: &Identifier,
+    span: &Identifier,
+    element_type: &impl fmt::Display,
+) -> String {
+    format!(
+        "WireReader {reader} = new WireReader({span}.ptr, checked({span}.len * (nuint)global::System.Runtime.CompilerServices.Unsafe.SizeOf<{element_type}>()));"
+    )
+}
+
 fn direct_vector_element_type(
     element: &DirectVectorElementType,
     namespace: Option<&Namespace>,
@@ -2503,7 +2364,6 @@ fn direct_vector_element_type(
         DirectVectorElementType::Record(record) => {
             direct_type_with(&DirectValueType::Record(*record), namespace, context)
         }
-        _ => unsupported("direct-vector element type"),
     }
 }
 

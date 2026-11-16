@@ -1,3 +1,11 @@
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct FfiClosure
+    {
+        internal nint call;
+        internal nint context;
+        internal nint release;
+    }
+
     internal ref struct BoltFFIOwnedClosure
     {
         private global::System.Runtime.InteropServices.GCHandle handle;
