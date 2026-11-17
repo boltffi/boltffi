@@ -68,7 +68,7 @@ static PyObject *{{ pop_batch.wrapper }}(PyObject *self, PyObject *const *args, 
         PyErr_NoMemory();
         goto done;
     }
-    item_count = {{ pop_batch.storage }}(subscription, items, output_capacity);
+    item_count = {{ pop_batch.storage }}(subscription, boltffi_span_mut((uint8_t *)items, output_capacity));
     if (item_count > output_capacity) {
         PyErr_SetString(PyExc_RuntimeError, "native stream returned an invalid batch size");
         goto done;

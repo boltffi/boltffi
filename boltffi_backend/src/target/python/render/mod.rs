@@ -426,10 +426,6 @@ impl<'bindings> Package<'bindings> {
                     Identifier::parse(Name::new(enumeration.name()).class())
                         .map(|class_name| EnumCodec::Data { class_name })
                 }
-                _ => Err(Error::UnsupportedTarget {
-                    target: "python",
-                    shape: "unknown enum wire type",
-                }),
             })
             .transpose()?
             .ok_or(Error::UnsupportedTarget {
@@ -479,7 +475,6 @@ impl<'bindings> Package<'bindings> {
             .find_map(|record| match record {
                 RecordDecl::Encoded(record) if record.id() == record_id => Some(record.as_ref()),
                 RecordDecl::Direct(_) | RecordDecl::Encoded(_) => None,
-                _ => None,
             })
             .ok_or(Error::UnsupportedTarget {
                 target: "python",
@@ -571,10 +566,6 @@ impl<'bindings> Package<'bindings> {
             .map(|record| match record {
                 RecordDecl::Direct(declared) => RecordClass::from_direct(declared, self),
                 RecordDecl::Encoded(declared) => RecordClass::from_encoded(declared, self),
-                _ => Err(Error::UnsupportedTarget {
-                    target: "python",
-                    shape: "unknown record package",
-                }),
             })
             .collect()
     }
@@ -587,10 +578,6 @@ impl<'bindings> Package<'bindings> {
             .map(|enumeration| match enumeration {
                 EnumDecl::CStyle(declared) => EnumClass::from_c_style(declared, self),
                 EnumDecl::Data(declared) => EnumClass::from_data(declared, self),
-                _ => Err(Error::UnsupportedTarget {
-                    target: "python",
-                    shape: "unknown enum package",
-                }),
             })
             .collect()
     }
@@ -637,7 +624,6 @@ impl<'bindings> Package<'bindings> {
                 true => match enumeration {
                     EnumDecl::CStyle(_) => Some(enumeration::VariantStyle::CStyle),
                     EnumDecl::Data(_) => Some(enumeration::VariantStyle::Data),
-                    _ => None,
                 },
                 false => None,
             })

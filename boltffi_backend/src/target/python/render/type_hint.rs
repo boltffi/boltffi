@@ -2,7 +2,7 @@ use boltffi_binding::{
     BuiltinType, CallbackId, ClassId, ClosureReturn, CustomTypeId, DirectValueType,
     DirectVectorElementType, EnumId, HandlePresence, HandleTarget, IntoRust, Native, OutOfRust,
     ParamPlan, ParamPlanRender, Primitive, ReadPlan, Receive, RecordId, ReturnPlan,
-    ReturnPlanRender, ReturnValueSlot, TypeRef, TypeRefRender, WritePlan, native,
+    ReturnPlanRender, TypeRef, TypeRefRender, WritePlan, native,
 };
 
 use crate::{
@@ -29,10 +29,6 @@ impl TypeHint {
             DirectValueType::Enum(enumeration) => Ok(Self::new(TypeAnnotation::identifier(
                 package.enum_name(*enumeration)?,
             ))),
-            _ => Err(Error::UnsupportedTarget {
-                target: "python",
-                shape: "direct value type hint",
-            }),
         }
     }
 
@@ -66,12 +62,6 @@ impl TypeHint {
             | Primitive::U64
             | Primitive::ISize
             | Primitive::USize => Self::new(TypeAnnotation::int()),
-            _ => {
-                return Err(Error::UnsupportedTarget {
-                    target: "python",
-                    shape: "unsupported primitive type hint",
-                });
-            }
         })
     }
 
@@ -106,10 +96,6 @@ impl TypeHint {
             DirectVectorElementType::Record(record) => Ok(Self::new(TypeAnnotation::identifier(
                 package.record_name(*record)?,
             ))),
-            _ => Err(Error::UnsupportedTarget {
-                target: "python",
-                shape: "direct vector element type hint",
-            }),
         }
     }
 
@@ -268,7 +254,12 @@ struct ParameterHint<'package> {
 
 impl<'package> ParameterHint<'package> {
     fn encoded_type_ref(&self, ty: &TypeRef, shape: native::BufferShape) -> Result<TypeHint> {
-        if shape != native::BufferShape::Slice {
+        if !matches!(
+            shape,
+            native::BufferShape::Span
+                | native::BufferShape::SpanMut
+                | native::BufferShape::Writeback
+        ) {
             return Err(Error::UnsupportedTarget {
                 target: "python",
                 shape: "unsupported parameter stub",
@@ -325,8 +316,21 @@ impl<'plan, 'package> ParamPlanRender<'plan, Native, IntoRust> for ParameterHint
         )))
     }
 
-    fn direct_vector(&mut self, element: &DirectVectorElementType, _: Receive) -> Self::Output {
+    fn direct_vector(
+        &mut self,
+        element: &DirectVectorElementType,
+        _: native::BufferShape,
+        _: Receive,
+    ) -> Self::Output {
         TypeHint::from_direct_vector_parameter(element, self.package)
+    }
+
+    fn custom(
+        &mut self,
+        _: CustomTypeId,
+        representation: &'plan ParamPlan<Native, IntoRust>,
+    ) -> Self::Output {
+        representation.render_with(self)
     }
 }
 
@@ -347,17 +351,11 @@ impl<'plan, 'package> ReturnPlanRender<'plan, Native, OutOfRust> for ReturnHint<
         Ok(TypeHint::new(TypeAnnotation::none()))
     }
 
-    fn direct(&mut self, _: ReturnValueSlot, ty: &DirectValueType) -> Self::Output {
+    fn direct(&mut self, ty: &DirectValueType) -> Self::Output {
         TypeHint::from_direct_value(ty, self.package)
     }
 
-    fn encoded(
-        &mut self,
-        _: ReturnValueSlot,
-        ty: &TypeRef,
-        _: &ReadPlan,
-        shape: native::BufferShape,
-    ) -> Self::Output {
+    fn encoded(&mut self, ty: &TypeRef, _: &ReadPlan, shape: native::BufferShape) -> Self::Output {
         match shape {
             native::BufferShape::Buffer => self.type_ref(ty),
             _ => Err(Error::UnsupportedTarget {
@@ -369,7 +367,6 @@ impl<'plan, 'package> ReturnPlanRender<'plan, Native, OutOfRust> for ReturnHint<
 
     fn handle(
         &mut self,
-        _: ReturnValueSlot,
         target: &HandleTarget,
         _: native::HandleCarrier,
         presence: HandlePresence,
@@ -401,5 +398,13 @@ impl<'plan, 'package> ReturnPlanRender<'plan, Native, OutOfRust> for ReturnHint<
             target: "python",
             shape: "unsupported return stub",
         })
+    }
+
+    fn custom(
+        &mut self,
+        _: CustomTypeId,
+        representation: &'plan ReturnPlan<Native, OutOfRust>,
+    ) -> Self::Output {
+        representation.render_with(self)
     }
 }

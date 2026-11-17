@@ -8,7 +8,6 @@ use crate::target::python::cpython::render::{direct_vector, primitive};
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Marshaling {
     primitive: Option<primitive::Runtime>,
-    wire_primitive: Option<primitive::Runtime>,
     direct_vector: Option<direct_vector::Element>,
     string: bool,
     bytes: bool,
@@ -27,13 +26,6 @@ impl Marshaling {
         }
     }
 
-    pub fn wire(primitive: primitive::Runtime) -> Self {
-        Self {
-            wire_primitive: Some(primitive),
-            ..Self::default()
-        }
-    }
-
     pub fn direct_vector(element: direct_vector::Element) -> Self {
         Self {
             direct_vector: Some(element),
@@ -45,10 +37,6 @@ impl Marshaling {
 impl Marshaling {
     pub fn primitive(&self) -> Option<primitive::Runtime> {
         self.primitive
-    }
-
-    pub fn wire_primitive(&self) -> Option<primitive::Runtime> {
-        self.wire_primitive
     }
 
     pub fn direct_vector_element(&self) -> Option<direct_vector::Element> {
@@ -70,7 +58,6 @@ impl Marshaling {
     pub fn or(&self, other: &Self) -> Self {
         Self {
             primitive: self.primitive.or(other.primitive),
-            wire_primitive: self.wire_primitive.or(other.wire_primitive),
             direct_vector: self
                 .direct_vector
                 .clone()
