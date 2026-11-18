@@ -20,12 +20,13 @@ chrono = ["boltffi_core/chrono"]
 duration = ["boltffi_core/duration"]
 system-time = ["boltffi_core/system-time"]
 url = ["boltffi_core/url"]
-dart = ["dep:boltffi_dart_runtime"]
 
 [dependencies]
 boltffi_core.workspace = true
 boltffi_macros.workspace = true
-boltffi_dart_runtime = { workspace = true, optional = true }
+
+[target.'cfg(boltffi_dart)'.dependencies]
+boltffi_dart_runtime.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "macros"] }

@@ -121,7 +121,6 @@ impl DefaultExpression {
                 Name::new(variant_name).lower_camel()?,
             ),
             DefaultValue::Null => "null".to_owned(),
-            _ => return unsupported("unknown default value"),
         };
         Ok(Literal::new(source))
     }

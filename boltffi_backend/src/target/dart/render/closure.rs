@@ -7,8 +7,8 @@ use boltffi_binding::CanonicalName;
 
 use crate::{
     bridge::c::{
-        CBridgeContract, ClosureParameter as CClosureParameter, Function as CFunction,
-        ParameterGroup, Type as CBridgeType,
+        CBridgeContract, ClosureCall, ClosureParameter as CClosureParameter, ParameterGroup,
+        Type as CBridgeType,
     },
     core::{Error, HelperId, RenderContext, Result},
 };
@@ -39,22 +39,24 @@ pub struct ClosureArgument {
 }
 
 impl ClosureArgument {
-    #[allow(clippy::too_many_arguments)]
     pub fn from_declaration(
         source_name: &boltffi_binding::CanonicalName,
         closure: &BindingClosureParameter<Native, IntoRust>,
         protocol: &CClosureParameter,
-        function: &CFunction,
         bridge: &CBridgeContract,
         context: &RenderContext<Native>,
     ) -> Result<Self> {
         let source = Name::new(source_name).lower_camel()?;
         let invoke = closure.invoke();
-        if invoke.params().len() > protocol.parameter_groups().len() {
+        let call = protocol.call();
+        if invoke.params().len() > call.parameter_groups().len() {
             return broken("Dart closure parameter groups are incomplete");
         }
         let (parameter_groups, return_groups) =
-            protocol.parameter_groups().split_at(invoke.params().len());
+            call.parameter_groups().split_at(invoke.params().len());
+        if !return_groups.is_empty() {
+            return broken("Dart closure call carries return parameter groups");
+        }
         let parameters = invoke
             .params()
             .iter()
@@ -66,19 +68,19 @@ impl ClosureArgument {
                 CallbackParameter::from_declaration(
                     parameter,
                     parameter_group,
-                    protocol,
+                    call,
                     bridge,
                     context,
                 )
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let call_pointer = function.parameter(protocol.call()).ty();
+        let call_pointer = call.call_type();
         let signature = NativeFunctionSignature::from_pointer(call_pointer)?;
         let CBridgeType::FunctionPointer { params, .. } = call_pointer else {
             return broken("Dart closure call lane is not a C function pointer");
         };
-        if params.len() != 1 + group_parameters(protocol).len() {
+        if params.len() != 1 + group_parameters(call).len() {
             return broken("Dart closure call signature disagrees with its parameter contract");
         }
 
@@ -89,18 +91,14 @@ impl ClosureArgument {
                 .iter()
                 .map(|parameter| parameter.public_type().clone()),
         );
-        let presence = match closure.presence() {
-            HandlePresence::Required => HandlePresence::Required,
-            HandlePresence::Nullable => HandlePresence::Nullable,
-            _ => return super::super::unsupported("unknown closure presence"),
-        };
+        let presence = closure.presence();
         let public_type = match presence {
             HandlePresence::Nullable => closure_type.optional(),
             _ => closure_type,
         };
 
         let native_signature = TypeFragment::new(signature.native());
-        let native_parameters = native_parameters(protocol, &signature)?;
+        let native_parameters = native_parameters(call, &signature)?;
         let invocation_arguments = parameters
             .iter()
             .map(CallbackParameter::entry_argument)
@@ -126,14 +124,12 @@ impl ClosureArgument {
                     invoke.returns().plan(),
                     ty,
                     codec,
-                    return_groups,
-                    protocol,
+                    call.returns(),
                     &source_call,
                     bridge,
                     context,
                 )?)
             }
-            _ => return super::super::unsupported("Dart closure error channel"),
         }
 
         let returns = native_return(call_pointer)?;
@@ -152,7 +148,6 @@ impl ClosureArgument {
             ErrorDecl::EncodedViaReturnSlot { ty, .. } => {
                 type_name::type_ref(ty, context)?.to_string()
             }
-            _ => return super::super::unsupported("Dart closure error channel"),
         };
         let class = helper_class_name(&format!(
             "{}__{}__{}",
@@ -177,33 +172,26 @@ impl ClosureArgument {
             invoke_ret = signature.returns().dart(),
         );
         let handle = format!("_l${source}Handle");
-        let (setup, arguments) = match presence {
+        let present = format!(
+            "_$$BoltFFIClosure.of({class}.callPtr.cast<$$ffi.Void>(), $$ffi.Pointer<$$ffi.Void>.fromAddress({handle}), {class}.releasePtr.cast<$$ffi.Void>())"
+        );
+        let (setup, argument) = match presence {
             HandlePresence::Nullable => (
-                vec![format!(
-                    "final {handle} = {source} == null ? 0 : {class}.insert({source});"
-                )],
-                vec![
-                    format!("{handle} == 0 ? $$ffi.nullptr : {class}.callPtr"),
-                    format!(
-                        "{handle} == 0 ? $$ffi.nullptr : $$ffi.Pointer<$$ffi.Void>.fromAddress({handle})"
-                    ),
-                    format!("{handle} == 0 ? $$ffi.nullptr : {class}.releasePtr"),
-                ],
+                format!("final {handle} = {source} == null ? 0 : {class}.insert({source});"),
+                format!(
+                    "{handle} == 0 ? _$$BoltFFIClosure.of($$ffi.nullptr, $$ffi.nullptr, $$ffi.nullptr) : {present}"
+                ),
             ),
             _ => (
-                vec![format!("final {handle} = {class}.insert({source});")],
-                vec![
-                    format!("{class}.callPtr"),
-                    format!("$$ffi.Pointer<$$ffi.Void>.fromAddress({handle})"),
-                    format!("{class}.releasePtr"),
-                ],
+                format!("final {handle} = {class}.insert({source});"),
+                present,
             ),
         };
         Ok(Self {
             name: source,
             public_type,
-            setup,
-            arguments,
+            setup: vec![setup],
+            arguments: vec![argument],
             helper: Some((helper_id, helper)),
         })
     }
@@ -218,7 +206,7 @@ fn helper_class_name(signature: &str) -> String {
 }
 
 fn native_parameters(
-    closure: &CClosureParameter,
+    closure: &ClosureCall,
     signature: &NativeFunctionSignature,
 ) -> Result<Vec<Parameter>> {
     let names = std::iter::once(Identifier::parse("_p$context"))
@@ -238,7 +226,7 @@ fn native_parameters(
         .collect()
 }
 
-fn group_parameters(closure: &CClosureParameter) -> Vec<&crate::bridge::c::Parameter> {
+fn group_parameters(closure: &ClosureCall) -> Vec<&crate::bridge::c::Parameter> {
     closure
         .parameter_groups()
         .iter()
@@ -251,11 +239,10 @@ fn parameter_group_indices(
     group: &ParameterGroup,
 ) -> impl Iterator<Item = crate::bridge::c::ParameterIndex> + '_ {
     let indices = match group {
-        ParameterGroup::Value(index)
-        | ParameterGroup::SuccessOut(index)
-        | ParameterGroup::CompletionStatusOut(index) => vec![*index],
-        ParameterGroup::ByteSlice(bytes) => vec![bytes.pointer(), bytes.length()],
-        ParameterGroup::DirectVector(vector) => vec![vector.pointer(), vector.length()],
+        ParameterGroup::Value(index) | ParameterGroup::CompletionStatusOut(index) => {
+            vec![*index]
+        }
+        ParameterGroup::DirectVectorSpan(vector) => vec![vector.span()],
         _ => Vec::new(),
     };
     indices.into_iter()

@@ -55,6 +55,19 @@ final class _$$BoltFFIBuf extends $$ffi.Struct {
   external int align;
 }
 
+final class _$$BoltFFISpan extends $$ffi.Struct {
+  external $$ffi.Pointer<$$ffi.Uint8> ptr;
+
+  @$$ffi.UintPtr()
+  external int len;
+}
+
+final class _$$BoltFFIWriteback extends $$ffi.Struct {
+  external _$$BoltFFISpan input;
+
+  external _$$BoltFFIBuf output;
+}
+
 final class _$$BoltFFIError extends $$ffi.Struct {
   external _$$BoltFFIString message;
 }
@@ -68,10 +81,19 @@ final class _$$BoltCallbackHandle extends $$ffi.Struct {
 
 final _k$BoltCallbackHandleNull = $$ffi.Struct.create<_$$BoltCallbackHandle>();
 
-final class _$$BoltReturnedClosureRegistration extends $$ffi.Struct {
-  external $$ffi.Pointer<$$ffi.Void> invoke;
+final class _$$BoltFFIClosure extends $$ffi.Struct {
+  external $$ffi.Pointer<$$ffi.Void> call;
   external $$ffi.Pointer<$$ffi.Void> context;
   external $$ffi.Pointer<$$ffi.Void> release;
+
+  factory _$$BoltFFIClosure.of(
+    $$ffi.Pointer<$$ffi.Void> call,
+    $$ffi.Pointer<$$ffi.Void> context,
+    $$ffi.Pointer<$$ffi.Void> release,
+  ) => $$ffi.Struct.create<_$$BoltFFIClosure>()
+    ..call = call
+    ..context = context
+    ..release = release;
 }
 
 final class _$$BoltReturnedClosureRelease {
@@ -100,8 +122,8 @@ final class _$$BoltReturnedClosureOwner {
   final $$ffi.Pointer<$$ffi.Void> invoke;
   final $$ffi.Pointer<$$ffi.Void> context;
 
-  _$$BoltReturnedClosureOwner(_$$BoltReturnedClosureRegistration registration)
-    : invoke = registration.invoke,
+  _$$BoltReturnedClosureOwner(_$$BoltFFIClosure registration)
+    : invoke = registration.call,
       context = registration.context {
     _finalizer.attach(
       this,
@@ -303,68 +325,6 @@ abstract final class _$$BoltUtil {
     ptr[1] = (value >> 8) & 0xff;
     ptr[2] = (value >> 16) & 0xff;
     ptr[3] = (value >> 24) & 0xff;
-  }
-
-  /// Wire string: little-endian u32 byte length + UTF-8. ASCII skips encode.
-  @pragma('vm:prefer-inline')
-  static int writeI32le($$ffi.Pointer<$$ffi.Uint8> ptr, int offset, int v) {
-    ptr[offset] = v & 0xff;
-    ptr[offset + 1] = (v >> 8) & 0xff;
-    ptr[offset + 2] = (v >> 16) & 0xff;
-    ptr[offset + 3] = (v >> 24) & 0xff;
-    return offset + 4;
-  }
-
-  @pragma('vm:prefer-inline')
-  static int readI32le($$ffi.Pointer<$$ffi.Uint8> ptr, int offset) {
-    final x =
-        ptr[offset] |
-        (ptr[offset + 1] << 8) |
-        (ptr[offset + 2] << 16) |
-        (ptr[offset + 3] << 24);
-    return x >= 0x80000000 ? x - 0x100000000 : x;
-  }
-
-  @pragma('vm:prefer-inline')
-  static int writeOptionI32($$ffi.Pointer<$$ffi.Uint8> ptr, int? v) {
-    if (v == null) {
-      ptr[0] = 0;
-      return 1;
-    }
-    ptr[0] = 1;
-    writeI32le(ptr, 1, v);
-    return 5;
-  }
-
-  @pragma('vm:prefer-inline')
-  static int? readOptionI32($$ffi.Pointer<$$ffi.Uint8> ptr, int len) {
-    if (len < 1 || ptr[0] == 0) return null;
-    return readI32le(ptr, 1);
-  }
-
-  @pragma('vm:prefer-inline')
-  static int readU32le($$ffi.Pointer<$$ffi.Uint8> ptr, int offset) {
-    return ptr[offset] |
-        (ptr[offset + 1] << 8) |
-        (ptr[offset + 2] << 16) |
-        (ptr[offset + 3] << 24);
-  }
-
-  @pragma('vm:prefer-inline')
-  static int writeOptionU32($$ffi.Pointer<$$ffi.Uint8> ptr, int? v) {
-    if (v == null) {
-      ptr[0] = 0;
-      return 1;
-    }
-    ptr[0] = 1;
-    writeI32le(ptr, 1, v);
-    return 5;
-  }
-
-  @pragma('vm:prefer-inline')
-  static int? readOptionU32($$ffi.Pointer<$$ffi.Uint8> ptr, int len) {
-    if (len < 1 || ptr[0] == 0) return null;
-    return readU32le(ptr, 1);
   }
 
   @pragma('vm:prefer-inline')

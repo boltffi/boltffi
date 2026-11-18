@@ -496,7 +496,11 @@ impl ReceiverCrossing {
 impl ExportSurface for Native {
     fn call_scope() -> TokenStream {
         quote! {
-            let _boltffi_dart_sync_ffi = ::boltffi::__dart_sync_ffi::SyncFfiScope::enter();
+            #[allow(unexpected_cfgs)]
+            let _boltffi_dart_sync_ffi = (
+                #[cfg(boltffi_dart)]
+                ::boltffi::__dart_runtime::SyncFfiScope::enter(),
+            );
         }
     }
 

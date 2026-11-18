@@ -1,7 +1,7 @@
 use super::super::class::OwnedClassArgument;
 use boltffi_binding::{
     DirectValueType, DirectVectorElementType, HandlePresence, HandleTarget, Native, OutOfRust,
-    OutgoingParam, ParamPlan,
+    OutgoingParam, ParamPlan, TypeRef,
 };
 
 use crate::{
@@ -10,9 +10,9 @@ use crate::{
 };
 
 use super::super::super::{
-    codec::{Reader, Sizer, ValueScope, Writer, primitive_read_method, primitive_write_method},
+    codec::{Reader, Sizer, ValueScope, Writer},
     name_style::Name,
-    native::NativeParameterSource,
+    native::{self, NativeParameterSource, NativeType},
     render::direct_vector::PrimitiveVector,
     syntax::{Identifier, Parameter, TypeFragment},
     type_name,
@@ -57,17 +57,34 @@ impl CallbackParameter {
             return super::unsupported("callback closure parameter");
         };
         let name = Name::new(parameter.name()).lower_camel()?;
+        let rendered = Self::from_plan(name, plan.crossing(), group, parameters, bridge, context)?;
+        match plan {
+            ParamPlan::Custom { id, .. } => Ok(Self {
+                signature: rendered
+                    .signature
+                    .with_type(type_name::type_ref(&TypeRef::Custom(*id), context)?),
+                ..rendered
+            }),
+            _ => Ok(rendered),
+        }
+    }
+
+    fn from_plan(
+        name: Identifier,
+        plan: &ParamPlan<Native, OutOfRust>,
+        group: &ParameterGroup,
+        parameters: &impl NativeParameterSource,
+        bridge: &CBridgeContract,
+        context: &RenderContext<Native>,
+    ) -> Result<Self> {
         match plan {
             ParamPlan::Direct { ty, .. } => Self::direct(name, ty, group, parameters, context),
             ParamPlan::Encoded { ty, codec, .. } => {
-                let ParameterGroup::ByteSlice(bytes) = group else {
+                let ParameterGroup::Value(index) = group else {
                     return broken("encoded callback parameter group");
                 };
-                let pointer = super::super::super::native::parameter_name(
-                    parameters.parameter(bytes.pointer()).name(),
-                )?;
-                let length = super::super::super::native::parameter_name(
-                    parameters.parameter(bytes.length()).name(),
+                let span = super::super::super::native::parameter_name(
+                    parameters.parameter(*index).name(),
                 )?;
                 let reader = format!("_l${name}Reader");
                 let storage = format!("_l${name}Storage");
@@ -93,11 +110,13 @@ impl CallbackParameter {
                     .into_iter()
                     .map(super::super::super::codec::WriteStatement::into_source)
                     .collect::<Vec<_>>();
+                let (lend, lent) =
+                    Self::lent_span(&name, format!("{storage}.ptr"), format!("{writer}.len"));
                 Ok(Self::new(
                     name,
                     public_type,
                     vec![format!(
-                        "final {reader} = _$$BoltWireDecoder(_$$BoltBufReader.fromSpan({pointer}, {length}));"
+                        "final {reader} = _$$BoltWireDecoder(_$$BoltBufReader.fromSpan({span}.ptr, {span}.len));"
                     )],
                     codec
                         .render_with(&mut Reader::new(&reader, context))?
@@ -108,49 +127,26 @@ impl CallbackParameter {
                             "final {writer} = _$$BoltWireEncoder(_$$BoltBufWriter.fromSpan({storage}.ptr, {storage}.len));"
                         ),
                         writes.join("\n"),
+                        lend,
                     ],
-                    vec![format!("{storage}.ptr"), format!("{writer}.len")],
+                    vec![lent],
                 ))
             }
             ParamPlan::ScalarOption { primitive } => {
-                let ParameterGroup::ByteSlice(bytes) = group else {
+                let ParameterGroup::Value(index) = group else {
                     return broken("scalar-option callback parameter group");
                 };
-                let pointer = super::super::super::native::parameter_name(
-                    parameters.parameter(bytes.pointer()).name(),
-                )?;
-                let length = super::super::super::native::parameter_name(
-                    parameters.parameter(bytes.length()).name(),
-                )?;
-                let reader = format!("_l${name}Reader");
-                let storage = format!("_l${name}Storage");
-                let writer = format!("_l${name}Writer");
-                let public_type = type_name::primitive_type(*primitive)?.optional();
-                let proxy_setup = vec![
-                    format!(
-                        "final {storage} = _$$BoltCallocPtr<$$ffi.Uint8>.alloc(1 + {});",
-                        super::super::super::codec::primitive_size(*primitive)
-                    ),
-                    format!(
-                        "final {writer} = _$$BoltWireEncoder(_$$BoltBufWriter.fromSpan({storage}.ptr, {storage}.len));"
-                    ),
-                    format!(
-                        "if ({name} == null) {{\n  {writer}.writeU8(0);\n}} else {{\n  {writer}.writeU8(1);\n  {writer}.{}({name});\n}}",
-                        primitive_write_method(*primitive)
-                    ),
-                ];
+                let parameter = parameters.parameter(*index);
+                let native_name = native::parameter_name(parameter.name())?;
+                let carrier = NativeType::from_c(parameter.ty())?;
+                let option = format!("_l${name}Option");
                 Ok(Self::new(
-                    name,
-                    public_type,
-                    vec![format!(
-                        "final {reader} = _$$BoltWireDecoder(_$$BoltBufReader.fromSpan({pointer}, {length}));"
-                    )],
-                    format!(
-                        "{reader}.readU8() == 0 ? null : {reader}.{}()",
-                        primitive_read_method(*primitive)
-                    ),
-                    proxy_setup,
-                    vec![format!("{storage}.ptr"), format!("{writer}.len")],
+                    name.clone(),
+                    type_name::primitive_type(*primitive)?.optional(),
+                    Vec::new(),
+                    NativeType::option_value(&native_name),
+                    vec![carrier.filled_option(&option, name.as_str())],
+                    vec![option],
                 ))
             }
             ParamPlan::DirectVec { element, .. } => {
@@ -191,7 +187,6 @@ impl CallbackParameter {
                 ),
                 format!("{name}._m$toStruct()"),
             ),
-            _ => return super::unsupported("unknown direct callback parameter"),
         };
         let public_type = type_name::direct_value(ty, context)?;
         Ok(Self::new(
@@ -212,15 +207,13 @@ impl CallbackParameter {
         bridge: &CBridgeContract,
         context: &RenderContext<Native>,
     ) -> Result<Self> {
-        let ParameterGroup::DirectVector(vector) = group else {
+        let ParameterGroup::DirectVectorSpan(vector) = group else {
             return broken("direct-vector callback parameter group");
         };
-        let pointer = super::super::super::native::parameter_name(
-            parameters.parameter(vector.pointer()).name(),
+        let span = super::super::super::native::parameter_name(
+            parameters.parameter(vector.span()).name(),
         )?;
-        let length = super::super::super::native::parameter_name(
-            parameters.parameter(vector.length()).name(),
-        )?;
+        let pointer = format!("{span}.ptr");
         let public_type = type_name::direct_vector(element, context)?;
         match element {
             DirectVectorElementType::Primitive(primitive) => {
@@ -228,8 +221,13 @@ impl CallbackParameter {
                 let vector = PrimitiveVector::new(primitive)?;
                 let native = vector.native();
                 let storage = format!("_l${name}Storage");
-                let entry_argument = vector.copied_from(&pointer, &length)?;
+                let entry_argument = vector.copied_from(&pointer, &format!("{span}.len"))?;
                 let populate = vector.populate(&storage, name.as_str())?;
+                let (lend, lent) = Self::lent_span(
+                    &name,
+                    format!("{storage}.ptr.cast<$$ffi.Uint8>()"),
+                    format!("{name}.length"),
+                );
                 let proxy_setup = vec![
                     format!(
                         "final {storage} = _$$BoltCallocPtr<{}>.alloc($$ffi.sizeOf<{}>() * {name}.length);",
@@ -237,8 +235,9 @@ impl CallbackParameter {
                         native.native()
                     ),
                     populate,
+                    lend,
                 ];
-                let proxy_arguments = vec![format!("{storage}.ptr"), format!("{name}.length")];
+                let proxy_arguments = vec![lent];
                 Ok(Self::new(
                     name,
                     public_type,
@@ -251,21 +250,15 @@ impl CallbackParameter {
             DirectVectorElementType::Record(record) => {
                 let public_record =
                     type_name::direct_value(&DirectValueType::Record(*record), context)?;
-                // The C bridge crosses a direct-record vector as packed bytes
-                // (see `DirectVectorElementType::Record` in
-                // `bridge/c/parameter/direct_vector.rs`), so the pointer
-                // parameter's own type is `Uint8`, not the record struct --
-                // the native struct name has to come from the record's own
-                // registration on the bridge instead.
                 let native = super::super::super::native::direct_record_struct(bridge, *record)?;
                 let storage = format!("_l${name}Storage");
-                let entry_setup = vec![format!(
-                    "final _l${name}Count = {length} ~/ $$ffi.sizeOf<{}>();",
-                    native
-                )];
                 let entry_argument = format!(
-                    "List<{public_record}>.generate(_l${name}Count, (_l$index) => {public_record}._m$fromStruct(({pointer}.cast<{}>() + _l$index).ref))",
-                    native
+                    "List<{public_record}>.generate({span}.len, (_l$index) => {public_record}._m$fromStruct(({pointer}.cast<{native}>() + _l$index).ref))"
+                );
+                let (lend, lent) = Self::lent_span(
+                    &name,
+                    format!("{storage}.ptr.cast<$$ffi.Uint8>()"),
+                    format!("{name}.length"),
                 );
                 let proxy_setup = vec![
                     format!(
@@ -275,21 +268,18 @@ impl CallbackParameter {
                     format!(
                         "for (var _l$index = 0; _l$index < {name}.length; _l$index++) {{ {name}[_l$index]._m$writeStruct(({storage}.ptr + _l$index)); }}"
                     ),
+                    lend,
                 ];
-                let proxy_arguments = vec![
-                    format!("{storage}.ptr.cast<$$ffi.Uint8>()"),
-                    format!("{name}.length * $$ffi.sizeOf<{native}>()"),
-                ];
+                let proxy_arguments = vec![lent];
                 Ok(Self::new(
                     name,
                     public_type,
-                    entry_setup,
+                    Vec::new(),
                     entry_argument,
                     proxy_setup,
                     proxy_arguments,
                 ))
             }
-            _ => super::unsupported("unknown direct-vector callback element"),
         }
     }
 
@@ -346,7 +336,6 @@ impl CallbackParameter {
                     HandlePresence::Nullable => format!(
                         "{native_name}.handle == 0 ? null : _{required_type}Bridge.wrap({native_name})"
                     ),
-                    _ => return super::unsupported("unknown callback callback-handle presence"),
                 };
                 let proxy_argument = format!("_{required_type}Bridge.create({name})");
                 Ok(Self::new(
@@ -359,7 +348,6 @@ impl CallbackParameter {
                 ))
             }
             HandleTarget::Stream(_) => super::unsupported("callback stream handle parameter"),
-            _ => super::unsupported("unknown callback handle target"),
         }
     }
 
@@ -383,6 +371,16 @@ impl CallbackParameter {
 
     pub fn signature(&self) -> &Parameter {
         &self.signature
+    }
+
+    fn lent_span(name: &Identifier, pointer: String, length: String) -> (String, String) {
+        let span = format!("_l${name}Span");
+        (
+            format!(
+                "final {span} = $$ffi.Struct.create<_$$BoltFFISpan>()..ptr = {pointer}..len = {length};"
+            ),
+            span,
+        )
     }
 
     pub fn public_type(&self) -> &TypeFragment {
@@ -409,13 +407,7 @@ impl CallbackParameter {
 pub fn group_indices(group: &ParameterGroup) -> Result<Vec<usize>> {
     match group {
         ParameterGroup::Value(index) => Ok(vec![index.position()]),
-        ParameterGroup::ByteSlice(bytes) => {
-            Ok(vec![bytes.pointer().position(), bytes.length().position()])
-        }
-        ParameterGroup::DirectVector(vector) => Ok(vec![
-            vector.pointer().position(),
-            vector.length().position(),
-        ]),
+        ParameterGroup::DirectVectorSpan(vector) => Ok(vec![vector.span().position()]),
         _ => broken("callback source parameter group"),
     }
 }

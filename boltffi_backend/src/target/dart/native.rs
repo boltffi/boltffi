@@ -3,8 +3,8 @@ use boltffi_binding::{Primitive, RecordId};
 
 use crate::{
     bridge::c::{
-        CBridgeContract, CallbackSlot, ClosureParameter, ClosureReturnParameter, Function,
-        Parameter, ParameterIndex, Type,
+        CBridgeContract, CallbackSlot, ClosureCall, Function, Parameter, ParameterIndex, Type,
+        TypeFragment,
     },
     core::{Error, Result},
 };
@@ -45,24 +45,15 @@ impl NativeParameterSource for CallbackSlot {
     }
 }
 
-impl NativeParameterSource for ClosureParameter {
+impl NativeParameterSource for ClosureCall {
     fn parameter(&self, index: ParameterIndex) -> &Parameter {
-        ClosureParameter::parameter(self, index)
+        ClosureCall::parameter(self, index)
     }
 }
 
-impl NativeParameterSource for ClosureReturnParameter {
-    fn parameter(&self, index: ParameterIndex) -> &Parameter {
-        ClosureReturnParameter::parameter(self, index)
-    }
-}
-
-impl NativeCallableSource for ClosureReturnParameter {
+impl NativeCallableSource for ClosureCall {
     fn returns(&self) -> &Type {
-        match self.call_type() {
-            Type::FunctionPointer { returns, .. } => returns,
-            _ => unreachable!("C closure return call type was validated as a function pointer"),
-        }
+        ClosureCall::returns(self)
     }
 }
 
@@ -84,6 +75,20 @@ pub struct NativeFunctionSignature {
 #[template(path = "target/dart/native_function.dart", escape = "none")]
 struct NativeFunctionTemplate<'a> {
     function: &'a NativeFunction,
+}
+
+#[derive(Template)]
+#[template(path = "target/dart/option.dart", escape = "none")]
+struct OptionTemplate {
+    option: NativeType,
+    value: NativeType,
+}
+
+#[derive(Template)]
+#[template(path = "target/dart/fallible.dart", escape = "none")]
+struct FallibleTemplate {
+    fallible: NativeType,
+    success: Option<NativeType>,
 }
 
 struct NativeFunction {
@@ -168,7 +173,12 @@ impl NativeType {
             Type::Status => Ok(Self::same("_$$BoltFFIStatus")),
             Type::Buffer => Ok(Self::same("_$$BoltFFIBuf")),
             Type::String => Ok(Self::same("_$$BoltFFIString")),
-            Type::Span => Ok(Self::same("_$$BoltFFISpan")),
+            Type::Span | Type::SpanMut => Ok(Self::same("_$$BoltFFISpan")),
+            Type::Writeback => Ok(Self::same("_$$BoltFFIWriteback")),
+            Type::Option(_) | Type::Fallible(_) => {
+                Ok(Self::same(format!("_$${}", TypeFragment::anonymous(ty)?)))
+            }
+            Type::Closure { .. } => Ok(Self::same("_$$BoltFFIClosure")),
             Type::FutureHandle => Ok(Self::pointer(Self::new("$$ffi.Void", "void"))),
             Type::StreamPollResult => Ok(Self::integer("$$ffi.Int8")),
             Type::WaitResult => Ok(Self::integer("$$ffi.Int32")),
@@ -206,6 +216,17 @@ impl NativeType {
         Self::from_c(&Type::primitive(primitive)?)
     }
 
+    pub fn filled_option(&self, binding: &str, value: &str) -> String {
+        format!(
+            "final {binding} = $$ffi.Struct.create<{}>();\nif ({value} != null) {{\n  {binding}..isSome = true..value = {value};\n}}",
+            self.native
+        )
+    }
+
+    pub fn option_value(option: &str) -> String {
+        format!("({option}.isSome ? {option}.value : null)")
+    }
+
     pub fn native(&self) -> &str {
         &self.native
     }
@@ -237,6 +258,37 @@ impl NativeType {
     fn pointer(inner: Self) -> Self {
         Self::same(format!("$$ffi.Pointer<{}>", inner.native))
     }
+}
+
+pub fn option_struct(option: &Type) -> Result<String> {
+    let Type::Option(value) = option else {
+        return Err(Error::BrokenBridgeContract {
+            bridge: "c",
+            invariant: "option set holds a type that is not an option",
+        });
+    };
+    Ok(OptionTemplate {
+        option: NativeType::from_c(option)?,
+        value: NativeType::from_c(value)?,
+    }
+    .render()?)
+}
+
+pub fn fallible_struct(fallible: &Type) -> Result<String> {
+    let Type::Fallible(success) = fallible else {
+        return Err(Error::BrokenBridgeContract {
+            bridge: "c",
+            invariant: "fallible set holds a type that is not fallible",
+        });
+    };
+    Ok(FallibleTemplate {
+        fallible: NativeType::from_c(fallible)?,
+        success: match success.as_ref() {
+            Type::Void => None,
+            success => Some(NativeType::from_c(success)?),
+        },
+    }
+    .render()?)
 }
 
 pub fn declaration(function: &Function) -> Result<String> {

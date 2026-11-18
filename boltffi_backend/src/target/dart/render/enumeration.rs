@@ -5,7 +5,7 @@ use boltffi_binding::{
 
 use crate::{
     bridge::c::CBridgeContract,
-    core::{Emitted, Error, RenderContext, Result},
+    core::{Emitted, RenderContext, Result},
     target::dart::syntax::{Identifier, TypeFragment},
 };
 
@@ -82,10 +82,6 @@ impl Enumeration {
         match declaration {
             EnumDecl::CStyle(enumeration) => Self::from_c_style(enumeration, bridge, context),
             EnumDecl::Data(enumeration) => Self::from_data(enumeration, bridge, context),
-            _ => Err(Error::UnexpectedBindingShape {
-                layer: "dart enum",
-                shape: "unknown enum declaration",
-            }),
         }
     }
 
@@ -260,7 +256,6 @@ impl DataVariant {
             DataVariantPayload::Tuple(fields) | DataVariantPayload::Struct(fields) => {
                 fields.as_slice()
             }
-            _ => return super::super::unsupported("unknown Dart data-enum payload"),
         };
         let scope = ValueScope::fields(
             field_declarations

@@ -3,10 +3,18 @@
 version = 4
 
 [[package]]
+name = "async_borrows"
+version = "0.0.0"
+dependencies = [
+ "boltffi",
+]
+
+[[package]]
 name = "boltffi"
 version = "0.32.1"
 dependencies = [
  "boltffi_core",
+ "boltffi_dart_runtime",
  "boltffi_macros",
 ]
 
@@ -34,6 +42,10 @@ dependencies = [
  "url",
  "uuid",
 ]
+
+[[package]]
+name = "boltffi_dart_runtime"
+version = "0.32.1"
 
 [[package]]
 name = "boltffi_macros"
@@ -74,13 +86,6 @@ name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
-
-[[package]]
-name = "async_borrows"
-version = "0.0.0"
-dependencies = [
- "boltffi",
-]
 
 [[package]]
 name = "displaydoc"

@@ -300,7 +300,7 @@ mod tests {
     }
 
     fn expansion_string(tokens: &TokenStream) -> String {
-        const GUARD: &str = "let _boltffi_dart_sync_ffi = :: boltffi :: __dart_sync_ffi :: SyncFfiScope :: enter () ; ";
+        const GUARD: &str = "# [allow (unexpected_cfgs)] let _boltffi_dart_sync_ffi = (# [cfg (boltffi_dart)] :: boltffi :: __dart_runtime :: SyncFfiScope :: enter () ,) ; ";
         tokens.to_string().replace(GUARD, "")
     }
 

@@ -53,8 +53,18 @@ impl<'host, 'bridge, 'decl> Module<'host, 'bridge, 'decl> {
             .map(native::declaration)
             .collect::<Result<Vec<_>>>()?
             .join("\n");
+        let carriers = self
+            .bridge
+            .options()
+            .map(native::option_struct)
+            .chain(self.bridge.fallibles().map(native::fallible_struct))
+            .collect::<Result<Vec<_>>>()?;
         let mut preamble = PRELUDE.trim_end().to_owned();
         preamble.push_str("\n\n");
+        carriers.iter().for_each(|carrier| {
+            preamble.push_str(carrier);
+            preamble.push('\n');
+        });
         preamble.push_str(&native_functions);
         preamble.push('\n');
 

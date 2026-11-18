@@ -56,7 +56,6 @@ pub fn primitive_read_method(primitive: boltffi_binding::Primitive) -> &'static 
         Primitive::U64 | Primitive::USize => "readU64",
         Primitive::F32 => "readF32",
         Primitive::F64 => "readF64",
-        _ => unreachable!("unsupported primitive passed Dart IR validation"),
     }
 }
 
@@ -74,7 +73,6 @@ pub fn primitive_write_method(primitive: boltffi_binding::Primitive) -> &'static
         Primitive::U64 | Primitive::USize => "writeU64",
         Primitive::F32 => "writeF32",
         Primitive::F64 => "writeF64",
-        _ => unreachable!("unsupported primitive passed Dart IR validation"),
     }
 }
 
@@ -85,6 +83,5 @@ pub fn primitive_size(primitive: boltffi_binding::Primitive) -> usize {
         Primitive::I16 | Primitive::U16 => 2,
         Primitive::I32 | Primitive::U32 | Primitive::F32 => 4,
         Primitive::I64 | Primitive::U64 | Primitive::ISize | Primitive::USize | Primitive::F64 => 8,
-        _ => unreachable!("unsupported primitive passed Dart IR validation"),
     }
 }

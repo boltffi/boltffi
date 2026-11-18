@@ -55,12 +55,9 @@ Future<void> main() async {
     void Function(ffi.Pointer<ffi.NativeFunction<ffi.Int64 Function(ffi.Int64, ffi.Pointer<ffi.Int64>)>>)
   >('reference_set_fast_path');
   final setListener = lib.lookupFunction<
-    ffi.Void Function(ffi.Pointer<ffi.NativeFunction<ffi.Void Function(ffi.Int64, ffi.Pointer<ffi.Void>)>>),
-    void Function(ffi.Pointer<ffi.NativeFunction<ffi.Void Function(ffi.Int64, ffi.Pointer<ffi.Void>)>>)
+    ffi.Void Function(ffi.Pointer<ffi.NativeFunction<ffi.Void Function(ffi.Int64, ffi.Pointer<ffi.Void>, ffi.Pointer<ffi.Int64>)>>),
+    void Function(ffi.Pointer<ffi.NativeFunction<ffi.Void Function(ffi.Int64, ffi.Pointer<ffi.Void>, ffi.Pointer<ffi.Int64>)>>)
   >('reference_set_listener');
-  final writeResult =
-      lib.lookupFunction<ffi.Void Function(ffi.Pointer<ffi.Void>, ffi.Int64),
-          void Function(ffi.Pointer<ffi.Void>, int)>('reference_write_result');
   final dispatchCall = lib.lookupFunction<
     ffi.Int64 Function(ffi.Uint64, ffi.Int64, ffi.Pointer<ffi.Int64>),
     int Function(int, int, ffi.Pointer<ffi.Int64>)
@@ -86,16 +83,15 @@ Future<void> main() async {
   );
   setFastPath(fastPathCallable.nativeFunction);
 
-  void listenerBody(int value, ffi.Pointer<ffi.Void> gatePtr) {
-    final result = handler(value);
-    writeResult(gatePtr, result);
+  void listenerBody(int value, ffi.Pointer<ffi.Void> gatePtr, ffi.Pointer<ffi.Int64> answer) {
+    answer.value = handler(value);
     lib.lookupFunction<ffi.Void Function(ffi.Pointer<ffi.Void>), void Function(ffi.Pointer<ffi.Void>)>(
       'signal_gate_ok',
     )(gatePtr);
   }
 
   final listenerCallable = ffi.NativeCallable<
-    ffi.Void Function(ffi.Int64, ffi.Pointer<ffi.Void>)
+    ffi.Void Function(ffi.Int64, ffi.Pointer<ffi.Void>, ffi.Pointer<ffi.Int64>)
   >.listener(listenerBody);
   setListener(listenerCallable.nativeFunction);
 

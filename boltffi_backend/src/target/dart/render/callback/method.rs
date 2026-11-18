@@ -1,8 +1,7 @@
 use askama::Template;
 use boltffi_binding::{
     DirectValueType, DirectVectorElementType, EnumDecl, ErrorDecl, ExecutionDecl, HandlePresence,
-    HandleTarget, ImportedMethodDecl, IntoRust, Native, Primitive, ReturnPlan, TypeRef, VTableSlot,
-    WritePlan,
+    HandleTarget, ImportedMethodDecl, IntoRust, Native, ReturnPlan, TypeRef, VTableSlot, WritePlan,
 };
 
 use crate::{
@@ -15,16 +14,16 @@ use crate::{
 
 use super::super::super::{
     codec::{
-        Reader, Sizer, ValueScope, WriteStatement, Writer, primitive_read_method, primitive_size,
-        primitive_write_method,
+        Reader, Sizer, ValueScope, WriteStatement, Writer, primitive_size, primitive_write_method,
     },
     name_style::Name,
-    native::{self, NativeParameterSource, NativeType},
+    native::{self, NativeType},
     render::direct_vector::PrimitiveVector,
     syntax::{Expression, Identifier, Parameter, TypeFragment},
     type_name,
 };
-use super::super::class::{OwnedCallTemplate, OwnedClassArgument};
+use super::super::class::OwnedCallTemplate;
+use super::super::function::{error_throw, outcome_check};
 use super::super::shim;
 use super::super::{Documentation, indent};
 use super::parameter::{CallbackParameter, ReceivedClass, group_indices};
@@ -99,7 +98,6 @@ struct ShimWiring {
 }
 
 impl CallbackMethod {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         declaration: &ImportedMethodDecl<Native, VTableSlot>,
         slot: &CallbackSlot,
@@ -474,14 +472,12 @@ fn render_sync_entry(
                 declaration.callable().returns().plan(),
                 ty,
                 codec,
-                slot.return_parameter_groups(),
-                slot,
+                slot.returns(),
                 &call,
                 bridge,
                 context,
             )?)
         }
-        _ => return super::unsupported("Dart callback error channel"),
     }
     let body = setup.join("\n");
     if classes.is_empty() {
@@ -501,6 +497,7 @@ pub fn render_infallible_entry_return(
     bridge: &CBridgeContract,
     context: &RenderContext<Native>,
 ) -> Result<Vec<String>> {
+    let plan = plan.crossing();
     Ok(match plan {
         ReturnPlan::Void => vec![format!("{call};")],
         ReturnPlan::DirectViaReturnSlot { ty } => {
@@ -521,11 +518,12 @@ pub fn render_infallible_entry_return(
             statements.push("return _l$returnBuffer;".to_owned());
             statements
         }
-        ReturnPlan::ScalarOptionViaReturnSlot { primitive, .. } => {
-            let mut statements = encode_scalar_option(call, *primitive, "_l$return", bridge)?;
-            statements.push("return _l$returnBuffer;".to_owned());
-            statements
-        }
+        ReturnPlan::ScalarOptionViaReturnSlot { primitive, .. } => vec![
+            format!("final _l$value = {call};"),
+            NativeType::from_c(&CBridgeType::option(*primitive)?)?
+                .filled_option("_l$returnOption", "_l$value"),
+            "return _l$returnOption;".to_owned(),
+        ],
         ReturnPlan::DirectVecViaReturnSlot { element } => {
             let mut statements = encode_direct_vector(call, element, "_l$return", bridge, context)?;
             statements.push("return _l$returnBuffer;".to_owned());
@@ -541,42 +539,31 @@ pub fn render_infallible_entry_return(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn render_fallible_entry_return(
     plan: &ReturnPlan<Native, IntoRust>,
     error_type: &TypeRef,
     error_codec: &WritePlan,
-    return_groups: &[ParameterGroup],
-    parameters: &impl NativeParameterSource,
+    outcome: &CBridgeType,
     call: &str,
     bridge: &CBridgeContract,
     context: &RenderContext<Native>,
 ) -> Result<Vec<String>> {
-    let success_group = match (plan, return_groups) {
-        (ReturnPlan::Void, []) => None,
-        (_, [ParameterGroup::SuccessOut(index)]) => Some(parameters.parameter(*index)),
-        _ => return broken("Dart fallible callback success out-parameter group"),
+    let plan = plan.crossing();
+    let CBridgeType::Fallible(_) = outcome else {
+        return broken("Dart fallible callback does not return an outcome");
     };
-    let mut success = Vec::new();
+    let fallible = NativeType::from_c(outcome)?;
+    let fallible = fallible.native();
+    let mut success = vec![format!(
+        "final _l$fallible = $$ffi.Struct.create<{fallible}>();"
+    )];
     match plan {
         ReturnPlan::Void => success.push(format!("{call};")),
-        ReturnPlan::DirectViaOutPointer { ty } => {
-            let output = success_group.ok_or(Error::BrokenBridgeContract {
-                bridge: "c",
-                invariant: "Dart direct callback success pointer is missing",
-            })?;
-            let output_name = native::parameter_name(output.name())?;
-            success.push(format!(
-                "{} = {};",
-                pointer_assignment(&output_name, output.ty())?,
-                direct_into_native(ty, call, context)?
-            ));
-        }
-        ReturnPlan::EncodedViaOutPointer { codec, .. } => {
-            let output = success_group.ok_or(Error::BrokenBridgeContract {
-                bridge: "c",
-                invariant: "Dart encoded callback success pointer is missing",
-            })?;
+        ReturnPlan::DirectViaReturnSlot { ty } => success.push(format!(
+            "_l$fallible.success = {};",
+            direct_into_native(ty, call, context)?
+        )),
+        ReturnPlan::EncodedViaReturnSlot { codec, .. } => {
             success.push(format!("final _l$value = {call};"));
             success.extend(encode_value(
                 codec,
@@ -585,29 +572,19 @@ pub fn render_fallible_entry_return(
                 bridge,
                 context,
             )?);
-            success.push(format!(
-                "{}.ref = _l$successBuffer;",
-                native::parameter_name(output.name())?
-            ));
+            success.push("_l$fallible.success = _l$successBuffer;".to_owned());
         }
-        ReturnPlan::HandleViaOutPointer {
+        ReturnPlan::HandleViaReturnSlot {
             target, presence, ..
-        } => {
-            let output = success_group.ok_or(Error::BrokenBridgeContract {
-                bridge: "c",
-                invariant: "Dart callback handle success pointer is missing",
-            })?;
-            let output_name = native::parameter_name(output.name())?;
-            success.push(format!(
-                "{} = {};",
-                pointer_assignment(&output_name, output.ty())?,
-                handle_into_native(target, *presence, call, context)?
-            ));
-        }
+        } => success.push(format!(
+            "_l$fallible.success = {};",
+            handle_into_native(target, *presence, call, context)?
+        )),
         _ => return super::unsupported("Dart fallible callback success return"),
     }
-    success.push("return $$ffi.Struct.create<_$$BoltFFIBuf>();".to_owned());
+    success.push("return _l$fallible;".to_owned());
 
+    let failed = |error: &str| format!("{}\nreturn _l$failed;", failed_outcome(fallible, error));
     let error_binding = error_catch_binding(error_type, context)?;
     let mut failure = encode_value(
         error_codec,
@@ -616,20 +593,22 @@ pub fn render_fallible_entry_return(
         bridge,
         context,
     )?;
-    failure.push("return _l$errorBuffer;".to_owned());
+    failure.push(failed("_l$errorBuffer"));
     let on_catch = format!(
         "on {} catch ({}) {{\n{}\n}}",
         error_binding.ty,
         error_binding.name,
         indent(&failure.join("\n"), 2),
     );
-    // `on Object` already catches every throwable, so the unexpected-error
-    // fallback is unreachable for untyped (string) payloads.
     let catches = if error_binding.ty.as_str() == "Object" {
         on_catch
     } else {
         format!(
-            "{on_catch} catch (_l$unexpectedError) {{\n  return _f$encodeUnexpectedCallbackError(_l$unexpectedError);\n}}"
+            "{on_catch} catch (_l$unexpectedError) {{\n{}\n}}",
+            indent(
+                &failed("_f$encodeUnexpectedCallbackError(_l$unexpectedError)"),
+                2
+            )
         )
     };
     Ok(vec![format!(
@@ -668,40 +647,29 @@ fn render_sync_proxy(
         .iter()
         .filter_map(CallbackParameter::owned_class)
         .collect::<Vec<_>>();
-    let call = match declaration.callable().error() {
-        ErrorDecl::None(_) => {
-            let arguments = complete_arguments(arguments)?;
-            let invocation = format!("_l$invoke({})", arguments.join(", "));
-            let invocation = if owned.is_empty() {
-                invocation
-            } else {
-                OwnedCallTemplate {
-                    owned,
-                    invocation,
-                    returns_value: !matches!(slot.returns(), CBridgeType::Void),
-                }
-                .render()?
-            };
-            render_infallible_proxy_return(
-                declaration.callable().returns().plan(),
-                &invocation,
-                bridge,
-                context,
-            )?
+    let error = declaration.callable().error();
+    let returns_value = match error {
+        ErrorDecl::None(_) => !matches!(slot.returns(), CBridgeType::Void),
+        ErrorDecl::EncodedViaReturnSlot { .. } => true,
+    };
+    let arguments = complete_arguments(arguments)?;
+    let invocation = format!("_l$invoke({})", arguments.join(", "));
+    let invocation = if owned.is_empty() {
+        invocation
+    } else {
+        OwnedCallTemplate {
+            owned,
+            invocation,
+            returns_value,
         }
-        ErrorDecl::EncodedViaReturnSlot { ty, codec, .. } => render_fallible_proxy_return(
-            declaration.callable().returns().plan(),
-            ty,
-            codec,
-            slot.return_parameter_groups(),
-            slot,
-            "_l$invoke",
-            &owned,
-            arguments,
-            bridge,
-            context,
-        )?,
-        _ => return super::unsupported("Dart callback proxy error channel"),
+        .render()?
+    };
+    let plan = declaration.callable().returns().plan();
+    let call = match error {
+        ErrorDecl::None(_) => render_infallible_proxy_return(plan, &invocation, bridge, context)?,
+        ErrorDecl::EncodedViaReturnSlot { ty, codec, .. } => {
+            render_fallible_proxy_return(plan, ty, codec, &invocation, bridge, context)?
+        }
     };
     statements.extend(call);
     Ok(statements.join("\n"))
@@ -713,6 +681,7 @@ pub fn render_infallible_proxy_return(
     bridge: &CBridgeContract,
     context: &RenderContext<Native>,
 ) -> Result<Vec<String>> {
+    let plan = plan.crossing();
     Ok(match plan {
         ReturnPlan::Void => vec![format!("{call};")],
         ReturnPlan::DirectViaReturnSlot { ty } => {
@@ -724,9 +693,10 @@ pub fn render_infallible_proxy_return(
         ReturnPlan::EncodedViaReturnSlot { codec, .. } => {
             decode_buffer_return(codec, call, "_l$return", bridge, context)?
         }
-        ReturnPlan::ScalarOptionViaReturnSlot { primitive, .. } => {
-            decode_scalar_option_return(*primitive, call, "_l$return", bridge)?
-        }
+        ReturnPlan::ScalarOptionViaReturnSlot { .. } => vec![
+            format!("final _l$returnOption = {call};"),
+            format!("return {};", NativeType::option_value("_l$returnOption")),
+        ],
         ReturnPlan::DirectVecViaReturnSlot { element } => {
             decode_direct_vector_return(element, call, "_l$return", bridge, context)?
         }
@@ -740,127 +710,48 @@ pub fn render_infallible_proxy_return(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn render_fallible_proxy_return(
     plan: &ReturnPlan<Native, IntoRust>,
     error_type: &TypeRef,
     error_codec: &WritePlan,
-    return_groups: &[ParameterGroup],
-    parameters: &impl NativeParameterSource,
-    invoke: &str,
-    owned: &[&OwnedClassArgument],
-    mut arguments: Vec<Option<String>>,
+    invocation: &str,
     bridge: &CBridgeContract,
     context: &RenderContext<Native>,
 ) -> Result<Vec<String>> {
-    let success = match (plan, return_groups) {
-        (ReturnPlan::Void, []) => None,
-        (_, [ParameterGroup::SuccessOut(index)]) => {
-            let output = parameters.parameter(*index);
-            let CBridgeType::MutPointer(inner) = output.ty() else {
-                return broken("Dart callback success output is not a pointer");
-            };
-            let native = NativeType::from_c(inner)?;
-            let storage = "_l$successOut";
-            arguments[index.position()] = Some(format!("{storage}.ptr"));
-            Some((
-                format!(
-                    "final {storage} = _$$BoltCallocPtr<{}>.alloc($$ffi.sizeOf<{}>());",
-                    native.native(),
-                    native.native()
-                ),
-                format!("{storage}.ptr"),
-            ))
-        }
-        _ => return broken("Dart fallible callback proxy success group"),
-    };
-    let mut statements = success
-        .as_ref()
-        .map(|(allocation, _)| allocation.clone())
-        .into_iter()
-        .collect::<Vec<_>>();
-    let arguments = complete_arguments(arguments)?;
-    let invocation = format!("{invoke}({})", arguments.join(", "));
-    let invocation = if owned.is_empty() {
-        invocation
-    } else {
-        OwnedCallTemplate {
-            owned: owned.to_vec(),
-            invocation,
-            returns_value: true,
-        }
-        .render()?
-    };
-    statements.push(format!("final _l$errorBuffer = {invocation};"));
-    let error_decode = error_codec
-        .read_plan()
-        .render_with(&mut Reader::new("_l$errorReader", context))?
-        .into_source();
-    statements.push(format!(
-        "if (_l$errorBuffer.ptr != $$ffi.nullptr) {{\n  try {{\n    final _l$errorReader = _$$BoltWireDecoder(_$$BoltBufReader.fromSpan(_l$errorBuffer.ptr, _l$errorBuffer.len));\n    throw {};\n  }} finally {{\n    _f${}(_l$errorBuffer);\n  }}\n}}",
-        error_throw_expression(error_type, &error_decode, context)?,
-        bridge.support().buffer_free()?.name(),
-    ));
+    let plan = plan.crossing();
+    let mut statements = vec![format!("final _l$fallible = {invocation};")];
+    statements.push(
+        outcome_check(
+            "_l$fallible",
+            error_type,
+            &error_codec.read_plan(),
+            "callback",
+            bridge,
+            context,
+        )?
+        .join("\n"),
+    );
     match plan {
         ReturnPlan::Void => {}
-        ReturnPlan::DirectViaOutPointer { ty } => {
-            let (_, pointer) = success.ok_or(Error::BrokenBridgeContract {
-                bridge: "c",
-                invariant: "Dart direct callback success storage is missing",
-            })?;
-            let CBridgeType::MutPointer(inner) = parameters
-                .parameter(match return_groups {
-                    [ParameterGroup::SuccessOut(index)] => *index,
-                    _ => return broken("Dart direct callback success group"),
-                })
-                .ty()
-            else {
-                return broken("Dart direct callback success pointer");
-            };
-            statements.push(format!(
-                "return {};",
-                direct_from_native(ty, &native::pointer_read(inner, &pointer)?, context)?
-            ));
-        }
-        ReturnPlan::EncodedViaOutPointer { codec, .. } => {
-            let (_, pointer) = success.ok_or(Error::BrokenBridgeContract {
-                bridge: "c",
-                invariant: "Dart encoded callback success storage is missing",
-            })?;
+        ReturnPlan::DirectViaReturnSlot { ty } => statements.push(format!(
+            "return {};",
+            direct_from_native(ty, "_l$fallible.success", context)?
+        )),
+        ReturnPlan::EncodedViaReturnSlot { codec, .. } => {
             statements.extend(decode_buffer_return(
                 codec,
-                &format!("{pointer}.ref"),
+                "_l$fallible.success",
                 "_l$success",
                 bridge,
                 context,
             )?);
         }
-        ReturnPlan::HandleViaOutPointer {
+        ReturnPlan::HandleViaReturnSlot {
             target, presence, ..
-        } => {
-            let (_, pointer) = success.ok_or(Error::BrokenBridgeContract {
-                bridge: "c",
-                invariant: "Dart callback handle success storage is missing",
-            })?;
-            let CBridgeType::MutPointer(inner) = parameters
-                .parameter(match return_groups {
-                    [ParameterGroup::SuccessOut(index)] => *index,
-                    _ => return broken("Dart callback handle success group"),
-                })
-                .ty()
-            else {
-                return broken("Dart callback handle success pointer");
-            };
-            statements.push(format!(
-                "return {};",
-                handle_from_native(
-                    target,
-                    *presence,
-                    &native::pointer_read(inner, &pointer)?,
-                    context,
-                )?
-            ));
-        }
+        } => statements.push(format!(
+            "return {};",
+            handle_from_native(target, *presence, "_l$fallible.success", context)?
+        )),
         _ => return super::unsupported("Dart fallible callback proxy success"),
     }
     Ok(statements)
@@ -887,19 +778,43 @@ fn render_async_entry(
     let completion_context = native::parameter_name(slot.parameter(completion.context()).name())?;
     let handle = native::parameter_name(slot.parameters()[0].name())?;
     let method = Name::new(declaration.name()).lower_camel()?;
-    let missing_implementation = match completion_parameters.get(2) {
-        Some(payload) => format!(
-            "if (implementation == null) {{\n  _l$complete({completion_context}, $$ffi.Struct.create<_$$BoltFFIStatus>()..code = 100, {});\n  return;\n}}",
+    let (fallible, value_type) = match completion_parameters.get(2) {
+        Some(outcome @ CBridgeType::Fallible(success)) => (
+            Some(NativeType::from_c(outcome)?.native().to_owned()),
+            (success.as_ref() != &CBridgeType::Void).then_some(success.as_ref()),
+        ),
+        payload => (None, payload),
+    };
+    let complete_failed = |error: &str| -> Result<String> {
+        let fallible = fallible.as_deref().map_or_else(
+            || broken("Dart fallible callback completes without an outcome"),
+            Ok,
+        )?;
+        Ok(format!(
+            "{}\n{}",
+            failed_outcome(fallible, error),
+            completion_call(&completion_context, 0, Some("_l$failed"))
+        ))
+    };
+    let missing_implementation = match (&fallible, completion_parameters.get(2)) {
+        (Some(_), _) => complete_failed(
+            "_f$encodeUnexpectedCallbackError(StateError('invalid callback handle'))",
+        )?,
+        (None, Some(payload)) => format!(
+            "_l$complete({completion_context}, $$ffi.Struct.create<_$$BoltFFIStatus>()..code = 100, {});",
             native_default(payload)?
         ),
-        None => format!(
-            "if (implementation == null) {{\n  _l$complete({completion_context}, $$ffi.Struct.create<_$$BoltFFIStatus>()..code = 100);\n  return;\n}}"
+        (None, None) => format!(
+            "_l$complete({completion_context}, $$ffi.Struct.create<_$$BoltFFIStatus>()..code = 100);"
         ),
     };
     let mut statements = vec![
         format!("final _l$complete = {complete}.asFunction<{completion_signature}>();"),
         format!("final implementation = _k$handles.get({handle});"),
-        missing_implementation,
+        format!(
+            "if (implementation == null) {{\n{}\n  return;\n}}",
+            indent(&missing_implementation, 2)
+        ),
     ];
     statements.extend(
         parameters
@@ -919,31 +834,31 @@ fn render_async_entry(
         "await implementation.{method}({})",
         owned_arguments.join(", ")
     );
-    let has_payload = completion_parameters.len() == 3;
-    let mut success = Vec::new();
-    success.extend(async_success_payload(
+    let mut success = async_success_payload(
         declaration.callable().returns().plan(),
         &call,
-        has_payload.then(|| &completion_parameters[2]),
+        value_type,
         bridge,
         context,
-    )?);
-    let success_payload = has_payload.then(|| {
-        if completion_parameters[2] == CBridgeType::Buffer {
-            "_l$payloadBuffer"
-        } else {
-            "_l$payload"
-        }
+    )?;
+    let value = value_type.map(|value_type| match value_type {
+        CBridgeType::Buffer => "_l$payloadBuffer",
+        _ => "_l$payload",
     });
-    success.push(completion_call(&completion_context, 0, success_payload));
+    match &fallible {
+        Some(fallible) => {
+            success.push(format!(
+                "final _l$fallible = $$ffi.Struct.create<{fallible}>();"
+            ));
+            success.extend(value.map(|value| format!("_l$fallible.success = {value};")));
+            success.push(completion_call(&completion_context, 0, Some("_l$fallible")));
+        }
+        None => success.push(completion_call(&completion_context, 0, value)),
+    }
 
     let mut catches = Vec::new();
     if let ErrorDecl::EncodedViaReturnSlot { ty, codec, .. } = declaration.callable().error() {
         let binding = error_catch_binding(ty, context)?;
-        // A C-style enum error crosses as a bare discriminant in its
-        // declared repr width, not a wire-encoded payload -- a data enum
-        // (with variant fields) still needs the normal codec below, since
-        // it has no `.value` getter.
         let c_style_repr = match ty {
             TypeRef::Enum(id) => match context.enumeration(*id) {
                 Some(EnumDecl::CStyle(decl)) => Some(decl.repr()),
@@ -969,48 +884,28 @@ fn render_async_entry(
         } else {
             encode_value(codec, binding.value.as_str(), "_l$error", bridge, context)?
         };
-        body.push(completion_call(
-            &completion_context,
-            1,
-            Some("_l$errorBuffer"),
-        ));
-        let unexpected = if has_payload && completion_parameters[2] == CBridgeType::Buffer {
-            format!(
-                "_l$complete({completion_context}, $$ffi.Struct.create<_$$BoltFFIStatus>()..code = 1, _f$encodeUnexpectedCallbackError({}));",
-                binding.name
-            )
-        } else if has_payload {
-            format!(
-                "_l$complete({completion_context}, $$ffi.Struct.create<_$$BoltFFIStatus>()..code = 100, {});",
-                native_default(&completion_parameters[2])?
-            )
-        } else {
-            format!(
-                "_l$complete({completion_context}, $$ffi.Struct.create<_$$BoltFFIStatus>()..code = 100);"
-            )
-        };
+        body.push(complete_failed("_l$errorBuffer")?);
+        let unexpected = complete_failed(&format!(
+            "_f$encodeUnexpectedCallbackError({})",
+            binding.name
+        ))?;
         catches.push(format!(
-            "catch ({}) {{\n  if ({} is {}) {{\n{}\n  }} else {{\n    {}\n  }}\n}}",
+            "catch ({}) {{\n  if ({} is {}) {{\n{}\n  }} else {{\n{}\n  }}\n}}",
             binding.name,
             binding.name,
             binding.ty,
             indent(&body.join("\n"), 4),
-            unexpected
+            indent(&unexpected, 4)
         ));
     } else {
-        let unexpected = if has_payload && completion_parameters[2] == CBridgeType::Buffer {
-            format!(
-                "_l$complete({completion_context}, $$ffi.Struct.create<_$$BoltFFIStatus>()..code = 100, $$ffi.Struct.create<_$$BoltFFIBuf>());"
-            )
-        } else if has_payload {
-            format!(
+        let unexpected = match completion_parameters.get(2) {
+            Some(payload) => format!(
                 "_l$complete({completion_context}, $$ffi.Struct.create<_$$BoltFFIStatus>()..code = 100, {});",
-                native_default(&completion_parameters[2])?
-            )
-        } else {
-            format!(
+                native_default(payload)?
+            ),
+            None => format!(
                 "_l$complete({completion_context}, $$ffi.Struct.create<_$$BoltFFIStatus>()..code = 100);"
-            )
+            ),
         };
         catches.push(format!("catch (_l$caught) {{\n  {unexpected}\n}}"));
     }
@@ -1066,40 +961,61 @@ fn render_async_proxy(
     statements.push(format!(
         "final _l$completer = $$async.Completer<{public_return}>();"
     ));
-    let has_payload = completion_parameters.len() == 3;
+    let (fallible, value_type) = match completion_parameters.get(2) {
+        Some(CBridgeType::Fallible(success)) => (
+            true,
+            (success.as_ref() != &CBridgeType::Void).then_some(success.as_ref()),
+        ),
+        payload => (false, payload),
+    };
+    let value = match fallible {
+        true => "_p$value2.success",
+        false => "_p$value2",
+    };
     let success = async_proxy_success(
         declaration.callable().returns().plan(),
-        has_payload.then_some("_p$value2"),
-        has_payload.then_some(&completion_parameters[2]),
+        value_type.map(|_| value),
         bridge,
         context,
     )?;
+    let settled = match (declaration.callable().error(), fallible) {
+        (ErrorDecl::None(_), false) => success,
+        (ErrorDecl::EncodedViaReturnSlot { ty, codec, .. }, true) => {
+            let decode = codec
+                .read_plan()
+                .render_with(&mut Reader::new("_l$errorReader", context))?
+                .into_source();
+            vec![format!(
+                "if (_p$value2.outcome == 0) {{\n{}\n}} else {{\n  try {{\n    if (_p$value2.outcome != 1) {{ throw $$BoltException('BoltFFI rejected the callback arguments'); }}\n    final _l$errorReader = _$$BoltWireDecoder(_$$BoltBufReader.fromSpan(_p$value2.error.ptr, _p$value2.error.len));\n    _l$completer.completeError({});\n  }} catch (_l$rejected) {{\n    _l$completer.completeError(_l$rejected);\n  }} finally {{\n    _f${}(_p$value2.error);\n  }}\n}}",
+                indent(&success.join("\n"), 2),
+                error_throw(ty, &decode)?,
+                bridge.support().buffer_free()?.name()
+            )]
+        }
+        _ => {
+            return broken(
+                "Dart async callback completion payload does not match the error channel",
+            );
+        }
+    };
     let mut completion_body = vec![
         "_l$completion.close();".to_owned(),
         format!(
             "if (_p$value1.code == 0) {{\n{}\n}}",
-            indent(&success.join("\n"), 2)
+            indent(&settled.join("\n"), 2)
         ),
-    ];
-    if let ErrorDecl::EncodedViaReturnSlot { ty, codec, .. } = declaration.callable().error() {
-        let decode = codec
-            .read_plan()
-            .render_with(&mut Reader::new("_l$errorReader", context))?
-            .into_source();
-        completion_body.push(format!(
-            "else if (_p$value1.code == 1) {{\n  final _l$errorReader = _$$BoltWireDecoder(_$$BoltBufReader.fromSpan(_p$value2.ptr, _p$value2.len));\n  _l$completer.completeError({});\n}}",
-            error_throw_expression(ty, &decode, context)?
-        ));
-    }
-    completion_body.push(
         "else {\n  _l$completer.completeError($$BoltException('callback failed with status ${_p$value1.code}'));\n}"
             .to_owned(),
-    );
-    if has_payload && completion_parameters[2] == CBridgeType::Buffer {
-        completion_body.push(format!(
-            "if (_p$value2.ptr != $$ffi.nullptr) _f${}(_p$value2);",
-            bridge.support().buffer_free()?.name()
-        ));
+    ];
+    let buffer_free = bridge.support().buffer_free()?.name().to_owned();
+    match (value_type == Some(&CBridgeType::Buffer), fallible) {
+        (false, _) => {}
+        (true, false) => completion_body.push(format!(
+            "if (_p$value2.ptr != $$ffi.nullptr) _f${buffer_free}(_p$value2);"
+        )),
+        (true, true) => completion_body.push(format!(
+            "if (_p$value1.code == 0 && _p$value2.outcome == 0) _f${buffer_free}(_p$value2.success);"
+        )),
     }
     statements.push(format!(
         "late final $$ffi.NativeCallable<{native_completion_signature}> _l$completion;\n_l$completion = $$ffi.NativeCallable.listener(({dart_completion_parameters}) {{\n{}\n}});",
@@ -1125,6 +1041,7 @@ fn async_success_payload(
     bridge: &CBridgeContract,
     context: &RenderContext<Native>,
 ) -> Result<Vec<String>> {
+    let plan = plan.crossing();
     let Some(payload) = payload else {
         return match plan {
             ReturnPlan::Void => Ok(vec![format!("{call};")]),
@@ -1132,20 +1049,11 @@ fn async_success_payload(
         };
     };
     match (plan, payload) {
-        (ReturnPlan::Void, CBridgeType::Buffer) => Ok(vec![
-            format!("{call};"),
-            "final _l$payloadBuffer = $$ffi.Struct.create<_$$BoltFFIBuf>();".to_owned(),
-        ]),
-        (ReturnPlan::DirectViaReturnSlot { ty }, CBridgeType::Buffer)
-        | (ReturnPlan::DirectViaOutPointer { ty }, CBridgeType::Buffer) => {
-            encode_direct_wire(call, ty, "_l$payload", bridge, context)
-        }
         (ReturnPlan::DirectViaReturnSlot { ty }, _) => Ok(vec![format!(
             "final _l$payload = {};",
             direct_into_native(ty, call, context)?
         )]),
-        (ReturnPlan::EncodedViaReturnSlot { codec, .. }, CBridgeType::Buffer)
-        | (ReturnPlan::EncodedViaOutPointer { codec, .. }, CBridgeType::Buffer) => {
+        (ReturnPlan::EncodedViaReturnSlot { codec, .. }, CBridgeType::Buffer) => {
             let mut statements = vec![format!("final _l$value = {call};")];
             statements.extend(encode_value(
                 codec,
@@ -1156,17 +1064,17 @@ fn async_success_payload(
             )?);
             Ok(statements)
         }
-        (ReturnPlan::ScalarOptionViaReturnSlot { primitive, .. }, CBridgeType::Buffer) => {
-            encode_scalar_option(call, *primitive, "_l$payload", bridge)
+        (ReturnPlan::ScalarOptionViaReturnSlot { .. }, option @ CBridgeType::Option(_)) => {
+            Ok(vec![
+                format!("final _l$value = {call};"),
+                NativeType::from_c(option)?.filled_option("_l$payload", "_l$value"),
+            ])
         }
         (ReturnPlan::DirectVecViaReturnSlot { element }, CBridgeType::Buffer) => {
             encode_direct_vector(call, element, "_l$payload", bridge, context)
         }
         (
             ReturnPlan::HandleViaReturnSlot {
-                target, presence, ..
-            }
-            | ReturnPlan::HandleViaOutPointer {
                 target, presence, ..
             },
             _,
@@ -1181,10 +1089,10 @@ fn async_success_payload(
 fn async_proxy_success(
     plan: &ReturnPlan<Native, IntoRust>,
     payload: Option<&str>,
-    payload_ty: Option<&CBridgeType>,
     bridge: &CBridgeContract,
     context: &RenderContext<Native>,
 ) -> Result<Vec<String>> {
+    let plan = plan.crossing();
     let Some(payload) = payload else {
         return match plan {
             ReturnPlan::Void => Ok(vec!["_l$completer.complete();".to_owned()]),
@@ -1192,32 +1100,11 @@ fn async_proxy_success(
         };
     };
     Ok(match plan {
-        ReturnPlan::DirectViaReturnSlot { ty } | ReturnPlan::DirectViaOutPointer { ty } => {
-            let decoded = match (ty, payload_ty) {
-                (DirectValueType::Primitive(primitive), Some(CBridgeType::Buffer)) => format!(
-                    "_$$BoltWireDecoder(_$$BoltBufReader.fromSpan({payload}.ptr, {payload}.len)).{}()",
-                    primitive_read_method(*primitive)
-                ),
-                (DirectValueType::Enum(id), Some(CBridgeType::Buffer)) => {
-                    let Some(EnumDecl::CStyle(enumeration)) = context.enumeration(*id) else {
-                        return super::unsupported("Dart direct callback enum wire decoding");
-                    };
-                    format!(
-                        "{}._m$fromDiscriminant(_$$BoltWireDecoder(_$$BoltBufReader.fromSpan({payload}.ptr, {payload}.len)).{}())",
-                        type_name::direct_value(ty, context)?,
-                        primitive_read_method(enumeration.repr().primitive())
-                    )
-                }
-                (DirectValueType::Record(_), Some(CBridgeType::Buffer)) => format!(
-                    "{}._m$wireDecode(_$$BoltWireDecoder(_$$BoltBufReader.fromSpan({payload}.ptr, {payload}.len)))",
-                    type_name::direct_value(ty, context)?
-                ),
-                _ => direct_from_native(ty, payload, context)?,
-            };
-            vec![format!("_l$completer.complete({decoded});")]
-        }
-        ReturnPlan::EncodedViaReturnSlot { codec, .. }
-        | ReturnPlan::EncodedViaOutPointer { codec, .. } => {
+        ReturnPlan::DirectViaReturnSlot { ty } => vec![format!(
+            "_l$completer.complete({});",
+            direct_from_native(ty, payload, context)?
+        )],
+        ReturnPlan::EncodedViaReturnSlot { codec, .. } => {
             let decode = codec
                 .read_plan()
                 .render_with(&mut Reader::new("_l$successReader", context))?
@@ -1229,15 +1116,10 @@ fn async_proxy_success(
                 format!("_l$completer.complete({decode});"),
             ]
         }
-        ReturnPlan::ScalarOptionViaReturnSlot { primitive, .. } => vec![
-            format!(
-                "final _l$successReader = _$$BoltWireDecoder(_$$BoltBufReader.fromSpan({payload}.ptr, {payload}.len));"
-            ),
-            format!(
-                "_l$completer.complete(_l$successReader.readU8() == 0 ? null : _l$successReader.{}());",
-                primitive_read_method(*primitive)
-            ),
-        ],
+        ReturnPlan::ScalarOptionViaReturnSlot { .. } => vec![format!(
+            "_l$completer.complete({});",
+            NativeType::option_value(payload)
+        )],
         ReturnPlan::DirectVecViaReturnSlot { element } => {
             direct_vector_decode_statements(element, payload, "_l$decoded", bridge, context)?
                 .into_iter()
@@ -1245,9 +1127,6 @@ fn async_proxy_success(
                 .collect()
         }
         ReturnPlan::HandleViaReturnSlot {
-            target, presence, ..
-        }
-        | ReturnPlan::HandleViaOutPointer {
             target, presence, ..
         } => vec![format!(
             "_l$completer.complete({});",
@@ -1288,89 +1167,11 @@ fn encode_value(
             "final {writer} = _$$BoltWireEncoder(_$$BoltBufWriter.fromSpan({storage}.ptr, {storage}.len));"
         ),
         writes.join("\n"),
-        // `buffer_from_bytes` copies into a Rust-owned buffer, so the pooled
-        // storage can go back to the pool immediately afterward.
         format!("final {buffer} = _f$buffer_symbol({storage}.ptr, {writer}.len);").replace(
             "buffer_symbol",
             bridge.support().buffer_from_bytes()?.name(),
         ),
         format!("_$$BoltStoragePool.releaseStorage({storage});"),
-    ])
-}
-
-fn encode_direct_wire(
-    value: &str,
-    ty: &DirectValueType,
-    prefix: &str,
-    bridge: &CBridgeContract,
-    context: &RenderContext<Native>,
-) -> Result<Vec<String>> {
-    let (size, write) = match ty {
-        DirectValueType::Primitive(primitive) => (
-            super::super::super::codec::primitive_size(*primitive).to_string(),
-            format!(
-                "{prefix}Writer.{}(_l$value);",
-                primitive_write_method(*primitive)
-            ),
-        ),
-        DirectValueType::Record(_) => (
-            "_l$value._m$wireEncodedSize()".to_owned(),
-            format!("_l$value._m$wireEncode({prefix}Writer);"),
-        ),
-        DirectValueType::Enum(id) => {
-            let Some(EnumDecl::CStyle(enumeration)) = context.enumeration(*id) else {
-                return super::unsupported("Dart direct callback enum wire encoding");
-            };
-            let primitive = enumeration.repr().primitive();
-            (
-                super::super::super::codec::primitive_size(primitive).to_string(),
-                format!(
-                    "{prefix}Writer.{}(_l$value.value);",
-                    primitive_write_method(primitive)
-                ),
-            )
-        }
-        _ => return super::unsupported("Dart direct callback wire encoding"),
-    };
-    let mut statements = vec![format!("final _l$value = {value};")];
-    statements.extend([
-        format!("final {prefix}Storage = _$$BoltStoragePool.acquireStorage({size});"),
-        format!("final {prefix}Writer = _$$BoltWireEncoder(_$$BoltBufWriter.fromSpan({prefix}Storage.ptr, {prefix}Storage.len));"),
-        write,
-        format!(
-            "final {prefix}Buffer = _f$buffer_symbol({prefix}Storage.ptr, {prefix}Writer.len);"
-        )
-        .replace("buffer_symbol", bridge.support().buffer_from_bytes()?.name()),
-        format!("_$$BoltStoragePool.releaseStorage({prefix}Storage);"),
-    ]);
-    Ok(statements)
-}
-
-fn encode_scalar_option(
-    value: &str,
-    primitive: Primitive,
-    prefix: &str,
-    bridge: &CBridgeContract,
-) -> Result<Vec<String>> {
-    let size = 1 + super::super::super::codec::primitive_size(primitive);
-    Ok(vec![
-        format!("final _l$value = {value};"),
-        format!("final {prefix}Storage = _$$BoltStoragePool.acquireStorage({size});"),
-        format!(
-            "final {prefix}Writer = _$$BoltWireEncoder(_$$BoltBufWriter.fromSpan({prefix}Storage.ptr, {prefix}Storage.len));"
-        ),
-        format!(
-            "if (_l$value == null) {{\n  {prefix}Writer.writeU8(0);\n}} else {{\n  {prefix}Writer.writeU8(1);\n  {prefix}Writer.{}(_l$value);\n}}",
-            primitive_write_method(primitive)
-        ),
-        format!(
-            "final {prefix}Buffer = _f$buffer_symbol({prefix}Storage.ptr, {prefix}Writer.len);"
-        )
-        .replace(
-            "buffer_symbol",
-            bridge.support().buffer_from_bytes()?.name(),
-        ),
-        format!("_$$BoltStoragePool.releaseStorage({prefix}Storage);"),
     ])
 }
 
@@ -1406,7 +1207,6 @@ fn encode_direct_vector(
                     .replace("buffer_symbol", bridge.support().buffer_from_bytes()?.name()),
             ]);
         }
-        _ => return super::unsupported("Dart direct-vector callback return element"),
     }
     Ok(statements)
 }
@@ -1427,22 +1227,6 @@ fn decode_buffer_return(
         format!(
             "try {{\n  final {prefix}Reader = _$$BoltWireDecoder(_$$BoltBufReader.fromSpan({prefix}Buffer.ptr, {prefix}Buffer.len));\n  return {decode};\n}} finally {{\n  _f${}({prefix}Buffer);\n}}",
             bridge.support().buffer_free()?.name()
-        ),
-    ])
-}
-
-fn decode_scalar_option_return(
-    primitive: Primitive,
-    call: &str,
-    prefix: &str,
-    bridge: &CBridgeContract,
-) -> Result<Vec<String>> {
-    Ok(vec![
-        format!("final {prefix}Buffer = {call};"),
-        format!(
-            "try {{\n  final {prefix}Reader = _$$BoltWireDecoder(_$$BoltBufReader.fromSpan({prefix}Buffer.ptr, {prefix}Buffer.len));\n  return {prefix}Reader.readU8() == 0 ? null : {prefix}Reader.{}();\n}} finally {{\n  _f${}({prefix}Buffer);\n}}",
-            primitive_read_method(primitive),
-            bridge.support().buffer_free()?.name(),
         ),
     ])
 }
@@ -1503,7 +1287,6 @@ fn direct_vector_decode_statements(
                 ),
             ]
         }
-        _ => return super::unsupported("Dart direct-vector callback decoding"),
     })
 }
 
@@ -1516,7 +1299,6 @@ fn direct_into_native(
         DirectValueType::Primitive(_) => expression.to_owned(),
         DirectValueType::Enum(_) => format!("({expression}).value"),
         DirectValueType::Record(_) => format!("({expression})._m$toStruct()"),
-        _ => return super::unsupported("Dart direct callback return"),
     })
 }
 
@@ -1535,7 +1317,6 @@ fn direct_from_native(
             "{}._m$fromStruct({expression})",
             type_name::direct_value(ty, context)?
         ),
-        _ => return super::unsupported("Dart direct callback proxy return"),
     })
 }
 
@@ -1549,14 +1330,12 @@ fn handle_into_native(
         HandleTarget::Class(_) => Ok(match presence {
             HandlePresence::Required => format!("({expression})._handle"),
             HandlePresence::Nullable => format!("({expression})?._handle ?? 0"),
-            _ => return super::unsupported("Dart callback class return presence"),
         }),
         HandleTarget::Callback(id) => Ok(format!(
             "_{}Bridge.create({expression})",
             callback_type(*id, context)?
         )),
         HandleTarget::Stream(_) => super::unsupported("Dart callback stream return"),
-        _ => super::unsupported("Dart callback handle return target"),
     }
 }
 
@@ -1573,17 +1352,14 @@ fn handle_from_native(
             HandlePresence::Nullable => {
                 format!("{expression} == 0 ? null : {required}._({expression})")
             }
-            _ => return super::unsupported("Dart callback class proxy return presence"),
         }),
         HandleTarget::Callback(_) => Ok(match presence {
             HandlePresence::Required => format!("_{required}Bridge.wrap({expression})"),
             HandlePresence::Nullable => {
                 format!("{expression}.handle == 0 ? null : _{required}Bridge.wrap({expression})")
             }
-            _ => return super::unsupported("Dart callback proxy return presence"),
         }),
         HandleTarget::Stream(_) => super::unsupported("Dart callback stream proxy return"),
-        _ => super::unsupported("Dart callback proxy return target"),
     }
 }
 
@@ -1591,17 +1367,14 @@ pub fn public_return_type(
     plan: &ReturnPlan<Native, IntoRust>,
     context: &RenderContext<Native>,
 ) -> Result<TypeFragment> {
+    if let ReturnPlan::Custom { id, .. } = plan {
+        return type_name::type_ref(&TypeRef::Custom(*id), context);
+    }
     Ok(match plan {
         ReturnPlan::Void => TypeFragment::new("void"),
-        ReturnPlan::DirectViaReturnSlot { ty } | ReturnPlan::DirectViaOutPointer { ty } => {
-            type_name::direct_value(ty, context)?
-        }
-        ReturnPlan::EncodedViaReturnSlot { ty, .. }
-        | ReturnPlan::EncodedViaOutPointer { ty, .. } => type_name::type_ref(ty, context)?,
+        ReturnPlan::DirectViaReturnSlot { ty } => type_name::direct_value(ty, context)?,
+        ReturnPlan::EncodedViaReturnSlot { ty, .. } => type_name::type_ref(ty, context)?,
         ReturnPlan::HandleViaReturnSlot {
-            target, presence, ..
-        }
-        | ReturnPlan::HandleViaOutPointer {
             target, presence, ..
         } => type_name::handle(target, *presence, context)?,
         ReturnPlan::ScalarOptionViaReturnSlot { primitive, .. } => {
@@ -1643,22 +1416,6 @@ fn complete_arguments(arguments: Vec<Option<String>>) -> Result<Vec<String>> {
             bridge: "c",
             invariant: "Dart callback native argument is missing",
         })
-}
-
-fn pointer_assignment(name: &str, ty: &CBridgeType) -> Result<String> {
-    let CBridgeType::MutPointer(inner) = ty else {
-        return broken("Dart callback out-parameter is not a pointer");
-    };
-    Ok(match inner.as_ref() {
-        CBridgeType::Status
-        | CBridgeType::Buffer
-        | CBridgeType::String
-        | CBridgeType::Span
-        | CBridgeType::CallbackHandle(_)
-        | CBridgeType::Named(_)
-        | CBridgeType::DirectRecord(_) => format!("{name}.ref"),
-        _ => format!("{name}.value"),
-    })
 }
 
 fn native_function_signature(slot: &CallbackSlot) -> Result<String> {
@@ -1720,6 +1477,12 @@ fn completion_group(slot: &CallbackSlot) -> Result<&CallbackCompletionParameter>
     }
 }
 
+fn failed_outcome(fallible: &str, error: &str) -> String {
+    format!(
+        "final _l$failed = $$ffi.Struct.create<{fallible}>();\n_l$failed.outcome = 1;\n_l$failed.error = {error};"
+    )
+}
+
 fn completion_call(context: &str, status: i32, payload: Option<&str>) -> String {
     format!(
         "_l$complete({context}, $$ffi.Struct.create<_$$BoltFFIStatus>()..code = {status}{});",
@@ -1743,6 +1506,8 @@ pub fn exceptional_return_value(ty: &CBridgeType) -> Result<Option<String>> {
         | CBridgeType::Buffer
         | CBridgeType::String
         | CBridgeType::Span
+        | CBridgeType::Option(_)
+        | CBridgeType::Fallible(_)
         | CBridgeType::CallbackHandle(_)
         | CBridgeType::Named(_)
         | CBridgeType::DirectRecord(_)
@@ -1783,7 +1548,14 @@ pub fn native_default(ty: &CBridgeType) -> Result<String> {
         CBridgeType::Named(name) | CBridgeType::DirectRecord(name) => {
             format!("$$ffi.Struct.create<_$${}>()", name.as_str())
         }
-        CBridgeType::Span => "$$ffi.Struct.create<_$$BoltFFISpan>()".to_owned(),
+        CBridgeType::Span | CBridgeType::SpanMut => {
+            "$$ffi.Struct.create<_$$BoltFFISpan>()".to_owned()
+        }
+        CBridgeType::Writeback => "$$ffi.Struct.create<_$$BoltFFIWriteback>()".to_owned(),
+        CBridgeType::Option(_) | CBridgeType::Fallible(_) | CBridgeType::Closure { .. } => format!(
+            "$$ffi.Struct.create<{}>()",
+            NativeType::from_c(ty)?.native()
+        ),
     })
 }
 
@@ -1811,18 +1583,6 @@ fn error_catch_binding(ty: &TypeRef, context: &RenderContext<Native>) -> Result<
             }
         }
         _ => return super::unsupported("Dart callback error payload type"),
-    })
-}
-
-fn error_throw_expression(
-    ty: &TypeRef,
-    decoded: &str,
-    _: &RenderContext<Native>,
-) -> Result<String> {
-    Ok(match ty {
-        TypeRef::String => format!("$$BoltException({decoded})"),
-        TypeRef::Record(_) | TypeRef::Enum(_) => decoded.to_owned(),
-        _ => return super::unsupported("Dart callback decoded error type"),
     })
 }
 

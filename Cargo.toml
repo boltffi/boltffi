@@ -41,6 +41,7 @@ insta = "1.46"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(boltffi_dart)"] }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

@@ -182,7 +182,6 @@ impl Function {
             ExecutionDecl::Asynchronous(_) => {
                 return super::super::unsupported("async protocol other than poll handle");
             }
-            _ => return super::super::unsupported("unknown callable execution protocol"),
         };
 
         let mut group_index = 0;
@@ -259,7 +258,6 @@ impl Function {
                             parameter.name(),
                             declaration,
                             protocol,
-                            start_function,
                             bridge,
                             context,
                         )?;
@@ -508,6 +506,12 @@ impl Function {
 }
 
 impl DartParameter {
+    fn spanned(mut self, carrier: &CBridgeType) -> Result<Self> {
+        let span = format!("_l${}Span", self.signature.name().as_str());
+        self.argument = self.argument.into_span(span, carrier)?;
+        Ok(self)
+    }
+
     pub fn public_type(&self) -> &TypeFragment {
         self.signature.ty()
     }
@@ -571,6 +575,19 @@ impl DartArgument {
             writeback,
             cleanup: Vec::new(),
         }
+    }
+
+    fn into_span(mut self, span: String, carrier: &CBridgeType) -> Result<Self> {
+        let [pointer, length] = self.native_arguments.as_slice() else {
+            return broken("Dart span argument does not hold one pointer and one length");
+        };
+        let carrier = dart_native::NativeType::from_c(carrier)?;
+        self.setup.push(format!(
+            "final {span} = $$ffi.Struct.create<{}>()..ptr = {pointer}..len = {length};",
+            carrier.native()
+        ));
+        self.native_arguments = vec![span];
+        Ok(self)
     }
 
     fn with_cleanup(
@@ -696,125 +713,33 @@ pub fn render_parameter(
     bridge: &CBridgeContract,
     context: &RenderContext<Native>,
 ) -> Result<DartParameter> {
+    if let ParamPlan::Custom { id, .. } = plan {
+        let rendered = render_parameter(name, plan.crossing(), group, function, bridge, context)?;
+        return Ok(DartParameter {
+            signature: rendered
+                .signature
+                .with_type(type_name::type_ref(&TypeRef::Custom(*id), context)?),
+            ..rendered
+        });
+    }
     match plan {
         ParamPlan::Direct { ty, receive } => {
             let public_type = type_name::direct_value(ty, context)?;
             let argument = render_direct_argument(name.as_str(), ty, *receive, group, function)?;
             Ok(DartParameter::new(name, public_type, argument))
         }
-        ParamPlan::Encoded { ty, codec, .. } => {
-            let mutable = match group {
-                ParameterGroup::ByteSlice(_) => false,
-                ParameterGroup::EncodedWriteback(_) => true,
-                _ => return broken("encoded Dart parameter disagrees with C bridge group"),
-            };
-            if mutable {
-                return super::super::unsupported("mutable encoded parameter");
-            }
-            let storage = format!("_l${}Storage", name.as_str());
-            let public_type = type_name::type_ref(ty, context)?;
-            if matches!(ty, TypeRef::String) {
-                let written = format!("_l${}Len", name.as_str());
-                let argument = DartArgument::with_cleanup(
-                    vec![
-                        format!(
-                            "final {storage} = _$$BoltStoragePool.acquireStorage(4 + (({name}).length * 3));"
-                        ),
-                        format!(
-                            "final {written} = _$$BoltUtil.writeString({storage}.ptr, {storage}.len, {name});"
-                        ),
-                    ],
-                    vec![format!("{storage}.ptr"), written],
-                    vec![format!("_$$BoltStoragePool.releaseStorage({storage});")],
-                );
-                return Ok(DartParameter::new(name, public_type, argument));
-            }
-            if matches!(ty, TypeRef::Optional(inner) if matches!(inner.as_ref(), TypeRef::String)) {
-                let written = format!("_l${}Len", name.as_str());
-                let argument = DartArgument::with_cleanup(
-                    vec![
-                        format!(
-                            "final {storage} = _$$BoltStoragePool.acquireStorage(1 + ({name} == null ? 0 : 4 + (({name}).length * 3)));"
-                        ),
-                        format!(
-                            "final {written} = _$$BoltUtil.writeOptionString({storage}.ptr, {storage}.len, {name});"
-                        ),
-                    ],
-                    vec![format!("{storage}.ptr"), written],
-                    vec![format!("_$$BoltStoragePool.releaseStorage({storage});")],
-                );
-                return Ok(DartParameter::new(name, public_type, argument));
-            }
-            if matches!(ty, TypeRef::Bytes) {
-                let written = format!("_l${}Len", name.as_str());
-                let argument = DartArgument::with_cleanup(
-                    vec![
-                        format!(
-                            "final {storage} = _$$BoltStoragePool.acquireStorage(4 + ({name}).length);"
-                        ),
-                        format!(
-                            "final {written} = _$$BoltUtil.writeBytes({storage}.ptr, {storage}.len, {name});"
-                        ),
-                    ],
-                    vec![format!("{storage}.ptr"), written],
-                    vec![format!("_$$BoltStoragePool.releaseStorage({storage});")],
-                );
-                return Ok(DartParameter::new(name, public_type, argument));
-            }
-            if matches!(ty, TypeRef::Sequence(inner) if matches!(inner.as_ref(), TypeRef::String)) {
-                let written = format!("_l${}Len", name.as_str());
-                let argument = DartArgument::with_cleanup(
-                    vec![
-                        format!(
-                            "final {storage} = _$$BoltStoragePool.acquireStorage(4 + {name}.fold<int>(0, (_l$size, _l$item) => _l$size + 4 + ((_l$item).length * 3)));"
-                        ),
-                        format!(
-                            "final {written} = _$$BoltUtil.writeStringList({storage}.ptr, {storage}.len, {name});"
-                        ),
-                    ],
-                    vec![format!("{storage}.ptr"), written],
-                    vec![format!("_$$BoltStoragePool.releaseStorage({storage});")],
-                );
-                return Ok(DartParameter::new(name, public_type, argument));
-            }
-            let writer = format!("_l${}Writer", name.as_str());
-            let size = codec
-                .size_with(&mut Sizer::new(
-                    ValueScope::current(name.to_string()),
-                    context,
-                ))?
-                .into_source();
-            let writes = codec
-                .render_with(&mut Writer::new(
-                    &writer,
-                    ValueScope::current(name.to_string()),
-                    context,
-                ))
-                .into_iter()
-                .collect::<Result<Vec<_>>>()?
-                .into_iter()
-                .map(super::super::codec::WriteStatement::into_source)
-                .collect::<Vec<_>>();
-            Ok(DartParameter::new(
-                name,
-                public_type,
-                DartArgument::with_cleanup(
-                std::iter::once(format!(
-                    "final {storage} = _$$BoltStoragePool.acquireStorage({size});"
-                ))
-                .chain(std::iter::once(format!(
-                    "final {writer} = _$$BoltWireEncoder(_$$BoltBufWriter.fromSpan({storage}.ptr, {storage}.len));"
-                )))
-                .chain(writes)
-                .collect(),
-                vec![
-                    format!("{storage}.ptr"),
-                    format!("{writer}.len"),
-                ],
-                vec![format!("_$$BoltStoragePool.releaseStorage({storage});")],
-                ),
-            ))
-        }
+        ParamPlan::Encoded { ty, codec, .. } => match group {
+            ParameterGroup::Value(index) => match function.parameter(*index).ty() {
+                span @ CBridgeType::Span => {
+                    render_encoded_parameter(name, ty, codec, context)?.spanned(span)
+                }
+                CBridgeType::SpanMut | CBridgeType::MutPointer(_) => {
+                    super::super::unsupported("mutable encoded parameter")
+                }
+                _ => broken("encoded Dart parameter disagrees with C bridge group"),
+            },
+            _ => broken("encoded Dart parameter disagrees with C bridge group"),
+        },
         ParamPlan::Handle {
             target,
             presence,
@@ -850,7 +775,6 @@ pub fn render_parameter(
                 HandleTarget::Class(_) => match presence {
                     HandlePresence::Required => format!("{name}._handle"),
                     HandlePresence::Nullable => format!("{name}?._handle ?? 0"),
-                    _ => return super::super::unsupported("unknown handle presence"),
                 },
                 HandleTarget::Callback(_) => {
                     let callback = type_name::handle(target, HandlePresence::Required, context)?;
@@ -859,7 +783,6 @@ pub fn render_parameter(
                 HandleTarget::Stream(_) => {
                     return super::super::unsupported("stream handle parameter");
                 }
-                _ => return super::super::unsupported("unknown handle parameter"),
             };
             let public_type = type_name::handle(target, *presence, context)?;
             Ok(DartParameter::new(
@@ -868,12 +791,20 @@ pub fn render_parameter(
                 DartArgument::new(Vec::new(), vec![argument], Vec::new()),
             ))
         }
-        ParamPlan::DirectVec { element, receive } => {
-            let ParameterGroup::DirectVector(_group) = group else {
-                return broken("direct-vector Dart parameter disagrees with C bridge group");
+        ParamPlan::DirectVec {
+            element,
+            shape,
+            receive,
+        } => {
+            let carrier = match (shape, group) {
+                (
+                    binding_native::BufferShape::Span | binding_native::BufferShape::SpanMut,
+                    ParameterGroup::DirectVectorSpan(vector),
+                ) => function.parameter(vector.span()).ty(),
+                _ => return broken("direct-vector Dart parameter disagrees with C bridge group"),
             };
             let storage = format!("_l${}Storage", name.as_str());
-            match element {
+            let parameter = match element {
                 DirectVectorElementType::Primitive(primitive) => {
                     let primitive = primitive.primitive();
                     let vector = PrimitiveVector::new(primitive)?;
@@ -903,7 +834,7 @@ pub fn render_parameter(
                     } else {
                         DartArgument::with_writeback_and_cleanup(setup, args, writeback, release)
                     };
-                    Ok(DartParameter::new(name, public_type, argument))
+                    DartParameter::new(name, public_type, argument)
                 }
                 DirectVectorElementType::Record(record) => {
                     let direct = DirectValueType::Record(*record);
@@ -918,76 +849,30 @@ pub fn render_parameter(
                                 "for (var _l$index = 0; _l$index < {name}.length; _l$index++) {{ {name}[_l$index]._m$writeStruct(({storage}.ptr.cast<{native}>() + _l$index)); }}"
                             ),
                         ],
-                        vec![
-                            format!("{storage}.ptr"),
-                            format!("{name}.length * $$ffi.sizeOf<{native}>()"),
-                        ],
+                        vec![format!("{storage}.ptr"), format!("{name}.length")],
                         vec![format!("_$$BoltStoragePool.releaseStorage({storage});")],
                     );
-                    Ok(DartParameter::new(
-                        name,
-                        TypeFragment::new(format!("List<{public}>")),
-                        argument,
-                    ))
+                    DartParameter::new(name, TypeFragment::new(format!("List<{public}>")), argument)
                 }
-                _ => super::super::unsupported("unknown direct-vector parameter element"),
-            }
+            };
+            parameter.spanned(carrier)
         }
         ParamPlan::ScalarOption { primitive } => {
-            let ParameterGroup::ByteSlice(_) = group else {
+            let ParameterGroup::Value(index) = group else {
                 return broken("scalar-option Dart parameter disagrees with C bridge group");
             };
-            let storage = format!("_l${}Storage", name.as_str());
-            let public_type = type_name::primitive_type(*primitive)?.optional();
-            if matches!(
-                primitive,
-                boltffi_binding::Primitive::I32 | boltffi_binding::Primitive::U32
-            ) {
-                let written = format!("_l${}Len", name.as_str());
-                let helper = if matches!(primitive, boltffi_binding::Primitive::U32) {
-                    "writeOptionU32"
-                } else {
-                    "writeOptionI32"
-                };
-                let write = format!(
-                    "final {written} = _$$BoltUtil.{helper}({storage}.ptr, {});",
-                    name.as_str()
-                );
-                return Ok(DartParameter::new(
-                    name,
-                    public_type,
-                    DartArgument::with_cleanup(
-                        vec![
-                            format!(
-                                "final {storage} = _$$BoltStoragePool.acquireStorage(1 + {});",
-                                super::super::codec::primitive_size(*primitive)
-                            ),
-                            write,
-                        ],
-                        vec![format!("{storage}.ptr"), written],
-                        vec![format!("_$$BoltStoragePool.releaseStorage({storage});")],
-                    ),
-                ));
-            }
-            let writer = format!("_l${}Writer", name.as_str());
-            let argument = DartArgument::with_cleanup(
-                vec![
-                    format!(
-                        "final {storage} = _$$BoltStoragePool.acquireStorage(1 + {});",
-                        super::super::codec::primitive_size(*primitive)
-                    ),
-                    format!(
-                        "final {writer} = _$$BoltWireEncoder(_$$BoltBufWriter.fromSpan({storage}.ptr, {storage}.len));"
-                    ),
-                    format!(
-                        "if ({name} == null) {{\n  {writer}.writeU8(0);\n}} else {{\n  {writer}.writeU8(1);\n  {writer}.{}({name});\n}}",
-                        super::super::codec::primitive_write_method(*primitive)
-                    ),
-                ],
-                vec![format!("{storage}.ptr"), format!("{writer}.len")],
-                vec![format!("_$$BoltStoragePool.releaseStorage({storage});")],
+            let carrier = dart_native::NativeType::from_c(function.parameter(*index).ty())?;
+            let option = format!("_l${}Option", name.as_str());
+            let argument = DartArgument::new(
+                vec![carrier.filled_option(&option, name.as_str())],
+                vec![option],
+                Vec::new(),
             );
-            Ok(DartParameter::new(name, public_type, argument))
+            Ok(DartParameter::new(
+                name,
+                type_name::primitive_type(*primitive)?.optional(),
+                argument,
+            ))
         }
         _ => super::super::unsupported("unknown parameter crossing"),
     }
@@ -1010,6 +895,9 @@ fn render_receiver(
         Receiver::DirectValue(ty @ DirectValueType::Record(_)) => {
             render_direct_argument("this", ty, receive, group, function)
         }
+        Receiver::DirectValue(DirectValueType::Enum(_)) if receive == Receive::ByMutRef => {
+            super::super::unsupported("mutable enum receiver")
+        }
         Receiver::DirectValue(DirectValueType::Enum(_)) => Ok(DartArgument::new(
             Vec::new(),
             vec!["value".to_owned()],
@@ -1018,7 +906,6 @@ fn render_receiver(
         Receiver::DirectValue(DirectValueType::Primitive(_)) => {
             super::super::unsupported("primitive method owner")
         }
-        Receiver::DirectValue(_) => super::super::unsupported("unknown direct method owner"),
         Receiver::EncodedRecord(_) | Receiver::EncodedEnum => {
             let storage = "_l$selfStorage";
             let writer = "_l$selfWriter";
@@ -1036,17 +923,34 @@ fn render_receiver(
                 vec![format!("_$$BoltStoragePool.releaseStorage({storage});")],
             );
             match (receive, group) {
-                (Receive::ByValue | Receive::ByRef, ParameterGroup::ByteSlice(_)) => {}
-                (Receive::ByMutRef, ParameterGroup::EncodedWriteback(writeback)) => {
+                (Receive::ByValue | Receive::ByRef, ParameterGroup::Value(index))
+                    if function.parameter(*index).ty() == &CBridgeType::Span =>
+                {
+                    argument = argument
+                        .into_span("_l$selfSpan".to_owned(), function.parameter(*index).ty())?;
+                }
+                (Receive::ByMutRef, ParameterGroup::Value(index))
+                    if function.parameter(*index).ty()
+                        == &CBridgeType::MutPointer(Box::new(CBridgeType::Writeback)) =>
+                {
                     let Receiver::EncodedRecord(record_id) = receiver else {
                         return super::super::unsupported("mutable data enum receiver");
                     };
                     let Some(RecordDecl::Encoded(record)) = context.record(*record_id) else {
                         return broken("encoded Dart receiver has no encoded record declaration");
                     };
-                    let output = OutPointer::from_index(writeback.output(), function)?;
-                    argument.setup.push(output.allocation("_l$selfOut")?);
-                    argument.native_arguments.push("_l$selfOut.ptr".to_owned());
+                    let writeback = OutPointer::from_index(*index, function)?;
+                    let [pointer, length] = argument.native_arguments.as_slice() else {
+                        return broken(
+                            "encoded Dart receiver does not hold one pointer and one length",
+                        );
+                    };
+                    argument.setup.extend([
+                        writeback.allocation("_l$selfWriteback")?,
+                        format!("_l$selfWriteback.ptr.ref.input.ptr = {pointer};"),
+                        format!("_l$selfWriteback.ptr.ref.input.len = {length};"),
+                    ]);
+                    argument.native_arguments = vec!["_l$selfWriteback.ptr".to_owned()];
                     argument.writeback.push(
                         EncodedRecordWritebackTemplate {
                             name: super::declaration_name(record.name())?,
@@ -1060,10 +964,10 @@ fn render_receiver(
                     );
                     argument.cleanup.extend([
                         format!(
-                            "_f${}(_l$selfOut.ptr.ref);",
+                            "_f${}(_l$selfWriteback.ptr.ref.output);",
                             bridge.support().buffer_free()?.name(),
                         ),
-                        "_l$selfOut.dispose();".to_owned(),
+                        "_l$selfWriteback.dispose();".to_owned(),
                     ]);
                 }
                 _ => return broken("encoded Dart receiver disagrees with C bridge group"),
@@ -1085,6 +989,9 @@ fn render_direct_argument(
             let ParameterGroup::Value(_) = group else {
                 return broken("scalar direct Dart parameter disagrees with C bridge group");
             };
+            if receive == Receive::ByMutRef {
+                return super::super::unsupported("mutable scalar parameter");
+            }
             let argument = match ty {
                 DirectValueType::Primitive(_) => value.to_owned(),
                 DirectValueType::Enum(_) => format!("{value}.value"),
@@ -1132,22 +1039,24 @@ fn render_direct_argument(
                         _ => broken("borrowed direct record disagrees with its C parameter type"),
                     }
                 }
-                (Receive::ByMutRef, ParameterGroup::DirectWriteback(writeback)) => {
-                    let output = OutPointer::from_index(writeback.output(), function)?;
-                    let storage = format!("_l${}Out", value.trim_start_matches("this"));
+                (Receive::ByMutRef, ParameterGroup::Value(index)) => {
+                    let record = OutPointer::from_index(*index, function)?;
+                    let storage = format!("_l${}Storage", value.trim_start_matches("this"));
                     Ok(DartArgument::new(
-                        vec![output.allocation(&storage)?],
-                        vec![format!("{recv}_m$toStruct()"), format!("{storage}.ptr")],
+                        vec![
+                            record.allocation(&storage)?,
+                            format!("{recv}_m$writeStruct({storage}.ptr);"),
+                        ],
+                        vec![format!("{storage}.ptr")],
                         vec![format!(
                             "{recv}_m$updateFromStruct({});",
-                            output.read(&format!("{storage}.ptr"))?
+                            record.read(&format!("{storage}.ptr"))?
                         )],
                     ))
                 }
                 _ => broken("direct record Dart parameter disagrees with C bridge group"),
             }
         }
-        _ => super::super::unsupported("unknown direct parameter type"),
     }
 }
 
@@ -1159,24 +1068,18 @@ pub fn render_return(
     bridge: &CBridgeContract,
     context: &RenderContext<Native>,
 ) -> Result<DartReturn> {
+    if let ReturnPlan::Custom { id, .. } = plan {
+        let rendered = render_return(plan.crossing(), error, function, groups, bridge, context)?;
+        return Ok(DartReturn {
+            public_type: type_name::type_ref(&TypeRef::Custom(*id), context)?,
+            ..rendered
+        });
+    }
     let mut group_index = 0;
     let completion_status = match groups.first() {
         Some(ParameterGroup::CompletionStatusOut(index)) => {
             group_index += 1;
             Some(OutPointer::from_index(*index, function)?)
-        }
-        _ => None,
-    };
-    let success_out = match plan {
-        ReturnPlan::DirectViaOutPointer { .. }
-        | ReturnPlan::EncodedViaOutPointer { .. }
-        | ReturnPlan::HandleViaOutPointer { .. } => {
-            let group = groups.get(group_index).ok_or(Error::BrokenBridgeContract {
-                bridge: "c",
-                invariant: "Dart return out-pointer group is missing from the C bridge",
-            })?;
-            group_index += 1;
-            Some(out_pointer(group, function)?)
         }
         _ => None,
     };
@@ -1190,39 +1093,33 @@ pub fn render_return(
             finally: Vec::new(),
             expression: None,
         },
-        ReturnPlan::DirectViaReturnSlot { ty } => direct_return(ty, None, context)?,
-        ReturnPlan::DirectViaOutPointer { ty } => direct_return(ty, success_out, context)?,
+        ReturnPlan::DirectViaReturnSlot { ty } => direct_return(ty, context)?,
         ReturnPlan::EncodedViaReturnSlot { ty, codec, .. } => {
-            encoded_return(ty, codec, None, bridge, context)?
-        }
-        ReturnPlan::EncodedViaOutPointer { ty, codec, .. } => {
-            encoded_return(ty, codec, success_out, bridge, context)?
+            encoded_return(ty, codec, bridge, context)?
         }
         ReturnPlan::HandleViaReturnSlot {
             target, presence, ..
-        } => handle_return(target, *presence, None, context)?,
-        ReturnPlan::HandleViaOutPointer {
-            target, presence, ..
-        } => handle_return(target, *presence, success_out, context)?,
-        ReturnPlan::ScalarOptionViaReturnSlot {
-            primitive,
-            enum_target,
-        } => scalar_option_return(*primitive, enum_target.as_ref(), bridge, context)?,
+        } => handle_return(target, *presence, context)?,
+        ReturnPlan::ScalarOptionViaReturnSlot { primitive, .. } => {
+            scalar_option_return(*primitive)?
+        }
         ReturnPlan::DirectVecViaReturnSlot { element } => {
             direct_vector_return(element, bridge, context)?
         }
-        ReturnPlan::ClosureViaOutPointer(closure) => {
-            let protocol = match groups.get(group_index) {
-                Some(ParameterGroup::ClosureReturn(protocol)) => protocol,
-                _ => return broken("Dart closure return disagrees with C bridge group"),
-            };
-            group_index += 1;
+        ReturnPlan::ClosureViaReturnSlot(closure) => {
+            let protocol =
+                bridge
+                    .closure(closure.signature())
+                    .ok_or(Error::BrokenBridgeContract {
+                        bridge: "c",
+                        invariant: "Dart closure return has no C closure call",
+                    })?;
             let returned = ReturnedClosure::from_declaration(closure, protocol, bridge, context)?;
             DartReturn {
                 public_type: returned.public_type,
-                before_call: returned.before_call,
-                arguments: returned.arguments,
-                call_result: None,
+                before_call: Vec::new(),
+                arguments: Vec::new(),
+                call_result: Some(returned.call_result),
                 after_call: returned.after_call,
                 finally: Vec::new(),
                 expression: Some(returned.expression),
@@ -1233,8 +1130,6 @@ pub fn render_return(
 
     let mut error_checks = Vec::new();
     if let Some(completion_status) = completion_status {
-        // Completions run on the already-ready hot path; a pool slot beats
-        // a fresh calloc + dispose on every Future that resolves.
         let (alloc, pointer, release) =
             completion_status.allocation_pooled("_l$completionStatus")?;
         value.before_call.push(alloc);
@@ -1252,38 +1147,20 @@ pub fn render_return(
                 error_checks.push(status_check("_l$status.code"));
             }
         }
-        ErrorDecl::StatusViaReturnSlot { .. } => {
-            value.call_result = Some("_l$status".to_owned());
-            error_checks.push(status_check("_l$status"));
-        }
-        ErrorDecl::StatusViaOutPointer { .. } => {
-            let out = groups.get(group_index).ok_or(Error::BrokenBridgeContract {
-                bridge: "c",
-                invariant: "Dart status error out-pointer is missing from the C bridge",
-            })?;
-            group_index += 1;
-            let out = out_pointer(out, function)?;
-            value.before_call.push(out.allocation("_l$errorOut")?);
-            value.arguments.push("_l$errorOut.ptr".to_owned());
-            error_checks.push(status_check("_l$errorOut.ptr.ref.code"));
-        }
         ErrorDecl::EncodedViaReturnSlot { ty, codec, .. } => {
-            value.call_result = Some("_l$error".to_owned());
-            error_checks.extend(encoded_error_check("_l$error", ty, codec, bridge, context)?);
+            value.call_result = Some("_l$fallible".to_owned());
+            error_checks.extend(outcome_check(
+                "_l$fallible",
+                ty,
+                codec,
+                "call",
+                bridge,
+                context,
+            )?);
+            if !matches!(plan, ReturnPlan::Void) {
+                error_checks.push("final _l$result = _l$fallible.success;".to_owned());
+            }
         }
-        ErrorDecl::EncodedViaOutPointer { ty, codec, .. } => {
-            let out = groups.get(group_index).ok_or(Error::BrokenBridgeContract {
-                bridge: "c",
-                invariant: "Dart encoded error out-pointer is missing from the C bridge",
-            })?;
-            group_index += 1;
-            let out = out_pointer(out, function)?;
-            value.before_call.push(out.allocation("_l$errorOut")?);
-            value.arguments.push("_l$errorOut.ptr".to_owned());
-            error_checks.push("final _l$error = _l$errorOut.ptr.ref;".to_owned());
-            error_checks.extend(encoded_error_check("_l$error", ty, codec, bridge, context)?);
-        }
-        _ => return super::super::unsupported("unknown error declaration"),
     }
     if group_index != groups.len() {
         return broken("Dart callable left unconsumed C return parameter groups");
@@ -1298,31 +1175,30 @@ fn status_check(status: &str) -> String {
     )
 }
 
-fn encoded_error_check(
-    buffer: &str,
+pub fn outcome_check(
+    fallible: &str,
     ty: &TypeRef,
     codec: &ReadPlan,
+    arguments: &str,
     bridge: &CBridgeContract,
     context: &RenderContext<Native>,
 ) -> Result<Vec<String>> {
     let read = codec
         .render_with(&mut Reader::new("_l$errorReader", context))?
         .into_source();
-    let error = match ty {
-        TypeRef::String => format!("$$BoltException({read})"),
-        TypeRef::Record(_) | TypeRef::Enum(_) => read,
-        _ => return super::super::unsupported("Dart encoded error payload"),
-    };
     Ok(vec![
-        format!("if ({buffer}.ptr != $$ffi.nullptr) {{"),
+        format!("if ({fallible}.outcome != 0) {{"),
         "  try {".to_owned(),
         format!(
-            "    final _l$errorReader = _$$BoltWireDecoder(_$$BoltBufReader.fromSpan({buffer}.ptr, {buffer}.len));"
+            "    if ({fallible}.outcome != 1) {{ throw $$BoltException('BoltFFI rejected the {arguments} arguments'); }}"
         ),
-        format!("    throw {error};"),
+        format!(
+            "    final _l$errorReader = _$$BoltWireDecoder(_$$BoltBufReader.fromSpan({fallible}.error.ptr, {fallible}.error.len));"
+        ),
+        format!("    throw {};", error_throw(ty, &read)?),
         "  } finally {".to_owned(),
         format!(
-            "    _f${}({buffer});",
+            "    _f${}({fallible}.error);",
             bridge.support().buffer_free()?.name()
         ),
         "  }".to_owned(),
@@ -1330,11 +1206,15 @@ fn encoded_error_check(
     ])
 }
 
-fn direct_return(
-    ty: &DirectValueType,
-    out: Option<OutPointer>,
-    context: &RenderContext<Native>,
-) -> Result<DartReturn> {
+pub fn error_throw(ty: &TypeRef, decoded: &str) -> Result<String> {
+    Ok(match ty {
+        TypeRef::String => format!("$$BoltException({decoded})"),
+        TypeRef::Record(_) | TypeRef::Enum(_) => decoded.to_owned(),
+        _ => return super::super::unsupported("Dart encoded error payload"),
+    })
+}
+
+fn direct_return(ty: &DirectValueType, context: &RenderContext<Native>) -> Result<DartReturn> {
     let expression = match ty {
         DirectValueType::Primitive(_) => "_l$result".to_owned(),
         DirectValueType::Enum(_) => format!(
@@ -1345,15 +1225,13 @@ fn direct_return(
             "{}._m$fromStruct(_l$result)",
             type_name::direct_value(ty, context)?
         ),
-        _ => return super::super::unsupported("unknown direct return type"),
     };
-    out_return(type_name::direct_value(ty, context)?, expression, out)
+    value_return(type_name::direct_value(ty, context)?, expression)
 }
 
 fn encoded_return(
     ty: &TypeRef,
     codec: &ReadPlan,
-    out: Option<OutPointer>,
     bridge: &CBridgeContract,
     context: &RenderContext<Native>,
 ) -> Result<DartReturn> {
@@ -1374,7 +1252,7 @@ fn encoded_return(
             "final _l$resultReader = _$$BoltWireDecoder(_$$BoltBufReader.fromSpan(_l$result.ptr, _l$result.len));\n  _l$decodedResult = {expression};"
         )
     };
-    let mut value = out_return(public_type, "_l$decodedResult".to_owned(), out)?;
+    let mut value = value_return(public_type, "_l$decodedResult".to_owned())?;
     value.after_call.push(format!(
         "late final {} _l$decodedResult;\ntry {{\n  {decode_body}\n}} finally {{\n  _f${}(_l$result);\n}}",
         value.public_type.as_str(),
@@ -1387,7 +1265,6 @@ fn encoded_return(
 fn handle_return(
     target: &HandleTarget,
     presence: HandlePresence,
-    out: Option<OutPointer>,
     context: &RenderContext<Native>,
 ) -> Result<DartReturn> {
     let ty = type_name::handle(target, presence, context)?;
@@ -1408,65 +1285,15 @@ fn handle_return(
         (HandleTarget::Stream(_), _) => {
             return super::super::unsupported("stream handle return");
         }
-        _ => return super::super::unsupported("unknown handle presence"),
     };
-    out_return(ty, expression, out)
+    value_return(ty, expression)
 }
 
-fn scalar_option_return(
-    primitive: boltffi_binding::Primitive,
-    enum_target: Option<&TypeRef>,
-    bridge: &CBridgeContract,
-    context: &RenderContext<Native>,
-) -> Result<DartReturn> {
-    let public_inner = enum_target.map_or_else(
-        || type_name::primitive_type(primitive),
-        |target| type_name::type_ref(target, context),
-    )?;
-    let decoded_type = type_name::primitive_type(primitive)?.optional();
-    let fast_scalar = matches!(
-        primitive,
-        boltffi_binding::Primitive::I32 | boltffi_binding::Primitive::U32
-    ) && enum_target.is_none();
-    let decoded = if fast_scalar {
-        let helper = if matches!(primitive, boltffi_binding::Primitive::U32) {
-            "readOptionU32"
-        } else {
-            "readOptionI32"
-        };
-        format!("_$$BoltUtil.{helper}(_l$result.ptr, _l$result.len)")
-    } else {
-        format!(
-            "_l$resultReader.readU8() == 0 ? null : _l$resultReader.{}()",
-            super::super::codec::primitive_read_method(primitive)
-        )
-    };
-    let decode_body = if fast_scalar {
-        format!("_l$decoded = {decoded};")
-    } else {
-        format!(
-            "final _l$resultReader = _$$BoltWireDecoder(_$$BoltBufReader.fromSpan(_l$result.ptr, _l$result.len));\n  _l$decoded = {decoded};"
-        )
-    };
-    let expression = match enum_target {
-        Some(_) => {
-            format!("_l$decoded == null ? null : {public_inner}._m$fromDiscriminant(_l$decoded)")
-        }
-        None => "_l$decoded".to_owned(),
-    };
-    Ok(DartReturn {
-        public_type: public_inner.optional(),
-        before_call: Vec::new(),
-        arguments: Vec::new(),
-        call_result: Some("_l$result".to_owned()),
-        after_call: vec![format!(
-            "late final {} _l$decoded;\ntry {{\n  {decode_body}\n}} finally {{\n  _f${}(_l$result);\n}}",
-            decoded_type.as_str(),
-            bridge.support().buffer_free()?.name(),
-        )],
-        finally: Vec::new(),
-        expression: Some(expression),
-    })
+fn scalar_option_return(primitive: boltffi_binding::Primitive) -> Result<DartReturn> {
+    value_return(
+        type_name::primitive_type(primitive)?.optional(),
+        dart_native::NativeType::option_value("_l$result"),
+    )
 }
 
 fn direct_vector_return(
@@ -1497,7 +1324,6 @@ fn direct_vector_return(
                 ),
             )
         }
-        _ => return super::super::unsupported("unknown direct-vector return element"),
     };
     let public_type = type_name::direct_vector(element, context)?;
     let mut after_call = setup;
@@ -1517,41 +1343,16 @@ fn direct_vector_return(
     })
 }
 
-fn out_return(
-    public_type: TypeFragment,
-    expression: String,
-    out: Option<OutPointer>,
-) -> Result<DartReturn> {
-    match out {
-        None => Ok(DartReturn {
-            public_type,
-            before_call: Vec::new(),
-            arguments: Vec::new(),
-            call_result: Some("_l$result".to_owned()),
-            after_call: Vec::new(),
-            finally: Vec::new(),
-            expression: Some(expression),
-        }),
-        Some(out) => {
-            let native = dart_native::NativeType::from_c(&out.ty)?;
-            let pooled = format!(
-                "final _l$resultOut = _$$BoltStoragePool.acquireStorage($$ffi.sizeOf<{}>());",
-                native.native()
-            );
-            let ptr = format!("_l$resultOut.ptr.cast<{}>()", native.native());
-            Ok(DartReturn {
-                public_type,
-                before_call: vec![pooled],
-                arguments: vec![ptr.clone()],
-                call_result: None,
-                after_call: vec![format!("final _l$result = {};", out.read(&ptr)?)],
-                // Error checks are prepended to `after_call` and may throw;
-                // keep the pooled out-slot release off that path.
-                finally: vec!["_$$BoltStoragePool.releaseStorage(_l$resultOut);".to_owned()],
-                expression: Some(expression),
-            })
-        }
-    }
+fn value_return(public_type: TypeFragment, expression: String) -> Result<DartReturn> {
+    Ok(DartReturn {
+        public_type,
+        before_call: Vec::new(),
+        arguments: Vec::new(),
+        call_result: Some("_l$result".to_owned()),
+        after_call: Vec::new(),
+        finally: Vec::new(),
+        expression: Some(expression),
+    })
 }
 
 fn render_sync_call(
@@ -1564,9 +1365,6 @@ fn render_sync_call(
     let mut statements = setup.to_vec();
     statements.extend(returns.before_call.iter().cloned());
 
-    // `after_call` can throw (status/error checks); arg cleanup and pooled
-    // return-slot release still have to run. Mut writeback stays in `try` so
-    // a failed status does not overwrite the caller's list.
     let mut finally = returns.finally.clone();
     finally.extend(cleanup.iter().cloned());
 
@@ -1721,20 +1519,120 @@ fn factory_constructor_name(name: &Identifier) -> Option<Identifier> {
     }
 }
 
-fn out_pointer(
-    group: &ParameterGroup,
-    function: &impl NativeParameterSource,
-) -> Result<OutPointer> {
-    let index = match group {
-        ParameterGroup::Value(index) | ParameterGroup::SuccessOut(index) => *index,
-        _ => return broken("Dart return storage is not a C out-pointer group"),
-    };
-    OutPointer::from_index(index, function)
-}
-
 fn broken<T>(invariant: &'static str) -> Result<T> {
     Err(Error::BrokenBridgeContract {
         bridge: "c",
         invariant,
     })
+}
+
+fn render_encoded_parameter(
+    name: Identifier,
+    ty: &TypeRef,
+    codec: &boltffi_binding::WritePlan,
+    context: &RenderContext<Native>,
+) -> Result<DartParameter> {
+    let storage = format!("_l${}Storage", name.as_str());
+    let public_type = type_name::type_ref(ty, context)?;
+    if matches!(ty, TypeRef::String) {
+        let written = format!("_l${}Len", name.as_str());
+        let argument = DartArgument::with_cleanup(
+            vec![
+                format!(
+                    "final {storage} = _$$BoltStoragePool.acquireStorage(4 + (({name}).length * 3));"
+                ),
+                format!(
+                    "final {written} = _$$BoltUtil.writeString({storage}.ptr, {storage}.len, {name});"
+                ),
+            ],
+            vec![format!("{storage}.ptr"), written],
+            vec![format!("_$$BoltStoragePool.releaseStorage({storage});")],
+        );
+        return Ok(DartParameter::new(name, public_type, argument));
+    }
+    if matches!(ty, TypeRef::Optional(inner) if matches!(inner.as_ref(), TypeRef::String)) {
+        let written = format!("_l${}Len", name.as_str());
+        let argument = DartArgument::with_cleanup(
+            vec![
+                format!(
+                    "final {storage} = _$$BoltStoragePool.acquireStorage(1 + ({name} == null ? 0 : 4 + (({name}).length * 3)));"
+                ),
+                format!(
+                    "final {written} = _$$BoltUtil.writeOptionString({storage}.ptr, {storage}.len, {name});"
+                ),
+            ],
+            vec![format!("{storage}.ptr"), written],
+            vec![format!("_$$BoltStoragePool.releaseStorage({storage});")],
+        );
+        return Ok(DartParameter::new(name, public_type, argument));
+    }
+    if matches!(ty, TypeRef::Bytes) {
+        let written = format!("_l${}Len", name.as_str());
+        let argument = DartArgument::with_cleanup(
+            vec![
+                format!(
+                    "final {storage} = _$$BoltStoragePool.acquireStorage(4 + ({name}).length);"
+                ),
+                format!(
+                    "final {written} = _$$BoltUtil.writeBytes({storage}.ptr, {storage}.len, {name});"
+                ),
+            ],
+            vec![format!("{storage}.ptr"), written],
+            vec![format!("_$$BoltStoragePool.releaseStorage({storage});")],
+        );
+        return Ok(DartParameter::new(name, public_type, argument));
+    }
+    if matches!(ty, TypeRef::Sequence(inner) if matches!(inner.as_ref(), TypeRef::String)) {
+        let written = format!("_l${}Len", name.as_str());
+        let argument = DartArgument::with_cleanup(
+            vec![
+                format!(
+                    "final {storage} = _$$BoltStoragePool.acquireStorage(4 + {name}.fold<int>(0, (_l$size, _l$item) => _l$size + 4 + ((_l$item).length * 3)));"
+                ),
+                format!(
+                    "final {written} = _$$BoltUtil.writeStringList({storage}.ptr, {storage}.len, {name});"
+                ),
+            ],
+            vec![format!("{storage}.ptr"), written],
+            vec![format!("_$$BoltStoragePool.releaseStorage({storage});")],
+        );
+        return Ok(DartParameter::new(name, public_type, argument));
+    }
+    let writer = format!("_l${}Writer", name.as_str());
+    let size = codec
+        .size_with(&mut Sizer::new(
+            ValueScope::current(name.to_string()),
+            context,
+        ))?
+        .into_source();
+    let writes = codec
+        .render_with(&mut Writer::new(
+            &writer,
+            ValueScope::current(name.to_string()),
+            context,
+        ))
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .map(super::super::codec::WriteStatement::into_source)
+        .collect::<Vec<_>>();
+    Ok(DartParameter::new(
+        name,
+        public_type,
+        DartArgument::with_cleanup(
+        std::iter::once(format!(
+            "final {storage} = _$$BoltStoragePool.acquireStorage({size});"
+        ))
+        .chain(std::iter::once(format!(
+            "final {writer} = _$$BoltWireEncoder(_$$BoltBufWriter.fromSpan({storage}.ptr, {storage}.len));"
+        )))
+        .chain(writes)
+        .collect(),
+        vec![
+            format!("{storage}.ptr"),
+            format!("{writer}.len"),
+        ],
+        vec![format!("_$$BoltStoragePool.releaseStorage({storage});")],
+        ),
+    ))
 }

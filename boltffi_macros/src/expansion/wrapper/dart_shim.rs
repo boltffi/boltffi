@@ -47,7 +47,11 @@ impl DartShimMethod {
         let symbol = format_ident!("{prefix}_{}", self.slot);
         let fast = format_ident!("{}_fast", self.slot);
         let listener = format_ident!("{}_listener", self.slot);
-        let names = self.parameters.iter().map(|(name, _)| name).collect::<Vec<_>>();
+        let names = self
+            .parameters
+            .iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>();
         let parameters = self
             .parameters
             .iter()
