@@ -3,12 +3,12 @@ import type { WireReader } from "../src/wire.js";
 import { createFakeModule } from "./support/fake-module.js";
 
 /**
- * `readPackedBuffer` lends a reader memory that is freed the moment the
- * callback returns, so a reader that outlives the callback must not be able to
- * read. The pooled reader is detached on the way out; the reader handed to a
- * nested call has to be detached too, or it keeps pointing at freed memory.
+ * `readBuffer` lends a reader memory that is freed the moment the callback
+ * returns, so a reader that outlives the callback must not be able to read.
+ * The pooled reader is detached on the way out; the reader handed to a nested
+ * call has to be detached too, or it keeps pointing at freed memory.
  */
-describe("readPackedBuffer detaches the reader it lends", () => {
+describe("readBuffer detaches the reader it lends", () => {
   const payload = (): Uint8Array => {
     const bytes = new Uint8Array(8);
     new DataView(bytes.buffer).setUint32(0, 0x1234, true);
@@ -20,7 +20,7 @@ describe("readPackedBuffer detaches the reader it lends", () => {
     const fake = createFakeModule();
     let escaped: WireReader | undefined;
 
-    const value = fake.module.readPackedBuffer(fake.pack(payload()), (reader) => {
+    const value = fake.module.readBuffer(fake.returned(payload()), (reader) => {
       escaped = reader;
       return reader.readU32();
     });
@@ -33,8 +33,8 @@ describe("readPackedBuffer detaches the reader it lends", () => {
     const fake = createFakeModule();
     let escapedInner: WireReader | undefined;
 
-    const value = fake.module.readPackedBuffer(fake.pack(payload()), (outer) => {
-      const inner = fake.module.readPackedBuffer(fake.pack(payload()), (reader) => {
+    const value = fake.module.readBuffer(fake.returned(payload()), (outer) => {
+      const inner = fake.module.readBuffer(fake.returned(payload()), (reader) => {
         escapedInner = reader;
         return reader.readU32();
       });
@@ -51,8 +51,8 @@ describe("readPackedBuffer detaches the reader it lends", () => {
   it("frees both payloads when a call nests", () => {
     const fake = createFakeModule();
 
-    fake.module.readPackedBuffer(fake.pack(payload()), (outer) => {
-      fake.module.readPackedBuffer(fake.pack(payload()), (inner) => inner.readU32());
+    fake.module.readBuffer(fake.returned(payload()), (outer) => {
+      fake.module.readBuffer(fake.returned(payload()), (inner) => inner.readU32());
       return outer.readU32();
     });
 
@@ -62,8 +62,8 @@ describe("readPackedBuffer detaches the reader it lends", () => {
   it("gives a nested call its own reader rather than resetting the outer one", () => {
     const fake = createFakeModule();
 
-    const value = fake.module.readPackedBuffer(fake.pack(payload()), (outer) => {
-      const inner = fake.module.readPackedBuffer(fake.pack(payload()), (r) => r.readU32());
+    const value = fake.module.readBuffer(fake.returned(payload()), (outer) => {
+      const inner = fake.module.readBuffer(fake.returned(payload()), (r) => r.readU32());
       // Would read the nested payload's second word if the reader were shared.
       return `${inner}:${outer.readU32()}:${outer.readU32()}`;
     });

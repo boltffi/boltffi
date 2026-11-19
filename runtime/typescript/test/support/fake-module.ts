@@ -3,7 +3,8 @@ import { StreamPollManager } from "../../src/stream.js";
 
 /**
  * A `BoltFFIModule` over a plain `WebAssembly.Memory` and a bump allocator, so
- * the packed-return paths can be tested without building a wasm module.
+ * the paths that take a returned buffer can be tested without building a wasm
+ * module.
  *
  * Frees are recorded rather than reclaimed: most of these tests are about a
  * payload having been released, and nothing still pointing at it afterwards.
@@ -11,12 +12,15 @@ import { StreamPollManager } from "../../src/stream.js";
 export interface FakeModule {
   module: BoltFFIModule;
   memory: WebAssembly.Memory;
-  /** Every `(pointer, length)` released through the packed-return free. */
+  /** Every `(pointer, length)` released through `boltffi_wasm_free_buf`. */
   freed: Array<{ pointer: number; length: number }>;
-  /** Copies `bytes` into wasm memory and returns the packed pointer/length. */
-  pack(bytes: Uint8Array): bigint;
-  /** Builds a packed value by hand, to exercise malformed payloads. */
-  packRaw(pointer: number, length: number): bigint;
+  /**
+   * Copies `bytes` into wasm memory and returns the address of the buffer
+   * descriptor a call would have returned for them.
+   */
+  returned(bytes: Uint8Array): number;
+  /** Builds a returned buffer descriptor by hand, to exercise malformed payloads. */
+  returnedRaw(pointer: number, length: number): number;
   /** Overwrites a region, standing in for the allocator reusing it. */
   scribble(pointer: number, length: number): void;
 }
@@ -38,7 +42,7 @@ export function createFakeModule(pages = 1): FakeModule {
       return pointer;
     },
     boltffi_wasm_free: () => {},
-    boltffi_wasm_free_string_return: (pointer: number, length: number) => {
+    boltffi_wasm_free_buf: (pointer: number, length: number) => {
       freed.push({ pointer, length });
     },
   };
@@ -49,16 +53,23 @@ export function createFakeModule(pages = 1): FakeModule {
     new StreamPollManager()
   );
 
-  const packRaw = (pointer: number, length: number): bigint =>
-    (BigInt(length) << 32n) | BigInt(pointer);
-  const pack = (bytes: Uint8Array): bigint => {
+  const returnedRaw = (pointer: number, length: number): number => {
+    const descriptor = exports.boltffi_wasm_alloc(16);
+    const view = new DataView(memory.buffer);
+    view.setUint32(descriptor, pointer, true);
+    view.setUint32(descriptor + 4, length, true);
+    view.setUint32(descriptor + 8, length, true);
+    view.setUint32(descriptor + 12, 1, true);
+    return descriptor;
+  };
+  const returned = (bytes: Uint8Array): number => {
     const pointer = exports.boltffi_wasm_alloc(bytes.length);
     new Uint8Array(memory.buffer).set(bytes, pointer);
-    return packRaw(pointer, bytes.length);
+    return returnedRaw(pointer, bytes.length);
   };
   const scribble = (pointer: number, length: number): void => {
     new Uint8Array(memory.buffer).fill(0xff, pointer, pointer + length);
   };
 
-  return { module, memory, freed, pack, packRaw, scribble };
+  return { module, memory, freed, returned, returnedRaw, scribble };
 }
