@@ -2,7 +2,7 @@ use std::fmt;
 
 use boltffi_binding::FieldKey;
 
-use crate::core::{Error, Result};
+use crate::core::Result;
 
 use super::super::name_style::Name;
 use super::{Expression, Identifier};
@@ -18,10 +18,6 @@ impl PropertyKey {
         match field {
             FieldKey::Named(name) => Ok(Self::Named(Name::new(name).identifier()?)),
             FieldKey::Position(position) => Ok(Self::Position(*position)),
-            _ => Err(Error::UnsupportedTarget {
-                target: "typescript",
-                shape: "unknown field key",
-            }),
         }
     }
 

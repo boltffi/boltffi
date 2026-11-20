@@ -271,7 +271,8 @@ mod tests {
             PackageInfo::new("demo", None),
         )
         .expect("custom type default source scans");
-        lower::<Wasm32>(&source).expect("custom type default source lowers")
+        lower::<Wasm32>(&boltffi_testing::compiled(source))
+            .expect("custom type default source lowers")
     }
 
     fn constant_bindings() -> Bindings<Wasm32> {
@@ -344,7 +345,7 @@ mod tests {
             PackageInfo::new("demo", None),
         )
         .expect("source scans");
-        lower::<Wasm32>(&source).expect("source lowers")
+        lower::<Wasm32>(&boltffi_testing::compiled(source)).expect("source lowers")
     }
 
     fn partially_supported_constant_bindings() -> Bindings<Wasm32> {
@@ -494,7 +495,7 @@ mod tests {
             PackageInfo::new("demo", None),
         )
         .expect("source scans");
-        lower::<Wasm32>(&source).expect("source lowers")
+        lower::<Wasm32>(&boltffi_testing::compiled(source)).expect("source lowers")
     }
 
     fn class_bindings() -> Bindings<Wasm32> {
@@ -594,7 +595,7 @@ mod tests {
             PackageInfo::new("demo", None),
         )
         .expect("source scans");
-        lower::<Wasm32>(&source).expect("source lowers")
+        lower::<Wasm32>(&boltffi_testing::compiled(source)).expect("source lowers")
     }
 
     fn fallible_bindings() -> Bindings<Wasm32> {
@@ -658,7 +659,7 @@ mod tests {
             PackageInfo::new("demo", None),
         )
         .expect("source scans");
-        lower::<Wasm32>(&source).expect("source lowers")
+        lower::<Wasm32>(&boltffi_testing::compiled(source)).expect("source lowers")
     }
 
     fn reserved_member_bindings() -> Bindings<Wasm32> {
@@ -730,7 +731,7 @@ mod tests {
             PackageInfo::new("demo", None),
         )
         .expect("source scans");
-        lower::<Wasm32>(&source).expect("source lowers")
+        lower::<Wasm32>(&boltffi_testing::compiled(source)).expect("source lowers")
     }
 
     #[test]
@@ -838,8 +839,16 @@ mod tests {
                 .contains("const __boltffi_value_allocation = _module.allocOwnedString(value);")
         );
         assert!(browser.contents().contains(
-            "return _module.takePackedUtf8String((_exports.boltffi_function_4demo11echo_string as Function)(__boltffi_value_allocation.ptr, __boltffi_value_allocation.len) as bigint);"
+            "const __boltffi_value_lent = _module.lendSpan(__boltffi_value_allocation.ptr, __boltffi_value_allocation.len);"
         ));
+        assert!(browser.contents().contains(
+            "(_exports.boltffi_function_4demo11echo_string as Function)(__boltffiReturn, __boltffi_value_lent);"
+        ));
+        assert!(
+            browser
+                .contents()
+                .contains("_module.releaseLent(__boltffi_value_lent);")
+        );
         assert_eq!(
             browser
                 .contents()
@@ -853,14 +862,9 @@ mod tests {
                 .contains("const __boltffi_value_allocation = _module.allocWireBytes(value);")
         );
         // The argument keeps its length prefix; the return does not need one,
-        // since the packed value already carries the length.
         assert!(browser.contents().contains(
-            "return _module.takePackedBytes((_exports.boltffi_function_4demo10echo_bytes as Function)(__boltffi_value_allocation.ptr, __boltffi_value_allocation.len) as bigint);"
+            "(_exports.boltffi_function_4demo10echo_bytes as Function)(__boltffiReturn, __boltffi_value_lent);\n    return _module.takeBytes(__boltffiReturn);"
         ));
-        // A writable byte slice crosses as a direct vector: the pointer goes
-        // unframed and the host copies back what the callee wrote. Framing it
-        // as a byte buffer would decode into a `Vec` the wrapper owns, and
-        // every write would be dropped with it.
         assert!(
             browser
                 .contents()
@@ -869,8 +873,6 @@ mod tests {
         assert!(browser.contents().contains(
             "_module.copyPrimitiveBufferInto(__boltffi_value_allocation, value, \"u8\");"
         ));
-        // The free cannot be skipped when the copy back throws, so it sits in a
-        // `finally` of its own rather than after the copy in the same block.
         assert!(
             browser
                 .contents()
@@ -887,7 +889,7 @@ mod tests {
         assert!(
             browser
                 .contents()
-                .contains("return _module.takeSlotI32Array();")
+                .contains("return _module.takeI32Array(__boltffiReturn);")
         );
         assert!(
             browser
@@ -935,7 +937,7 @@ mod tests {
         assert!(
             browser
                 .contents()
-                .contains("return _module.takePackedOptionalI64(")
+                .contains("return _module.takeOptionalI64(__boltffiReturn);")
         );
         assert!(
             browser
@@ -1004,6 +1006,17 @@ mod tests {
         assert!(contents.contains(
             "(_exports.boltffi_stream_4demo8EventBus6values_poll as Function)(subscription);"
         ));
+        assert!(contents.contains("const slots = _module.lendSpan(allocation.ptr, maxCount);"));
+        assert!(contents.contains(
+            "(_exports.boltffi_stream_4demo8EventBus6values_pop_batch as Function)(subscription, slots) as number;"
+        ));
+        assert!(contents.contains(
+            "(_exports.boltffi_stream_4demo8EventBus6points_pop_batch as Function)(subscription, slots) as number;"
+        ));
+        assert_eq!(
+            contents.matches("_module.releaseLent(slots);").count(),
+            contents.matches("const slots = _module.lendSpan(").count()
+        );
         assert!(contents.contains("_module.streamManager,"));
         assert!(contents.contains("tuples(): AsyncIterable<[number, string]>;"));
         assert!(contents.contains("[reader.readI32(), reader.readString()]"));
@@ -1250,7 +1263,7 @@ mod tests {
             "const __boltffi_value_writer = _module.allocWriter(PointCodec.size(value));"
         ));
         assert!(browser.contents().contains(
-            "return _module.readPackedBuffer((_exports.boltffi_function_4demo10echo_point"
+            "(_exports.boltffi_function_4demo10echo_point as Function)(__boltffiReturn, "
         ));
         assert!(
             browser
@@ -1383,11 +1396,19 @@ mod tests {
         assert!(browser.contents().contains(
             "export async function asyncName(value: string, options?: { signal?: AbortSignal; cancelId?: number }): Promise<string>"
         ));
-        assert!(browser.contents().contains("_module.takePackedUtf8String("));
+        assert!(
+            browser
+                .contents()
+                .contains("_module.takeUtf8String(__boltffiReturn)")
+        );
         assert!(browser.contents().contains(
             "export async function asyncValues(value: readonly number[] | Int32Array, options?: { signal?: AbortSignal; cancelId?: number }): Promise<Int32Array>"
         ));
-        assert!(browser.contents().contains("_module.takeSlotI32Array()"));
+        assert!(
+            browser
+                .contents()
+                .contains("_module.takeI32Array(__boltffiReturn)")
+        );
         assert!(browser.contents().contains(
             "export async function asyncSize(options?: { signal?: AbortSignal; cancelId?: number }): Promise<number>"
         ));
@@ -1399,12 +1420,12 @@ mod tests {
         assert!(
             browser
                 .contents()
-                .contains("(__boltffiAwaitedFuture, __boltffiStatus, __boltffiReturnWriter.ptr)")
+                .contains("(__boltffiReturn, __boltffiAwaitedFuture, __boltffiStatus)")
         );
         assert!(
-            browser.contents().contains(
-                "AsyncPointCodec.decode(_module.readerFromWriter(__boltffiReturnWriter))"
-            )
+            browser
+                .contents()
+                .contains("AsyncPointCodec.decode(_module.readerAt(__boltffiReturn))")
         );
         assert!(browser.contents().contains(
             "async get(options?: { signal?: AbortSignal; cancelId?: number }): Promise<number>"
@@ -1417,10 +1438,6 @@ mod tests {
 
     #[test]
     fn checks_an_aborted_signal_before_any_parameter_setup_runs() {
-        // A `String` parameter's setup allocates ownership Rust will take on
-        // the native call -- if the pre-abort check ran after that setup
-        // instead of before it, an already-aborted call would leak the
-        // allocation with no cleanup path.
         let output = TypeScriptHost::new("demo")
             .expect("host constructs")
             .into_target()
@@ -1490,9 +1507,6 @@ mod tests {
 
     #[test]
     fn falls_back_to_a_double_underscore_options_name_when_the_plain_fallback_also_collides() {
-        // A callable declaring both `options` and `boltffi_options` would
-        // make a plain `boltffiOptions` fallback collide too -- the
-        // generated name must stay collision-free either way.
         let source = boltffi_scan::scan_file(
             syn::parse_str(
                 r#"
@@ -1550,25 +1564,36 @@ mod tests {
                 .contents()
                 .contains("export function safeDivide(left: number, right: number): number")
         );
-        assert!(browser.contents().contains("__boltffiError !== 0n"));
         assert!(
             browser
                 .contents()
-                .contains("throw new Error(_module.takePackedWireString(__boltffiError))")
+                .contains("const __boltffiReturn = _module.reserveReturn(24);")
         );
         assert!(
             browser
                 .contents()
-                .contains("return _module.readerFromWriter(__boltffiReturnWriter).readI32()")
+                .contains("if (_module.failed(__boltffiReturn)) {")
+        );
+        assert!(
+            browser
+                .contents()
+                .contains("throw new Error(_module.takeWireString((__boltffiReturn + 8)))")
+        );
+        assert!(
+            browser
+                .contents()
+                .contains("return _module.readerAt((__boltffiReturn + 4)).readI32()")
         );
         assert!(
             browser
                 .contents()
                 .contains("throw new ParseErrorException(")
         );
-        assert!(browser.contents().contains(
-            "FalliblePointCodec.decode(_module.readerFromWriter(__boltffiReturnWriter))"
-        ));
+        assert!(
+            browser
+                .contents()
+                .contains("FalliblePointCodec.decode(_module.readerAt((__boltffiReturn + 8)))")
+        );
         assert!(
             browser
                 .contents()
@@ -1577,14 +1602,12 @@ mod tests {
         assert!(
             browser
                 .contents()
-                .contains("_module.takePackedWireString(__boltffiError);")
+                .contains("_module.takeWireString((__boltffiReturn + 8));")
         );
         assert!(browser.contents().contains("return null;"));
-        assert!(
-            browser
-                .contents()
-                .contains("FallibleCounter._fromHandle(__boltffiReturnHandle)")
-        );
+        assert!(browser.contents().contains(
+            "FallibleCounter._fromHandle(_module.readerAt((__boltffiReturn + 4)).readU32())"
+        ));
         assert!(
             browser
                 .contents()
@@ -1593,11 +1616,13 @@ mod tests {
         assert!(
             browser
                 .contents()
-                .contains("(__boltffiAwaitedFuture, __boltffiStatus, __boltffiReturnWriter.ptr)")
+                .contains("(__boltffiReturn, __boltffiAwaitedFuture, __boltffiStatus)")
         );
-        assert!(browser.contents().contains(
-            "_module.takePackedBuffer(_module.readerFromWriter(__boltffiReturnWriter).readU64())"
-        ));
+        assert!(
+            browser.contents().contains(
+                "const __boltffiErrorReader = _module.takeBuffer((__boltffiReturn + 8));"
+            )
+        );
     }
 
     #[test]
@@ -1635,7 +1660,7 @@ mod tests {
             PackageInfo::new("demo", None),
         )
         .expect("source scans");
-        let bindings = lower::<Wasm32>(&source).expect("source lowers");
+        let bindings = lower::<Wasm32>(&boltffi_testing::compiled(source)).expect("source lowers");
         let output = TypeScriptHost::new("demo")
             .expect("host constructs")
             .into_target()
@@ -1722,7 +1747,9 @@ mod tests {
         let contents = browser.contents();
 
         assert!(
-            contents.contains("takePackedBytes((_exports.boltffi_function_4demo5owned"),
+            contents.contains(
+                "(_exports.boltffi_function_4demo5owned as Function)(__boltffiReturn);\n  return _module.takeBytes(__boltffiReturn);"
+            ),
             "an owned Vec<u8> return should skip the prefix",
         );
         for framed in [
@@ -1730,7 +1757,9 @@ mod tests {
             "boltffi_const_4demo8CONSTANT",
         ] {
             assert!(
-                contents.contains(&format!("takePackedWireBytes((_exports.{framed}")),
+                contents.contains(&format!(
+                    "(_exports.{framed} as Function)(__boltffiReturn);\n  return _module.takeWireBytes(__boltffiReturn);"
+                )),
                 "`{framed}` is written framed and must be read framed",
             );
         }
