@@ -1351,6 +1351,7 @@ enabled = true
 
     #[test]
     fn kmp_strict_generation_still_fails_closed_for_unsupported_surface() {
+        let _demo_build = crate::demo_build::hold();
         let output_directory = unique_temp_dir("boltffi-ir-kmp-strict-unsupported-test");
         let config = parse_config(
             r#"

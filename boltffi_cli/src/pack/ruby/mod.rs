@@ -74,8 +74,6 @@ pub(crate) fn pack_ruby(
     }
 
     if options.execution.regenerate && !options.execution.no_build {
-        // The sources and the static library come from one expansion, so
-        // `[cargo.command_args].generate` cannot add a feature the library lacks.
         let step = reporter.step("Generating Ruby bindings");
         render_ruby(
             config,

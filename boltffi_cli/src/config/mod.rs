@@ -2946,7 +2946,6 @@ enabled = true
         );
         assert!(!config.should_process(Target::C, false));
         assert!(config.should_process(Target::C, true));
-        // Opt in via [experimental].
         let config = parse_config(
             r#"
 experimental = ["c"]
