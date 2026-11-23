@@ -1,9 +1,9 @@
 use boltffi::__private::rustfuture::{self, RustFuturePoll};
-use boltffi::__private::{FfiBuf, RustFutureHandle};
+use boltffi::__private::{FfiBuf, FfiFallible, FfiOption, FfiSpan, RustFutureHandle};
 use boltffi_core::wire::{WireDecode, WireEncode};
 use boltffi_tests::*;
 
-fn decode_buf<T: WireDecode>(buf: &FfiBuf) -> T {
+fn decode_buf<T: WireDecode<Home>, Home>(buf: &FfiBuf) -> T {
     let (result, _) = T::decode_from(unsafe { buf.as_byte_slice() }).unwrap();
     result
 }
@@ -17,23 +17,25 @@ fn decode_i32_vec(buf: FfiBuf) -> Vec<i32> {
     }
 }
 
-fn encode<T: WireEncode>(value: &T) -> Vec<u8> {
-    let size = value.wire_size();
-    let mut buf = vec![0u8; size];
-    value.encode_to(&mut buf);
-    buf
-}
-
-fn encode_buf<T: WireEncode>(value: &T) -> FfiBuf {
+fn encode_buf<T: WireEncode<Home>, Home>(value: &T) -> FfiBuf {
     FfiBuf::wire_encode(value)
 }
 
-fn with_encoded<T: WireEncode, R>(value: &T, call: impl FnOnce(*const u8, usize) -> R) -> R {
+fn with_encoded<T: WireEncode<Home>, R, Home>(
+    value: &T,
+    call: impl FnOnce(*const u8, usize) -> R,
+) -> R {
     let buf = encode_buf(value);
     call(buf.as_ptr(), buf.len())
 }
 
-fn with_encoded_pair<A: WireEncode, B: WireEncode, R>(
+fn with_encoded_pair<
+    A: WireEncode<FirstHome>,
+    B: WireEncode<SecondHome>,
+    R,
+    FirstHome,
+    SecondHome,
+>(
     first: &A,
     second: &B,
     call: impl FnOnce(*const u8, usize, *const u8, usize) -> R,
@@ -57,67 +59,42 @@ fn with_encoded_str_pair<R>(
     with_encoded_pair(&first.to_string(), &second.to_string(), call)
 }
 
-fn decode_out_result<T, E: WireDecode>(error: &FfiBuf, value: T) -> Result<T, E> {
-    if error.is_empty() {
-        Ok(value)
-    } else {
-        Err(decode_buf(error))
-    }
+fn settle<T, E: WireDecode<Home>, Home>(fallible: FfiFallible<T>) -> Result<T, E> {
+    fallible
+        .settle()
+        .expect("the call accepts its arguments")
+        .map_err(|error| decode_buf(&error))
 }
 
 fn try_new_fixture(id: i32) -> Result<u64, String> {
-    let mut handle = 0;
-    let error =
-        unsafe { boltffi_init_class_13boltffi_tests16ClassTestFixture7try_new(id, &mut handle) };
-    decode_out_result(&error, handle)
+    settle(unsafe { boltffi_init_class_13boltffi_tests16ClassTestFixture7try_new(id) })
 }
 
 fn try_get_fixture_value(handle: u64, index: i32) -> Result<i32, String> {
-    let mut value = 0;
-    let error = unsafe {
-        boltffi_method_class_13boltffi_tests16ClassTestFixture13try_get_value(
-            handle, index, &mut value,
-        )
-    };
-    decode_out_result(&error, value)
+    settle(unsafe {
+        boltffi_method_class_13boltffi_tests16ClassTestFixture13try_get_value(handle, index)
+    })
 }
 
 fn try_parse_fixture(value: &str) -> Result<i32, String> {
     with_encoded_str(value, |ptr, len| {
-        let mut parsed = 0;
-        let error = unsafe {
-            boltffi_method_class_13boltffi_tests16ClassTestFixture16static_try_parse(
+        settle(unsafe {
+            boltffi_method_class_13boltffi_tests16ClassTestFixture16static_try_parse(FfiSpan {
                 ptr,
                 len,
-                &mut parsed,
-            )
-        };
-        decode_out_result(&error, parsed)
+            })
+        })
     })
 }
 
 fn get_fallible_service_value(handle: u64, key: i32) -> Result<i32, FixtureError> {
-    let mut value = 0;
-    let error = unsafe {
-        boltffi_method_class_13boltffi_tests15FallibleService9get_value(handle, key, &mut value)
-    };
-    decode_out_result(&error, value)
+    settle(unsafe { boltffi_method_class_13boltffi_tests15FallibleService9get_value(handle, key) })
 }
 
 fn try_make_counter(handle: u64, initial: i32) -> Result<u64, FixtureError> {
-    let mut counter_handle: u64 = 0;
-    let error = unsafe {
-        boltffi_method_class_13boltffi_tests15FallibleService16try_make_counter(
-            handle,
-            initial,
-            &mut counter_handle,
-        )
-    };
-    if error.is_empty() {
-        Ok(counter_handle)
-    } else {
-        Err(decode_buf(&error))
-    }
+    settle(unsafe {
+        boltffi_method_class_13boltffi_tests15FallibleService16try_make_counter(handle, initial)
+    })
 }
 
 fn add_marker(map: u64, id: i32) -> u64 {
@@ -149,7 +126,7 @@ fn maybe_marker(map: u64, id: i32, should_create: bool) -> u64 {
 
 fn new_fixture_with_name(name: &str) -> u64 {
     with_encoded_str(name, |ptr, len| unsafe {
-        boltffi_init_class_13boltffi_tests16ClassTestFixture13new_with_name(ptr, len)
+        boltffi_init_class_13boltffi_tests16ClassTestFixture13new_with_name(FfiSpan { ptr, len })
     })
 }
 
@@ -161,8 +138,10 @@ fn new_full_fixture(id: i32, name: &str, point: FixturePoint, status: FixtureSta
     with_encoded_str(name, |name_ptr, name_len| unsafe {
         boltffi_init_class_13boltffi_tests16ClassTestFixture8new_full(
             id,
-            name_ptr,
-            name_len,
+            FfiSpan {
+                ptr: name_ptr,
+                len: name_len,
+            },
             point,
             status as i32,
         )
@@ -175,7 +154,10 @@ fn get_fixture_point(handle: u64) -> FixturePoint {
 
 fn set_fixture_name(handle: u64, name: &str) {
     with_encoded_str(name, |ptr, len| unsafe {
-        boltffi_method_class_13boltffi_tests16ClassTestFixture8set_name(handle, ptr, len)
+        boltffi_method_class_13boltffi_tests16ClassTestFixture8set_name(
+            handle,
+            FfiSpan { ptr, len },
+        )
     });
 }
 
@@ -196,7 +178,14 @@ fn concat_strings(first: &str, second: &str) -> String {
         second,
         |first_ptr, first_len, second_ptr, second_len| unsafe {
             boltffi_method_class_13boltffi_tests16ClassTestFixture13static_concat(
-                first_ptr, first_len, second_ptr, second_len,
+                FfiSpan {
+                    ptr: first_ptr,
+                    len: first_len,
+                },
+                FfiSpan {
+                    ptr: second_ptr,
+                    len: second_len,
+                },
             )
         },
     );
@@ -209,7 +198,10 @@ fn make_static_point(x: f64, y: f64) -> FixturePoint {
 
 fn async_set_fixture_name(handle: u64, name: &str) -> RustFutureHandle {
     with_encoded_str(name, |ptr, len| unsafe {
-        boltffi_method_class_13boltffi_tests16ClassTestFixture14async_set_name(handle, ptr, len)
+        boltffi_method_class_13boltffi_tests16ClassTestFixture14async_set_name(
+            handle,
+            FfiSpan { ptr, len },
+        )
     })
 }
 
@@ -878,19 +870,19 @@ mod fixture_wire_encoded_returns {
 
     #[test]
     fn static_maybe_value_some_decodes_correctly() {
-        let buf = unsafe {
+        let result = unsafe {
             boltffi_method_class_13boltffi_tests16ClassTestFixture18static_maybe_value(true)
-        };
-        let result: Option<i32> = decode_buf(&buf);
+        }
+        .into_option();
         assert_eq!(result, Some(42));
     }
 
     #[test]
     fn static_maybe_value_none_decodes_correctly() {
-        let buf = unsafe {
+        let result = unsafe {
             boltffi_method_class_13boltffi_tests16ClassTestFixture18static_maybe_value(false)
-        };
-        let result: Option<i32> = decode_buf(&buf);
+        }
+        .into_option();
         assert_eq!(result, None);
     }
 }
@@ -995,7 +987,7 @@ mod fixture_wire_encoded_constructors {
 
         let name_buf =
             unsafe { boltffi_method_class_13boltffi_tests16ClassTestFixture8get_name(handle) };
-        assert_eq!(decode_buf::<String>(&name_buf), "full_test");
+        assert_eq!(decode_buf::<String, _>(&name_buf), "full_test");
 
         let result_point = get_fixture_point(handle);
         assert_eq!(result_point.x, 3.0);
@@ -1085,9 +1077,9 @@ mod fixture_wire_encoded_getters {
     fn get_optional_none() {
         let handle = boltffi_init_class_13boltffi_tests16ClassTestFixture11new_default();
 
-        let buf =
-            unsafe { boltffi_method_class_13boltffi_tests16ClassTestFixture12get_optional(handle) };
-        let result: Option<i32> = decode_buf(&buf);
+        let result =
+            unsafe { boltffi_method_class_13boltffi_tests16ClassTestFixture12get_optional(handle) }
+                .into_option();
         assert_eq!(result, None);
 
         unsafe { boltffi_release_class_13boltffi_tests16ClassTestFixture(handle) };
@@ -1096,19 +1088,16 @@ mod fixture_wire_encoded_getters {
     #[test]
     fn get_optional_some() {
         let handle = boltffi_init_class_13boltffi_tests16ClassTestFixture11new_default();
-        let opt = Some(99);
-        let encoded = encode(&opt);
         unsafe {
             boltffi_method_class_13boltffi_tests16ClassTestFixture12set_optional(
                 handle,
-                encoded.as_ptr(),
-                encoded.len(),
+                FfiOption::some(99),
             )
         };
 
-        let buf =
-            unsafe { boltffi_method_class_13boltffi_tests16ClassTestFixture12get_optional(handle) };
-        let result: Option<i32> = decode_buf(&buf);
+        let result =
+            unsafe { boltffi_method_class_13boltffi_tests16ClassTestFixture12get_optional(handle) }
+                .into_option();
         assert_eq!(result, Some(99));
 
         unsafe { boltffi_release_class_13boltffi_tests16ClassTestFixture(handle) };
@@ -1121,10 +1110,10 @@ mod fixture_wire_encoded_getters {
         unsafe { boltffi_method_class_13boltffi_tests16ClassTestFixture9add_value(handle, 20) };
         unsafe { boltffi_method_class_13boltffi_tests16ClassTestFixture9add_value(handle, 30) };
 
-        let buf = unsafe {
+        let result = unsafe {
             boltffi_method_class_13boltffi_tests16ClassTestFixture10find_value(handle, 20)
-        };
-        let result: Option<i32> = decode_buf(&buf);
+        }
+        .into_option();
         assert_eq!(result, Some(1));
 
         unsafe { boltffi_release_class_13boltffi_tests16ClassTestFixture(handle) };
@@ -1135,10 +1124,10 @@ mod fixture_wire_encoded_getters {
         let handle = boltffi_init_class_13boltffi_tests16ClassTestFixture11new_default();
         unsafe { boltffi_method_class_13boltffi_tests16ClassTestFixture9add_value(handle, 10) };
 
-        let buf = unsafe {
+        let result = unsafe {
             boltffi_method_class_13boltffi_tests16ClassTestFixture10find_value(handle, 999)
-        };
-        let result: Option<i32> = decode_buf(&buf);
+        }
+        .into_option();
         assert_eq!(result, None);
 
         unsafe { boltffi_release_class_13boltffi_tests16ClassTestFixture(handle) };
@@ -1240,8 +1229,7 @@ mod fixture_wire_encoded_setters {
         unsafe {
             boltffi_method_class_13boltffi_tests16ClassTestFixture10set_values(
                 handle,
-                values.as_ptr(),
-                values.len(),
+                FfiSpan::of(&values),
             )
         };
 
@@ -1262,8 +1250,7 @@ mod fixture_wire_encoded_setters {
         unsafe {
             boltffi_method_class_13boltffi_tests16ClassTestFixture10set_values(
                 handle,
-                values.as_ptr(),
-                values.len(),
+                FfiSpan::of(&values),
             )
         };
 
@@ -1278,19 +1265,16 @@ mod fixture_wire_encoded_setters {
     #[test]
     fn set_optional_some() {
         let handle = boltffi_init_class_13boltffi_tests16ClassTestFixture11new_default();
-        let opt = Some(42);
-        let encoded = encode(&opt);
         unsafe {
             boltffi_method_class_13boltffi_tests16ClassTestFixture12set_optional(
                 handle,
-                encoded.as_ptr(),
-                encoded.len(),
+                FfiOption::some(42),
             )
         };
 
-        let buf =
-            unsafe { boltffi_method_class_13boltffi_tests16ClassTestFixture12get_optional(handle) };
-        let result: Option<i32> = decode_buf(&buf);
+        let result =
+            unsafe { boltffi_method_class_13boltffi_tests16ClassTestFixture12get_optional(handle) }
+                .into_option();
         assert_eq!(result, Some(42));
 
         unsafe { boltffi_release_class_13boltffi_tests16ClassTestFixture(handle) };
@@ -1299,29 +1283,23 @@ mod fixture_wire_encoded_setters {
     #[test]
     fn set_optional_none() {
         let handle = boltffi_init_class_13boltffi_tests16ClassTestFixture11new_default();
-        let opt = Some(99);
-        let encoded = encode(&opt);
         unsafe {
             boltffi_method_class_13boltffi_tests16ClassTestFixture12set_optional(
                 handle,
-                encoded.as_ptr(),
-                encoded.len(),
+                FfiOption::some(99),
             )
         };
 
-        let none: Option<i32> = None;
-        let none_encoded = encode(&none);
         unsafe {
             boltffi_method_class_13boltffi_tests16ClassTestFixture12set_optional(
                 handle,
-                none_encoded.as_ptr(),
-                none_encoded.len(),
+                FfiOption::none(),
             )
         };
 
-        let buf =
-            unsafe { boltffi_method_class_13boltffi_tests16ClassTestFixture12get_optional(handle) };
-        let result: Option<i32> = decode_buf(&buf);
+        let result =
+            unsafe { boltffi_method_class_13boltffi_tests16ClassTestFixture12get_optional(handle) }
+                .into_option();
         assert_eq!(result, None);
 
         unsafe { boltffi_release_class_13boltffi_tests16ClassTestFixture(handle) };
@@ -1586,10 +1564,10 @@ mod fallible_service_ffi {
     fn get_optional_positive_returns_some() {
         let handle = boltffi_init_class_13boltffi_tests15FallibleService3new();
 
-        let buf = unsafe {
+        let result = unsafe {
             boltffi_method_class_13boltffi_tests15FallibleService12get_optional(handle, 5)
-        };
-        let result: Option<i32> = decode_buf(&buf);
+        }
+        .into_option();
         assert_eq!(result, Some(15));
 
         unsafe { boltffi_release_class_13boltffi_tests15FallibleService(handle) };
@@ -1599,10 +1577,10 @@ mod fallible_service_ffi {
     fn get_optional_zero_returns_none() {
         let handle = boltffi_init_class_13boltffi_tests15FallibleService3new();
 
-        let buf = unsafe {
+        let result = unsafe {
             boltffi_method_class_13boltffi_tests15FallibleService12get_optional(handle, 0)
-        };
-        let result: Option<i32> = decode_buf(&buf);
+        }
+        .into_option();
         assert_eq!(result, None);
 
         unsafe { boltffi_release_class_13boltffi_tests15FallibleService(handle) };
@@ -1612,10 +1590,10 @@ mod fallible_service_ffi {
     fn get_optional_negative_returns_none() {
         let handle = boltffi_init_class_13boltffi_tests15FallibleService3new();
 
-        let buf = unsafe {
+        let result = unsafe {
             boltffi_method_class_13boltffi_tests15FallibleService12get_optional(handle, -5)
-        };
-        let result: Option<i32> = decode_buf(&buf);
+        }
+        .into_option();
         assert_eq!(result, None);
         unsafe { boltffi_release_class_13boltffi_tests15FallibleService(handle) };
     }
