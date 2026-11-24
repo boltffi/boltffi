@@ -27,17 +27,29 @@ impl DartShimMethod {
         }
     }
 
+    fn fast(&self) -> Ident {
+        format_ident!("{}_fast", self.slot)
+    }
+
+    fn listener(&self) -> Ident {
+        format_ident!("{}_listener", self.slot)
+    }
+
+    fn arrow(&self) -> Option<TokenStream> {
+        self.returned.as_ref().map(|ty| quote! { -> #ty })
+    }
+
     fn fields(&self) -> [(Ident, TokenStream); 2] {
         let types = self.parameters.iter().map(|(_, ty)| ty).collect::<Vec<_>>();
-        let arrow = self.returned.as_ref().map(|ty| quote! { -> #ty });
+        let arrow = self.arrow();
         let answer = self.returned.as_ref().map(|ty| quote! { , *mut #ty });
         [
             (
-                format_ident!("{}_fast", self.slot),
+                self.fast(),
                 quote! { unsafe extern "C" fn(u64 #(, #types)*) #arrow },
             ),
             (
-                format_ident!("{}_listener", self.slot),
+                self.listener(),
                 quote! { unsafe extern "C" fn(u64 #(, #types)*, *mut ::core::ffi::c_void #answer) },
             ),
         ]
@@ -45,8 +57,8 @@ impl DartShimMethod {
 
     fn stub(&self, prefix: &str, hooks: &Ident) -> TokenStream {
         let symbol = format_ident!("{prefix}_{}", self.slot);
-        let fast = format_ident!("{}_fast", self.slot);
-        let listener = format_ident!("{}_listener", self.slot);
+        let fast = self.fast();
+        let listener = self.listener();
         let names = self
             .parameters
             .iter()
@@ -56,7 +68,7 @@ impl DartShimMethod {
             .parameters
             .iter()
             .map(|(name, ty)| quote! { #name: #ty });
-        let arrow = self.returned.as_ref().map(|ty| quote! { -> #ty });
+        let arrow = self.arrow();
         let (answer, posted_answer) = match self.returned {
             Some(_) => (quote! { answer }, quote! { , answer }),
             None => (quote! { _ }, TokenStream::new()),
