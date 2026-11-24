@@ -13,15 +13,14 @@ typedef struct {
 static void *deliver_malformed_pair(void *argument) {
     CallbackDelivery *delivery = argument;
     const uint8_t truncated_label[] = {4, 0, 0, 0, 'p'};
-    int32_t success = 0;
     const ___FallibleMessageReceiverVTable *vtable = delivery->callback.vtable;
-    FfiBuf_u8 error = vtable->pair(
-        delivery->callback.handle, &success, delivery->first,
-        truncated_label, sizeof(truncated_label), delivery->second
+    FfiFallible_int32_t paired = vtable->pair(
+        delivery->callback.handle, delivery->first,
+        boltffi_span(truncated_label, sizeof(truncated_label)), delivery->second
     );
     vtable->free(delivery->callback.handle);
-    delivery->failed = error.len != 0;
-    boltffi_free_buf(error);
+    delivery->failed = paired.outcome != 0;
+    if (paired.outcome != 0) boltffi_free_buf(paired.error);
     return NULL;
 }
 
