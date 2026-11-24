@@ -52,10 +52,9 @@ for (final _l$boltffiValue0 in history) {
     _l$selfWriteback.ptr.ref.input.len = _l$selfWriter.len;
     final _l$nameStorage = _$$BoltStoragePool.acquireStorage(4 + ((name).length * 3));
     final _l$nameLen = _$$BoltUtil.writeString(_l$nameStorage.ptr, _l$nameStorage.len, name);
-    final _l$nameSpan = $$ffi.Struct.create<_$$BoltFFISpan>()..ptr = _l$nameStorage.ptr..len = _l$nameLen;
     late final int _l$callResult;
     try {
-      final _l$result = _f$boltffi_method_data_8demo_api7Profile6rename(_l$selfWriteback.ptr, _l$nameSpan);
+      final _l$result = _f$boltffi_method_data_8demo_api7Profile6rename(_l$selfWriteback.ptr, _$$BoltFFISpan.lent(1, _l$nameStorage.ptr, _l$nameLen));
       final _l$selfBuffer = _l$selfWriteback.ptr.ref.output;
       final _l$selfReader = _$$BoltWireDecoder(_$$BoltBufReader.fromSpan(_l$selfBuffer.ptr, _l$selfBuffer.len));
       final _l$selfUpdated = Profile._m$wireDecode(_l$selfReader);
@@ -80,10 +79,9 @@ for (final _l$boltffiValue0 in history) {
     _l$selfWriteback.ptr.ref.input.len = _l$selfWriter.len;
     final _l$nameStorage = _$$BoltStoragePool.acquireStorage(4 + ((name).length * 3));
     final _l$nameLen = _$$BoltUtil.writeString(_l$nameStorage.ptr, _l$nameStorage.len, name);
-    final _l$nameSpan = $$ffi.Struct.create<_$$BoltFFISpan>()..ptr = _l$nameStorage.ptr..len = _l$nameLen;
     late final int _l$callResult;
     try {
-      final _l$fallible = _f$boltffi_method_data_8demo_api7Profile10try_rename(_l$selfWriteback.ptr, _l$nameSpan);
+      final _l$fallible = _f$boltffi_method_data_8demo_api7Profile10try_rename(_l$selfWriteback.ptr, _$$BoltFFISpan.lent(1, _l$nameStorage.ptr, _l$nameLen));
       if (_l$fallible.outcome != 0) {
         try {
           if (_l$fallible.outcome != 1) { throw $$BoltException('BoltFFI rejected the call arguments'); }

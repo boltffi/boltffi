@@ -506,9 +506,12 @@ impl Function {
 }
 
 impl DartParameter {
-    fn spanned(mut self, carrier: &CBridgeType) -> Result<Self> {
-        let span = format!("_l${}Span", self.signature.name().as_str());
-        self.argument = self.argument.into_span(span, carrier)?;
+    fn spanned(
+        mut self,
+        index: crate::bridge::c::ParameterIndex,
+        function: &impl NativeParameterSource,
+    ) -> Result<Self> {
+        self.argument = self.argument.into_span(index, function)?;
         Ok(self)
     }
 
@@ -577,16 +580,16 @@ impl DartArgument {
         }
     }
 
-    fn into_span(mut self, span: String, carrier: &CBridgeType) -> Result<Self> {
+    fn into_span(
+        mut self,
+        index: crate::bridge::c::ParameterIndex,
+        function: &impl NativeParameterSource,
+    ) -> Result<Self> {
         let [pointer, length] = self.native_arguments.as_slice() else {
             return broken("Dart span argument does not hold one pointer and one length");
         };
-        let carrier = dart_native::NativeType::from_c(carrier)?;
-        self.setup.push(format!(
-            "final {span} = $$ffi.Struct.create<{}>()..ptr = {pointer}..len = {length};",
-            carrier.native()
-        ));
-        self.native_arguments = vec![span];
+        let carrier = dart_native::NativeType::from_c(function.parameter(index).ty())?;
+        self.native_arguments = vec![carrier.lent_span(index.position(), pointer, length)];
         Ok(self)
     }
 
@@ -730,8 +733,8 @@ pub fn render_parameter(
         }
         ParamPlan::Encoded { ty, codec, .. } => match group {
             ParameterGroup::Value(index) => match function.parameter(*index).ty() {
-                span @ CBridgeType::Span => {
-                    render_encoded_parameter(name, ty, codec, context)?.spanned(span)
+                CBridgeType::Span => {
+                    render_encoded_parameter(name, ty, codec, context)?.spanned(*index, function)
                 }
                 CBridgeType::SpanMut | CBridgeType::MutPointer(_) => {
                     super::super::unsupported("mutable encoded parameter")
@@ -796,11 +799,11 @@ pub fn render_parameter(
             shape,
             receive,
         } => {
-            let carrier = match (shape, group) {
+            let span = match (shape, group) {
                 (
                     binding_native::BufferShape::Span | binding_native::BufferShape::SpanMut,
                     ParameterGroup::DirectVectorSpan(vector),
-                ) => function.parameter(vector.span()).ty(),
+                ) => vector.span(),
                 _ => return broken("direct-vector Dart parameter disagrees with C bridge group"),
             };
             let storage = format!("_l${}Storage", name.as_str());
@@ -824,10 +827,7 @@ pub fn render_parameter(
                         ),
                         populate,
                     ];
-                    let args = vec![
-                        format!("{storage}.ptr.cast<{native}>()"),
-                        format!("{name}.length"),
-                    ];
+                    let args = vec![format!("{storage}.ptr"), format!("{name}.length")];
                     let release = vec![format!("_$$BoltStoragePool.releaseStorage({storage});")];
                     let argument = if writeback.is_empty() {
                         DartArgument::with_cleanup(setup, args, release)
@@ -855,17 +855,16 @@ pub fn render_parameter(
                     DartParameter::new(name, TypeFragment::new(format!("List<{public}>")), argument)
                 }
             };
-            parameter.spanned(carrier)
+            parameter.spanned(span, function)
         }
         ParamPlan::ScalarOption { primitive } => {
             let ParameterGroup::Value(index) = group else {
                 return broken("scalar-option Dart parameter disagrees with C bridge group");
             };
             let carrier = dart_native::NativeType::from_c(function.parameter(*index).ty())?;
-            let option = format!("_l${}Option", name.as_str());
             let argument = DartArgument::new(
-                vec![carrier.filled_option(&option, name.as_str())],
-                vec![option],
+                Vec::new(),
+                vec![carrier.lent_option(index.position(), name.as_str())],
                 Vec::new(),
             );
             Ok(DartParameter::new(
@@ -926,8 +925,7 @@ fn render_receiver(
                 (Receive::ByValue | Receive::ByRef, ParameterGroup::Value(index))
                     if function.parameter(*index).ty() == &CBridgeType::Span =>
                 {
-                    argument = argument
-                        .into_span("_l$selfSpan".to_owned(), function.parameter(*index).ty())?;
+                    argument = argument.into_span(*index, function)?;
                 }
                 (Receive::ByMutRef, ParameterGroup::Value(index))
                     if function.parameter(*index).ty()

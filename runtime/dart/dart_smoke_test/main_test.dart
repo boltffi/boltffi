@@ -23,7 +23,8 @@ const _candidates = [
 
 ffi.DynamicLibrary _open() {
   for (final path in _candidates) {
-    if (File(path).existsSync()) return ffi.DynamicLibrary.open(path);
+    final file = File(path);
+    if (file.existsSync()) return ffi.DynamicLibrary.open(file.absolute.path);
   }
   throw StateError(
     'reference_dispatcher not built -- run `cargo build --release` in '

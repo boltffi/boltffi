@@ -216,11 +216,14 @@ impl NativeType {
         Self::from_c(&Type::primitive(primitive)?)
     }
 
-    pub fn filled_option(&self, binding: &str, value: &str) -> String {
-        format!(
-            "final {binding} = $$ffi.Struct.create<{}>();\nif ({value} != null) {{\n  {binding}..isSome = true..value = {value};\n}}",
-            self.native
-        )
+    /// The option struct lent as argument `slot`, holding `value`.
+    pub fn lent_option(&self, slot: usize, value: &str) -> String {
+        format!("{}.lent({slot}, {value})", self.native)
+    }
+
+    /// The span struct lent as argument `slot`.
+    pub fn lent_span(&self, slot: usize, pointer: &str, length: &str) -> String {
+        format!("{}.lent({slot}, {pointer}, {length})", self.native)
     }
 
     pub fn option_value(option: &str) -> String {

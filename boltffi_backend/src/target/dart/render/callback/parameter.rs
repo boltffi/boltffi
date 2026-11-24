@@ -5,7 +5,7 @@ use boltffi_binding::{
 };
 
 use crate::{
-    bridge::c::{CBridgeContract, ParameterGroup},
+    bridge::c::{CBridgeContract, ParameterGroup, ParameterIndex},
     core::{Error, RenderContext, Result},
 };
 
@@ -26,6 +26,7 @@ pub struct CallbackParameter {
     entry_argument: String,
     proxy_setup: Vec<String>,
     proxy_arguments: Vec<String>,
+    proxy_cleanup: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -110,8 +111,12 @@ impl CallbackParameter {
                     .into_iter()
                     .map(super::super::super::codec::WriteStatement::into_source)
                     .collect::<Vec<_>>();
-                let (lend, lent) =
-                    Self::lent_span(&name, format!("{storage}.ptr"), format!("{writer}.len"));
+                let lent = Self::lent_span(
+                    *index,
+                    parameters,
+                    &format!("{storage}.ptr"),
+                    &format!("{writer}.len"),
+                )?;
                 Ok(Self::new(
                     name,
                     public_type,
@@ -122,15 +127,15 @@ impl CallbackParameter {
                         .render_with(&mut Reader::new(&reader, context))?
                         .into_source(),
                     vec![
-                        format!("final {storage} = _$$BoltCallocPtr<$$ffi.Uint8>.alloc({size});"),
+                        format!("final {storage} = _$$BoltStoragePool.acquireStorage({size});"),
                         format!(
                             "final {writer} = _$$BoltWireEncoder(_$$BoltBufWriter.fromSpan({storage}.ptr, {storage}.len));"
                         ),
                         writes.join("\n"),
-                        lend,
                     ],
                     vec![lent],
-                ))
+                )
+                .released(&storage))
             }
             ParamPlan::ScalarOption { primitive } => {
                 let ParameterGroup::Value(index) = group else {
@@ -139,14 +144,14 @@ impl CallbackParameter {
                 let parameter = parameters.parameter(*index);
                 let native_name = native::parameter_name(parameter.name())?;
                 let carrier = NativeType::from_c(parameter.ty())?;
-                let option = format!("_l${name}Option");
+                let lent = carrier.lent_option(index.position(), name.as_str());
                 Ok(Self::new(
-                    name.clone(),
+                    name,
                     type_name::primitive_type(*primitive)?.optional(),
                     Vec::new(),
                     NativeType::option_value(&native_name),
-                    vec![carrier.filled_option(&option, name.as_str())],
-                    vec![option],
+                    Vec::new(),
+                    vec![lent],
                 ))
             }
             ParamPlan::DirectVec { element, .. } => {
@@ -210,9 +215,9 @@ impl CallbackParameter {
         let ParameterGroup::DirectVectorSpan(vector) = group else {
             return broken("direct-vector callback parameter group");
         };
-        let span = super::super::super::native::parameter_name(
-            parameters.parameter(vector.span()).name(),
-        )?;
+        let span_index = vector.span();
+        let span =
+            super::super::super::native::parameter_name(parameters.parameter(span_index).name())?;
         let pointer = format!("{span}.ptr");
         let public_type = type_name::direct_vector(element, context)?;
         match element {
@@ -223,29 +228,28 @@ impl CallbackParameter {
                 let storage = format!("_l${name}Storage");
                 let entry_argument = vector.copied_from(&pointer, &format!("{span}.len"))?;
                 let populate = vector.populate(&storage, name.as_str())?;
-                let (lend, lent) = Self::lent_span(
-                    &name,
-                    format!("{storage}.ptr.cast<$$ffi.Uint8>()"),
-                    format!("{name}.length"),
-                );
+                let lent = Self::lent_span(
+                    span_index,
+                    parameters,
+                    &format!("{storage}.ptr"),
+                    &format!("{name}.length"),
+                )?;
                 let proxy_setup = vec![
                     format!(
-                        "final {storage} = _$$BoltCallocPtr<{}>.alloc($$ffi.sizeOf<{}>() * {name}.length);",
-                        native.native(),
+                        "final {storage} = _$$BoltStoragePool.acquireStorage($$ffi.sizeOf<{}>() * {name}.length);",
                         native.native()
                     ),
                     populate,
-                    lend,
                 ];
-                let proxy_arguments = vec![lent];
                 Ok(Self::new(
                     name,
                     public_type,
                     Vec::new(),
                     entry_argument,
                     proxy_setup,
-                    proxy_arguments,
-                ))
+                    vec![lent],
+                )
+                .released(&storage))
             }
             DirectVectorElementType::Record(record) => {
                 let public_record =
@@ -255,30 +259,29 @@ impl CallbackParameter {
                 let entry_argument = format!(
                     "List<{public_record}>.generate({span}.len, (_l$index) => {public_record}._m$fromStruct(({pointer}.cast<{native}>() + _l$index).ref))"
                 );
-                let (lend, lent) = Self::lent_span(
-                    &name,
-                    format!("{storage}.ptr.cast<$$ffi.Uint8>()"),
-                    format!("{name}.length"),
-                );
+                let lent = Self::lent_span(
+                    span_index,
+                    parameters,
+                    &format!("{storage}.ptr"),
+                    &format!("{name}.length"),
+                )?;
                 let proxy_setup = vec![
                     format!(
-                        "final {storage} = _$$BoltCallocPtr<{}>.alloc($$ffi.sizeOf<{}>() * {name}.length);",
-                        native, native
+                        "final {storage} = _$$BoltStoragePool.acquireStorage($$ffi.sizeOf<{native}>() * {name}.length);"
                     ),
                     format!(
-                        "for (var _l$index = 0; _l$index < {name}.length; _l$index++) {{ {name}[_l$index]._m$writeStruct(({storage}.ptr + _l$index)); }}"
+                        "for (var _l$index = 0; _l$index < {name}.length; _l$index++) {{ {name}[_l$index]._m$writeStruct(({storage}.ptr.cast<{native}>() + _l$index)); }}"
                     ),
-                    lend,
                 ];
-                let proxy_arguments = vec![lent];
                 Ok(Self::new(
                     name,
                     public_type,
                     Vec::new(),
                     entry_argument,
                     proxy_setup,
-                    proxy_arguments,
-                ))
+                    vec![lent],
+                )
+                .released(&storage))
             }
         }
     }
@@ -366,20 +369,32 @@ impl CallbackParameter {
             entry_argument,
             proxy_setup,
             proxy_arguments,
+            proxy_cleanup: Vec::new(),
         }
+    }
+
+    fn released(mut self, storage: &str) -> Self {
+        self.proxy_cleanup
+            .push(format!("_$$BoltStoragePool.releaseStorage({storage});"));
+        self
     }
 
     pub fn signature(&self) -> &Parameter {
         &self.signature
     }
 
-    fn lent_span(name: &Identifier, pointer: String, length: String) -> (String, String) {
-        let span = format!("_l${name}Span");
-        (
-            format!(
-                "final {span} = $$ffi.Struct.create<_$$BoltFFISpan>()..ptr = {pointer}..len = {length};"
+    fn lent_span(
+        index: ParameterIndex,
+        parameters: &impl NativeParameterSource,
+        pointer: &str,
+        length: &str,
+    ) -> Result<String> {
+        Ok(
+            NativeType::from_c(parameters.parameter(index).ty())?.lent_span(
+                index.position(),
+                pointer,
+                length,
             ),
-            span,
         )
     }
 
@@ -401,6 +416,10 @@ impl CallbackParameter {
 
     pub fn proxy_arguments(&self) -> &[String] {
         &self.proxy_arguments
+    }
+
+    pub fn proxy_cleanup(&self) -> &[String] {
+        &self.proxy_cleanup
     }
 }
 

@@ -45,7 +45,10 @@ pub fn primitive_annotation(primitive: Primitive) -> Result<String> {
 pub fn indent(text: &str, spaces: usize) -> String {
     let prefix = " ".repeat(spaces);
     text.lines()
-        .map(|line| format!("{prefix}{line}"))
+        .map(|line| match line.is_empty() {
+            true => String::new(),
+            false => format!("{prefix}{line}"),
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }

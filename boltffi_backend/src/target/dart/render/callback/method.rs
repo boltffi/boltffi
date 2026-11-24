@@ -55,6 +55,7 @@ struct InterfaceMethodTemplate<'a> {
 #[derive(Template)]
 #[template(path = "target/dart/callback_proxy_method.dart", escape = "none")]
 struct ProxyMethodTemplate<'a> {
+    members: &'a str,
     documentation: &'a Documentation,
     return_type: &'a TypeFragment,
     name: &'a Identifier,
@@ -142,12 +143,13 @@ impl CallbackMethod {
         .render()
         .expect("rendering an in-memory Dart callback interface method cannot fail");
 
-        let proxy_body = match asynchronous {
+        let (proxy_members, proxy_body) = match asynchronous {
             true => render_async_proxy(declaration, slot, &parameters, bridge, context)?,
             false => render_sync_proxy(declaration, slot, &parameters, bridge, context)?,
         };
         let proxy_body = indent(&proxy_body, 2);
         let proxy = ProxyMethodTemplate {
+            members: &proxy_members,
             documentation: &documentation,
             return_type: &declared_return,
             name: &name,
@@ -518,12 +520,10 @@ pub fn render_infallible_entry_return(
             statements.push("return _l$returnBuffer;".to_owned());
             statements
         }
-        ReturnPlan::ScalarOptionViaReturnSlot { primitive, .. } => vec![
-            format!("final _l$value = {call};"),
-            NativeType::from_c(&CBridgeType::option(*primitive)?)?
-                .filled_option("_l$returnOption", "_l$value"),
-            "return _l$returnOption;".to_owned(),
-        ],
+        ReturnPlan::ScalarOptionViaReturnSlot { primitive, .. } => vec![format!(
+            "return {};",
+            NativeType::from_c(&CBridgeType::option(*primitive)?)?.lent_option(0, call)
+        )],
         ReturnPlan::DirectVecViaReturnSlot { element } => {
             let mut statements = encode_direct_vector(call, element, "_l$return", bridge, context)?;
             statements.push("return _l$returnBuffer;".to_owned());
@@ -623,15 +623,9 @@ fn render_sync_proxy(
     parameters: &[CallbackParameter],
     bridge: &CBridgeContract,
     context: &RenderContext<Native>,
-) -> Result<String> {
-    let dart_signature = dart_function_signature(slot)?;
-    let mut statements = vec![
-        "if (_handle.handle == 0) throw StateError('callback has been disposed');".to_owned(),
-        format!(
-            "final _l$invoke = _vtable.{}.asFunction<{dart_signature}>();",
-            slot.name()
-        ),
-    ];
+) -> Result<(String, String)> {
+    let mut statements =
+        vec!["if (_handle.handle == 0) throw StateError('callback has been disposed');".to_owned()];
     statements.extend(parameters.iter().flat_map(|parameter| {
         parameter
             .proxy_setup()
@@ -653,7 +647,7 @@ fn render_sync_proxy(
         ErrorDecl::EncodedViaReturnSlot { .. } => true,
     };
     let arguments = complete_arguments(arguments)?;
-    let invocation = format!("_l$invoke({})", arguments.join(", "));
+    let invocation = format!("_v${}({})", slot.name(), arguments.join(", "));
     let invocation = if owned.is_empty() {
         invocation
     } else {
@@ -671,8 +665,31 @@ fn render_sync_proxy(
             render_fallible_proxy_return(plan, ty, codec, &invocation, bridge, context)?
         }
     };
-    statements.extend(call);
-    Ok(statements.join("\n"))
+    statements.extend(released(call, parameters));
+    Ok((invoker(slot)?, statements.join("\n")))
+}
+
+fn released(call: Vec<String>, parameters: &[CallbackParameter]) -> Vec<String> {
+    let cleanup = parameters
+        .iter()
+        .flat_map(|parameter| parameter.proxy_cleanup().iter().cloned())
+        .collect::<Vec<_>>();
+    match cleanup.is_empty() {
+        true => call,
+        false => vec![format!(
+            "try {{\n{}\n}} finally {{\n{}\n}}",
+            indent(&call.join("\n"), 2),
+            indent(&cleanup.join("\n"), 2)
+        )],
+    }
+}
+
+fn invoker(slot: &CallbackSlot) -> Result<String> {
+    Ok(format!(
+        "late final _v${0} = _vtable.{0}.asFunction<{1}>();",
+        slot.name(),
+        dart_function_signature(slot)?
+    ))
 }
 
 pub fn render_infallible_proxy_return(
@@ -923,9 +940,9 @@ fn render_async_proxy(
     parameters: &[CallbackParameter],
     bridge: &CBridgeContract,
     context: &RenderContext<Native>,
-) -> Result<String> {
-    let completion = completion_group(slot)?;
-    let complete_parameter = slot.parameter(completion.callback());
+) -> Result<(String, String)> {
+    let completion_group = completion_group(slot)?;
+    let complete_parameter = slot.parameter(completion_group.callback());
     let CBridgeType::FunctionPointer {
         params: completion_parameters,
         ..
@@ -942,15 +959,9 @@ fn render_async_proxy(
         })
         .collect::<Result<Vec<_>>>()?
         .join(", ");
-    let dart_signature = dart_function_signature(slot)?;
     let public_return = public_return_type(declaration.callable().returns().plan(), context)?;
-    let mut statements = vec![
-        "if (_handle.handle == 0) throw StateError('callback has been disposed');".to_owned(),
-        format!(
-            "final _l$invoke = _vtable.{}.asFunction<{dart_signature}>();",
-            slot.name()
-        ),
-    ];
+    let mut statements =
+        vec!["if (_handle.handle == 0) throw StateError('callback has been disposed');".to_owned()];
     statements.extend(parameters.iter().flat_map(|parameter| {
         parameter
             .proxy_setup()
@@ -998,8 +1009,13 @@ fn render_async_proxy(
             );
         }
     };
+    let pending = format!("_k${}$completions", slot.name());
+    let completion = format!("_k${}$completion", slot.name());
+    let complete = format!("_m${}$complete", slot.name());
     let mut completion_body = vec![
-        "_l$completion.close();".to_owned(),
+        format!("final _l$completer = {pending}.remove(_p$value0.address);"),
+        "if (_l$completer == null) return;".to_owned(),
+        format!("{completion}.keepIsolateAlive = {pending}.isNotEmpty;"),
         format!(
             "if (_p$value1.code == 0) {{\n{}\n}}",
             indent(&settled.join("\n"), 2)
@@ -1017,21 +1033,38 @@ fn render_async_proxy(
             "if (_p$value1.code == 0 && _p$value2.outcome == 0) _f${buffer_free}(_p$value2.success);"
         )),
     }
-    statements.push(format!(
-        "late final $$ffi.NativeCallable<{native_completion_signature}> _l$completion;\n_l$completion = $$ffi.NativeCallable.listener(({dart_completion_parameters}) {{\n{}\n}});",
-        indent(&completion_body.join("\n"), 2)
-    ));
+    let members = [
+        invoker(slot)?,
+        format!(
+            "static final {pending} = _$$BoltFFIHandleMap<$$async.Completer<{public_return}>>();"
+        ),
+        format!(
+            "static final {completion} = $$ffi.NativeCallable<{native_completion_signature}>.listener({complete})\n  ..keepIsolateAlive = false;"
+        ),
+        format!(
+            "static void {complete}({dart_completion_parameters}) {{\n{}\n}}",
+            indent(&completion_body.join("\n"), 2)
+        ),
+    ];
+    statements.push(format!("final _l$id = {pending}.insert(_l$completer);"));
+    statements.push(format!("{completion}.keepIsolateAlive = true;"));
     let mut arguments = vec![None; slot.parameters().len()];
     arguments[0] = Some("_handle.handle".to_owned());
     populate_source_arguments(&mut arguments, slot, parameters)?;
-    arguments[completion.callback().position()] = Some("_l$completion.nativeFunction".to_owned());
-    arguments[completion.context().position()] = Some("$$ffi.nullptr".to_owned());
-    statements.push(format!(
-        "_l$invoke({});",
-        complete_arguments(arguments)?.join(", ")
+    arguments[completion_group.callback().position()] =
+        Some(format!("{completion}.nativeFunction"));
+    arguments[completion_group.context().position()] =
+        Some("$$ffi.Pointer.fromAddress(_l$id)".to_owned());
+    statements.extend(released(
+        vec![format!(
+            "_v${}({});",
+            slot.name(),
+            complete_arguments(arguments)?.join(", ")
+        )],
+        parameters,
     ));
     statements.push("return _l$completer.future;".to_owned());
-    Ok(statements.join("\n"))
+    Ok((members.join("\n\n"), statements.join("\n")))
 }
 
 fn async_success_payload(
@@ -1065,10 +1098,10 @@ fn async_success_payload(
             Ok(statements)
         }
         (ReturnPlan::ScalarOptionViaReturnSlot { .. }, option @ CBridgeType::Option(_)) => {
-            Ok(vec![
-                format!("final _l$value = {call};"),
-                NativeType::from_c(option)?.filled_option("_l$payload", "_l$value"),
-            ])
+            Ok(vec![format!(
+                "final _l$payload = {};",
+                NativeType::from_c(option)?.lent_option(0, call)
+            )])
         }
         (ReturnPlan::DirectVecViaReturnSlot { element }, CBridgeType::Buffer) => {
             encode_direct_vector(call, element, "_l$payload", bridge, context)

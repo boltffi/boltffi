@@ -55,12 +55,37 @@ final class _$$BoltFFIBuf extends $$ffi.Struct {
   external int align;
 }
 
+/// Structs lent as call arguments, one per argument slot. A call copies
+/// each struct it is passed, so the next call can fill the same slot.
+final class _$$BoltLent<T extends $$ffi.Struct> {
+  final T Function() _create;
+  final _slots = <T>[];
+
+  _$$BoltLent(this._create);
+
+  @pragma('vm:prefer-inline')
+  T operator [](int slot) {
+    while (_slots.length <= slot) {
+      _slots.add(_create());
+    }
+    return _slots[slot];
+  }
+}
+
 final class _$$BoltFFISpan extends $$ffi.Struct {
   external $$ffi.Pointer<$$ffi.Uint8> ptr;
 
   @$$ffi.UintPtr()
   external int len;
+
+  @pragma('vm:prefer-inline')
+  static _$$BoltFFISpan lent(int slot, $$ffi.Pointer<$$ffi.Uint8> ptr, int len) =>
+      _k$lent_$$BoltFFISpan[slot]
+        ..ptr = ptr
+        ..len = len;
 }
+
+final _k$lent_$$BoltFFISpan = _$$BoltLent(() => $$ffi.Struct.create<_$$BoltFFISpan>());
 
 final class _$$BoltFFIWriteback extends $$ffi.Struct {
   external _$$BoltFFISpan input;
@@ -1121,6 +1146,8 @@ final class _$$BoltFFIHandleMap<O> {
 
   O? get(int handle) => _map[handle];
 
+  bool get isNotEmpty => _map.isNotEmpty;
+
   O? remove(int handle) => _map.remove(handle);
 
   int clone(int handle) {
@@ -1198,32 +1225,17 @@ final class _$$BoltFFIAsync {
 
   static int _nextId = 1;
   static final _pending = <int, _$$BoltAsyncWait>{};
-  static $$ffi.NativeCallable<$$ffi.Void Function($$ffi.Uint64, $$ffi.Int8)>?
-  _pollCallable;
 
-  static $$ffi.Pointer<
-    $$ffi.NativeFunction<$$ffi.Void Function($$ffi.Uint64, $$ffi.Int8)>
-  >
-  _pollNative() {
-    // Recreate on demand; closed again when `_pending` empties so a CLI that
-    // only awaited BoltFFI futures can exit without `shutdownBoltffi()`.
-    if (_pollCallable == null) {
-      final callable = $$ffi.NativeCallable<
-        $$ffi.Void Function($$ffi.Uint64, $$ffi.Int8)
-      >.listener(_onPoll);
-      _$$boltTrackListener(callable);
-      _pollCallable = callable;
-    }
-    return _pollCallable!.nativeFunction;
-  }
+  /// One listener for every poll. It keeps the isolate alive only while a
+  /// future is pending, so a CLI that awaited BoltFFI futures can exit
+  /// without `shutdownBoltffi()`.
+  static final _poll = $$ffi.NativeCallable<
+    $$ffi.Void Function($$ffi.Uint64, $$ffi.Int8)
+  >.listener(_onPoll)
+    ..keepIsolateAlive = false;
 
-  static void _releasePollCallableIfIdle() {
-    if (_pending.isNotEmpty) return;
-    final callable = _pollCallable;
-    if (callable == null) return;
-    _pollCallable = null;
-    _$$boltProcessListeners.remove(callable);
-    callable.close();
+  static void _settled() {
+    _poll.keepIsolateAlive = _pending.isNotEmpty;
   }
 
   static void _onPoll(int data, int res) {
@@ -1241,8 +1253,8 @@ final class _$$BoltFFIAsync {
             wait.completeError(const $$BoltCancelledException());
           } finally {
             wait.freeFuture(wait.handle);
+            _settled();
           }
-          _releasePollCallableIfIdle();
           return;
         }
         try {
@@ -1251,10 +1263,10 @@ final class _$$BoltFFIAsync {
           wait.completeError(err);
         } finally {
           wait.freeFuture(wait.handle);
+          _settled();
         }
-        _releasePollCallableIfIdle();
       case _k$RustFuturePoll$MaybeReady:
-        wait.pollFuture(wait.handle, data, _pollNative());
+        wait.pollFuture(wait.handle, data, _poll.nativeFunction);
       case _:
         throw $$BoltException("Unexpected poll result: $res");
     }
@@ -1308,8 +1320,9 @@ final class _$$BoltFFIAsync {
       onCancel: cancellationToken == null ? null : onTokenCancel,
     );
     _pending[id] = wait;
+    _settled();
     cancellationToken?._attach(onTokenCancel);
-    final status = pollFuture(handle, id, _pollNative());
+    final status = pollFuture(handle, id, _poll.nativeFunction);
     if (status == _k$RustFuturePoll$Ready) {
       _onPoll(id, status);
     }
