@@ -73,6 +73,9 @@ July on 0.27.5.
   `Flow` whose scope is leaked never reaches `awaitClose`, and while it waits
   for items its continuation sits in a global map, so the garbage collector
   cannot release it either.
+- **No current value.** A stream delivers only what is pushed after
+  registration. A consumer that shows state reads a getter and then subscribes,
+  and a change between the two is lost.
 - **Two threads pushing.** `StreamProducer` is `Sync` and `push` takes `&self`,
   but the ring is single-producer and takes no lock. Two concurrent pushes can
   write the same slot.
@@ -164,6 +167,20 @@ as a method or uses `fail_on_overflow`.
 ring. It may take a short lock, held only while an item is moved in or out and
 never while a consumer runs.
 
+A stream that carries state, where only the current value matters, uses:
+
+```rust
+StreamProducer::latest(initial)    // one slot, replayed to each new subscription
+```
+
+The producer keeps the last pushed value, starting with `initial`, and each
+subscription holds one slot. A new subscription starts with the current value,
+and no later push is delivered before it. A push replaces an unread value
+without counting it as dropped. Only the producer holds the value to replay, so
+this is declared there and not on `EventSubscription`. Kotlin's `StateFlow` and
+`tokio::sync::watch` deliver the same way. The host type does not change: a
+Kotlin consumer turns its `Flow` into a `StateFlow` with `stateIn`.
+
 ### 2.3 Lifecycle
 
 These rules go into `streaming.mdx` as the contract.
@@ -175,17 +192,20 @@ These rules go into `streaming.mdx` as the contract.
    registered inside the call that starts it (`collect`, the first
    `MoveNextAsync`) before that call first suspends. A cold stream keeps its
    owning object alive until it has registered. An item pushed after
-   registration is delivered or counted as dropped.
+   registration is delivered or counted as dropped. A `latest` subscription
+   also starts with the value current at registration.
 2. **Order.** Items arrive in push order, per subscription.
 3. **Completeness.** An unbounded stream and a stream with `fail_on_overflow`
    have no gaps. `DropNewest` and `DropOldest` streams may have gaps, and
-   `dropped` counts them.
+   `dropped` counts them. A `latest` stream skips replaced values without
+   counting them, and its consumer always reaches the last value pushed.
 4. **Termination.** A subscription ends exactly once: *ended* (the producer
    closed it or was dropped), *failed*, or *cancelled* by the consumer. Buffered
    items are delivered before *ended* and *failed*.
 5. **Slot limit.** `subscribe()` on a producer with no free slot returns a
    subscription that has already ended. `try_subscribe()` returns `Err`, so the
-   crate can report it another way.
+   crate can report it another way. On a `latest` producer the ended
+   subscription carries no value.
 6. **Abandonment.** A stream object that becomes unreachable, whether it was
    never iterated or was dropped between pulls, still releases its
    subscription: by `deinit` in Swift, a `Cleaner` on the JVM, a finalizer in
@@ -220,7 +240,8 @@ job already makes every target either pass each case or record an
    `delay(100)`.
 3. Swift and Dart deliver at the consumer's pace, and `unbounded()` lands in the
    same PR. This breaks Swift source (see 5).
-4. `DropOldest`, and `fail_on_overflow` after #933.
+4. `DropOldest`, and `StreamProducer::latest` built on it. `fail_on_overflow`
+   follows #933.
 5. Release of abandoned subscriptions, per target.
 
 Each step is one PR with the conformance cases for its rules.
@@ -272,6 +293,22 @@ for a consumer. Node's `write()`, Kotlin's `tryEmit` and Swift's `yield` all
 return a result and do not suspend the caller. A hook that wakes the producer
 when space is free can follow if a use case needs it.
 
+### 4.6 Leave replaying the current value to the crate
+
+```rust
+pub fn state(&self) -> Arc<EventSubscription<State>> {
+    let subscription = self.producer.subscribe();
+    subscription.push_event(self.current());
+    subscription
+}
+```
+
+A push that lands after `current()` is read and before `push_event` is
+delivered first, and the older value arrives after it. The consumer stays on
+the old value until the next change. Seeding before `subscribe` misses that
+push instead. Only the producer can order the first value against its own
+pushes.
+
 ## 5. Consequences
 
 - A stream delivers the same items on every target, and the Rust code that
@@ -280,6 +317,8 @@ when space is free can follow if a use case needs it.
   totals. A consumer sees it only if the crate exports the total or uses
   `fail_on_overflow`.
 - A new backend implements six rules and passes the conformance cases.
+- A crate can publish state as a stream, and a new consumer cannot miss a
+  change made while it subscribes.
 - Swift and Dart consumers that fall behind now lose items under the default
   policy, where before they used more memory. The crate declares
   `unbounded()` to keep the old behavior.
@@ -289,5 +328,6 @@ when space is free can follow if a use case needs it.
   that uses it as the tail expression of a function returning `()`.
 - The ring needs new work. Today it is fixed-size, single-producer and
   lock-free, and only the consumer moves the read index. `DropOldest` needs the
-  producer to evict, `unbounded()` needs a queue that grows, and concurrent
-  `push` needs more than one producer.
+  producer to evict, `unbounded()` needs a queue that grows, concurrent `push`
+  needs more than one producer, and `latest` needs the producer to order a
+  subscription's first value against concurrent pushes.
