@@ -49,7 +49,7 @@ it adds one more row.
 ### 1.2 Places where items or subscriptions are lost today
 
 Found by reading main at `2f93f706`. The Kotlin cases were also reproduced in
-July on 0.27.5. The last one has not been reproduced yet.
+July on 0.27.5.
 
 - **Before registration.** `callbackFlow` runs its block in a coroutine of its
   own, so a Kotlin consumer cannot tell when the subscription exists. An item
@@ -130,12 +130,11 @@ EventSubscription::unbounded()
 
 | policy | a push into a full ring | consumer observes |
 |---|---|---|
-| `DropNewest`, the default | the new item is discarded | a gap, counted |
-| `DropOldest` | the oldest unread item is discarded | a gap, counted |
+| `DropNewest`, the default | the new item is discarded | a gap |
+| `DropOldest` | the oldest unread item is discarded | a gap |
 
 `unbounded()` is a capacity, not a policy, and takes no `overflow`. Kotlin's
-`Channel.UNLIMITED` and Swift's `.unbounded` are spelled the same way. It is
-what a stream that relied on Swift's unbounded buffer switches to.
+`Channel.UNLIMITED` and Swift's `.unbounded` are spelled the same way.
 
 A stream that must not have gaps fails instead. Only a fallible stream (#933)
 can do that, and the Rust code supplies the error:
@@ -154,11 +153,16 @@ The ring holds exactly the declared number of items. It may still allocate a
 power of two, but a push into a ring holding `capacity` items overflows.
 
 `push` returns how many subscribers took the item and how many dropped it. Each
-`EventSubscription` counts `delivered` and `dropped` on the Rust side. Async
-host types (`Flow`, `IAsyncEnumerable`, `Stream`, `AsyncIterable`) have no
-place to show them, so a crate that wants consumers to see loss exports the
-counters itself or uses `fail_on_overflow`. `push` never waits for a consumer,
-and it is safe to call from several threads.
+`EventSubscription` counts `delivered` and `dropped` on the Rust side, and
+`StreamProducer` keeps the totals over all its subscriptions. Async host types
+(`Flow`, `IAsyncEnumerable`, `Stream`, `AsyncIterable`) have no place to show a
+count, and a cold type makes a new subscription per collection, which the crate
+cannot tell apart. To show consumers loss, a crate exports the producer's total
+as a method or uses `fail_on_overflow`.
+
+`push` is safe to call from several threads and never waits for room in the
+ring. It may take a short lock, held only while an item is moved in or out and
+never while a consumer runs.
 
 ### 2.3 Lifecycle
 
@@ -167,11 +171,11 @@ These rules go into `streaming.mdx` as the contract.
 1. **Registration.** A subscription has one consumer. On a hot host type
    (Swift, Dart, TypeScript, Java, and batch mode everywhere) it is registered
    when the generated stream function is called. On a cold host type (Kotlin
-   `Flow`, C# `IAsyncEnumerable`) each collection is its own subscription, and
-   it is registered inside the call that starts the collection (`collect`, the
-   first `MoveNextAsync`), before that call first suspends. A cold stream
-   keeps its owning object alive until it has registered. An item pushed
-   after registration is delivered or counted as dropped.
+   `Flow`, C# `IAsyncEnumerable`) each collection is its own subscription,
+   registered inside the call that starts it (`collect`, the first
+   `MoveNextAsync`) before that call first suspends. A cold stream keeps its
+   owning object alive until it has registered. An item pushed after
+   registration is delivered or counted as dropped.
 2. **Order.** Items arrive in push order, per subscription.
 3. **Completeness.** An unbounded stream and a stream with `fail_on_overflow`
    have no gaps. `DropNewest` and `DropOldest` streams may have gaps, and
@@ -182,10 +186,11 @@ These rules go into `streaming.mdx` as the contract.
 5. **Slot limit.** `subscribe()` on a producer with no free slot returns a
    subscription that has already ended. `try_subscribe()` returns `Err`, so the
    crate can report it another way.
-6. **Abandonment.** A stream object that becomes unreachable, never iterated
-   or dropped between pulls, still releases its subscription: by `deinit` in
-   Swift, a `Cleaner` on the JVM, a finalizer in C#, a `NativeFinalizer` in
-   Dart, a `FinalizationRegistry` in TypeScript. A collection suspended while
+6. **Abandonment.** A stream object that becomes unreachable, whether it was
+   never iterated or was dropped between pulls, still releases its
+   subscription: by `deinit` in Swift, a `Cleaner` on the JVM, a finalizer in
+   C#, a `NativeFinalizer` in Dart, a `FinalizationRegistry` in TypeScript,
+   `__del__` in Python. A collection suspended while
    it waits for items is reachable through its pending poll. It is live, and
    only cancellation ends it.
 
@@ -211,13 +216,10 @@ job already makes every target either pass each case or record an
    the owner alive until registration in C#, and concurrent `push`. The
    contract text lands here with a table of which targets meet which rule, and
    each later step updates the table.
-2. Kotlin moves from `callbackFlow` to the `flow { }` pull loop, so it
-   registers inside `collect` and holds no channel. The demo tests drop
+2. Kotlin moves to the `flow { }` pull loop of 2.1, and the demo tests drop
    `delay(100)`.
 3. Swift and Dart deliver at the consumer's pace, and `unbounded()` lands in the
-   same PR. This breaks Swift source: the return type is no longer
-   `AsyncStream<T>`, and a stream that relied on the unbounded host buffer must
-   declare `unbounded()`.
+   same PR. This breaks Swift source (see 5).
 4. `DropOldest`, and `fail_on_overflow` after #933.
 5. Release of abandoned subscriptions, per target.
 
@@ -265,17 +267,18 @@ cannot promise more than the weakest target does.
 
 ### 4.5 Block the producer when the ring is full
 
-`push` is called from synchronous Rust, often from a callback that must not
-block. Node's `write()`, Kotlin's `tryEmit` and Swift's `yield` all return a
-result and do not suspend the caller. A hook that wakes the producer when space
-is free can follow if a use case needs it.
+`push` is called from synchronous Rust, often from a callback that cannot wait
+for a consumer. Node's `write()`, Kotlin's `tryEmit` and Swift's `yield` all
+return a result and do not suspend the caller. A hook that wakes the producer
+when space is free can follow if a use case needs it.
 
 ## 5. Consequences
 
 - A stream delivers the same items on every target, and the Rust code that
   builds it says which items can be lost.
-- Loss is counted where it happens. The producer sees it in the `push` result
-  and the consumer in `dropped`.
+- Loss is counted on the Rust side, in the `push` result and the producer's
+  totals. A consumer sees it only if the crate exports the total or uses
+  `fail_on_overflow`.
 - A new backend implements six rules and passes the conformance cases.
 - Swift and Dart consumers that fall behind now lose items under the default
   policy, where before they used more memory. The crate declares
@@ -284,8 +287,7 @@ is free can follow if a use case needs it.
   names `AsyncStream<T>`.
 - `StreamProducer::push` returns counts instead of `()`, which breaks Rust code
   that uses it as the tail expression of a function returning `()`.
-- The ring needs new work. Today it is fixed-size, single-producer, and only the
-  consumer moves the read index. `DropOldest` needs the producer to evict,
-  `unbounded()` needs a queue that grows, and concurrent `push` needs more than
-  one producer. None of them may make `push` wait for a consumer.
-- `fail_on_overflow` depends on #933.
+- The ring needs new work. Today it is fixed-size, single-producer and
+  lock-free, and only the consumer moves the read index. `DropOldest` needs the
+  producer to evict, `unbounded()` needs a queue that grows, and concurrent
+  `push` needs more than one producer.
