@@ -705,6 +705,24 @@ mod tests {
     }
 
     #[test]
+    fn unmarked_local_type_that_is_the_custom_remote_resolves_to_the_custom_type() {
+        let contract = scan(
+            "pub struct Elapsed(u64); \
+             custom_type!(pub ElapsedMillis, remote = Elapsed, repr = i64, into_ffi = to_millis, try_from_ffi = from_millis); \
+             #[export] pub fn keep(value: Elapsed) -> Elapsed { value }",
+        );
+
+        assert_eq!(
+            contract.functions[0].parameters[0].type_expr,
+            custom("demo::ElapsedMillis", "Elapsed")
+        );
+        assert_eq!(
+            value_return(&contract.functions[0].returns),
+            &custom("demo::ElapsedMillis", "Elapsed")
+        );
+    }
+
+    #[test]
     fn unmarked_local_source_type_blocks_custom_remote_resolution() {
         let error = try_scan(
             "custom_type!(pub TimestampWire, remote = Timestamp, repr = i64, into_ffi = to_millis, try_from_ffi = from_millis); \

@@ -24,7 +24,7 @@ pub(super) enum DeclaredType {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum SourceType<'a> {
     Declared(&'a DeclaredType),
-    Unregistered,
+    Unregistered(String),
     External(String),
     Unknown,
 }
@@ -235,7 +235,7 @@ impl DeclaredTypes {
             return Ok(SourceType::Declared(declared_type));
         }
         if self.source_types.contains_path(&path) {
-            return Ok(SourceType::Unregistered);
+            return Ok(SourceType::Unregistered(path));
         }
         // `path` can itself be a re-export, not a declaration site; chase it
         // down before giving up as external.
@@ -245,7 +245,7 @@ impl DeclaredTypes {
                 return Ok(SourceType::Declared(declared_type));
             }
             if self.source_types.contains_path(&declaration_path) {
-                return Ok(SourceType::Unregistered);
+                return Ok(SourceType::Unregistered(declaration_path));
             }
         }
         Ok(SourceType::External(path))
@@ -268,6 +268,10 @@ impl DeclaredTypes {
         ty: &syn::Type,
     ) -> Result<Option<&CustomTypeId>, ScanError> {
         self.resolve_custom_remote_with_aliases(scope, ty, &mut HashSet::new())
+    }
+
+    pub fn is_custom_remote(&self, path: &str) -> bool {
+        self.custom_by_remote_exact.contains_key(path)
     }
 
     pub(super) fn resolves_type_alias(

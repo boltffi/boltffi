@@ -223,7 +223,7 @@ impl<'a> Scanner<'a> {
             | SourceType::Declared(DeclaredType::Trait(_))
             | SourceType::Declared(DeclaredType::Class(_))
             | SourceType::Declared(DeclaredType::InternedStringPool(_))
-            | SourceType::Unregistered => Err(ScanError::unsupported_type(source)),
+            | SourceType::Unregistered(_) => Err(ScanError::unsupported_type(source)),
             SourceType::Declared(DeclaredType::Custom(_)) => Ok(None),
             SourceType::External(path) => {
                 Ok(standard_type.accepts_path(&path).then_some(standard_type))
@@ -288,7 +288,7 @@ impl<'a> Scanner<'a> {
             }
             SourceType::Declared(DeclaredType::Trait(_))
             | SourceType::Declared(DeclaredType::InternedStringPool(_))
-            | SourceType::Unregistered
+            | SourceType::Unregistered(_)
             | SourceType::External(_)
             | SourceType::Unknown => Err(ScanError::unsupported_type(source)),
         }
@@ -389,7 +389,7 @@ impl<'a> Scanner<'a> {
             .declared_types
             .resolve_type_in_scope(self.scope, &bound.path)?
         {
-            SourceType::Declared(_) | SourceType::Unregistered => Ok(None),
+            SourceType::Declared(_) | SourceType::Unregistered(_) => Ok(None),
             SourceType::External(_) | SourceType::Unknown => Ok(Some(AdditionalBound::AutoTrait(
                 ast_path(&bound.path, self)?,
             ))),
@@ -437,7 +437,7 @@ impl<'a> Scanner<'a> {
                 path,
             })),
             SourceType::Declared(_)
-            | SourceType::Unregistered
+            | SourceType::Unregistered(_)
             | SourceType::External(_)
             | SourceType::Unknown => Ok(None),
         }
@@ -582,9 +582,10 @@ impl<'a> Scanner<'a> {
             .resolve_type_in_scope(self.scope, &type_path.path)?
         {
             SourceType::Declared(_) => Ok(false),
-            SourceType::Unregistered => self
-                .declared_types
-                .resolves_type_alias(self.scope, &type_path.path),
+            SourceType::Unregistered(path) => Ok(self.declared_types.is_custom_remote(&path)
+                || self
+                    .declared_types
+                    .resolves_type_alias(self.scope, &type_path.path)?),
             SourceType::External(_) | SourceType::Unknown => Ok(true),
         }
     }

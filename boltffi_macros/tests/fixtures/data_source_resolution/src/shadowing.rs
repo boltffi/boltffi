@@ -1,4 +1,4 @@
-use crate::stamps::Stamp;
+use crate::stamps::remote::Stamp;
 
 #[boltffi::export]
 pub fn negate(negate: i32) -> i32 {

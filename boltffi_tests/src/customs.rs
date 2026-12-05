@@ -24,29 +24,29 @@ pub fn instant_try_from_ffi(value: i64) -> Result<Elapsed, CustomTypeConversionE
 }
 
 #[export]
-pub fn shift_instant(when: FixtureInstant, by: i64) -> FixtureInstant {
+pub fn shift_instant(when: Elapsed, by: i64) -> Elapsed {
     let millis = instant_into_ffi(&when).saturating_add(by).max(0);
     instant_try_from_ffi(millis).unwrap_or_default()
 }
 
 #[export]
-pub fn maybe_instant(present: bool) -> Option<FixtureInstant> {
+pub fn maybe_instant(present: bool) -> Option<Elapsed> {
     present.then(|| Elapsed(Duration::from_millis(1234)))
 }
 
 #[export]
-pub fn instants(count: u32) -> Vec<FixtureInstant> {
+pub fn instants(count: u32) -> Vec<Elapsed> {
     (0..count)
         .map(|index| Elapsed(Duration::from_millis(u64::from(index) * 1000)))
         .collect()
 }
 
 #[export]
-pub fn instant_millis(when: &FixtureInstant) -> i64 {
+pub fn instant_millis(when: &Elapsed) -> i64 {
     instant_into_ffi(when)
 }
 
 #[export]
-pub fn advance_instant(when: &mut FixtureInstant, by: i64) {
+pub fn advance_instant(when: &mut Elapsed, by: i64) {
     *when = shift_instant(*when, by);
 }

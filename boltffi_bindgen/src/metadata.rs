@@ -1354,7 +1354,7 @@ pub fn type_id(value: r#type) -> u32 { value.id }
 pub fn stamp_value(stamp: clock::Stamp) -> i64 { stamp.0 }
 
 #[boltffi::export]
-pub fn positive_value(value: clock::Positive) -> u32 { value.get() }
+pub fn positive_value(value: std::num::NonZeroU32) -> u32 { value.get() }
 
 pub fn local_types() -> u32 {
     #[boltffi::data]
@@ -2570,7 +2570,7 @@ pub mod clock {
     );
 
     #[boltffi::export]
-    pub fn range_width(span: ByteSpan) -> u32 {
+    pub fn range_width(span: Range<u32>) -> u32 {
         span.end - span.start
     }
 
