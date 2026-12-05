@@ -67,6 +67,22 @@ impl Engine {
     }
 }
 
+#[export(single_threaded)]
+pub struct Odometer {
+    distance: u32,
+}
+
+#[export]
+impl Odometer {
+    pub fn new(distance: u32) -> Self {
+        Self { distance }
+    }
+
+    pub fn distance(&self) -> u32 {
+        self.distance
+    }
+}
+
 fn crosses_as<Value, Way, Home>()
 where
     Value: Crosses<Home, As = Way>,
@@ -203,8 +219,12 @@ fn a_mutable_enum_is_written_back() {
 fn a_class_crosses_as_a_handle_to_its_instance() {
     crosses_as::<Engine, InstanceHandle<Engine>, _>();
     crosses_by_ref_as::<Engine, InstanceHandle<Engine>, _>();
-    crosses_by_mut_as::<Engine, InstanceHandle<Engine>, _>();
     crosses_as::<Option<Engine>, OptionalInstanceHandle<Engine>, _>();
+}
+
+#[test]
+fn only_a_single_threaded_class_crosses_by_mutable_reference() {
+    crosses_by_mut_as::<Odometer, InstanceHandle<Odometer>, _>();
 }
 
 #[test]

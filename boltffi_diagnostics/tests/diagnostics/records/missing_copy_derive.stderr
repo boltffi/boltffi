@@ -1,0 +1,140 @@
+error[E0277]: the trait bound `boltffi::__private::crossing::direct_record::DirectRecord<P>: boltffi::__private::crossing::Crossing` is not satisfied
+ --> tests/diagnostics/records/missing_copy_derive.rs:3:1
+  |
+3 | #[boltffi::data]
+  | ^^^^^^^^^^^^^^^^ the trait `boltffi::__private::crossing::Crossing` is not implemented for `boltffi::__private::crossing::direct_record::DirectRecord<P>`
+  |
+help: the trait `boltffi::__private::crossing::Crossing` is implemented for `boltffi::__private::crossing::direct_record::DirectRecord<Record>`
+ --> $WORKSPACE/boltffi_core/src/crossing/direct_record/native.rs
+  |
+  | unsafe impl<Record: DeclaredRecord + Copy> Crossing for DirectRecord<Record> {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `boltffi::__private::crossing::Crosses::As`
+ --> $WORKSPACE/boltffi_core/src/crossing/mod.rs
+  |
+  |     type As: Crossing<Value = Self>;
+  |              ^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `Crosses::As`
+  = note: this error originates in the attribute macro `boltffi::data` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `boltffi::__private::crossing::direct_vec::DirectVec<P>: boltffi::__private::crossing::Crossing` is not satisfied
+ --> tests/diagnostics/records/missing_copy_derive.rs:3:1
+  |
+3 | #[boltffi::data]
+  | ^^^^^^^^^^^^^^^^ the trait `boltffi::__private::crossing::Crossing` is not implemented for `boltffi::__private::crossing::direct_vec::DirectVec<P>`
+  |
+help: the trait `boltffi::__private::crossing::Crossing` is implemented for `boltffi::__private::crossing::direct_vec::DirectVec<Element>`
+ --> $WORKSPACE/boltffi_core/src/crossing/direct_vec.rs
+  |
+  | unsafe impl<Element: Copy + Send + 'static> Crossing for DirectVec<Element> {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `boltffi::__private::crossing::CrossesInSequence::As`
+ --> $WORKSPACE/boltffi_core/src/crossing/mod.rs
+  |
+  |     type As: Crossing<Value = Vec<Self>>;
+  |              ^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `CrossesInSequence::As`
+  = note: this error originates in the attribute macro `boltffi::data` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `boltffi::__private::crossing::direct_record::DirectRecord<P>: boltffi::__private::crossing::CrossingRef` is not satisfied
+ --> tests/diagnostics/records/missing_copy_derive.rs:3:1
+  |
+3 | #[boltffi::data]
+  | ^^^^^^^^^^^^^^^^ the trait `boltffi::__private::crossing::CrossingRef` is not implemented for `boltffi::__private::crossing::direct_record::DirectRecord<P>`
+  |
+help: the trait `boltffi::__private::crossing::CrossingRef` is implemented for `boltffi::__private::crossing::direct_record::DirectRecord<Record>`
+ --> $WORKSPACE/boltffi_core/src/crossing/direct_record/native.rs
+  |
+  | unsafe impl<Record: DeclaredRecord + Copy> CrossingRef for DirectRecord<Record> {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `boltffi::__private::crossing::CrossesByRef::As`
+ --> $WORKSPACE/boltffi_core/src/crossing/mod.rs
+  |
+  |     type As: CrossingRef<Target = Self>;
+  |              ^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `CrossesByRef::As`
+  = note: this error originates in the attribute macro `boltffi::data` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `boltffi::__private::crossing::direct_record::DirectRecord<P>: boltffi::__private::crossing::CrossingMut` is not satisfied
+ --> tests/diagnostics/records/missing_copy_derive.rs:3:1
+  |
+3 | #[boltffi::data]
+  | ^^^^^^^^^^^^^^^^ the trait `boltffi::__private::crossing::CrossingMut` is not implemented for `boltffi::__private::crossing::direct_record::DirectRecord<P>`
+  |
+help: the trait `boltffi::__private::crossing::CrossingMut` is implemented for `boltffi::__private::crossing::direct_record::DirectRecord<Record>`
+ --> $WORKSPACE/boltffi_core/src/crossing/direct_record/native.rs
+  |
+  | unsafe impl<Record: DeclaredRecord + Copy> CrossingMut for DirectRecord<Record> {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `boltffi::__private::crossing::CrossesByMut::As`
+ --> $WORKSPACE/boltffi_core/src/crossing/mod.rs
+  |
+  |     type As: CrossingMut<Target = Self>;
+  |              ^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `CrossesByMut::As`
+  = note: this error originates in the attribute macro `boltffi::data` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `boltffi::__private::crossing::direct_record::DirectRecord<P>: boltffi::__private::crossing::Crossing` is not satisfied
+ --> tests/diagnostics/records/missing_copy_derive.rs:3:1
+  |
+3 | #[boltffi::data]
+  | ^^^^^^^^^^^^^^^^ the trait `boltffi::__private::crossing::Crossing` is not implemented for `boltffi::__private::crossing::direct_record::DirectRecord<P>`
+  |
+help: the trait `boltffi::__private::crossing::Crossing` is implemented for `boltffi::__private::crossing::direct_record::DirectRecord<Record>`
+ --> $WORKSPACE/boltffi_core/src/crossing/direct_record/native.rs
+  |
+  | unsafe impl<Record: DeclaredRecord + Copy> Crossing for DirectRecord<Record> {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  = note: required for `<P as boltffi::__private::crossing::CrossesInStream<P>>::As` to implement `boltffi::__private::crossing::batch::CrossingBatch`
+note: required by a bound in `boltffi::__private::crossing::CrossesInStream::As`
+ --> $WORKSPACE/boltffi_core/src/crossing/mod.rs
+  |
+  |     type As: CrossingBatch<Value = Self>;
+  |              ^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `CrossesInStream::As`
+  = note: this error originates in the attribute macro `boltffi::data` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `P: Copy` is not satisfied
+ --> tests/diagnostics/records/missing_copy_derive.rs:3:1
+  |
+3 | #[boltffi::data]
+  | ^^^^^^^^^^^^^^^^ the trait `Copy` is not implemented for `P`
+  |
+help: the trait `boltffi::__private::crossing::batch::CrossingBatch` is implemented for `boltffi::__private::crossing::direct_record::DirectRecord<Record>`
+ --> $WORKSPACE/boltffi_core/src/crossing/batch.rs
+  |
+  | / unsafe impl<Record> CrossingBatch for DirectRecord<Record>
+  | | where
+  | |     Record: DeclaredRecord + Copy,
+  | |__________________________________^
+  = note: required for `boltffi::__private::crossing::direct_record::DirectRecord<P>` to implement `boltffi::__private::crossing::batch::CrossingBatch`
+note: required by a bound in `boltffi::__private::crossing::CrossesInStream::As`
+ --> $WORKSPACE/boltffi_core/src/crossing/mod.rs
+  |
+  |     type As: CrossingBatch<Value = Self>;
+  |              ^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `CrossesInStream::As`
+  = note: this error originates in the attribute macro `boltffi::data` (in Nightly builds, run with -Z macro-backtrace for more info)
+help: consider annotating `P` with `#[derive(Copy)]`
+  |
+5 + #[derive(Copy)]
+6 | pub struct P {
+  |
+
+error[E0277]: the trait bound `P: Copy` is not satisfied
+ --> tests/diagnostics/records/missing_copy_derive.rs:3:1
+  |
+3 | #[boltffi::data]
+  | ^^^^^^^^^^^^^^^^ the trait `Copy` is not implemented for `P`
+  |
+help: the trait `boltffi::__private::crossing::direct_record::Copied<Record>` is implemented for `boltffi::__private::crossing::direct_record::Decided<true>`
+ --> $WORKSPACE/boltffi_core/src/crossing/direct_record/mod.rs
+  |
+  | impl<Record: Copy> Copied<Record> for Decided<true> {}
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  = note: required for `boltffi::__private::crossing::direct_record::Decided<true>` to implement `boltffi::__private::crossing::direct_record::Copied<P>`
+note: required by a bound in `_::_::copied`
+ --> tests/diagnostics/records/missing_copy_derive.rs:3:1
+  |
+3 | #[boltffi::data]
+  | ^^^^^^^^^^^^^^^^ required by this bound in `copied`
+  = note: this error originates in the attribute macro `boltffi::data` (in Nightly builds, run with -Z macro-backtrace for more info)
+help: consider annotating `P` with `#[derive(Copy)]`
+  |
+5 + #[derive(Copy)]
+6 | pub struct P {
+  |

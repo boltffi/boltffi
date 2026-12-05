@@ -100,7 +100,7 @@ so every type BoltFFI declares also emits a macro under the type's own name:
 // emitted by #[data] Point, beside the struct
 #[macro_export]
 macro_rules! __boltffi_lane_geo_Point_0 {
-    (@tag) => { $crate::__BoltffiTag };
+    (@tag) => { $crate::BoltffiScaffolding };
     ([$($callback:tt)*] { $($state:tt)* }) => {
         $($callback)*! { $($state)* r#"{"id":"geo::Point","entries":[…]}"# }
     };
@@ -255,7 +255,7 @@ dependency's artifact. `boltffi generate` binds:
 - the root crate and every path dependency it reaches through normal dependencies, in full;
 - registry and git crates only for the declarations the bound ones reach.
 
-A `custom_type!` implements its conversion for the declaring crate's `__BoltffiTag`,
+A `custom_type!` implements its conversion for the declaring crate's `BoltffiScaffolding`,
 which keeps a foreign remote inside the orphan rule. A site reaches that tag through the
 type's lane, `Stamp!(@tag)`, whose `$crate` names the declaring crate however the root
 spells it. A custom whose repr holds another, `repr = Vec<Stamp>`, records the held type's
@@ -275,7 +275,7 @@ Symbols follow, as in `boltffi_function_4demo3add`: each part keeps its Rust spe
 behind its length, so `foo_bar::baz` and `foo::bar_baz` stay apart. An invocation cannot know its module
 path, and the foreign namespace is flat by name anyway. So two types or exports with the
 same name in one crate fail to build: every lane also defines a crate-root
-`__boltffi_declared_<Name>` macro, and every export a symbol.
+`<Name>_is_declared_twice_for_BoltFFI` macro, and every export a symbol.
 
 Some generated items belong to one invocation and are used by another. These are reached
 through the declaring type rather than by name:

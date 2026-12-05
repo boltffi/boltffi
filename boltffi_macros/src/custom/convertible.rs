@@ -13,7 +13,7 @@ pub fn tokens(item: &ItemImpl) -> Option<TokenStream> {
     let convertible = quote! { ::boltffi::CustomFfiConvertible };
     let crossing = crossing::tokens(custom, repr);
     Some(quote! {
-        impl ::boltffi::__private::CustomType<crate::__BoltffiTag> for #custom {
+        impl ::boltffi::__private::CustomType<crate::BoltffiScaffolding> for #custom {
             type Repr = #repr;
             type Error = <#custom as #convertible>::Error;
 

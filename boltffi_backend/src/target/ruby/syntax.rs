@@ -1,5 +1,7 @@
 use std::fmt;
 
+use ruby_prism::StringQuery;
+
 use crate::{
     bridge::c,
     core::{Error, LanguageSyntax, Result, syntax::sealed},
@@ -32,50 +34,7 @@ pub struct ConstantPath(Vec<Constant>);
 pub struct Literal(String);
 
 impl LanguageSyntax for Syntax {
-    const KEYWORDS: &'static [&'static str] = &[
-        "BEGIN",
-        "END",
-        "__ENCODING__",
-        "__END__",
-        "__FILE__",
-        "__LINE__",
-        "alias",
-        "and",
-        "begin",
-        "break",
-        "case",
-        "class",
-        "def",
-        "defined?",
-        "do",
-        "else",
-        "elsif",
-        "end",
-        "ensure",
-        "false",
-        "for",
-        "if",
-        "in",
-        "module",
-        "next",
-        "nil",
-        "not",
-        "or",
-        "redo",
-        "rescue",
-        "retry",
-        "return",
-        "self",
-        "super",
-        "then",
-        "true",
-        "undef",
-        "unless",
-        "until",
-        "when",
-        "while",
-        "yield",
-    ];
+    const KEYWORDS: &'static [&'static str] = &["__END__"];
 
     type Identifier = Identifier;
     type Type = c::TypeFragment;
@@ -83,6 +42,11 @@ impl LanguageSyntax for Syntax {
     type Stmt = c::Statement;
     type Literal = Literal;
     type Arguments = c::ArgumentList;
+
+    fn keyword(identifier: &str) -> bool {
+        Self::KEYWORDS.contains(&identifier)
+            || StringQuery::new(identifier.as_bytes()).is_keyword() == Ok(true)
+    }
 }
 
 impl sealed::LanguageSyntax for Syntax {}

@@ -9,7 +9,8 @@ use boltffi_binding::{
     CanonicalName, ClosureParameter, ClosureReturn, CodecNode, Direction, ErrorDecl, ExecutionDecl,
     ExportedCallable, HandlePresence, HandleTarget, ImportSymbol, ImportedCallable,
     ImportedMethodDecl, IntoRust, Native, OutOfRust, OutgoingParam, ParamDecl, ParamDirection,
-    ParamPlan, Primitive, Receive, ReturnPlan, SurfaceLower, VTableSlot, Wasm32, native, wasm32,
+    ParamPlan, Primitive, Receive, ReturnPlan, SourcePosition, SurfaceLower, VTableSlot, Wasm32,
+    native, wasm32,
 };
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
@@ -825,6 +826,11 @@ where
                     parameter,
                 )
                 .tokens()
+                .map_err(|error| {
+                    error
+                        .in_member(source.name.spelling())
+                        .at(SourcePosition::Parameter(index))
+                })
             })
             .collect::<Result<Vec<_>, _>>()?
             .into_iter()
@@ -2100,6 +2106,16 @@ pub trait CallbackMethodSurface: ExportSurface {
     ) -> Result<Lent, Error>;
 }
 
+fn require_present_closure(presence: HandlePresence) -> Result<(), Error> {
+    match presence {
+        HandlePresence::Required => Ok(()),
+        HandlePresence::Nullable => Err(Error::Unsupported(
+            "a callback trait method can't take an optional closure yet; take \
+             `Box<dyn Fn(..)>` instead",
+        )),
+    }
+}
+
 impl CallbackMethodSurface for Native {
     fn callback_handle(value: TokenStream) -> TokenStream {
         value
@@ -2110,6 +2126,7 @@ impl CallbackMethodSurface for Native {
         source: &'lowered ParameterDef,
     ) -> Result<Lent, Error> {
         let native::ClosureRegistration::InvokeContextRelease = closure.registration().shape();
+        require_present_closure(closure.presence())?;
         let closure_source = rust_api::Closure::new(&source.type_expr, closure.presence())?;
         let rust_closure = RustClosure::new(&closure_source, closure.form(), closure.presence())?;
         let ident = names::spelled(source.name.spelling())?;
@@ -2142,6 +2159,7 @@ impl CallbackMethodSurface for Wasm32 {
         closure: &'lowered ClosureParameter<Self, OutOfRust>,
         source: &'lowered ParameterDef,
     ) -> Result<Lent, Error> {
+        require_present_closure(closure.presence())?;
         let closure_source = rust_api::Closure::new(&source.type_expr, closure.presence())?;
         let rust_closure = RustClosure::new(&closure_source, closure.form(), closure.presence())?;
         let ident = names::spelled(source.name.spelling())?;

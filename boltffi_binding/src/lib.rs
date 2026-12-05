@@ -69,7 +69,7 @@ pub use ir::ErrorChannel;
 pub use ir::*;
 pub use lower::{
     DeclarationFamily, DeclarationMap, LowerError, LowerErrorKind, LoweredBindings,
-    LoweredInvocation, RecordCrossing, SurfaceLower, UnsupportedType, has_local_protocol,
-    linkage_anchor, lower, lower_invocation, lower_param, lower_return, lower_stream_item,
-    lower_with_declarations,
+    LoweredInvocation, RecordCrossing, SourceLocation, SourcePosition, SurfaceLower,
+    UnsupportedType, has_local_protocol, linkage_anchor, lower, lower_invocation, lower_param,
+    lower_return, lower_stream_item, lower_with_declarations,
 };

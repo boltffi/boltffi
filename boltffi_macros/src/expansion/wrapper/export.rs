@@ -2,7 +2,7 @@ use boltffi_ast::FunctionDef;
 use boltffi_binding::{
     ExecutionDecl, ExportedCallable, ExportedMethodDecl, FunctionDecl, HandlePresence,
     HandleTarget, IncomingParam, InitializerDecl, IntoRust, Native, NativeSymbol, ParamPlan,
-    Receive, Wasm32,
+    Receive, SourcePosition, Wasm32,
 };
 use proc_macro2::{Span, TokenStream};
 use quote::quote;
@@ -163,6 +163,7 @@ impl<'expansion, 'lowered, S: ExportSurface> Export<'expansion, 'lowered, S> {
                     expansion,
                 )
                 .render()
+                .map_err(|error| error.in_member(source.name.spelling()))
             })
             .collect()
     }
@@ -179,7 +180,8 @@ impl<'expansion, 'lowered, S: ExportSurface> Export<'expansion, 'lowered, S> {
             self.source.returns(),
             self.callee.name(),
             self.expansion,
-        )?;
+        )
+        .map_err(|error| error.at(SourcePosition::Return))?;
         match self.callable.execution() {
             ExecutionDecl::Synchronous(_) => self.synchronous(returned),
             ExecutionDecl::Asynchronous(_) => self.asynchronous(returned),
@@ -262,7 +264,8 @@ impl<'expansion, 'lowered, S: ExportSurface> Export<'expansion, 'lowered, S> {
         let rust_return_type = self
             .source
             .returns()
-            .written_type()?
+            .written_type()
+            .map_err(|error| error.at(SourcePosition::Return))?
             .unwrap_or_else(|| parse_quote! { () });
         let rejection = quote! {
             return ::boltffi::__private::rustfuture::rust_future_invalid_arg::<#rust_return_type>();
@@ -386,7 +389,11 @@ impl<'expansion, 'lowered, S: ExportSurface> Export<'expansion, 'lowered, S> {
             .params()
             .iter()
             .zip(self.source.parameters())
-            .map(|(param, source)| Parameters::incoming(param, source, rejection, retention));
+            .enumerate()
+            .map(|(position, (param, source))| {
+                Parameters::incoming(param, source, rejection, retention)
+                    .map_err(|error| error.at(SourcePosition::Parameter(position)))
+            });
         receiver.into_iter().map(Ok).chain(params).collect()
     }
 

@@ -1,0 +1,24 @@
+error[E0277]: `Counter` can't cross BoltFFI as `&mut`
+ --> tests/diagnostics/classes/mutable_class_parameter_on_thread_safe_class.rs:6:1
+  |
+6 | #[boltffi::export]
+  | ^^^^^^^^^^^^^^^^^^ not passable as `&mut`
+  |
+help: the trait `boltffi::__private::crossing::CrossesByMut<_>` is not implemented for `Counter`
+ --> tests/diagnostics/classes/mutable_class_parameter_on_thread_safe_class.rs:3:1
+  |
+3 | pub struct Counter {
+  | ^^^^^^^^^^^^^^^^^^
+  = note: a `&mut` class parameter needs `#[export(single_threaded)]` on the class's struct or enum, since a thread-safe class can be borrowed from many threads at once
+  = note: a type BoltFFI doesn't know needs `#[data]`, `#[error]`, `#[export]` or `custom_type!`
+  = help: the following other types implement trait `boltffi::__private::crossing::CrossesByMut<Home>`:
+            `(A, B)` implements `boltffi::__private::crossing::CrossesByMut<Home>`
+            `(A, B, C)` implements `boltffi::__private::crossing::CrossesByMut<Home>`
+            `(A, B, C, D)` implements `boltffi::__private::crossing::CrossesByMut<Home>`
+            `(A, B, C, D, E)` implements `boltffi::__private::crossing::CrossesByMut<Home>`
+            `(A, B, C, D, E, F)` implements `boltffi::__private::crossing::CrossesByMut<Home>`
+            `(A, B, C, D, E, F, G)` implements `boltffi::__private::crossing::CrossesByMut<Home>`
+            `(A, B, C, D, E, F, G, H)` implements `boltffi::__private::crossing::CrossesByMut<Home>`
+            `(A,)` implements `boltffi::__private::crossing::CrossesByMut<Home>`
+          and $N others
+  = note: this error originates in the attribute macro `boltffi::export` (in Nightly builds, run with -Z macro-backtrace for more info)

@@ -37,7 +37,7 @@ pub(crate) enum Capture {
 pub(crate) fn item_tokens(
     item: &TokenStream,
     capture: Capture,
-    captured: &Result<Fragments, String>,
+    captured: &Result<Fragments, syn::Error>,
 ) -> TokenStream {
     let Ok(item) = syn::parse2::<syn::Item>(item.clone()) else {
         return TokenStream::new();
@@ -78,7 +78,7 @@ pub(crate) fn item_tokens(
     }
 }
 
-fn frames(captured: &Result<Fragments, String>, name: &str) -> TokenStream {
+fn frames(captured: &Result<Fragments, syn::Error>, name: &str) -> TokenStream {
     match captured {
         Ok(fragments) => fragments
             .iter()
@@ -94,7 +94,7 @@ fn frames(captured: &Result<Fragments, String>, name: &str) -> TokenStream {
                 _ => record_tokens(fragment, slots),
             })
             .collect(),
-        Err(reason) => unsupported_tokens(name, reason),
+        Err(reason) => unsupported_tokens(name, &reason.to_string()),
     }
 }
 
@@ -104,42 +104,32 @@ pub(crate) fn fragments(
     item: &syn::Item,
     capture: &Capture,
     error: bool,
-) -> Result<Fragments, String> {
-    let failed = |error: boltffi_scan::ScanError| error.to_string();
+) -> Result<Fragments, boltffi_scan::ScanError> {
     if let (Some(declaration), Capture::Class(marker_args)) = (ClassDeclaration::of(item), capture)
     {
         return capture_class(declaration, marker_args.clone())
-            .map(|captured| vec![(SourceFragment::Class(captured.def), captured.slots)])
-            .map_err(failed);
+            .map(|captured| vec![(SourceFragment::Class(captured.def), captured.slots)]);
     }
     match item {
         syn::Item::Struct(item) if error => capture_error_struct(item)
-            .map(|captured| vec![(SourceFragment::Record(captured.def), captured.slots)])
-            .map_err(failed),
+            .map(|captured| vec![(SourceFragment::Record(captured.def), captured.slots)]),
         syn::Item::Enum(item) if error => capture_error_enum(item)
-            .map(|captured| vec![(SourceFragment::Enum(captured.def), captured.slots)])
-            .map_err(failed),
+            .map(|captured| vec![(SourceFragment::Enum(captured.def), captured.slots)]),
         syn::Item::Struct(item) => capture_struct(item)
-            .map(|captured| vec![(SourceFragment::Record(captured.def), captured.slots)])
-            .map_err(failed),
+            .map(|captured| vec![(SourceFragment::Record(captured.def), captured.slots)]),
         syn::Item::Enum(item) => capture_enum(item)
-            .map(|captured| vec![(SourceFragment::Enum(captured.def), captured.slots)])
-            .map_err(failed),
+            .map(|captured| vec![(SourceFragment::Enum(captured.def), captured.slots)]),
         syn::Item::Fn(item) => capture_function(item)
-            .map(|captured| vec![(SourceFragment::Function(captured.def), captured.slots)])
-            .map_err(failed),
+            .map(|captured| vec![(SourceFragment::Function(captured.def), captured.slots)]),
         syn::Item::Trait(item) => capture_trait(item)
-            .map(|captured| vec![(SourceFragment::Trait(captured.def), captured.slots)])
-            .map_err(failed),
+            .map(|captured| vec![(SourceFragment::Trait(captured.def), captured.slots)]),
         syn::Item::Const(item) => capture_constant(item)
-            .map(|captured| vec![(SourceFragment::Constant(captured.def), captured.slots)])
-            .map_err(failed),
+            .map(|captured| vec![(SourceFragment::Constant(captured.def), captured.slots)]),
         syn::Item::Impl(item) => {
             let captured = match capture {
                 Capture::ClassMethods => capture_class_methods(item),
                 _ => capture_methods(item),
-            }
-            .map_err(failed)?;
+            }?;
             Ok(vec![(
                 SourceFragment::Methods {
                     target: captured.target,
@@ -156,7 +146,7 @@ pub(crate) fn fragments(
     }
 }
 
-pub(crate) fn interned_string_pool_tokens(captured: &Result<Fragments, String>) -> TokenStream {
+pub(crate) fn interned_string_pool_tokens(captured: &Result<Fragments, syn::Error>) -> TokenStream {
     if proc_macro_crate::crate_name("boltffi").is_err() {
         return TokenStream::new();
     }
@@ -207,7 +197,7 @@ pub(crate) fn scaffolding_tokens() -> TokenStream {
     };
     quote! {
         #[doc(hidden)]
-        pub enum __BoltffiTag {}
+        pub enum BoltffiScaffolding {}
         #[doc(hidden)]
         pub struct __BoltffiCustom<ReprHome: ?::core::marker::Sized>(
             ::core::marker::PhantomData<ReprHome>,
@@ -342,7 +332,7 @@ fn frame_tokens(json: TokenStream, slots: &[boltffi_scan::SlotSource]) -> TokenS
 
 pub(crate) fn custom_ffi_tokens(
     item: &TokenStream,
-    captured: &Result<Fragments, String>,
+    captured: &Result<Fragments, syn::Error>,
 ) -> TokenStream {
     let Ok(item) = syn::parse2::<syn::ItemImpl>(item.clone()) else {
         return unsupported_tokens("custom_ffi", "custom_ffi impl did not parse");
@@ -359,7 +349,7 @@ pub(crate) fn custom_ffi_tokens(
 
 pub(crate) fn custom_type_tokens(
     item: &TokenStream,
-    captured: &Result<Fragments, String>,
+    captured: &Result<Fragments, syn::Error>,
 ) -> TokenStream {
     let Ok(spec) = crate::custom::r#type::parse_spec(item.clone().into()) else {
         return unsupported_tokens("custom_type!", "custom_type! spec did not parse");
@@ -371,12 +361,12 @@ pub(crate) fn custom_type_tokens(
     quote! {
         #[allow(deprecated)]
         const _: () = {
-            impl #facade::__private::capture::TypeInfo<crate::__BoltffiTag> for #remote {
+            impl #facade::__private::capture::TypeInfo<crate::BoltffiScaffolding> for #remote {
                 const MODULE: &'static str = ::core::module_path!();
                 const NAME: &'static str = #name;
             }
 
-            impl #facade::__private::capture::TypeDesc<crate::__BoltffiTag> for #remote {
+            impl #facade::__private::capture::TypeDesc<crate::BoltffiScaffolding> for #remote {
                 const DESC: #facade::__private::capture::DescBuf =
                     #facade::__private::capture::DescBuf::declared(::core::module_path!(), #name);
             }

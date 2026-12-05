@@ -13,7 +13,9 @@ use quote::{ToTokens, format_ident, quote, quote_spanned};
 use crate::capture::{self, Capture, Fragments};
 use crate::expansion::{
     contract::Expansion,
+    error::Error,
     expander::{ExpandedSurface, Expander},
+    location,
 };
 
 pub static NUMBERING: AtomicUsize = AtomicUsize::new(0);
@@ -98,18 +100,26 @@ impl Build {
     }
 }
 
-pub fn start(kind: Kind, item: TokenStream, captured: &Result<Fragments, String>) -> TokenStream {
+pub fn start(
+    kind: Kind,
+    item: TokenStream,
+    captured: &Result<Fragments, syn::Error>,
+) -> TokenStream {
     let parsed = syn::parse2::<syn::Item>(item.clone()).ok();
     let declared = declared_name(kind, parsed.as_ref(), &item);
     if let Some(name) = declared.as_ref().filter(|name| is_builtin_name(name)) {
-        return compile_error(&format!(
-            "a declared type named `{name}` shadows the builtin `{name}`, which every signature \
-             spelling `{name}` crosses as; rename the type"
-        ));
+        return syn::Error::new(
+            name.span(),
+            format!(
+                "BoltFFI: a declared type named `{name}` shadows the builtin `{name}`, which every \
+                 signature spelling `{name}` crosses as; rename the type"
+            ),
+        )
+        .to_compile_error();
     }
     let scaffolded = (kind != Kind::Pool).then(|| {
         quote! {
-            const _: ::core::marker::PhantomData<crate::__BoltffiTag> = ::core::marker::PhantomData;
+            const _: ::core::marker::PhantomData<crate::BoltffiScaffolding> = ::core::marker::PhantomData;
         }
     });
     let unique = declared.as_ref().map(unique_name_marker);
@@ -124,13 +134,11 @@ pub fn start(kind: Kind, item: TokenStream, captured: &Result<Fragments, String>
             #codecs
         };
     }
-    let expanded = match kind.expands() {
-        true => captured
-            .as_ref()
-            .map_err(Clone::clone)
-            .and_then(|fragments| expand(kind, fragments, parsed.as_ref()))
+    let expanded = match (kind.expands(), captured) {
+        (_, Err(error)) => error.to_compile_error(),
+        (true, Ok(fragments)) => expand(kind, fragments, parsed.as_ref())
             .unwrap_or_else(|message| compile_error(&message)),
-        false => TokenStream::new(),
+        (false, Ok(_)) => TokenStream::new(),
     };
     quote! {
         #scaffolded
@@ -143,7 +151,7 @@ pub fn fragments(
     kind: Kind,
     attribute: &TokenStream,
     item: &TokenStream,
-) -> Result<Fragments, String> {
+) -> Result<Fragments, syn::Error> {
     match kind {
         Kind::Pool => boltffi_scan::capture_interned_string_pool(item.clone())
             .map(|pool| {
@@ -155,21 +163,20 @@ pub fn fragments(
                     Vec::new(),
                 )]
             })
-            .map_err(|error| error.to_string()),
+            .map_err(|error| refusal(&error)),
         Kind::CustomType => boltffi_scan::capture_custom(item.clone())
             .map(|captured| vec![(SourceFragment::Custom(captured.def), captured.slots)])
-            .map_err(|error| error.to_string()),
+            .map_err(|error| refusal(&error)),
         Kind::CustomFfi => {
-            let item =
-                syn::parse2::<syn::ItemImpl>(item.clone()).map_err(|error| error.to_string())?;
+            let item = syn::parse2::<syn::ItemImpl>(item.clone()).map_err(prefixed)?;
             boltffi_scan::capture_custom_ffi(&item)
                 .map(|captured| vec![(SourceFragment::Custom(captured.def), captured.slots)])
-                .map_err(|error| error.to_string())
+                .map_err(|error| refusal(&error))
         }
         _ => {
-            let parsed =
-                syn::parse2::<syn::Item>(item.clone()).map_err(|error| error.to_string())?;
+            let parsed = syn::parse2::<syn::Item>(item.clone()).map_err(prefixed)?;
             capture::fragments(&parsed, &kind.capture(attribute), kind == Kind::Error)
+                .map_err(|error| refusal(&error))
         }
     }
 }
@@ -367,7 +374,7 @@ fn declared_name(kind: Kind, item: Option<&syn::Item>, tokens: &TokenStream) -> 
 
 fn unique_name_marker(name: &syn::Ident) -> TokenStream {
     let bare = name.to_string().trim_start_matches("r#").to_owned();
-    let marker = format_ident!("__boltffi_declared_{bare}");
+    let marker = format_ident!("{bare}_is_declared_twice_for_BoltFFI");
     quote! {
         #[doc(hidden)]
         #[allow(non_local_definitions)]
@@ -389,8 +396,13 @@ fn render(
     shallow: &HashSet<String>,
     item: Option<&syn::Item>,
 ) -> Result<TokenStream, String> {
-    let native = render_surface::<Native>(kind, contract, selected, shallow)?;
-    let wasm32 = render_surface::<Wasm32>(kind, contract, selected, shallow)?;
+    let surfaces = render_surface::<Native>(kind, contract, selected, shallow).and_then(|native| {
+        render_surface::<Wasm32>(kind, contract, selected, shallow).map(|wasm32| (native, wasm32))
+    });
+    let (native, wasm32) = match surfaces {
+        Ok(surfaces) => surfaces,
+        Err(error) => return Ok(location::compile_error(item, &error)),
+    };
     let Some(module) = item.and_then(|item| invocation_module(kind, item)) else {
         return Ok(quote! {
             #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
@@ -528,10 +540,9 @@ fn render_surface<S: ExpandedSurface>(
     contract: &SourceContract,
     selected: &[String],
     shallow: &HashSet<String>,
-) -> Result<TokenStream, String> {
+) -> Result<TokenStream, Error> {
     let selection = selected.iter().cloned().collect::<HashSet<_>>();
-    let lowered =
-        lower_invocation::<S>(contract, &selection, shallow).map_err(|error| error.to_string())?;
+    let lowered = lower_invocation::<S>(contract, &selection, shallow)?;
     let expansion = Expansion::invocation(&lowered).with_lookup_traits(contract);
     let expander = Expander::invocation(contract, selected.iter().cloned());
     let expander = match kind {
@@ -551,12 +562,10 @@ fn render_surface<S: ExpandedSurface>(
                 } else {
                     expander.enumeration_runtime(&EnumId::new(id.clone()), &expansion)
                 };
-                runtime.map_err(|error| error.to_string())
+                runtime.map_err(|error| error.in_declaration(id))
             })
             .collect(),
-        Kind::Export | Kind::ExportMethods | Kind::DataImpl => expander
-            .surface(&expansion)
-            .map_err(|error| error.to_string()),
+        Kind::Export | Kind::ExportMethods | Kind::DataImpl => expander.surface(&expansion),
         Kind::CustomFfi | Kind::CustomType | Kind::Pool => Ok(TokenStream::new()),
     }
 }
@@ -568,4 +577,16 @@ fn crate_name() -> Result<String, String> {
 fn compile_error(message: &str) -> TokenStream {
     let message = format!("BoltFFI: {message}");
     quote_spanned! { Span::call_site() => compile_error!(#message); }
+}
+
+fn refusal(error: &boltffi_scan::ScanError) -> syn::Error {
+    let message = format!("BoltFFI: {error}");
+    match error.location() {
+        Some(location) => syn::Error::new_spanned(location.tokens(), message),
+        None => syn::Error::new(Span::call_site(), message),
+    }
+}
+
+fn prefixed(error: syn::Error) -> syn::Error {
+    syn::Error::new(error.span(), format!("BoltFFI: {error}"))
 }

@@ -12,8 +12,9 @@ use std::collections::{HashMap, HashSet};
 use boltffi_ast::{
     BuiltinType, ClassDef, ClassId, CompiledRecord, ConstantDef, ConstantOwner, CustomRemotePath,
     CustomRemoteType, CustomTypeConverter, CustomTypeDef, DocComment, EnumDef, EnumId, FieldDef,
-    FunctionDef, MethodDef, NamePart, PackageInfo, Path, PathRoot, PathSegment, Primitive,
-    RecordDef, RecordId, ReturnDef, SourceContract, StreamDef, TraitDef, TypeExpr, VariantPayload,
+    FunctionDef, MethodDef, NamePart, PackageInfo, ParameterDef, Path, PathRoot, PathSegment,
+    Primitive, RecordDef, RecordId, ReturnDef, SourceContract, StreamDef, TraitDef, TypeExpr,
+    VariantPayload,
 };
 use serde::{Deserialize, Serialize};
 
@@ -94,16 +95,32 @@ pub enum SourceFragment {
     },
 }
 
+fn checks_alone(type_expr: &TypeExpr) -> bool {
+    match type_expr {
+        TypeExpr::Option(inner) => checks_alone(inner),
+        TypeExpr::Primitive(_) | TypeExpr::String | TypeExpr::Str => true,
+        _ => false,
+    }
+}
+
 impl SourceFragment {
     fn discard_defaults(&mut self) {
         let fields = |fields: &mut [FieldDef]| {
-            fields.iter_mut().for_each(|field| field.default = None);
+            fields
+                .iter_mut()
+                .filter(|field| !checks_alone(&field.type_expr))
+                .for_each(|field| field.default = None);
+        };
+        let parameters = |parameters: &mut [ParameterDef]| {
+            parameters
+                .iter_mut()
+                .filter(|parameter| !checks_alone(&parameter.type_expr))
+                .for_each(|parameter| parameter.default = None);
         };
         let methods = |methods: &mut [MethodDef]| {
             methods
                 .iter_mut()
-                .flat_map(|method| method.parameters.iter_mut())
-                .for_each(|parameter| parameter.default = None);
+                .for_each(|method| parameters(&mut method.parameters));
         };
         match self {
             Self::Record(def) => {
@@ -119,10 +136,7 @@ impl SourceFragment {
                     });
                 methods(&mut def.methods);
             }
-            Self::Function(def) => def
-                .parameters
-                .iter_mut()
-                .for_each(|parameter| parameter.default = None),
+            Self::Function(def) => parameters(&mut def.parameters),
             Self::Class(def) => methods(&mut def.methods),
             Self::Trait(def) => methods(&mut def.methods),
             Self::Methods {

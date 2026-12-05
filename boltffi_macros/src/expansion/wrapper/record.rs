@@ -1,5 +1,5 @@
 use boltffi_ast::{FieldDef, RecordDef, ReprItem};
-use boltffi_binding::{CanonicalName, EncodedFieldDecl, FieldKey, RecordDecl};
+use boltffi_binding::{CanonicalName, EncodedFieldDecl, FieldKey, RecordDecl, SourcePosition};
 use proc_macro2::TokenStream;
 use quote::quote;
 use syn::Type;
@@ -80,6 +80,11 @@ impl<'expansion, 'lowered, S: boltffi_binding::SurfaceLower> Record<'expansion, 
                 const FIELDS: &'static [::core::option::Option<#crossing::FieldLayout>] =
                     #field_layouts;
             }
+
+            const _: () = {
+                fn copied<Record, Decision: #crossing::Copied<Record>>() {}
+                let _ = copied::<#record, #crossing::Decided<{ #declared::CROSSES_AS_MEMORY }>>;
+            };
 
             #packed
 
@@ -181,8 +186,11 @@ impl<'expansion, 'lowered, S: boltffi_binding::SurfaceLower> Record<'expansion, 
                     .fields
                     .iter()
                     .zip(binding.fields())
-                    .try_for_each(|(source, binding)| {
-                        EncodedField { source, binding }.require_supported()
+                    .enumerate()
+                    .try_for_each(|(position, (source, binding))| {
+                        EncodedField { source, binding }
+                            .require_supported()
+                            .map_err(|error| error.at(SourcePosition::Field(position)))
                     })
             }
         }

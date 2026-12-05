@@ -26,7 +26,7 @@ pub use custom::{CustomWayOf, Representation};
 pub use direct::{Direct, Number, NumberWay};
 pub use direct_enum::{DirectEnum, Discriminated, OptionalEnum};
 pub use direct_record::{
-    Choose, Decided, DeclaredRecord, DirectRecord, FieldLayout, MemoryLayout, Repr,
+    Choose, Copied, Decided, DeclaredRecord, DirectRecord, FieldLayout, MemoryLayout, Repr,
 };
 pub use direct_vec::{DirectSlice, DirectSliceMut, DirectVec};
 pub use encoded::{Encoded, EncodedSlice};
@@ -53,6 +53,12 @@ pub use void::Void;
 ///
 /// `Home` is where the decision was rendered: `Self` for a declared type,
 /// the declaring crate's anchor for a custom type, `()` for a builtin.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not declared for BoltFFI",
+    label = "not declared",
+    note = "add `#[data]` or `#[error]` to a record or enum, `#[export]` to a class, or declare a \
+            foreign type with `custom_type!`"
+)]
 pub trait Crosses<Home>: Sized {
     type As: Crossing<Value = Self>;
 
@@ -107,16 +113,34 @@ pub type LentRef<Home, T> = <<T as CrossesByRef<Home>>::As as LendingRef>::Lent;
 pub type HeldMut<Home, T> = <<T as CrossesByMut<Home>>::As as CrossingMut>::Held;
 
 /// The way `Vec<Self>` crosses.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not declared for BoltFFI",
+    label = "not declared",
+    note = "add `#[data]` or `#[error]` to a record or enum, `#[export]` to a class, or declare a \
+            foreign type with `custom_type!`"
+)]
 pub trait CrossesInSequence<Home>: Sized {
     type As: Crossing<Value = Vec<Self>>;
 }
 
 /// The way `Option<Self>` crosses.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not declared for BoltFFI",
+    label = "not declared",
+    note = "add `#[data]` or `#[error]` to a record or enum, `#[export]` to a class, or declare a \
+            foreign type with `custom_type!`"
+)]
 pub trait CrossesInOption<Home>: Sized {
     type As: Crossing<Value = Option<Self>>;
 }
 
 /// The way `Self` crosses as the item of a stream, a batch at a time.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not declared for BoltFFI",
+    label = "not declared",
+    note = "add `#[data]` or `#[error]` to a record or enum, `#[export]` to a class, or declare a \
+            foreign type with `custom_type!`"
+)]
 pub trait CrossesInStream<Home>: Sized {
     type As: CrossingBatch<Value = Self>;
 
@@ -140,16 +164,34 @@ pub trait CrossesInStream<Home>: Sized {
 }
 
 /// The way `&[Self]` crosses as a Rust function's parameter.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not declared for BoltFFI",
+    label = "not declared",
+    note = "add `#[data]` or `#[error]` to a record or enum, `#[export]` to a class, or declare a \
+            foreign type with `custom_type!`"
+)]
 pub trait CrossesInSlice<Home>: Sized {
     type As: CrossingRef<Target = [Self]>;
 }
 
 /// The way `&mut [Self]` crosses as a Rust function's parameter.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not declared for BoltFFI",
+    label = "not declared",
+    note = "add `#[data]` or `#[error]` to a record or enum, `#[export]` to a class, or declare a \
+            foreign type with `custom_type!`"
+)]
 pub trait CrossesInSliceMut<Home>: Sized {
     type As: CrossingMut<Target = [Self]>;
 }
 
 /// The way `&Self` crosses as a Rust function's parameter.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not declared for BoltFFI",
+    label = "not declared",
+    note = "add `#[data]` or `#[error]` to a record or enum, `#[export]` to a class, or declare a \
+            foreign type with `custom_type!`"
+)]
 pub trait CrossesByRef<Home> {
     type As: CrossingRef<Target = Self>;
 
@@ -203,6 +245,13 @@ pub trait CrossesByRef<Home> {
 }
 
 /// The way `&mut Self` crosses as a Rust function's parameter.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` can't cross BoltFFI as `&mut`",
+    label = "not passable as `&mut`",
+    note = "a `&mut` class parameter needs `#[export(single_threaded)]` on the class's struct or \
+            enum, since a thread-safe class can be borrowed from many threads at once",
+    note = "a type BoltFFI doesn't know needs `#[data]`, `#[error]`, `#[export]` or `custom_type!`"
+)]
 pub trait CrossesByMut<Home> {
     type As: CrossingMut<Target = Self>;
 

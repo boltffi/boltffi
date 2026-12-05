@@ -68,6 +68,14 @@ impl std::fmt::Display for DecodeError {
 
 pub type DecodeResult<T> = Result<(T, usize), DecodeError>;
 
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not declared for BoltFFI",
+    label = "not declared",
+    note = "add `#[data]` or `#[error]` to a record or enum, or declare a foreign type with \
+            `custom_type!`",
+    note = "a class or callback trait object crosses only on its own, not in a field or inside a \
+            `Vec`, tuple, or map"
+)]
 pub trait WireDecode<Home = ()>: Sized {
     fn decode_from(buf: &[u8]) -> DecodeResult<Self>;
 }

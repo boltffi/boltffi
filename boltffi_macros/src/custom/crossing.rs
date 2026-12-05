@@ -7,7 +7,7 @@ use crate::expansion::crossing::encoded_roles;
 pub fn tokens(custom: &Type, repr: &Type) -> TokenStream {
     let crossing = quote! { ::boltffi::__private::crossing };
     let wire = quote! { ::boltffi::__private::wire };
-    let tag = quote! { crate::__BoltffiTag };
+    let tag = quote! { crate::BoltffiScaffolding };
     let encoded_roles = encoded_roles(&quote! { #custom }, &tag);
     let conversions = quote! { ::boltffi::__private::CustomType<#tag> };
     let repr_way = quote! { <#repr as #crossing::Crosses<ReprHome>>::As };

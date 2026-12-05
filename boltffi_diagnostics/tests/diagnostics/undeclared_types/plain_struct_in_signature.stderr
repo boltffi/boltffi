@@ -1,0 +1,23 @@
+error[E0277]: `Point` is not declared for BoltFFI
+ --> tests/diagnostics/undeclared_types/plain_struct_in_signature.rs:8:1
+  |
+8 | #[boltffi::export]
+  | ^^^^^^^^^^^^^^^^^^ not declared
+  |
+help: the trait `boltffi::__private::crossing::Crosses<_>` is not implemented for `Point`
+ --> tests/diagnostics/undeclared_types/plain_struct_in_signature.rs:3:1
+  |
+3 | pub struct Point {
+  | ^^^^^^^^^^^^^^^^
+  = note: add `#[data]` or `#[error]` to a record or enum, `#[export]` to a class, or declare a foreign type with `custom_type!`
+  = help: the following other types implement trait `boltffi::__private::crossing::Crosses<Home>`:
+            `()` implements `boltffi::__private::crossing::Crosses<()>`
+            `(A, B)` implements `boltffi::__private::crossing::Crosses<Home>`
+            `(A, B, C)` implements `boltffi::__private::crossing::Crosses<Home>`
+            `(A, B, C, D)` implements `boltffi::__private::crossing::Crosses<Home>`
+            `(A, B, C, D, E)` implements `boltffi::__private::crossing::Crosses<Home>`
+            `(A, B, C, D, E, F)` implements `boltffi::__private::crossing::Crosses<Home>`
+            `(A, B, C, D, E, F, G)` implements `boltffi::__private::crossing::Crosses<Home>`
+            `(A, B, C, D, E, F, G, H)` implements `boltffi::__private::crossing::Crosses<Home>`
+          and $N others
+  = note: this error originates in the attribute macro `boltffi::export` (in Nightly builds, run with -Z macro-backtrace for more info)

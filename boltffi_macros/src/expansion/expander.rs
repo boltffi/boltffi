@@ -336,17 +336,20 @@ impl<'expansion, 'lowered> SurfaceExpander<'expansion, 'lowered> {
             .traits
             .iter()
             .filter(|source| self.selected(source.id.as_str()))
-            .map(|source| match self.expansion {
-                ExpansionSurface::Native(expansion) => {
-                    wrapper::callback::Trait::new(expansion.callback_trait(source)?, expansion)
-                        .with_trait_object_impls(self.trait_object_impls(source))
-                        .render()
+            .map(|source| {
+                match self.expansion {
+                    ExpansionSurface::Native(expansion) => {
+                        wrapper::callback::Trait::new(expansion.callback_trait(source)?, expansion)
+                            .with_trait_object_impls(self.trait_object_impls(source))
+                            .render()
+                    }
+                    ExpansionSurface::Wasm32(expansion) => {
+                        wrapper::callback::Trait::new(expansion.callback_trait(source)?, expansion)
+                            .with_trait_object_impls(self.trait_object_impls(source))
+                            .render()
+                    }
                 }
-                ExpansionSurface::Wasm32(expansion) => {
-                    wrapper::callback::Trait::new(expansion.callback_trait(source)?, expansion)
-                        .with_trait_object_impls(self.trait_object_impls(source))
-                        .render()
-                }
+                .map_err(|error| error.in_declaration(&source.id))
             })
             .collect()
     }
@@ -405,26 +408,28 @@ impl<'expansion, 'lowered> SurfaceExpander<'expansion, 'lowered> {
             .iter()
             .filter(|source| self.selected(source.id.as_str()))
             .map(|source| {
-                let (class, crossings) = match self.expansion {
-                    ExpansionSurface::Native(expansion) => (
-                        wrapper::class::Class::new(expansion.class(source)?, expansion)
-                            .extending(self.extends_classes)
-                            .render()?,
-                        self.class_crossings::<Native>(source)?,
-                    ),
-                    ExpansionSurface::Wasm32(expansion) => (
-                        wrapper::class::Class::new(expansion.class(source)?, expansion)
-                            .extending(self.extends_classes)
-                            .render()?,
-                        self.class_crossings::<Wasm32>(source)?,
-                    ),
-                };
-                Ok(quote! {
-                    #class
-                    #crossings
-                })
+                match self.expansion {
+                    ExpansionSurface::Native(expansion) => self.class(source, expansion),
+                    ExpansionSurface::Wasm32(expansion) => self.class(source, expansion),
+                }
+                .map_err(|error| error.in_declaration(&source.id))
             })
             .collect()
+    }
+
+    fn class<S: wrapper::export::ExportSurface>(
+        &self,
+        source: &ClassDef,
+        expansion: &Expansion<'lowered, S>,
+    ) -> Result<TokenStream, Error> {
+        let class = wrapper::class::Class::new(expansion.class(source)?, expansion)
+            .extending(self.extends_classes)
+            .render()?;
+        let crossings = self.class_crossings::<S>(source)?;
+        Ok(quote! {
+            #class
+            #crossings
+        })
     }
 
     fn class_crossings<S: SurfaceLower>(&self, source: &ClassDef) -> Result<TokenStream, Error> {
@@ -517,13 +522,16 @@ impl<'expansion, 'lowered> SurfaceExpander<'expansion, 'lowered> {
             .functions
             .iter()
             .filter(|source| self.selected(source.id.as_str()))
-            .map(|source| match self.expansion {
-                ExpansionSurface::Native(expansion) => {
-                    wrapper::export::Export::function(expansion.function(source)?, expansion)
+            .map(|source| {
+                match self.expansion {
+                    ExpansionSurface::Native(expansion) => {
+                        wrapper::export::Export::function(expansion.function(source)?, expansion)
+                    }
+                    ExpansionSurface::Wasm32(expansion) => {
+                        wrapper::export::Export::function(expansion.function(source)?, expansion)
+                    }
                 }
-                ExpansionSurface::Wasm32(expansion) => {
-                    wrapper::export::Export::function(expansion.function(source)?, expansion)
-                }
+                .map_err(|error| error.in_declaration(&source.id))
             })
             .collect()
     }
@@ -625,9 +633,13 @@ mod tests {
         .for_each(|result| {
             assert!(matches!(
                 result,
-                Err(crate::expansion::error::Error::UnsupportedExpansion(
-                    "owned class parameters require a synchronous callback method"
-                ))
+                Err(crate::expansion::error::Error::Located(cause, location))
+                    if matches!(
+                        *cause,
+                        crate::expansion::error::Error::UnsupportedExpansion(
+                            "owned class parameters require a synchronous callback method"
+                        )
+                    ) && location.declaration() == Some("demo::Receiver")
             ));
         });
     }
@@ -1053,7 +1065,11 @@ mod tests {
             let crate_type = self.output.manifest_section();
             format!(
                 "[package]\nname = \"generated_expander_check\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n[workspace]\n{crate_type}\n[dependencies]\nboltffi = {{ path = \"{}\" }}\n",
-                workspace_root().join("boltffi").display()
+                workspace_root()
+                    .join("boltffi")
+                    .display()
+                    .to_string()
+                    .replace('\\', "/")
             )
         }
     }

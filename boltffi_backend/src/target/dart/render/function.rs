@@ -230,6 +230,19 @@ impl Function {
                 let default_value = parameter.meta().default();
                 let (dart_parameter, default) = match parameter.payload() {
                     IncomingParam::Value(plan) => {
+                        if completion.is_some()
+                            && matches!(
+                                plan,
+                                ParamPlan::Direct {
+                                    ty: DirectValueType::Record(_),
+                                    receive: Receive::ByMutRef,
+                                }
+                            )
+                        {
+                            return super::super::unsupported(
+                                "asynchronous mutable direct record parameter",
+                            );
+                        }
                         let dart_parameter = render_parameter(
                             Name::new(parameter.name()).lower_camel()?,
                             plan,
@@ -1040,7 +1053,7 @@ fn render_direct_argument(
                 (Receive::ByMutRef, ParameterGroup::Value(index)) => {
                     let record = OutPointer::from_index(*index, function)?;
                     let storage = format!("_l${}Storage", value.trim_start_matches("this"));
-                    Ok(DartArgument::new(
+                    Ok(DartArgument::with_cleanup(
                         vec![
                             record.allocation(&storage)?,
                             format!("{recv}_m$writeStruct({storage}.ptr);"),
@@ -1419,16 +1432,9 @@ fn render_sync_call(
 }
 
 fn reserved_cancellation_token_name(parameters: &[Parameter]) -> Result<Identifier> {
-    const CANDIDATES: &[&str] = &["cancellationToken", "boltCancellationToken"];
-    for candidate in CANDIDATES {
-        if parameters
-            .iter()
-            .all(|parameter| parameter.name().as_str() != *candidate)
-        {
-            return Identifier::parse(*candidate);
-        }
-    }
-    Identifier::parse("boltCancellationToken$")
+    Identifier::parse(super::super::name_style::cancellation_token_name(
+        parameters.iter().map(|p| p.name().as_str()),
+    ))
 }
 
 fn render_async_call(

@@ -66,7 +66,9 @@ use crate::{BindingError, Bindings, CanonicalName, Decl, PackageInfo};
 
 pub use self::callable::{lower_param, lower_return};
 pub use self::callbacks::has_local_protocol;
-pub use self::error::{DeclarationFamily, LowerError, LowerErrorKind, UnsupportedType};
+pub use self::error::{
+    DeclarationFamily, LowerError, LowerErrorKind, SourceLocation, SourcePosition, UnsupportedType,
+};
 pub use self::records::RecordCrossing;
 pub use self::streams::lower_stream_item;
 pub use self::surface::SurfaceLower;

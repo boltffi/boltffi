@@ -1,0 +1,7 @@
+error: `#[data]` on an `impl` block is written `#[data(impl)]`
+ --> tests/diagnostics/records/data_on_an_impl.rs:5:1
+  |
+5 | #[boltffi::data]
+  | ^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the attribute macro `boltffi::data` (in Nightly builds, run with -Z macro-backtrace for more info)

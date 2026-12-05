@@ -1,0 +1,24 @@
+error[E0277]: `E` is not declared for BoltFFI
+ --> tests/diagnostics/errors/undeclared_error_struct.rs:3:1
+  |
+3 | #[boltffi::export]
+  | ^^^^^^^^^^^^^^^^^^ not declared
+  |
+help: the trait `boltffi::__private::wire::encode::WireEncode<_>` is not implemented for `E`
+ --> tests/diagnostics/errors/undeclared_error_struct.rs:2:1
+  |
+2 | pub struct E;
+  | ^^^^^^^^^^^^
+  = note: add `#[data]` or `#[error]` to a record or enum, or declare a foreign type with `custom_type!`
+  = note: a class or callback trait object crosses only on its own, not in a field or inside a `Vec`, tuple, or map
+  = help: the following other types implement trait `boltffi::__private::wire::encode::WireEncode<Home>`:
+            `&T` implements `boltffi::__private::wire::encode::WireEncode<Home>`
+            `()` implements `boltffi::__private::wire::encode::WireEncode`
+            `(A, B)` implements `boltffi::__private::wire::encode::WireEncode<(HA, HB)>`
+            `(A, B, C)` implements `boltffi::__private::wire::encode::WireEncode<(HA, HB, HC)>`
+            `(A, B, C, D)` implements `boltffi::__private::wire::encode::WireEncode<(HA, HB, HC, HD)>`
+            `(A, B, C, D, E)` implements `boltffi::__private::wire::encode::WireEncode<(HA, HB, HC, HD, HE)>`
+            `(A, B, C, D, E, F)` implements `boltffi::__private::wire::encode::WireEncode<(HA, HB, HC, HD, HE, HF)>`
+            `(A, B, C, D, E, F, G)` implements `boltffi::__private::wire::encode::WireEncode<(HA, HB, HC, HD, HE, HF, HG)>`
+          and $N others
+  = note: this error originates in the attribute macro `boltffi::export` (in Nightly builds, run with -Z macro-backtrace for more info)

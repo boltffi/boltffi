@@ -46,7 +46,7 @@ pub struct ReturnCrossing {
 }
 
 enum Way {
-    Written(TypeCrossing),
+    Written(Box<TypeCrossing>),
     Borrowed,
     Rendered {
         items: Vec<TokenStream>,
@@ -105,7 +105,7 @@ impl ReturnCrossing {
                     Some(crossing) => crossing,
                     None => Self {
                         value: success,
-                        way: Way::Written(TypeCrossing::new(parse_quote! { () })),
+                        way: Way::Written(Box::new(TypeCrossing::new(parse_quote! { () }))),
                     },
                 };
                 Ok(Some(Self {
@@ -203,12 +203,12 @@ impl ReturnCrossing {
                 wrapper::encoded::require_runtime_wire(codec.root())?;
                 match source.borrowed_value()? {
                     true => Way::Borrowed,
-                    false => Way::Written(TypeCrossing::new(Self::written(source)?)),
+                    false => Way::Written(Box::new(TypeCrossing::new(Self::written(source)?))),
                 }
             }
             ReturnPlan::ScalarOptionViaReturnSlot { primitive, .. } => {
                 source.scalar_option(*primitive)?;
-                Way::Written(TypeCrossing::new(Self::written(source)?))
+                Way::Written(Box::new(TypeCrossing::new(Self::written(source)?)))
             }
             ReturnPlan::DirectViaReturnSlot { .. }
             | ReturnPlan::DirectVecViaReturnSlot { .. }
@@ -216,7 +216,7 @@ impl ReturnCrossing {
             | ReturnPlan::HandleViaReturnSlot {
                 target: HandleTarget::Class(_),
                 ..
-            } => Way::Written(TypeCrossing::new(Self::written(source)?)),
+            } => Way::Written(Box::new(TypeCrossing::new(Self::written(source)?))),
             ReturnPlan::HandleViaReturnSlot {
                 target: target @ HandleTarget::Callback(callback),
                 carrier,

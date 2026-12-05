@@ -89,6 +89,14 @@ impl<InMemory, Encoded> Choose<InMemory, Encoded> for Decided<false> {
     type Way = Encoded;
 }
 
+/// Holds when `Record` may take the way its [`Decided`] decision picked: a
+/// record that crosses as its own memory is copied, so it must be `Copy`.
+pub trait Copied<Record> {}
+
+impl<Record: Copy> Copied<Record> for Decided<true> {}
+
+impl<Record> Copied<Record> for Decided<false> {}
+
 impl<Record: DeclaredRecord + Copy> DirectRecord<Record> {
     const MEMORY_KIND: u8 = {
         assert!(

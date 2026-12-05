@@ -136,6 +136,9 @@ impl ExportMarker {
     }
 }
 
+/// The arguments `#[export]` takes on a struct or enum that declares a class.
+pub const CLASS_EXPORT_ARGUMENTS: [&str; 2] = ["single_threaded", "thread_unsafe"];
+
 fn parse_data_impl(input: syn::parse::ParseStream<'_>) -> syn::Result<()> {
     input.parse::<syn::Token![impl]>()?;
     Ok(())
@@ -146,7 +149,7 @@ fn parse_export_args(input: syn::parse::ParseStream<'_>) -> syn::Result<ExportMa
     if !args.is_empty()
         && args
             .iter()
-            .all(|ident| ident == "single_threaded" || ident == "thread_unsafe")
+            .all(|ident| CLASS_EXPORT_ARGUMENTS.iter().any(|known| ident == known))
     {
         Ok(ExportMarker::single_threaded())
     } else {
@@ -164,6 +167,7 @@ pub(crate) fn export_marker_from_args(
         ScanError::InvalidMarker {
             attribute: format!("export({tokens})"),
         }
+        .at(&tokens)
     })
 }
 
@@ -171,6 +175,7 @@ fn invalid(attr: &syn::Attribute) -> ScanError {
     ScanError::InvalidMarker {
         attribute: crate::spelling::attr(attr),
     }
+    .at(attr)
 }
 
 #[cfg(test)]
@@ -259,13 +264,15 @@ mod tests {
     #[test]
     fn rejects_unknown_marker_arguments() {
         assert_eq!(
-            Marker::detect(&struct_attrs("#[data(foo)] struct S { x: i32 }")),
+            crate::error::unlocated(Marker::detect(&struct_attrs(
+                "#[data(foo)] struct S { x: i32 }"
+            ))),
             Err(ScanError::InvalidMarker {
                 attribute: "data(foo)".to_owned()
             })
         );
         assert_eq!(
-            Marker::detect(&fn_attrs("#[export(foo)] fn f() {}")),
+            crate::error::unlocated(Marker::detect(&fn_attrs("#[export(foo)] fn f() {}"))),
             Err(ScanError::InvalidMarker {
                 attribute: "export(foo)".to_owned()
             })
@@ -341,9 +348,9 @@ mod tests {
             .into_iter()
             .for_each(|arguments| {
                 assert_eq!(
-                    Marker::detect(&struct_attrs(&format!(
+                    crate::error::unlocated(Marker::detect(&struct_attrs(&format!(
                         "#[boltffi::error({arguments})] struct ServiceError {{ message: String }}"
-                    ))),
+                    )))),
                     Err(ScanError::InvalidMarker {
                         attribute: format!("boltffi::error({arguments})"),
                     }),
@@ -391,7 +398,7 @@ mod tests {
             Ok(Some(Marker::Skip))
         );
         assert_eq!(
-            Marker::detect(&fn_attrs("#[skip(reason)] fn f() {}")),
+            crate::error::unlocated(Marker::detect(&fn_attrs("#[skip(reason)] fn f() {}"))),
             Err(ScanError::InvalidMarker {
                 attribute: "skip(reason)".to_owned()
             })

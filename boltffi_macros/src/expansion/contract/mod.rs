@@ -294,7 +294,11 @@ mod tests {
         fn manifest(&self) -> String {
             format!(
                 "[package]\nname = \"generated_wrapper_check\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n[workspace]\n\n[dependencies]\nboltffi = {{ path = \"{}\" }}\n",
-                workspace_root().join("boltffi").display()
+                workspace_root()
+                    .join("boltffi")
+                    .display()
+                    .to_string()
+                    .replace('\\', "/")
             )
         }
     }
@@ -3059,8 +3063,10 @@ mod tests {
             .expect_err("custom map keys must reject");
 
         assert!(matches!(
-            error,
-            Error::UnsupportedExpansion("custom encoded map key")
+            &error,
+            Error::Located(cause, location)
+                if matches!(**cause, Error::UnsupportedExpansion("custom encoded map key"))
+                    && location.position() == Some(boltffi_binding::SourcePosition::Parameter(0))
         ));
     }
 
@@ -3080,8 +3086,10 @@ mod tests {
             .expect_err("custom map keys must reject");
 
         assert!(matches!(
-            error,
-            Error::UnsupportedExpansion("custom encoded map key")
+            &error,
+            Error::Located(cause, location)
+                if matches!(**cause, Error::UnsupportedExpansion("custom encoded map key"))
+                    && location.position() == Some(boltffi_binding::SourcePosition::Return)
         ));
     }
 
@@ -3101,8 +3109,10 @@ mod tests {
             .expect_err("floating-point map keys must reject");
 
         assert!(matches!(
-            error,
-            Error::UnsupportedExpansion("floating-point encoded map key")
+            &error,
+            Error::Located(cause, location)
+                if matches!(**cause, Error::Unsupported(message) if message.contains("`f32` or `f64`"))
+                    && location.position() == Some(boltffi_binding::SourcePosition::Parameter(0))
         ));
     }
 
@@ -3122,8 +3132,10 @@ mod tests {
             .expect_err("oversized tuple must reject");
 
         assert!(matches!(
-            error,
-            Error::UnsupportedExpansion("encoded tuple arity")
+            &error,
+            Error::Located(cause, location)
+                if matches!(**cause, Error::UnsupportedExpansion("encoded tuple arity"))
+                    && location.position() == Some(boltffi_binding::SourcePosition::Parameter(0))
         ));
     }
 
@@ -5452,7 +5464,8 @@ mod tests {
 
     #[test]
     fn async_mutably_borrowed_class_param_expansion_is_rejected() {
-        let source = async_borrowed_class_param_contract(ParameterPassing::RefMut);
+        let mut source = async_borrowed_class_param_contract(ParameterPassing::RefMut);
+        source.classes[0].thread_safety = ClassThreadSafety::UnsafeSingleThreaded;
         let lowered = lower_with_declarations::<Native>(&boltffi_testing::compiled(source.clone()))
             .expect("lowered bindings");
         let expansion = Expansion::new(&lowered);
