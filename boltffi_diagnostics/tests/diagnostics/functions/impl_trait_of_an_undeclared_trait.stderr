@@ -1,10 +1,15 @@
-error: cannot find macro `D` in this scope
- --> tests/diagnostics/functions/impl_trait_of_an_undeclared_trait.rs:4:18
+error[E0423]: expected value, found trait `D`
+ --> tests/diagnostics/functions/impl_trait_of_an_undeclared_trait.rs:3:1
   |
-4 | pub fn f(d: impl D) {}
-  |                  ^
+3 | #[boltffi::export]
+  | ^^^^^^^^^^^^^^^^^^
   |
-  = note: `D` is in scope, but it is a trait, not a macro
+  = note: this error originates in the attribute macro `boltffi::export` (in Nightly builds, run with -Z macro-backtrace for more info)
+help: a local variable with a similar name exists
+  |
+3 - #[boltffi::export]
+3 + d
+  |
 
 warning: unused variable: `d`
  --> tests/diagnostics/functions/impl_trait_of_an_undeclared_trait.rs:4:10

@@ -1,0 +1,16 @@
+---
+source: boltffi_backend/tests/kotlin/exports.rs
+expression: "rendered_fixture(\"exports/nullable_primitive_functions\")"
+---
+===== com/boltffi/demo/Demo.kt =====
+@file:OptIn(kotlin.ExperimentalUnsignedTypes::class)
+
+package com.boltffi.demo
+@Suppress("FunctionName")
+private object Native {
+    @JvmStatic external fun boltffi_function_4demo9maybe_add(value: IntArray?): IntArray?
+}
+
+fun maybeAdd(value: Int?): UInt? {
+    return Native.boltffi_function_4demo9maybe_add(value?.let({ present -> intArrayOf(present) }))?.let({ carried -> carried[0].toUInt() })
+}

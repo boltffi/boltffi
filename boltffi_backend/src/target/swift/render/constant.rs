@@ -146,7 +146,6 @@ impl Constant {
             ConstantValueDecl::Accessor { symbol, callable } => {
                 Self::accessor_body(symbol, callable, bridge, context, body_prefix)?
             }
-            _ => return Err(SwiftHost::unsupported("unknown constant value")),
         };
         Ok(Self {
             documentation: Documentation::new(declaration.meta().doc(), documentation_prefix),

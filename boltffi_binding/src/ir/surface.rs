@@ -166,8 +166,8 @@ impl Surface for Native {
 
 /// The 32-bit wasm call surface.
 ///
-/// Buffers cross packed into a single integer or as a pointer-and-count
-/// pair, handles cross as `u32`, callbacks dispatch through individually
+/// Buffers enter Rust as a pointer-and-count pair and leave it as a
+/// descriptor returned by value, handles cross as `u32`, callbacks dispatch through individually
 /// imported functions, and async callables use the synchronous-poll
 /// protocol the wasm runtime expects.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
@@ -195,19 +195,24 @@ pub mod native {
 
     /// How an encoded payload occupies native call slots.
     ///
-    /// A slice is the borrowed `(pointer, count)` pair. A buffer
-    /// descriptor is a struct with pointer, length, and capacity passed
-    /// in one slot. A buffer pointer is a single slot holding the
-    /// address of a descriptor that lives elsewhere.
+    /// A span is borrowed elements as one `FfiSpan` struct, pointer and
+    /// element count, in a single slot; encoded bytes count as `u8`s. A
+    /// buffer descriptor is a struct with pointer, length, and capacity
+    /// passed in one slot.
     #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-    #[non_exhaustive]
     pub enum BufferShape {
-        /// Pointer plus element count across two adjacent native slots.
-        Slice,
+        /// Borrowed elements as one `FfiSpan`, pointer and element count, by
+        /// value.
+        Span,
+        /// Elements Rust writes in place, as one `FfiSpanMut`, pointer and
+        /// element count, by value.
+        SpanMut,
+        /// An encoded value Rust reads and replaces, as one pointer to an
+        /// `FfiWriteback` that lends the current bytes and takes back the new
+        /// ones.
+        Writeback,
         /// Buffer descriptor in a single native slot, by value.
         Buffer,
-        /// Pointer to a buffer descriptor in a single native slot.
-        BufferPointer,
     }
 
     /// Carrier that moves an opaque handle across the native boundary.
@@ -218,7 +223,6 @@ pub mod native {
     /// rather than as a bare integer because the callee must dispatch
     /// through the paired vtable.
     #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-    #[non_exhaustive]
     pub enum HandleCarrier {
         /// 64-bit unsigned handle.
         U64,
@@ -231,36 +235,12 @@ pub mod native {
     /// Wire shape used when a closure registers across the native
     /// boundary.
     ///
-    /// Closures cross as an invoke function pointer paired with a
-    /// context pointer and a release function. The IR records the logical
-    /// registration here; the
-    /// position-specific layout is fixed by the wrapper variant that
-    /// holds the closure payload:
-    ///
-    /// - At a parameter slot
-    ///   ([`crate::IncomingParam::Closure`],
-    ///   [`crate::OutgoingParam::Closure`]): two adjacent native
-    ///   parameter slots — one function-pointer slot followed by one
-    ///   pointer slot and one release-function slot. The C ABI of every
-    ///   native target passes pointer-sized arguments uniformly.
-    /// - At a return position
-    ///   ([`crate::ReturnPlan::ClosureViaOutPointer`]): an explicit
-    ///   out-pointer. The caller allocates storage for
-    ///   `#[repr(C)] struct ClosureReturnStorage { invoke: fn pointer, context: *mut (), release: fn pointer }`
-    ///   and passes its address as a trailing parameter; the callee
-    ///   writes the pair through that pointer. The native return
-    ///   slot stays free for an error status, so
-    ///   `Result<closure, E>` composes without conflict. One ABI
-    ///   across every native target — no register/sret variation,
-    ///   no toolchain-handled struct-return guesswork.
-    ///
-    /// Both layouts describe the same logical pair, so one
-    /// [`InvokeContextRelease`](Self::InvokeContextRelease) marker covers them.
-    /// Distinct *wire* shapes are still distinct *variants* at the
-    /// wrapper level — `ParamPlan`-side carriage versus
-    /// `ClosureViaOutPointer` at return position.
+    /// A closure crosses as one `FfiClosure` value holding its invoke
+    /// function, its context pointer and the release function that frees
+    /// the context. The same value fills a parameter slot
+    /// ([`crate::IncomingParam::Closure`], [`crate::OutgoingParam::Closure`])
+    /// and the return slot ([`crate::ReturnPlan::ClosureViaReturnSlot`]).
     #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-    #[non_exhaustive]
     pub enum ClosureRegistration {
         /// Invoke function, context pointer, and release function.
         InvokeContextRelease,
@@ -368,7 +348,6 @@ pub mod native {
     /// handle the foreign side polls until completion, then extracts
     /// the result and releases the handle.
     #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-    #[non_exhaustive]
     pub enum AsyncProtocol {
         /// Returns a runtime-native future-like value.
         NativeFuture,
@@ -446,17 +425,25 @@ pub mod wasm32 {
     /// How an encoded payload occupies wasm call slots.
     ///
     /// A slice is the borrowed `(pointer, count)` pair, both as 32-bit
-    /// integers in adjacent slots. A packed value folds the descriptor
-    /// (pointer plus length) into one 64-bit integer; wasm extern
-    /// signatures return at most one scalar, so packed is the only way
-    /// a buffer leaves Rust through the return slot.
+    /// integers in adjacent slots. A span, a writable span and a writeback
+    /// are one `i32` each: the wasm32 C ABI passes a struct parameter as
+    /// the address of a copy in linear memory. A buffer is an owned
+    /// descriptor returned by value, which the wasm32 C ABI writes through
+    /// the hidden result pointer the caller passes first.
     #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-    #[non_exhaustive]
     pub enum BufferShape {
-        /// Pointer plus element count across two adjacent `i32` slots.
-        Slice,
-        /// Buffer descriptor folded into a single `u64` slot.
-        Packed,
+        /// Borrowed elements as one `FfiSpan`, pointer and element count,
+        /// passed as the address of its copy.
+        Span,
+        /// Elements Rust writes in place, as one `FfiSpanMut`, passed as the
+        /// address of its copy.
+        SpanMut,
+        /// An encoded value Rust reads and replaces, as one pointer to an
+        /// `FfiWriteback` that lends the current bytes and takes back the
+        /// new ones.
+        Writeback,
+        /// Buffer descriptor returned by value.
+        Buffer,
     }
 
     /// Carrier that moves an opaque handle across the wasm boundary.
@@ -464,7 +451,6 @@ pub mod wasm32 {
     /// Wasm32 functions exchange 32-bit integers; every handle is a
     /// `u32`.
     #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-    #[non_exhaustive]
     pub enum HandleCarrier {
         /// 32-bit unsigned handle.
         U32,
@@ -595,7 +581,6 @@ pub mod wasm32 {
     /// synchronous variant of `poll` is required because wasm hosts
     /// drive the loop themselves and need a blocking step.
     #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-    #[non_exhaustive]
     pub enum AsyncProtocol {
         /// Returns a handle the foreign side polls.
         PollHandle {
@@ -670,16 +655,16 @@ impl BufferShapeRules for native::BufferShape {
     }
 
     fn is_valid_in_return(&self) -> bool {
-        !matches!(self, Self::Slice)
+        !matches!(self, Self::Span | Self::SpanMut | Self::Writeback)
     }
 }
 
 impl BufferShapeRules for wasm32::BufferShape {
     fn is_valid_in_param(&self) -> bool {
-        !matches!(self, Self::Packed)
+        !matches!(self, Self::Buffer)
     }
 
     fn is_valid_in_return(&self) -> bool {
-        !matches!(self, Self::Slice)
+        !matches!(self, Self::Span | Self::SpanMut | Self::Writeback)
     }
 }

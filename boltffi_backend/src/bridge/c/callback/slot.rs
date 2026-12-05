@@ -3,7 +3,7 @@ use boltffi_binding::{ExecutionDecl, ImportedMethodDecl, Native, VTableSlot};
 use crate::core::Result;
 
 use super::super::{
-    Field, Identifier, Parameter, ParameterGroup, ParameterIndex, ReturnChannel, Type,
+    ClosureCall, Field, Identifier, Parameter, ParameterGroup, ParameterIndex, Type,
     function::Signature, names::Names,
 };
 
@@ -13,19 +13,14 @@ use super::super::{
 pub struct CallbackSlot {
     name: Identifier,
     returns: Type,
-    return_channel: ReturnChannel,
     parameters: Vec<Parameter>,
     parameter_groups: Vec<ParameterGroup>,
-    return_parameter_groups: Vec<ParameterGroup>,
     source_parameter_groups: Vec<ParameterGroup>,
+    returned_closure: Option<ClosureCall>,
     asynchronous: bool,
 }
 
 impl CallbackSlot {
-    pub(crate) fn return_channel(&self) -> ReturnChannel {
-        self.return_channel
-    }
-
     /// Returns the callback slot name.
     pub fn name(&self) -> &Identifier {
         &self.name
@@ -51,9 +46,9 @@ impl CallbackSlot {
         &self.parameter_groups
     }
 
-    /// Returns return-value groups in C ABI order.
-    pub fn return_parameter_groups(&self) -> &[ParameterGroup] {
-        &self.return_parameter_groups
+    /// Returns the call shape of the closure the slot returns.
+    pub fn returned_closure(&self) -> Option<&ClosureCall> {
+        self.returned_closure.as_ref()
     }
 
     /// Returns source-parameter groups in source declaration order.
@@ -79,28 +74,21 @@ impl CallbackSlot {
         ) {
             return Self::async_method(method, &signature);
         }
-        let return_parameters = signature.callback_return_params(
-            method.callable().returns().plan(),
-            method.callable().error(),
-        )?;
         let method_parameters = signature.imported_params(method.callable().params())?;
-        let return_group_count = ParameterGroup::from_params(&return_parameters)?.len();
         let source_group_count = ParameterGroup::from_params(&method_parameters)?.len();
         let parameters = std::iter::once(Parameter::new("handle", Type::Uint64)?)
-            .chain(return_parameters)
             .chain(method_parameters)
             .collect();
         Self::new(
             Identifier::escape(method.target().as_str())?,
-            signature.callback_return_type(
+            signature.return_type(
                 method.callable().returns().plan(),
                 method.callable().error(),
             )?,
             parameters,
-            return_group_count,
             source_group_count,
+            signature.returned_closure(method.callable().returns().plan())?,
             false,
-            ReturnChannel::from_error(method.callable().error()),
         )
     }
 
@@ -139,10 +127,9 @@ impl CallbackSlot {
             Identifier::escape(method.target().as_str())?,
             Type::Void,
             parameters,
-            0,
             source_group_count,
+            None,
             true,
-            ReturnChannel::Value,
         )
     }
 
@@ -150,33 +137,25 @@ impl CallbackSlot {
         name: Identifier,
         returns: Type,
         parameters: Vec<Parameter>,
-        return_group_count: usize,
         source_group_count: usize,
+        returned_closure: Option<ClosureCall>,
         asynchronous: bool,
-        return_channel: ReturnChannel,
     ) -> Result<Self> {
         let parameter_groups = ParameterGroup::from_params(&parameters)?;
-        let return_parameter_groups = parameter_groups
-            .iter()
-            .skip(1)
-            .take(return_group_count)
-            .cloned()
-            .collect();
         let source_parameter_groups = parameter_groups
             .iter()
-            .skip(1 + return_group_count)
+            .skip(1)
             .take(source_group_count)
             .cloned()
             .collect();
         Ok(Self {
             name,
             returns,
-            return_channel,
             parameters,
             parameter_groups,
             asynchronous,
-            return_parameter_groups,
             source_parameter_groups,
+            returned_closure,
         })
     }
 }

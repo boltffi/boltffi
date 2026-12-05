@@ -48,9 +48,13 @@ JNIEXPORT void JNICALL JNI_OnUnload(JavaVM *vm, void *reserved) {
         if (boltffi_jni_native_class != NULL) {
             (*env)->DeleteGlobalRef(env, boltffi_jni_native_class);
         }
+        if (boltffi_jni_error_buffer_class != NULL) {
+            (*env)->DeleteGlobalRef(env, boltffi_jni_error_buffer_class);
+        }
     }
     boltffi_jni_vm = NULL;
     boltffi_jni_native_class = NULL;
+    boltffi_jni_error_buffer_class = NULL;
 }
 
 JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1release_1class_14demo6Engine(JNIEnv *env, jclass cls, jlong handle) {
@@ -94,6 +98,7 @@ JNIEXPORT jint JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1method_1clas
 
     FfiStatus __boltffi_status = (FfiStatus){0};
 
+    (void)env;
     uint32_t __boltffi_result = boltffi_async_method_class_4demo6Engine7compute_complete((RustFutureHandle)handle, &__boltffi_status);
 
     if (__boltffi_status.code != 0) {

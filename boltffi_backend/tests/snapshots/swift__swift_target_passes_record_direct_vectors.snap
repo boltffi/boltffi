@@ -42,7 +42,7 @@ public func count(values: [Point]) -> UInt32 {
     for item in values {
         boltffiValuesStorage.append(item.cValue)
     }
-    return boltffiValuesStorage.withUnsafeBytes { boltffiValuesBuffer in
-        return boltffi_function_4demo5count(boltffiValuesBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self), UInt(boltffiValuesBuffer.count))
+    return boltffiValuesStorage.withUnsafeBufferPointer { boltffiValuesBuffer in
+        return boltffi_function_4demo5count(FfiSpan(ptr: UnsafeRawPointer(boltffiValuesBuffer.baseAddress)?.assumingMemoryBound(to: UInt8.self), len: UInt(boltffiValuesBuffer.count)))
     }
 }

@@ -1,5 +1,42 @@
-error: BoltFFI: a `&mut self` method needs `#[export(single_threaded)]` on its class's struct or enum, since a thread-safe class can be borrowed from many threads at once
-  --> tests/diagnostics/classes/mutable_method_on_thread_safe_class.rs:14:22
-   |
-14 |     pub fn increment(&mut self) {
-   |                      ^^^^^^^^^
+error[E0277]: `Counter` can't cross BoltFFI as `&mut`
+ --> tests/diagnostics/classes/mutable_method_on_thread_safe_class.rs:8:1
+  |
+8 | #[boltffi::export]
+  | ^^^^^^^^^^^^^^^^^^ not passable as `&mut`
+  |
+help: the trait `boltffi::__private::crossing::CrossesByMut<_>` is not implemented for `Counter`
+ --> tests/diagnostics/classes/mutable_method_on_thread_safe_class.rs:4:1
+  |
+4 | pub struct Counter {
+  | ^^^^^^^^^^^^^^^^^^
+  = note: a `&mut` class parameter needs `#[export(single_threaded)]` on the class's struct or enum, since a thread-safe class can be borrowed from many threads at once
+  = note: a type BoltFFI doesn't know needs `#[data]`, `#[error]`, `#[export]` or `custom_type!`
+  = help: the following other types implement trait `boltffi::__private::crossing::CrossesByMut<Home>`:
+            `(A, B)` implements `boltffi::__private::crossing::CrossesByMut<Home>`
+            `(A, B, C)` implements `boltffi::__private::crossing::CrossesByMut<Home>`
+            `(A, B, C, D)` implements `boltffi::__private::crossing::CrossesByMut<Home>`
+            `(A, B, C, D, E)` implements `boltffi::__private::crossing::CrossesByMut<Home>`
+            `(A, B, C, D, E, F)` implements `boltffi::__private::crossing::CrossesByMut<Home>`
+            `(A, B, C, D, E, F, G)` implements `boltffi::__private::crossing::CrossesByMut<Home>`
+            `(A, B, C, D, E, F, G, H)` implements `boltffi::__private::crossing::CrossesByMut<Home>`
+            `(A,)` implements `boltffi::__private::crossing::CrossesByMut<Home>`
+          and $N others
+  = note: this error originates in the attribute macro `boltffi::export` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: BoltFFI: a `&mut self` method needs `#[export(single_threaded)]` on its class's struct or enum `Counter`, since a thread-safe class can be borrowed from many threads at once
+ --> tests/diagnostics/classes/mutable_method_on_thread_safe_class.rs:8:1
+  |
+8 | #[boltffi::export]
+  | ^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
+  |
+help: the trait `boltffi::__private::SingleThreadedClass` is not implemented for `Counter`
+ --> tests/diagnostics/classes/mutable_method_on_thread_safe_class.rs:4:1
+  |
+4 | pub struct Counter {
+  | ^^^^^^^^^^^^^^^^^^
+note: required by a bound in `single_threaded`
+ --> tests/diagnostics/classes/mutable_method_on_thread_safe_class.rs:8:1
+  |
+8 | #[boltffi::export]
+  | ^^^^^^^^^^^^^^^^^^ required by this bound in `single_threaded`
+  = note: this error originates in the attribute macro `boltffi::export` (in Nightly builds, run with -Z macro-backtrace for more info)

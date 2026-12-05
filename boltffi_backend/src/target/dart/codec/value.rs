@@ -32,12 +32,6 @@ impl ValueScope {
                 Self::Fields(_) => return self.named_root(name, value.path()),
             },
             ValueRoot::Binder(binder) => binder_name(*binder),
-            _ => {
-                return Err(Error::UnsupportedTarget {
-                    target: "dart",
-                    shape: "unknown codec value root",
-                });
-            }
         };
         render_path(root, value.path())
     }
@@ -95,12 +89,6 @@ fn render_path(root: String, path: &[FieldKey]) -> Result<String> {
                 format!("{expression}.{}", Name::new(name).lower_camel()?)
             }
             FieldKey::Position(position) => format!("{expression}.${}", position + 1),
-            _ => {
-                return Err(Error::UnsupportedTarget {
-                    target: "dart",
-                    shape: "unknown codec value field",
-                });
-            }
         })
     })
 }

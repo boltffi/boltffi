@@ -13,37 +13,23 @@ use crate::bridge::{
     c::{ArgumentList, Expression, Literal, TypeFragment},
     jni::{
         CallbackBytesArgument, CallbackClosureArgument, CallbackCompletionArgument,
-        CallbackDirectVectorArgument, CallbackHandleArgument, CallbackRecordArgument,
-        SuccessOutArgument,
+        CallbackDirectVectorArgument, CallbackHandleArgument, CallbackOptionArgument,
+        CallbackRecordArgument,
     },
 };
 
 use super::{CallbackArgument, CallbackArgumentKind};
 
 impl CallbackArgument {
-    /// Returns the fallible success pointer argument when this argument carries one.
-    pub fn success_out(&self) -> Option<SuccessOutArgument> {
-        match &self.kind {
-            CallbackArgumentKind::SuccessOut { argument, .. } => Some(argument.clone()),
-            _ => None,
-        }
-    }
-
     /// Returns byte-array setup data when this argument carries borrowed bytes.
     pub fn bytes(&self) -> Option<CallbackBytesArgument<'_>> {
         match &self.kind {
             CallbackArgumentKind::Value { .. }
-            | CallbackArgumentKind::SuccessOut { .. }
+            | CallbackArgumentKind::Option { .. }
             | CallbackArgumentKind::DirectVector { .. } => None,
-            CallbackArgumentKind::Bytes {
-                name,
-                pointer,
-                length,
-            } => Some(CallbackBytesArgument::new(
-                name,
-                pointer.name(),
-                length.name(),
-            )),
+            CallbackArgumentKind::Bytes { name, span } => {
+                Some(CallbackBytesArgument::new(name, span.name()))
+            }
             CallbackArgumentKind::Record { .. } | CallbackArgumentKind::CallbackHandle { .. } => {
                 None
             }
@@ -56,23 +42,15 @@ impl CallbackArgument {
     pub fn direct_vector(&self) -> Option<CallbackDirectVectorArgument<'_>> {
         match &self.kind {
             CallbackArgumentKind::Value { .. }
-            | CallbackArgumentKind::SuccessOut { .. }
+            | CallbackArgumentKind::Option { .. }
             | CallbackArgumentKind::Bytes { .. }
             | CallbackArgumentKind::Record { .. }
             | CallbackArgumentKind::CallbackHandle { .. }
             | CallbackArgumentKind::Closure { .. }
             | CallbackArgumentKind::Completion { .. } => None,
-            CallbackArgumentKind::DirectVector {
-                array,
-                pointer,
-                length,
-                jni_type,
-            } => Some(CallbackDirectVectorArgument::new(
-                array,
-                pointer.name(),
-                length.name(),
-                *jni_type,
-            )),
+            CallbackArgumentKind::DirectVector { name, span, array } => {
+                Some(CallbackDirectVectorArgument::new(name, span.name(), array))
+            }
         }
     }
 
@@ -80,7 +58,7 @@ impl CallbackArgument {
     pub fn record(&self) -> Option<CallbackRecordArgument<'_>> {
         match &self.kind {
             CallbackArgumentKind::Value { .. }
-            | CallbackArgumentKind::SuccessOut { .. }
+            | CallbackArgumentKind::Option { .. }
             | CallbackArgumentKind::Bytes { .. }
             | CallbackArgumentKind::DirectVector { .. } => None,
             CallbackArgumentKind::CallbackHandle { .. } => None,
@@ -92,11 +70,29 @@ impl CallbackArgument {
         }
     }
 
+    /// Returns optional-scalar setup data when this argument carries an option.
+    pub fn option(&self) -> Option<CallbackOptionArgument<'_>> {
+        match &self.kind {
+            CallbackArgumentKind::Option {
+                array,
+                parameter,
+                value,
+            } => Some(CallbackOptionArgument::new(array, parameter.name(), value)),
+            CallbackArgumentKind::Value { .. }
+            | CallbackArgumentKind::Bytes { .. }
+            | CallbackArgumentKind::DirectVector { .. }
+            | CallbackArgumentKind::Record { .. }
+            | CallbackArgumentKind::CallbackHandle { .. }
+            | CallbackArgumentKind::Closure { .. }
+            | CallbackArgumentKind::Completion { .. } => None,
+        }
+    }
+
     /// Returns callback-handle setup data when this argument carries a callback handle.
     pub fn callback_handle(&self) -> Option<CallbackHandleArgument<'_>> {
         match &self.kind {
             CallbackArgumentKind::Value { .. }
-            | CallbackArgumentKind::SuccessOut { .. }
+            | CallbackArgumentKind::Option { .. }
             | CallbackArgumentKind::Bytes { .. }
             | CallbackArgumentKind::DirectVector { .. }
             | CallbackArgumentKind::Record { .. }
@@ -112,7 +108,7 @@ impl CallbackArgument {
     pub fn closure_handle(&self) -> Option<CallbackClosureArgument<'_>> {
         match &self.kind {
             CallbackArgumentKind::Value { .. }
-            | CallbackArgumentKind::SuccessOut { .. }
+            | CallbackArgumentKind::Option { .. }
             | CallbackArgumentKind::Bytes { .. }
             | CallbackArgumentKind::DirectVector { .. }
             | CallbackArgumentKind::Record { .. }
@@ -120,16 +116,12 @@ impl CallbackArgument {
             | CallbackArgumentKind::Completion { .. } => None,
             CallbackArgumentKind::Closure {
                 handle,
-                call,
-                context,
-                release,
+                closure,
                 handle_new,
                 handle_release,
             } => Some(CallbackClosureArgument::new(
                 handle,
-                call.name(),
-                context.name(),
-                release.name(),
+                closure.name(),
                 handle_new,
                 handle_release,
             )),
@@ -140,7 +132,7 @@ impl CallbackArgument {
     pub fn completion(&self) -> Option<CallbackCompletionArgument<'_>> {
         match &self.kind {
             CallbackArgumentKind::Value { .. }
-            | CallbackArgumentKind::SuccessOut { .. }
+            | CallbackArgumentKind::Option { .. }
             | CallbackArgumentKind::Bytes { .. }
             | CallbackArgumentKind::DirectVector { .. }
             | CallbackArgumentKind::Record { .. }
@@ -150,6 +142,27 @@ impl CallbackArgument {
                 callback,
                 context,
                 payload,
+                fallible: Some(fallible),
+            } => Some(CallbackCompletionArgument::new(
+                callback.name(),
+                ArgumentList::from_iter([
+                    Expression::identifier(context.name().clone()),
+                    Expression::cast(
+                        TypeFragment::new("FfiStatus"),
+                        Expression::literal(Literal::status_success()),
+                    ),
+                    Expression::new(format!(
+                        "({fallible}){{ .outcome = 1, .error = boltffi_callback_error(NULL, 0) }}"
+                    )),
+                ]),
+                payload.clone(),
+                Some(fallible.clone()),
+            )),
+            CallbackArgumentKind::Completion {
+                callback,
+                context,
+                payload,
+                fallible: None,
             } => Some(CallbackCompletionArgument::new(
                 callback.name(),
                 ArgumentList::from_iter(
@@ -164,6 +177,7 @@ impl CallbackArgument {
                     .chain(payload.iter().map(|payload| payload.failure_value())),
                 ),
                 payload.clone(),
+                None,
             )),
         }
     }

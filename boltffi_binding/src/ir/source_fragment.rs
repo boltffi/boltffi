@@ -10,16 +10,20 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
 use boltffi_ast::{
-    BuiltinType, ClassDef, ClassId, ConstExpr, ConstantDef, ConstantId, ConstantOwner,
-    CustomRemotePath, CustomRemoteType, CustomTypeConverter, CustomTypeDef, CustomTypeId,
-    DocComment, EnumDef, EnumId, FieldDef, FunctionDef, FunctionId, GenericArgument,
-    IntegerLiteral, Literal, MethodDef, NamePart, PackageInfo, Path, PathRoot, PathSegment,
-    Primitive, RecordDef, RecordId, ReturnDef, SourceContract, StreamDef, StreamId, TraitDef,
-    TraitId, TypeExpr, VariantPayload,
+    BuiltinType, ClassDef, ClassId, CompiledRecord, ConstantDef, ConstantOwner, CustomRemotePath,
+    CustomRemoteType, CustomTypeConverter, CustomTypeDef, DocComment, EnumDef, EnumId, FieldDef,
+    FunctionDef, MethodDef, NamePart, PackageInfo, ParameterDef, Path, PathRoot, PathSegment,
+    Primitive, RecordDef, RecordId, ReturnDef, SourceContract, StreamDef, TraitDef, TypeExpr,
+    VariantPayload,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::ir::source_record::RawSourceRecord;
+
+mod stand_in;
+
+pub use stand_in::MethodsTarget;
+use stand_in::StandIns;
 
 /// Id prefix marking a declaration's own identity, minted from the record's module path.
 pub const SELF_ID: &str = "$self";
@@ -72,6 +76,13 @@ pub enum SourceFragment {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         doc: Option<DocComment>,
     },
+    /// How rustc compiled a `#[data]` struct to cross, joined onto that record.
+    RecordCrossing {
+        /// The record, written `$self::Name` until minting.
+        record: RecordId,
+        /// Its memory, when it crosses as its memory, or its encoding.
+        compiled: CompiledRecord,
+    },
     /// An invocation the per-invocation capture cannot describe yet.
     ///
     /// Its presence means the crate's source records are incomplete; aggregation refuses
@@ -82,6 +93,128 @@ pub enum SourceFragment {
         /// Why the capture could not describe the item.
         reason: String,
     },
+}
+
+fn checks_alone(type_expr: &TypeExpr) -> bool {
+    match type_expr {
+        TypeExpr::Option(inner) => checks_alone(inner),
+        TypeExpr::Primitive(_) | TypeExpr::String | TypeExpr::Str => true,
+        _ => false,
+    }
+}
+
+impl SourceFragment {
+    fn discard_defaults(&mut self) {
+        let fields = |fields: &mut [FieldDef]| {
+            fields
+                .iter_mut()
+                .filter(|field| !checks_alone(&field.type_expr))
+                .for_each(|field| field.default = None);
+        };
+        let parameters = |parameters: &mut [ParameterDef]| {
+            parameters
+                .iter_mut()
+                .filter(|parameter| !checks_alone(&parameter.type_expr))
+                .for_each(|parameter| parameter.default = None);
+        };
+        let methods = |methods: &mut [MethodDef]| {
+            methods
+                .iter_mut()
+                .for_each(|method| parameters(&mut method.parameters));
+        };
+        match self {
+            Self::Record(def) => {
+                fields(&mut def.fields);
+                methods(&mut def.methods);
+            }
+            Self::Enum(def) => {
+                def.variants
+                    .iter_mut()
+                    .for_each(|variant| match &mut variant.payload {
+                        VariantPayload::Struct(variant_fields) => fields(variant_fields),
+                        VariantPayload::Unit | VariantPayload::Tuple(_) => {}
+                    });
+                methods(&mut def.methods);
+            }
+            Self::Function(def) => parameters(&mut def.parameters),
+            Self::Class(def) => methods(&mut def.methods),
+            Self::Trait(def) => methods(&mut def.methods),
+            Self::Methods {
+                methods: block_methods,
+                ..
+            } => methods(block_methods),
+            Self::Stream(_)
+            | Self::Constant(_)
+            | Self::Custom(_)
+            | Self::InternedStringPool { .. }
+            | Self::RecordCrossing { .. }
+            | Self::Unsupported { .. } => {}
+        }
+    }
+
+    fn member_types(&mut self) -> Vec<&mut TypeExpr> {
+        match self {
+            Self::Record(def) => def
+                .fields
+                .iter_mut()
+                .map(|field| &mut field.type_expr)
+                .chain(Self::method_types(&mut def.methods))
+                .collect(),
+            Self::Enum(def) => def
+                .variants
+                .iter_mut()
+                .flat_map(|variant| match &mut variant.payload {
+                    VariantPayload::Unit => Vec::new(),
+                    VariantPayload::Tuple(types) => types.iter_mut().collect(),
+                    VariantPayload::Struct(fields) => fields
+                        .iter_mut()
+                        .map(|field| &mut field.type_expr)
+                        .collect(),
+                })
+                .chain(Self::method_types(&mut def.methods))
+                .collect(),
+            Self::Function(def) => {
+                Self::callable_types(&mut def.parameters, &mut def.returns).collect()
+            }
+            Self::Class(def) => Self::method_types(&mut def.methods).collect(),
+            Self::Trait(def) => Self::method_types(&mut def.methods).collect(),
+            Self::Stream(def) => vec![&mut def.item_type],
+            Self::Constant(def) => vec![&mut def.type_expr],
+            Self::Custom(def) => vec![&mut def.repr],
+            Self::Methods {
+                methods,
+                constants,
+                streams,
+                ..
+            } => Self::method_types(methods)
+                .chain(constants.iter_mut().map(|constant| &mut constant.type_expr))
+                .chain(streams.iter_mut().map(|stream| &mut stream.item_type))
+                .collect(),
+            Self::InternedStringPool { .. }
+            | Self::RecordCrossing { .. }
+            | Self::Unsupported { .. } => Vec::new(),
+        }
+    }
+
+    fn method_types(methods: &mut [MethodDef]) -> impl Iterator<Item = &mut TypeExpr> {
+        methods
+            .iter_mut()
+            .flat_map(|method| Self::callable_types(&mut method.parameters, &mut method.returns))
+    }
+
+    fn callable_types<'def>(
+        parameters: &'def mut [boltffi_ast::ParameterDef],
+        returns: &'def mut ReturnDef,
+    ) -> impl Iterator<Item = &'def mut TypeExpr> {
+        let returned = match returns {
+            ReturnDef::Value(type_expr) => Some(type_expr),
+            ReturnDef::Void => None,
+        };
+        parameters
+            .iter_mut()
+            .map(|parameter| &mut parameter.type_expr)
+            .chain(returned)
+    }
 }
 
 /// One resolved type node from a slot descriptor.
@@ -130,39 +263,45 @@ pub fn aggregate_records(
     records: &[RawSourceRecord],
     package: PackageInfo,
 ) -> Result<SourceContract, SourceFragmentError> {
-    aggregate(records, &[], package, None)
+    assemble(decode(records)?, package)
 }
 
-/// Aggregates one invocation's resolved records with lookup-only records for the
-/// declarations it names. Lookup records keep their slots unresolved and only answer
-/// id, kind, and shape questions; an own declaration wins over its lookup copy.
+/// Aggregates one invocation's own records without the declarations its slots
+/// name.
 ///
-/// `argument_alias` is the path of a generic alias over a container type and an argument
-/// position, such as `ReprArgOf<Container, N>`. A slot whose written type resolves to a
-/// container, as `Points` does for `type Points = Vec<Point>`, spells each declaration the
-/// container holds through it, so the invocation can name `Point` where only `Points` is
-/// in scope.
-pub fn aggregate_invocation(
-    resolved: &[RawSourceRecord],
-    lookup: &[RawSourceRecord],
+/// Each name a slot spells is declared by a stand-in that is never lowered on
+/// its own: a trait where the slot names a trait, a class where it is the
+/// target of a class methods block or what an `Arc` holds, an interned string
+/// pool where it names one, and a record anywhere else. The invocation's
+/// wrappers reach a named type through that type's own crossing impls, so what
+/// a stand-in would lower to never reaches the generated code.
+///
+/// Parameter and field defaults are left out: they are foreign-facing values
+/// that only a full lowering, which declares the types they name, can judge.
+pub fn aggregate_signature(
+    own: &[RawSourceRecord],
     package: PackageInfo,
-    argument_alias: &Path,
+    methods_target: Option<MethodsTarget>,
 ) -> Result<SourceContract, SourceFragmentError> {
-    aggregate(resolved, lookup, package, Some(argument_alias))
+    let mut fragments = decode(own)?;
+    fragments
+        .iter_mut()
+        .for_each(|(fragment, ..)| fragment.discard_defaults());
+    let stand_ins = StandIns::of(&mut fragments, methods_target);
+    assemble(
+        fragments
+            .into_iter()
+            .chain(stand_ins.into_fragments())
+            .collect(),
+        package,
+    )
 }
 
-fn aggregate(
-    resolved: &[RawSourceRecord],
-    lookup: &[RawSourceRecord],
-    package: PackageInfo,
-    argument_alias: Option<&Path>,
-) -> Result<SourceContract, SourceFragmentError> {
-    let tagged = resolved
-        .iter()
-        .map(|record| (record, false))
-        .chain(lookup.iter().map(|record| (record, true)));
+fn decode(
+    records: &[RawSourceRecord],
+) -> Result<Vec<(SourceFragment, Vec<TypeNode>, String)>, SourceFragmentError> {
     let mut fragments = Vec::new();
-    for (record, is_lookup) in tagged {
+    for record in records {
         let mut fragment: SourceFragment =
             serde_json::from_slice(&record.json).map_err(|error| SourceFragmentError::Decode {
                 module: record.module.clone(),
@@ -193,22 +332,24 @@ fn aggregate(
             })
             .collect::<Result<Vec<_>, _>>()?;
         mint_self_ids(&mut fragment, &record.module);
-        fragments.push((fragment, slots, record.module.clone(), is_lookup));
+        fragments.push((fragment, slots, record.module.clone()));
     }
+    Ok(fragments)
+}
 
-    let mut declared = Declared {
-        argument_alias: argument_alias.cloned(),
-        ..Declared::default()
-    };
-    let mut unique: HashMap<String, (&SourceFragment, &[TypeNode], bool)> = HashMap::new();
-    for (fragment, slots, module, is_lookup) in &fragments {
+fn assemble(
+    fragments: Vec<(SourceFragment, Vec<TypeNode>, String)>,
+    package: PackageInfo,
+) -> Result<SourceContract, SourceFragmentError> {
+    let mut declared = Declared::default();
+    let mut unique: HashMap<String, (&SourceFragment, &[TypeNode])> = HashMap::new();
+    fragments.iter().try_for_each(|(fragment, slots, module)| {
         let id = fragment_id(fragment, module);
         match unique.entry(id.clone()) {
             Entry::Vacant(entry) => {
-                entry.insert((fragment, slots, *is_lookup));
+                entry.insert((fragment, slots));
             }
-            Entry::Occupied(entry)
-                if same_declaration(*entry.get(), (fragment, slots, *is_lookup)) => {}
+            Entry::Occupied(entry) if *entry.get() == (fragment, slots.as_slice()) => {}
             Entry::Occupied(_) => {
                 return Err(SourceFragmentError::DuplicateDeclaration { id });
             }
@@ -226,52 +367,50 @@ fn aggregate(
         if let SourceFragment::InternedStringPool { id, values } = fragment {
             declared.pools.insert(id.clone(), values.clone());
         }
-    }
+        Ok(())
+    })?;
 
     let mut contract = SourceContract::new(package);
-    let mut seen = HashMap::new();
+    let mut seen = HashSet::new();
     let mut method_blocks = Vec::new();
-    for (mut fragment, slots, module, is_lookup) in fragments {
-        let id = fragment_id(&fragment, &module);
-        if seen.insert(id.clone(), ()).is_some() {
-            continue;
-        }
-        if !is_lookup {
+    let mut compiled = HashMap::new();
+    fragments
+        .into_iter()
+        .try_for_each(|(mut fragment, slots, module)| {
+            let id = fragment_id(&fragment, &module);
+            if !seen.insert(id.clone()) {
+                return Ok(());
+            }
             resolve_fragment(&mut fragment, &slots, &declared, crate_segment(&module))?;
-        }
-        match fragment {
-            SourceFragment::Record(def) => contract.records.push(def),
-            SourceFragment::Enum(def) => contract.enums.push(def),
-            SourceFragment::Function(def) => contract.functions.push(def),
-            SourceFragment::Class(def) => contract.classes.push(def),
-            SourceFragment::Trait(def) => contract.traits.push(def),
-            SourceFragment::Stream(def) => contract.streams.push(def),
-            SourceFragment::Constant(def) => contract.constants.push(def),
-            SourceFragment::Custom(def) => contract.customs.push(def),
-            SourceFragment::Methods {
-                target,
-                spelling,
-                methods,
-                constants,
-                streams,
-                doc,
-            } => method_blocks.push(MethodsBlock {
-                order: (module, id),
-                target,
-                spelling,
-                methods,
-                constants,
-                streams,
-                doc,
-            }),
-            SourceFragment::InternedStringPool { .. } | SourceFragment::Unsupported { .. } => {}
-        }
-    }
+            match fragment {
+                SourceFragment::Record(def) => contract.records.push(def),
+                SourceFragment::Enum(def) => contract.enums.push(def),
+                SourceFragment::Function(def) => contract.functions.push(def),
+                SourceFragment::Class(def) => contract.classes.push(def),
+                SourceFragment::Trait(def) => contract.traits.push(def),
+                SourceFragment::Stream(def) => contract.streams.push(def),
+                SourceFragment::Constant(def) => contract.constants.push(def),
+                SourceFragment::Custom(def) => contract.customs.push(def),
+                block @ SourceFragment::Methods { .. } => method_blocks.push(((module, id), block)),
+                SourceFragment::RecordCrossing {
+                    record,
+                    compiled: crossing,
+                } => {
+                    compiled.insert(record, crossing);
+                }
+                SourceFragment::InternedStringPool { .. } | SourceFragment::Unsupported { .. } => {}
+            }
+            Ok::<_, SourceFragmentError>(())
+        })?;
+    contract
+        .records
+        .iter_mut()
+        .for_each(|record| record.compiled = compiled.remove(&record.id));
 
-    method_blocks.sort_by(|a, b| a.order.cmp(&b.order));
-    for block in method_blocks {
-        merge_methods(&mut contract, block)?;
-    }
+    method_blocks.sort_by(|(left, _), (right, _)| left.cmp(right));
+    method_blocks
+        .into_iter()
+        .try_for_each(|(_, block)| merge_methods(&mut contract, block))?;
 
     contract.records.sort_by(|a, b| a.id.cmp(&b.id));
     contract.enums.sort_by(|a, b| a.id.cmp(&b.id));
@@ -284,42 +423,22 @@ fn aggregate(
     Ok(contract)
 }
 
-/// A lookup copy carries no slots, so it matches a declaration by its unresolved fragment.
-fn same_declaration(
-    seen: (&SourceFragment, &[TypeNode], bool),
-    next: (&SourceFragment, &[TypeNode], bool),
-) -> bool {
-    match seen.2 || next.2 {
-        true => seen.0 == next.0,
-        false => (seen.0, seen.1) == (next.0, next.1),
-    }
-}
-
-struct MethodsBlock {
-    /// The block's module and id, so blocks merge in an order no build layout changes.
-    order: (String, String),
-    target: TypeExpr,
-    spelling: String,
-    methods: Vec<MethodDef>,
-    constants: Vec<ConstantDef>,
-    streams: Vec<StreamDef>,
-    doc: Option<DocComment>,
-}
-
-/// Merges a block into its target.
+/// Merges a methods block into its target, in the order its module and id sort.
 fn merge_methods(
     contract: &mut SourceContract,
-    block: MethodsBlock,
+    block: SourceFragment,
 ) -> Result<(), SourceFragmentError> {
-    let MethodsBlock {
-        order: _,
+    let SourceFragment::Methods {
         target,
         spelling,
         methods,
         constants,
         streams,
         doc,
-    } = block;
+    } = block
+    else {
+        return Ok(());
+    };
     let (target_id, owner, target_methods) = match &target {
         TypeExpr::Record { id, .. } => (
             id.as_str().to_owned(),
@@ -359,33 +478,36 @@ fn merge_methods(
     let Some(target_methods) = target_methods else {
         return Err(SourceFragmentError::UnresolvedReference { id: target_id });
     };
-    for mut method in methods {
-        if let Some(rest) = method.id.as_str().strip_prefix(SLOT_ID_PREFIX)
-            && let Some((_, tail)) = rest.split_once("::")
-        {
-            method.id = boltffi_ast::MethodId::new(format!("{target_id}::{tail}"));
-        }
-        target_methods.push(method);
-    }
-    for mut constant in constants {
-        if let Some(rest) = constant.id.as_str().strip_prefix(SLOT_ID_PREFIX)
-            && let Some((_, tail)) = rest.split_once("::")
-        {
-            constant.id = ConstantId::new(format!("{target_id}::{tail}"));
-        }
-        constant.owner = Some(owner.clone());
-        contract.constants.push(constant);
-    }
-    for mut stream in streams {
-        if let Some(rest) = stream.id.as_str().strip_prefix(SLOT_ID_PREFIX)
-            && let Some((_, tail)) = rest.split_once("::")
-        {
-            stream.id = StreamId::new(format!("{target_id}::{tail}"));
-        }
-        stream.owner = Some(ClassId::new(target_id.clone()));
-        contract.streams.push(stream);
-    }
+    let written_owner = written_owner(&target_id, &spelling);
+    target_methods.extend(methods.into_iter().map(|mut method| {
+        rehome(&mut method.id, &written_owner);
+        method
+    }));
+    contract
+        .constants
+        .extend(constants.into_iter().map(|mut constant| {
+            rehome(&mut constant.id, &written_owner);
+            constant.owner = Some(owner.clone());
+            constant
+        }));
+    contract
+        .streams
+        .extend(streams.into_iter().map(|mut stream| {
+            rehome(&mut stream.id, &written_owner);
+            stream.owner = Some(ClassId::new(target_id.clone()));
+            stream
+        }));
     Ok(())
+}
+
+fn rehome<Id: std::fmt::Display + From<String>>(id: &mut Id, owner: &str) {
+    let written = id.to_string();
+    if let Some((_, member)) = written
+        .strip_prefix(SLOT_ID_PREFIX)
+        .and_then(|slot| slot.split_once("::"))
+    {
+        *id = Id::from(format!("{owner}::{member}"));
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -402,7 +524,6 @@ struct Declared {
     kinds: HashMap<String, DeclaredKind>,
     pools: HashMap<String, Vec<String>>,
     shadowed: HashMap<String, HashSet<String>>,
-    argument_alias: Option<Path>,
 }
 
 /// A declaration or custom remote whose unqualified name matches a builtin makes
@@ -446,6 +567,7 @@ fn declared_kind(fragment: &SourceFragment) -> Option<DeclaredKind> {
         | SourceFragment::Constant(_)
         | SourceFragment::InternedStringPool { .. }
         | SourceFragment::Methods { .. }
+        | SourceFragment::RecordCrossing { .. }
         | SourceFragment::Unsupported { .. } => None,
     }
 }
@@ -477,6 +599,7 @@ fn fragment_id(fragment: &SourceFragment, module: &str) -> String {
                 .join(",");
             format!("{module}::impl {spelling}::{{{names}}}")
         }
+        SourceFragment::RecordCrossing { record, .. } => format!("{record} crossing"),
         SourceFragment::Unsupported { name, .. } => name.clone(),
     }
 }
@@ -489,6 +612,12 @@ fn minted(id: &str, module: &str) -> Option<String> {
 
 /// Declarations are identified by crate and name alone, matching the flat foreign
 /// namespace and leaving nothing a macro invocation cannot know itself.
+fn written_owner(target_id: &str, spelling: &str) -> String {
+    let path = spelling.split('<').next().unwrap_or(spelling);
+    let name = path.rsplit("::").next().unwrap_or(path).trim();
+    format!("{}::{name}", crate_segment(target_id))
+}
+
 fn crate_segment(module: &str) -> &str {
     module.split("::").next().unwrap_or(module)
 }
@@ -503,67 +632,48 @@ fn crate_scoped(id: &str) -> String {
 fn mint_self_ids(fragment: &mut SourceFragment, module: &str) {
     match fragment {
         SourceFragment::Record(def) => {
-            if let Some(value) = minted(def.id.as_str(), module) {
-                def.id = RecordId::new(value);
-            }
+            mint(&mut def.id, module);
             mint_methods(&mut def.methods, module);
         }
         SourceFragment::Enum(def) => {
-            if let Some(value) = minted(def.id.as_str(), module) {
-                def.id = EnumId::new(value);
-            }
+            mint(&mut def.id, module);
             mint_methods(&mut def.methods, module);
         }
-        SourceFragment::Function(def) => {
-            if let Some(value) = minted(def.id.as_str(), module) {
-                def.id = FunctionId::new(value);
-            }
-        }
+        SourceFragment::Function(def) => mint(&mut def.id, module),
         SourceFragment::Class(def) => {
-            if let Some(value) = minted(def.id.as_str(), module) {
-                def.id = ClassId::new(value);
-            }
+            mint(&mut def.id, module);
             mint_methods(&mut def.methods, module);
         }
         SourceFragment::Trait(def) => {
-            if let Some(value) = minted(def.id.as_str(), module) {
-                def.id = TraitId::new(value);
-            }
+            mint(&mut def.id, module);
             mint_methods(&mut def.methods, module);
         }
         SourceFragment::Stream(def) => {
-            if let Some(value) = minted(def.id.as_str(), module) {
-                def.id = StreamId::new(value);
-            }
-            if let Some(owner) = &mut def.owner
-                && let Some(value) = minted(owner.as_str(), module)
-            {
-                *owner = ClassId::new(value);
+            mint(&mut def.id, module);
+            if let Some(owner) = &mut def.owner {
+                mint(owner, module);
             }
         }
         SourceFragment::Constant(def) => {
-            if let Some(value) = minted(def.id.as_str(), module) {
-                def.id = ConstantId::new(value);
-            }
-            if let Some(ConstantOwner::Class(id)) = &mut def.owner
-                && let Some(value) = minted(id.as_str(), module)
-            {
-                *id = ClassId::new(value);
+            mint(&mut def.id, module);
+            if let Some(ConstantOwner::Class(owner)) = &mut def.owner {
+                mint(owner, module);
             }
         }
         SourceFragment::Custom(def) => {
-            if let Some(value) = minted(def.id.as_str(), module) {
-                def.id = CustomTypeId::new(value);
-            }
+            mint(&mut def.id, module);
             mint_converter_module(&mut def.converters.into_ffi, module);
             mint_converter_module(&mut def.converters.try_from_ffi, module);
         }
-        SourceFragment::InternedStringPool { id, .. } => {
-            if let Some(value) = minted(id, module) {
-                *id = value;
-            }
-        }
+        SourceFragment::InternedStringPool { id, .. } => mint(id, module),
+        SourceFragment::RecordCrossing { record, .. } => mint(record, module),
         SourceFragment::Methods { .. } | SourceFragment::Unsupported { .. } => {}
+    }
+}
+
+fn mint<Id: std::fmt::Display + From<String>>(id: &mut Id, module: &str) {
+    if let Some(value) = minted(&id.to_string(), module) {
+        *id = Id::from(value);
     }
 }
 
@@ -585,11 +695,9 @@ fn mint_converter_module(converter: &mut CustomTypeConverter, module: &str) {
 }
 
 fn mint_methods(methods: &mut [MethodDef], prefix: &str) {
-    for method in methods {
-        if let Some(value) = minted(method.id.as_str(), prefix) {
-            method.id = boltffi_ast::MethodId::new(value);
-        }
-    }
+    methods
+        .iter_mut()
+        .for_each(|method| mint(&mut method.id, prefix));
 }
 
 fn resolve_fragment(
@@ -598,88 +706,13 @@ fn resolve_fragment(
     declared: &Declared,
     krate: &str,
 ) -> Result<(), SourceFragmentError> {
-    let mut resolve = |expr: &mut TypeExpr| resolve_expr(expr, slots, declared, krate);
-    match fragment {
-        SourceFragment::Record(def) => {
-            resolve_fields(&mut def.fields, &mut resolve)?;
-            resolve_methods(&mut def.methods, &mut resolve)
-        }
-        SourceFragment::Enum(def) => {
-            for variant in &mut def.variants {
-                match &mut variant.payload {
-                    VariantPayload::Unit => {}
-                    VariantPayload::Tuple(types) => {
-                        for expr in types {
-                            resolve(expr)?;
-                        }
-                    }
-                    VariantPayload::Struct(fields) => resolve_fields(fields, &mut resolve)?,
-                }
-            }
-            resolve_methods(&mut def.methods, &mut resolve)
-        }
-        SourceFragment::Function(def) => {
-            resolve_callable(&mut def.parameters, &mut def.returns, &mut resolve)
-        }
-        SourceFragment::Class(def) => resolve_methods(&mut def.methods, &mut resolve),
-        SourceFragment::Trait(def) => resolve_methods(&mut def.methods, &mut resolve),
-        SourceFragment::Stream(def) => resolve(&mut def.item_type),
-        SourceFragment::Constant(def) => resolve(&mut def.type_expr),
-        SourceFragment::Custom(def) => resolve(&mut def.repr),
-        SourceFragment::InternedStringPool { .. } => Ok(()),
-        SourceFragment::Methods {
-            target,
-            methods,
-            constants,
-            streams,
-            ..
-        } => {
-            resolve(target)?;
-            resolve_methods(methods, &mut resolve)?;
-            for constant in constants {
-                resolve(&mut constant.type_expr)?;
-            }
-            for stream in streams {
-                resolve(&mut stream.item_type)?;
-            }
-            Ok(())
-        }
-        SourceFragment::Unsupported { .. } => Ok(()),
+    if let SourceFragment::Methods { target, .. } = fragment {
+        resolve_expr(target, slots, declared, krate)?;
     }
-}
-
-fn resolve_fields(
-    fields: &mut [FieldDef],
-    resolve: &mut impl FnMut(&mut TypeExpr) -> Result<(), SourceFragmentError>,
-) -> Result<(), SourceFragmentError> {
-    for field in fields {
-        resolve(&mut field.type_expr)?;
-    }
-    Ok(())
-}
-
-fn resolve_methods(
-    methods: &mut [MethodDef],
-    resolve: &mut impl FnMut(&mut TypeExpr) -> Result<(), SourceFragmentError>,
-) -> Result<(), SourceFragmentError> {
-    for method in methods {
-        resolve_callable(&mut method.parameters, &mut method.returns, resolve)?;
-    }
-    Ok(())
-}
-
-fn resolve_callable(
-    parameters: &mut [boltffi_ast::ParameterDef],
-    returns: &mut ReturnDef,
-    resolve: &mut impl FnMut(&mut TypeExpr) -> Result<(), SourceFragmentError>,
-) -> Result<(), SourceFragmentError> {
-    for parameter in parameters {
-        resolve(&mut parameter.type_expr)?;
-    }
-    if let ReturnDef::Value(expr) = returns {
-        resolve(expr)?;
-    }
-    Ok(())
+    fragment
+        .member_types()
+        .into_iter()
+        .try_for_each(|type_expr| resolve_expr(type_expr, slots, declared, krate))
 }
 
 fn resolve_expr(
@@ -692,11 +725,7 @@ fn resolve_expr(
         && let Some(index) = id.as_str().strip_prefix(SLOT_ID_PREFIX)
     {
         let node = slot_node(index, slots)?;
-        let spelling = Spelling {
-            slot: id.clone(),
-            path: path.clone(),
-        };
-        *expr = node_expr(node, Some(spelling), declared)?;
+        *expr = node_expr(node, Some(path.clone()), declared)?;
         return Ok(());
     }
     if let TypeExpr::InternedString {
@@ -812,34 +841,9 @@ fn resolve_fn_sig(
     Ok(())
 }
 
-/// A slot's type as the source spells it: the slot it fills and the path written there.
-struct Spelling {
-    slot: RecordId,
-    path: Path,
-}
-
-impl Spelling {
-    /// The spelling of the type argument at `position` of the container this one names.
-    fn argument(&self, alias: &Path, position: usize) -> Self {
-        let container = TypeExpr::record(self.slot.clone(), self.path.clone());
-        let index = IntegerLiteral::new(position as i128, position.to_string());
-        let mut path = alias.clone();
-        if let Some(segment) = path.segments.last_mut() {
-            segment.arguments = vec![
-                GenericArgument::Type(container),
-                GenericArgument::Const(ConstExpr::Literal(Literal::Integer(index))),
-            ];
-        }
-        Self {
-            slot: self.slot.clone(),
-            path,
-        }
-    }
-}
-
 fn node_expr(
     node: &TypeNode,
-    spelling: Option<Spelling>,
+    spelling: Option<Path>,
     declared: &Declared,
 ) -> Result<TypeExpr, SourceFragmentError> {
     match node {
@@ -848,9 +852,7 @@ fn node_expr(
                 .kinds
                 .get(id)
                 .ok_or_else(|| SourceFragmentError::UnresolvedReference { id: id.clone() })?;
-            let path = spelling
-                .map(|spelling| spelling.path)
-                .unwrap_or_else(|| synthesized_path(id));
+            let path = spelling.unwrap_or_else(|| synthesized_path(id));
             Ok(match kind {
                 DeclaredKind::Record => TypeExpr::record(RecordId::new(id.clone()), path),
                 DeclaredKind::Enum => TypeExpr::enumeration(EnumId::new(id.clone()), path),
@@ -867,14 +869,7 @@ fn node_expr(
         TypeNode::Shape { shape, args } => {
             let mut resolved = args
                 .iter()
-                .enumerate()
-                .map(|(position, arg)| {
-                    let argument = spelling
-                        .as_ref()
-                        .zip(declared.argument_alias.as_ref())
-                        .map(|(spelling, alias)| spelling.argument(alias, position));
-                    node_expr(arg, argument, declared)
-                })
+                .map(|arg| node_expr(arg, None, declared))
                 .collect::<Result<Vec<_>, _>>()?;
             shape_expr(shape, &mut resolved)
         }
@@ -890,43 +885,23 @@ fn synthesized_path(id: &str) -> Path {
 }
 
 fn leaf_expr(name: &str) -> Result<TypeExpr, SourceFragmentError> {
-    let primitive = match name {
-        "bool" => Some(Primitive::Bool),
-        "i8" => Some(Primitive::I8),
-        "u8" => Some(Primitive::U8),
-        "i16" => Some(Primitive::I16),
-        "u16" => Some(Primitive::U16),
-        "i32" => Some(Primitive::I32),
-        "u32" => Some(Primitive::U32),
-        "i64" => Some(Primitive::I64),
-        "u64" => Some(Primitive::U64),
-        "isize" => Some(Primitive::ISize),
-        "usize" => Some(Primitive::USize),
-        "f32" => Some(Primitive::F32),
-        "f64" => Some(Primitive::F64),
-        _ => None,
-    };
-    if let Some(primitive) = primitive {
-        return Ok(TypeExpr::Primitive(primitive));
-    }
-    if name == "String" {
-        return Ok(TypeExpr::String);
-    }
-    builtin_leaf(name)
-        .map(TypeExpr::builtin)
+    let primitive = Primitive::ALL
+        .into_iter()
+        .find(|primitive| primitive.rust_name() == name)
+        .map(TypeExpr::Primitive);
+    let string = (name == "String").then_some(TypeExpr::String);
+    primitive
+        .or(string)
+        .or_else(|| builtin_leaf(name).map(TypeExpr::builtin))
         .ok_or_else(|| SourceFragmentError::UnknownLeaf {
             name: name.to_owned(),
         })
 }
 
 fn builtin_leaf(name: &str) -> Option<BuiltinType> {
-    match name {
-        "Duration" => Some(BuiltinType::Duration),
-        "SystemTime" => Some(BuiltinType::SystemTime),
-        "Uuid" => Some(BuiltinType::Uuid),
-        "Url" => Some(BuiltinType::Url),
-        _ => None,
-    }
+    BuiltinType::ALL
+        .into_iter()
+        .find(|builtin| builtin.type_id() == name)
 }
 
 fn shape_expr(shape: &str, args: &mut Vec<TypeExpr>) -> Result<TypeExpr, SourceFragmentError> {
@@ -1117,7 +1092,11 @@ impl std::error::Error for SourceFragmentError {}
 
 #[cfg(test)]
 mod tests {
-    use boltffi_ast::CanonicalName;
+    use boltffi_ast::{
+        CanonicalName, CompiledRecord, ConstantId, CustomTypeId, RecordMemory, StreamId,
+    };
+    use boltffi_core::capture::DescBuf;
+    use boltffi_core::crossing::{FieldLayout, MemoryLayout};
 
     use super::*;
 
@@ -1180,6 +1159,28 @@ mod tests {
     }
 
     #[test]
+    fn a_record_takes_the_crossing_rustc_compiled_for_it() {
+        let compiled = DescBuf::record_crossing(
+            &format!("{SELF_ID}::Point"),
+            MemoryLayout::of(&[], &[Some(FieldLayout::scalar(8))]),
+        );
+        let crossing = raw("demo::geometry", &[], compiled.as_bytes().to_vec());
+
+        let contract =
+            aggregate_records(&[point_record(), crossing], PackageInfo::new("demo", None))
+                .expect("the record and its crossing aggregate");
+
+        assert_eq!(
+            contract.records[0].compiled,
+            Some(CompiledRecord::Memory(RecordMemory {
+                size: 8,
+                alignment: 8,
+                offsets: vec![0],
+            }))
+        );
+    }
+
+    #[test]
     fn a_record_field_slot_resolving_to_a_primitive_takes_the_primitive() {
         let aliased = raw(
             "demo",
@@ -1204,42 +1205,6 @@ mod tests {
         )
     }
 
-    fn argument_alias() -> Path {
-        Path::new(
-            PathRoot::Absolute,
-            ["boltffi", "__private", "ReprArgOf"]
-                .into_iter()
-                .map(PathSegment::new)
-                .collect(),
-        )
-    }
-
-    #[test]
-    fn an_invocation_spells_what_an_aliased_container_holds_through_the_argument_alias() {
-        let contract = aggregate_invocation(
-            &[points_record(), point_record()],
-            &[],
-            PackageInfo::new("demo", None),
-            &argument_alias(),
-        )
-        .expect("the invocation aggregates");
-
-        let mut element = argument_alias();
-        element.segments[2].arguments = vec![
-            GenericArgument::Type(slot_leaf(0, "Points")),
-            GenericArgument::Const(ConstExpr::Literal(Literal::Integer(IntegerLiteral::new(
-                0, "0",
-            )))),
-        ];
-        assert_eq!(
-            contract.records[1].fields[0].type_expr,
-            TypeExpr::Vec(Box::new(TypeExpr::record(
-                RecordId::new("demo::Point"),
-                element
-            )))
-        );
-    }
-
     #[test]
     fn bindgen_names_what_an_aliased_container_holds_by_its_declaration() {
         let contract = aggregate_records(
@@ -1254,100 +1219,6 @@ mod tests {
                 RecordId::new("demo::Point"),
                 Path::single("Point")
             )))
-        );
-    }
-
-    #[test]
-    fn an_invocation_resolves_its_own_records_and_keeps_lookups_unresolved() {
-        let own = raw(
-            "demo",
-            &[r#"{"id":"demo::Route"}"#],
-            record_fragment(vec![FieldDef::new(name("next"), slot_leaf(0, "Route"))]),
-        );
-        let lookup = raw(
-            "demo",
-            &[],
-            record_fragment(vec![FieldDef::new(name("next"), slot_leaf(0, "Route"))]),
-        );
-
-        let contract = aggregate_invocation(
-            &[own],
-            &[lookup],
-            PackageInfo::new("demo", None),
-            &argument_alias(),
-        )
-        .expect("invocation aggregates");
-
-        assert_eq!(contract.records.len(), 1);
-        assert_eq!(
-            contract.records[0].fields[0].type_expr,
-            TypeExpr::record(RecordId::new("demo::Route"), Path::single("Route"))
-        );
-    }
-
-    #[test]
-    fn lookups_of_different_same_named_records_are_refused() {
-        let direct = raw(
-            "demo",
-            &[],
-            record_fragment(vec![FieldDef::new(
-                name("x"),
-                TypeExpr::Primitive(Primitive::F64),
-            )]),
-        );
-        let encoded = raw(
-            "demo",
-            &[],
-            record_fragment(vec![FieldDef::new(name("label"), TypeExpr::String)]),
-        );
-
-        assert!(matches!(
-            aggregate_invocation(&[], &[direct, encoded], PackageInfo::new("demo", None), &argument_alias()),
-            Err(SourceFragmentError::DuplicateDeclaration { id }) if id == "demo::Route"
-        ));
-    }
-
-    #[test]
-    fn an_own_record_and_a_different_lookup_of_its_name_are_refused() {
-        let own = raw(
-            "demo",
-            &[],
-            record_fragment(vec![FieldDef::new(
-                name("x"),
-                TypeExpr::Primitive(Primitive::F64),
-            )]),
-        );
-        let lookup = raw(
-            "demo",
-            &[],
-            record_fragment(vec![FieldDef::new(name("label"), TypeExpr::String)]),
-        );
-
-        assert!(matches!(
-            aggregate_invocation(&[own], &[lookup], PackageInfo::new("demo", None), &argument_alias()),
-            Err(SourceFragmentError::DuplicateDeclaration { id }) if id == "demo::Route"
-        ));
-    }
-
-    #[test]
-    fn a_lookup_record_keeps_its_slot_placeholders() {
-        let lookup = raw(
-            "demo",
-            &[],
-            record_fragment(vec![FieldDef::new(name("next"), slot_leaf(0, "Route"))]),
-        );
-
-        let contract = aggregate_invocation(
-            &[],
-            &[lookup],
-            PackageInfo::new("demo", None),
-            &argument_alias(),
-        )
-        .expect("lookup aggregates");
-
-        assert_eq!(
-            contract.records[0].fields[0].type_expr,
-            slot_leaf(0, "Route")
         );
     }
 
@@ -1753,6 +1624,103 @@ mod tests {
     }
 
     #[test]
+    fn a_name_an_invocation_spells_lowers_against_a_stand_in() {
+        let route = raw(
+            "demo",
+            &[r#"{"id":"demo::Point"}"#],
+            record_fragment(vec![FieldDef::new(name("start"), slot_leaf(0, "Point"))]),
+        );
+
+        let contract = aggregate_signature(&[route], PackageInfo::new("demo", None), None)
+            .expect("signature aggregates");
+
+        let stand_in = contract
+            .records
+            .iter()
+            .find(|record| record.id == RecordId::new("demo::Point"))
+            .expect("the spelled name has a stand-in record");
+        assert!(stand_in.fields.is_empty());
+        let route = contract
+            .records
+            .iter()
+            .find(|record| record.id == RecordId::new("demo::Route"))
+            .expect("the invocation's own record");
+        assert!(matches!(
+            &route.fields[0].type_expr,
+            TypeExpr::Record { id, path } if id == &RecordId::new("demo::Point") && path == &Path::single("Point")
+        ));
+    }
+
+    #[test]
+    fn a_signature_leaves_defaults_to_the_full_lowering() {
+        let mut limit = FieldDef::new(name("limit"), slot_leaf(0, "Limit"));
+        limit.default = Some(boltffi_ast::DefaultValue::None);
+        let route = raw(
+            "demo",
+            &[r#"{"id":"demo::Limit"}"#],
+            record_fragment(vec![limit]),
+        );
+
+        let contract = aggregate_signature(&[route], PackageInfo::new("demo", None), None)
+            .expect("signature aggregates");
+
+        let route = contract
+            .records
+            .iter()
+            .find(|record| record.id == RecordId::new("demo::Route"))
+            .expect("the invocation's own record");
+        assert_eq!(
+            route.fields[0].default, None,
+            "a stand-in cannot say whether `None` is a value of `Limit`"
+        );
+    }
+
+    #[test]
+    fn a_class_methods_block_merges_into_a_stand_in_class() {
+        let contract = aggregate_signature(
+            &[counter_methods_block()],
+            PackageInfo::new("demo", None),
+            Some(MethodsTarget::Class),
+        )
+        .expect("signature aggregates");
+
+        let counter = contract
+            .classes
+            .iter()
+            .find(|class| class.id == ClassId::new("demo::Counter"))
+            .expect("the block's target stands in as a class");
+        assert_eq!(counter.methods.len(), 1);
+        assert_eq!(counter.methods[0].id.as_str(), "demo::Counter::moved");
+        assert!(
+            contract
+                .records
+                .iter()
+                .any(|record| record.id == RecordId::new("demo::Point")),
+            "the method's parameter type stands in as a record"
+        );
+    }
+
+    #[test]
+    fn a_name_the_invocation_declares_keeps_its_own_declaration() {
+        let mut def = RecordDef::new(RecordId::new(format!("{SELF_ID}::Node")), name("Node"));
+        def.fields = vec![FieldDef::new(
+            name("next"),
+            TypeExpr::Option(Box::new(TypeExpr::Vec(Box::new(slot_leaf(0, "Node"))))),
+        )];
+        let node = raw(
+            "demo",
+            &[r#"{"id":"demo::Node"}"#],
+            serde_json::to_vec(&SourceFragment::Record(def)).expect("fragment serializes"),
+        );
+
+        let contract = aggregate_signature(&[node], PackageInfo::new("demo", None), None)
+            .expect("signature aggregates");
+
+        assert_eq!(contract.records.len(), 1);
+        assert_eq!(contract.records[0].fields.len(), 1);
+    }
+
+    #[test]
     fn merges_a_methods_block_into_its_class() {
         let class = raw(
             "demo",
@@ -1811,6 +1779,50 @@ mod tests {
                 TypeExpr::Record { id, .. } if id == &RecordId::new("demo::Point")
             ),
             "the stream item resolves through the block's slots"
+        );
+    }
+
+    #[test]
+    fn an_aliased_methods_block_names_its_members_by_the_owner_it_writes() {
+        let class = raw("demo", &[], counter_class(Vec::new()));
+        let block = raw(
+            "demo::ffi",
+            &[r#"{"id":"demo::Counter"}"#],
+            serde_json::to_vec(&SourceFragment::Methods {
+                target: slot_leaf(0, "Tally"),
+                spelling: "Tally".to_owned(),
+                methods: vec![class_method(
+                    format!("{SLOT_ID_PREFIX}0::moved"),
+                    "moved",
+                    None,
+                )],
+                constants: Vec::new(),
+                streams: Vec::new(),
+                doc: None,
+            })
+            .expect("fragment serializes"),
+        );
+
+        let contract = aggregate_records(&[class, block], PackageInfo::new("demo", None))
+            .expect("records aggregate");
+        let bindings = crate::lower::<crate::Native>(&boltffi_testing::compiled(contract.clone()))
+            .expect("contract lowers");
+
+        assert_eq!(
+            contract.classes[0].methods[0].id.as_str(),
+            "demo::Tally::moved",
+            "the block's method joins the class its alias names"
+        );
+        let symbols = bindings
+            .symbols()
+            .symbols()
+            .iter()
+            .map(|symbol| symbol.name().as_str())
+            .collect::<Vec<_>>();
+        assert!(
+            symbols.contains(&"boltffi_method_class_4demo5Tally5moved")
+                && symbols.contains(&"boltffi_release_class_4demo7Counter"),
+            "the method's symbol spells the owner the way its block does, and the class keeps its own: {symbols:?}"
         );
     }
 

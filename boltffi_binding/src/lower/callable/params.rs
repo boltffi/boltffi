@@ -1,4 +1,9 @@
-use boltffi_ast::{ClassThreadSafety, ParameterDef, ParameterPassing, TypeExpr};
+use boltffi_ast::{
+    ClassThreadSafety, CustomTypeId, ParameterDef, ParameterPassing, RecordId as SourceRecordId,
+    SourceContract, TypeExpr,
+};
+
+use std::any::TypeId;
 
 use crate::{
     CanonicalName, ClosureParameter, ClosureReturn, DirectValueType, Direction, ElementMeta,
@@ -11,7 +16,8 @@ use super::super::{
     error::{SourcePosition, UnsupportedType},
     ids::DeclarationIds,
     index::Index,
-    metadata, records,
+    metadata,
+    records::RecordCrossing,
     surface::SurfaceLower,
     symbol::SymbolAllocator,
     types,
@@ -60,6 +66,31 @@ where
         .collect()
 }
 
+/// Lowers a parameter of the given type, as a Rust function receives it,
+/// against the declarations `source` holds, with each record in `decided`
+/// crossing the way rustc decided.
+///
+/// A crate renders these plans as the ways its types cross: the builtin
+/// types against no declarations, and each declared type against the
+/// declarations its own expansion sees.
+pub fn lower_param<S: SurfaceLower>(
+    source: &SourceContract,
+    decided: &[(SourceRecordId, RecordCrossing)],
+    type_expr: &TypeExpr,
+    receive: Receive,
+) -> Result<ParamPlan<S, IntoRust>, LowerError> {
+    super::against(source, decided, |index, ids| {
+        lower_plain_plan::<S, IntoRust>(
+            index,
+            ids,
+            codecs::RootEncoding::Surface,
+            type_expr,
+            ValueRef::named(CanonicalName::single("value")),
+            receive,
+        )
+    })
+}
+
 fn lower_one<S: SurfaceLower, D: Direction + LowerClosure<S>>(
     index: &Index,
     ids: &DeclarationIds,
@@ -102,15 +133,48 @@ fn lower_plain_plan<S: SurfaceLower, D: Direction>(
     value: ValueRef,
     receive: Receive,
 ) -> Result<ParamPlan<S, D>, LowerError> {
-    match specialize_param::<S, D>(index, ids, type_expr, receive)? {
+    match specialize_param::<S, D>(index, ids, root_encoding, type_expr, receive)? {
         Some(plan) => Ok(plan),
         None => lower_plan::<S, D>(index, ids, root_encoding, type_expr, value, receive),
+    }
+}
+
+fn received_from_surface<D: Direction>(root_encoding: codecs::RootEncoding) -> bool {
+    matches!(root_encoding, codecs::RootEncoding::Surface)
+        && TypeId::of::<D>() == TypeId::of::<IntoRust>()
+}
+
+fn encoded_shape<S: SurfaceLower, D: Direction>(
+    root_encoding: codecs::RootEncoding,
+    type_expr: &TypeExpr,
+    receive: Receive,
+) -> S::BufferShape {
+    let lends_bytes = matches!(
+        type_expr,
+        TypeExpr::Slice(element)
+            if matches!(element.as_ref(), TypeExpr::Primitive(boltffi_ast::Primitive::U8))
+    );
+    match (received_from_surface::<D>(root_encoding), lends_bytes) {
+        (true, true) => S::received_span_shape(receive),
+        (true, false) => S::received_encoded_shape(receive),
+        (false, _) => S::encoded_param_shape(),
+    }
+}
+
+fn vector_shape<S: SurfaceLower, D: Direction>(
+    root_encoding: codecs::RootEncoding,
+    receive: Receive,
+) -> S::BufferShape {
+    match received_from_surface::<D>(root_encoding) {
+        true => S::received_span_shape(receive),
+        false => S::encoded_param_shape(),
     }
 }
 
 fn specialize_param<S: SurfaceLower, D: Direction>(
     index: &Index,
     ids: &DeclarationIds,
+    root_encoding: codecs::RootEncoding,
     type_expr: &TypeExpr,
     receive: Receive,
 ) -> Result<Option<ParamPlan<S, D>>, LowerError> {
@@ -121,6 +185,7 @@ fn specialize_param<S: SurfaceLower, D: Direction>(
         }
         Some(ValueSpecialization::DirectVector(element)) => Some(ParamPlan::DirectVec {
             element,
+            shape: vector_shape::<S, D>(root_encoding, receive),
             receive: D::receive_from(receive),
         }),
         None => None,
@@ -179,12 +244,13 @@ fn lower_plan<S: SurfaceLower, D: Direction>(
             UnsupportedType::BorrowedCallbackParameter,
         ));
     }
+    let memory_record = index.is_memory_record(type_expr)?;
     match type_expr {
         TypeExpr::Primitive(primitive) => Ok(ParamPlan::Direct {
             ty: DirectValueType::primitive(Primitive::from(*primitive)),
             receive: D::receive_from(receive),
         }),
-        TypeExpr::Record { id, .. } if index.record(id).is_some_and(records::is_direct) => {
+        TypeExpr::Record { id, .. } if memory_record => {
             Ok(ParamPlan::Direct {
                 ty: DirectValueType::record(ids.record(id)?),
                 receive: D::receive_from(receive),
@@ -195,6 +261,12 @@ fn lower_plan<S: SurfaceLower, D: Direction>(
                 ty: DirectValueType::enumeration(ids.enumeration(id)?),
                 receive: D::receive_from(receive),
             })
+        }
+        TypeExpr::Custom { id, .. } => {
+            match custom_representation::<S, D>(index, ids, root_encoding, id, receive)? {
+                Some(plan) => Ok(plan),
+                None => lower_encoded::<S, D>(index, ids, root_encoding, type_expr, value, receive),
+            }
         }
         TypeExpr::String
         | TypeExpr::Str
@@ -207,16 +279,8 @@ fn lower_plan<S: SurfaceLower, D: Direction>(
         | TypeExpr::Option(_)
         | TypeExpr::Tuple(_)
         | TypeExpr::Result { .. }
-        | TypeExpr::Map { .. }
-        | TypeExpr::Custom { .. } => {
-            let ty = types::lower(ids, type_expr)?;
-            let codec_node = root_encoding.node::<S>(index, ids, type_expr, value.clone())?;
-            Ok(ParamPlan::Encoded {
-                ty,
-                codec: D::make_codec(value, codec_node),
-                shape: S::encoded_param_shape(),
-                receive: D::receive_from(receive),
-            })
+        | TypeExpr::Map { .. } => {
+            lower_encoded::<S, D>(index, ids, root_encoding, type_expr, value, receive)
         }
         _ if ClosureSource::from_type_expr(type_expr).is_some() => {
             unreachable!(
@@ -237,6 +301,58 @@ fn lower_plan<S: SurfaceLower, D: Direction>(
             ))
         }
     }
+}
+
+fn custom_representation<S: SurfaceLower, D: Direction>(
+    index: &Index,
+    ids: &DeclarationIds,
+    root_encoding: codecs::RootEncoding,
+    id: &CustomTypeId,
+    receive: Receive,
+) -> Result<Option<ParamPlan<S, D>>, LowerError> {
+    if !matches!(receive, Receive::ByValue) {
+        return Ok(None);
+    }
+    let custom = index
+        .custom(id)
+        .ok_or_else(|| LowerError::unknown_custom(id))?;
+    let representation = lower_plain_plan::<S, D>(
+        index,
+        ids,
+        root_encoding,
+        &custom.repr,
+        ValueRef::self_value(),
+        Receive::ByValue,
+    )?;
+    Ok(match representation {
+        ParamPlan::Direct {
+            ty: DirectValueType::Primitive(_),
+            ..
+        }
+        | ParamPlan::Custom { .. } => Some(ParamPlan::Custom {
+            id: ids.custom(id)?,
+            representation: Box::new(representation),
+        }),
+        _ => None,
+    })
+}
+
+fn lower_encoded<S: SurfaceLower, D: Direction>(
+    index: &Index,
+    ids: &DeclarationIds,
+    root_encoding: codecs::RootEncoding,
+    type_expr: &TypeExpr,
+    value: ValueRef,
+    receive: Receive,
+) -> Result<ParamPlan<S, D>, LowerError> {
+    let ty = types::lower(ids, type_expr)?;
+    let codec_node = root_encoding.node::<S>(index, ids, type_expr, value.clone())?;
+    Ok(ParamPlan::Encoded {
+        ty,
+        codec: D::make_codec(value, codec_node),
+        shape: encoded_shape::<S, D>(root_encoding, type_expr, receive),
+        receive: D::receive_from(receive),
+    })
 }
 
 /// Lowers an inline closure crossing in one direction.

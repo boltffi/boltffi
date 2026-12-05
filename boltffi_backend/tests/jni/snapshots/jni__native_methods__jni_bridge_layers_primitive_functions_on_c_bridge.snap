@@ -1,5 +1,6 @@
 ---
 source: boltffi_backend/tests/jni/native_methods.rs
+assertion_line: 13
 expression: "rendered_fixture(\"exports/primitive_functions\")"
 ---
 ===== jni/demo.h =====
@@ -7,7 +8,7 @@ expression: "rendered_fixture(\"exports/primitive_functions\")"
 int32_t boltffi_function_4demo3add(int32_t left, int32_t right);
 bool boltffi_function_4demo7enabled(bool flag);
 void boltffi_function_4demo7refresh(void);
-FfiBuf_u8 boltffi_function_4demo10echo_bytes(const uint8_t *bytes_ptr, uintptr_t bytes_len);
+FfiBuf_u8 boltffi_function_4demo10echo_bytes(FfiSpan bytes);
 
 ===== jni/jni_glue.c =====
 <jni source includes>
@@ -76,7 +77,7 @@ JNIEXPORT jbyteArray JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14de
     }
 
     (void)env;
-    FfiBuf_u8 __boltffi_result = boltffi_function_4demo10echo_bytes((const uint8_t *)__boltffi_bytes_ptr, (uintptr_t)__boltffi_bytes_len);
+    FfiBuf_u8 __boltffi_result = boltffi_function_4demo10echo_bytes(boltffi_span((const uint8_t *)__boltffi_bytes_ptr, (uintptr_t)__boltffi_bytes_len));
 
     return boltffi_jni_buffer_to_byte_array(env, __boltffi_result);
 __boltffi_error:

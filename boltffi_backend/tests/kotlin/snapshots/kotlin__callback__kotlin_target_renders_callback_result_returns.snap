@@ -6,10 +6,6 @@ expression: rendered
 @file:OptIn(kotlin.ExperimentalUnsignedTypes::class)
 
 package com.boltffi.demo
-@Suppress("FunctionName")
-private object Native {
-    @JvmStatic external fun boltffi_success_i32(returnOut: Long, value: Int): Unit
-}
 
 fun interface StatusMapper {
     fun mapStatus(status: Int): Int
@@ -47,9 +43,9 @@ object StatusMapperCallbacks {
     }
 
     @JvmStatic
-    fun map_status(handle: Long, return_out: Long, status: Int): ByteArray {
+    fun map_status(handle: Long, status: Int): Int {
         val impl = StatusMapperMap.get(handle) ?: error("StatusMapperMap: invalid handle $handle")
-        return try { run { val __boltffi_mapStatus_result = impl.mapStatus(status); Native.boltffi_success_i32(return_out, __boltffi_mapStatus_result); ByteArray(0) } } catch (__boltffi_mapStatus_error: Throwable) { run { val __boltffi_mapStatus_wire = WireWriterPool.acquire(4 + Utf8Codec.maxBytes(__boltffi_mapStatus_error.message ?: __boltffi_mapStatus_error.toString())); val __boltffi_mapStatus_writer = __boltffi_mapStatus_wire.writer; __boltffi_mapStatus_writer.writeString(__boltffi_mapStatus_error.message ?: __boltffi_mapStatus_error.toString()); val __boltffi_mapStatus_error_bytes = __boltffi_mapStatus_wire.bytes(); __boltffi_mapStatus_wire.close(); __boltffi_mapStatus_error_bytes } }
+        return try { impl.mapStatus(status) } catch (__boltffi_mapStatus_error: Throwable) { throw BoltFfiErrorBufferException(run { val __boltffi_mapStatus_wire = WireWriterPool.acquire(4 + Utf8Codec.maxBytes(__boltffi_mapStatus_error.message ?: __boltffi_mapStatus_error.toString())); val __boltffi_mapStatus_writer = __boltffi_mapStatus_wire.writer; __boltffi_mapStatus_writer.writeString(__boltffi_mapStatus_error.message ?: __boltffi_mapStatus_error.toString()); val __boltffi_mapStatus_error_bytes = __boltffi_mapStatus_wire.bytes(); __boltffi_mapStatus_wire.close(); __boltffi_mapStatus_error_bytes }) }
     }
 }
 

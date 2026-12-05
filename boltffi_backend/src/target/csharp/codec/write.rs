@@ -3,9 +3,12 @@ use boltffi_binding::{
     EnumId, MapKind, Native, Op, Primitive, RecordId, ValueRef,
 };
 
-use crate::core::{CustomTypeConversion, Error, RenderContext, Result};
+use crate::core::{Error, RenderContext, Result};
 
-use super::super::syntax::{Expression, Identifier, Statement};
+use super::super::{
+    CSharpHost,
+    syntax::{Expression, Identifier, Statement},
+};
 use super::value::{ValueExpression, ValueScope};
 
 pub(in crate::target::csharp) struct Writer<'context, 'bindings> {
@@ -135,14 +138,10 @@ impl CodecWrite for Writer<'_, '_> {
     {
         match self.context.custom_type_mapping(id) {
             Some(mapping) => match self.value(value) {
-                Ok(value) => {
-                    let representation_value = match mapping.conversion() {
-                        CustomTypeConversion::UuidString | CustomTypeConversion::UrlString => {
-                            Expression::new(format!("{value}.ToString()"))
-                        }
-                    };
-                    self.with_scope(representation_value.into(), representation)
-                }
+                Ok(value) => self.with_scope(
+                    CSharpHost::custom_type_encode(mapping, value).into(),
+                    representation,
+                ),
                 Err(error) => vec![Err(error)],
             },
             None => representation(self, value),
@@ -275,7 +274,6 @@ pub(in crate::target::csharp) fn primitive_write_method(primitive: Primitive) ->
         Primitive::USize => "WriteNUInt",
         Primitive::F32 => "WriteF32",
         Primitive::F64 => "WriteF64",
-        _ => unreachable!("Primitive is exhaustively matched"),
     }
 }
 

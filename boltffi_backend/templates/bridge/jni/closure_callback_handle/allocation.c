@@ -9,17 +9,15 @@ static void {{ handle.release }}(jlong value) {
     free(closure);
 }
 
-static jlong {{ handle.new }}(JNIEnv *env, {{ handle.call_field }}, void *context, void (*release)(void *)) {
+static jlong {{ handle.new }}(JNIEnv *env, {{ handle.ty }} value) {
     {{ handle.ty }} *closure = ({{ handle.ty }} *)malloc(sizeof({{ handle.ty }}));
     if (closure == NULL) {
-        if (release != NULL) {
-            release(context);
+        if (value.release != NULL) {
+            value.release(value.context);
         }
         boltffi_jni_throw_runtime(env, "failed to allocate BoltFFI closure handle");
         return 0;
     }
-    closure->call = call;
-    closure->context = context;
-    closure->release = release;
+    *closure = value;
     return (jlong)(uintptr_t)closure;
 }

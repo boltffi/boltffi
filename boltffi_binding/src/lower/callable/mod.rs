@@ -55,10 +55,13 @@
 mod params;
 mod returns;
 
+pub use params::lower_param;
+pub use returns::lower_return;
+
 use boltffi_ast::{
     BaseTrait, CanonicalName as SourceName, ClassId, ConstantOwner as SourceConstantOwner,
-    ExecutionKind, FnSig, FnTrait, FunctionDef, MethodDef, ParameterDef, Receiver, ReturnDef,
-    TraitBounds, TraitId, TypeExpr,
+    ExecutionKind, FnSig, FnTrait, FunctionDef, MethodDef, ParameterDef, Receiver,
+    RecordId as SourceRecordId, ReturnDef, SourceContract, TraitBounds, TraitId, TypeExpr,
 };
 
 use std::any::TypeId;
@@ -71,8 +74,8 @@ use crate::{
 };
 
 use super::{
-    LowerError, codecs, enums, error::UnsupportedType, ids::DeclarationIds, index::Index, records,
-    surface::SurfaceLower, symbol::SymbolAllocator,
+    LowerError, codecs, enums, error::UnsupportedType, ids::DeclarationIds, index::Index,
+    records::RecordCrossing, surface::SurfaceLower, symbol::SymbolAllocator,
 };
 
 /// Names the declaration that owns a callable.
@@ -203,10 +206,6 @@ impl ValueSpecialization {
                 Self::direct_vector_element(index, ids, inner)
                     .map(|element| element.map(Self::DirectVector))
             }
-            // A writable byte slice cannot go through byte-buffer transport:
-            // that decodes the payload into a buffer the callee owns, so
-            // whatever the callee writes is dropped with it. Direct-vector
-            // transport passes the pointer and copies back.
             (TypeExpr::Slice(inner), Receive::ByMutRef)
                 if S::writable_byte_slice_is_direct_vector()
                     && Self::primitive(inner) == Some(Primitive::U8) =>
@@ -256,11 +255,12 @@ impl ValueSpecialization {
         ids: &DeclarationIds,
         type_expr: &TypeExpr,
     ) -> Result<Option<DirectVectorElementType>, LowerError> {
+        let memory_record = index.is_memory_record(type_expr)?;
         match type_expr {
             TypeExpr::Primitive(primitive) => Ok(DirectVectorElementType::primitive(
                 Primitive::from(*primitive),
             )),
-            TypeExpr::Record { id, .. } if index.record(id).is_some_and(records::is_direct) => {
+            TypeExpr::Record { id, .. } if memory_record => {
                 Ok(Some(DirectVectorElementType::record(ids.record(id)?)))
             }
             _ => Ok(None),
@@ -333,7 +333,7 @@ pub fn lower_imported_method<S: SurfaceLower>(
         ids,
         allocator,
         owner,
-        codecs::RootEncoding::Framed,
+        codecs::RootEncoding::param::<OutOfRust>(),
         &method.parameters,
     )?;
     let (returns, error) = returns::lower::<S, IntoRust>(
@@ -341,7 +341,7 @@ pub fn lower_imported_method<S: SurfaceLower>(
         ids,
         allocator,
         owner,
-        codecs::RootEncoding::Framed,
+        codecs::RootEncoding::returned::<IntoRust>(),
         &method.returns,
     )?;
 
@@ -362,7 +362,7 @@ pub fn lower_local_callback_method<S: SurfaceLower>(
         ids,
         allocator,
         owner,
-        codecs::RootEncoding::Framed,
+        codecs::RootEncoding::param::<IntoRust>(),
         &method.parameters,
     )?;
     let (returns, error) = returns::lower::<S, OutOfRust>(
@@ -370,7 +370,7 @@ pub fn lower_local_callback_method<S: SurfaceLower>(
         ids,
         allocator,
         owner,
-        codecs::RootEncoding::Framed,
+        codecs::RootEncoding::returned::<OutOfRust>(),
         &method.returns,
     )?;
 
@@ -576,7 +576,7 @@ where
         ids,
         allocator,
         owner,
-        codecs::RootEncoding::Framed,
+        codecs::RootEncoding::param::<K::ParamDirection>(),
         &parameters,
     )?;
     let (returns, error) = returns::lower::<S, K::ReturnDirection>(
@@ -584,7 +584,7 @@ where
         ids,
         allocator,
         owner,
-        codecs::RootEncoding::Framed,
+        codecs::RootEncoding::returned::<K::ReturnDirection>(),
         &closure.returns,
     )?;
     Ok((lowered_params, returns, error))
@@ -910,4 +910,66 @@ fn substitute_self_trait_bound(
         ))),
     };
     Ok(TraitBounds::new(base, bounds.bounds.clone()))
+}
+
+pub fn against<Lowered>(
+    source: &SourceContract,
+    decided: &[(SourceRecordId, RecordCrossing)],
+    lower: impl FnOnce(&Index, &DeclarationIds) -> Result<Lowered, LowerError>,
+) -> Result<Lowered, LowerError> {
+    let ids = DeclarationIds::from_source(source)?;
+    lower(&Index::new(source).deciding(decided), &ids)
+}
+
+#[cfg(test)]
+mod tests {
+    use boltffi_ast::{PackageInfo, Primitive as SourcePrimitive, SourceContract, TypeExpr};
+
+    use super::{lower_param, lower_return};
+    use crate::{
+        DirectVectorElementType, Native, ParamPlan, Primitive, Receive, ReturnPlan, Wasm32,
+    };
+
+    fn no_declarations() -> SourceContract {
+        SourceContract::new(PackageInfo::new("demo", None))
+    }
+
+    #[test]
+    fn a_vector_of_numbers_is_received_as_direct_elements() {
+        let readings = TypeExpr::Vec(Box::new(TypeExpr::Primitive(SourcePrimitive::F64)));
+
+        let plan =
+            lower_param::<Native>(&no_declarations(), &[], &readings, Receive::ByValue).unwrap();
+
+        assert!(matches!(
+            plan,
+            ParamPlan::DirectVec { element, .. }
+                if element == DirectVectorElementType::primitive(Primitive::F64).unwrap()
+        ));
+    }
+
+    #[test]
+    fn an_optional_number_follows_its_surface() {
+        let wide = TypeExpr::Option(Box::new(TypeExpr::Primitive(SourcePrimitive::I64)));
+
+        let native =
+            lower_param::<Native>(&no_declarations(), &[], &wide, Receive::ByValue).unwrap();
+        let wasm32 =
+            lower_param::<Wasm32>(&no_declarations(), &[], &wide, Receive::ByValue).unwrap();
+
+        assert!(matches!(native, ParamPlan::ScalarOption { .. }));
+        assert!(matches!(wasm32, ParamPlan::Encoded { .. }));
+    }
+
+    #[test]
+    fn unit_is_only_returned() {
+        assert!(
+            lower_param::<Native>(&no_declarations(), &[], &TypeExpr::Unit, Receive::ByValue)
+                .is_err()
+        );
+        assert!(matches!(
+            lower_return::<Native>(&no_declarations(), &TypeExpr::Unit),
+            Ok(ReturnPlan::Void)
+        ));
+    }
 }

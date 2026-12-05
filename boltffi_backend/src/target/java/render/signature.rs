@@ -1,8 +1,9 @@
 use std::{collections::HashSet, fmt};
 
 use boltffi_binding::{
-    DirectValueType, DirectVectorElementType, Direction, HandlePresence, HandleTarget, IntoRust,
-    Native, ParamDecl, ParamPlanRender, Primitive as BindingPrimitive, Receive, TypeRef, native,
+    CustomTypeId, DirectValueType, DirectVectorElementType, Direction, HandlePresence,
+    HandleTarget, IntoRust, Native, ParamDecl, ParamPlan, ParamPlanRender,
+    Primitive as BindingPrimitive, Receive, TypeRef, native,
 };
 
 use crate::{
@@ -431,7 +432,6 @@ impl<'plan> ParamPlanRender<'plan, Native, IntoRust> for ParameterRender<'_, '_>
                     self.version,
                 )?)),
             )),
-            _ => Err(FunctionShape::unexpected_shape()),
         }
     }
 
@@ -492,11 +492,20 @@ impl<'plan> ParamPlanRender<'plan, Native, IntoRust> for ParameterRender<'_, '_>
     fn direct_vector(
         &mut self,
         element: &'plan DirectVectorElementType,
+        _: native::BufferShape,
         _: Receive,
     ) -> Self::Output {
         DirectVector::from_element(element, self.version, self.context).map(|vector| {
             Parameter::new(self.name.clone(), ValueType::Reference(vector.ty().clone()))
         })
+    }
+
+    fn custom(
+        &mut self,
+        _: CustomTypeId,
+        representation: &'plan ParamPlan<Native, IntoRust>,
+    ) -> Self::Output {
+        representation.render_with(self)
     }
 }
 

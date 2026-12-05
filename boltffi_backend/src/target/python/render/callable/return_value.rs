@@ -1,8 +1,8 @@
 use boltffi_binding::{
-    ClosureReturn, CodecNode, DirectValueType, DirectVectorElementType, ErrorChannel,
-    ErrorPlacement, ExportedCallable, HandlePresence, HandleTarget, IncomingParam, IntoRust,
-    Native, OutOfRust, ParamDecl, ParamPlanRender, Primitive, ReadPlan, Receive, ReturnPlan,
-    ReturnPlanRender, ReturnValueSlot, TypeRef, WritePlan, native,
+    ClosureReturn, CodecNode, CustomTypeId, DirectValueType, DirectVectorElementType, ErrorChannel,
+    ExportedCallable, HandlePresence, HandleTarget, IncomingParam, IntoRust, Native, OutOfRust,
+    ParamDecl, ParamPlan, ParamPlanRender, Primitive, ReadPlan, Receive, ReturnPlan,
+    ReturnPlanRender, TypeRef, WritePlan, native,
 };
 
 use crate::{
@@ -33,22 +33,14 @@ impl ReturnStub {
             return Ok(returned);
         }
         match callable.error().channel() {
-            ErrorChannel::None => Self::from_plan(callable.returns().plan(), package),
-            ErrorChannel::Encoded {
-                placement: ErrorPlacement::ReturnSlot,
+            ErrorChannel::None
+            | ErrorChannel::Encoded {
                 shape: native::BufferShape::Buffer,
                 ..
-            } => Self::from_success_plan(callable.returns().plan(), package),
-            ErrorChannel::Encoded {
-                placement: ErrorPlacement::ReturnSlot,
-                ..
-            } => Err(Error::UnsupportedTarget {
+            } => Self::from_plan(callable.returns().plan(), package),
+            ErrorChannel::Encoded { .. } => Err(Error::UnsupportedTarget {
                 target: "python",
                 shape: "fallible error buffer shape",
-            }),
-            _ => Err(Error::UnsupportedTarget {
-                target: "python",
-                shape: "fallible callable stub",
             }),
         }
     }
@@ -76,13 +68,6 @@ impl ReturnStub {
 
     pub fn uses_wire_helpers(&self) -> bool {
         self.value.uses_wire_helpers()
-    }
-
-    fn from_success_plan(plan: &ReturnPlan<Native, OutOfRust>, package: &Package) -> Result<Self> {
-        Ok(Self {
-            annotation: TypeHint::from_return(plan, package)?.into_annotation(),
-            value: ReturnedValue::from_success_plan(plan, package)?,
-        })
     }
 
     fn from_mutable_parameter(
@@ -116,20 +101,7 @@ impl ReturnedValue {
     }
 
     pub fn from_plan(plan: &ReturnPlan<Native, OutOfRust>, package: &Package) -> Result<Self> {
-        plan.render_with(&mut ReturnedValueRender::new(
-            package,
-            ReturnDelivery::Callable,
-        ))
-    }
-
-    pub fn from_success_plan(
-        plan: &ReturnPlan<Native, OutOfRust>,
-        package: &Package,
-    ) -> Result<Self> {
-        plan.render_with(&mut ReturnedValueRender::new(
-            package,
-            ReturnDelivery::FallibleSuccess,
-        ))
+        plan.render_with(&mut ReturnedValueRender { package })
     }
 
     pub fn statement(&self, native_call: Expression) -> Result<Statement> {
@@ -231,7 +203,7 @@ impl<'plan, 'package> ParamPlanRender<'plan, Native, IntoRust>
             return Ok(None);
         }
         match shape {
-            native::BufferShape::Slice => Ok(Some(ReturnStub {
+            native::BufferShape::Writeback => Ok(Some(ReturnStub {
                 annotation: TypeHint::from_type_ref(ty, self.package)?.into_annotation(),
                 value: ReturnedValue::from_encoded_codec(codec.root(), self.package)?,
             })),
@@ -259,6 +231,7 @@ impl<'plan, 'package> ParamPlanRender<'plan, Native, IntoRust>
     fn direct_vector(
         &mut self,
         element: &DirectVectorElementType,
+        _: native::BufferShape,
         receive: Receive,
     ) -> Self::Output {
         match receive {
@@ -270,51 +243,18 @@ impl<'plan, 'package> ParamPlanRender<'plan, Native, IntoRust>
             _ => Ok(None),
         }
     }
-}
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum ReturnDelivery {
-    Callable,
-    FallibleSuccess,
-}
-
-impl ReturnDelivery {
-    fn slot(self, slot: ReturnValueSlot) -> Result<()> {
-        match slot {
-            _ if self == Self::Callable => Ok(()),
-            ReturnValueSlot::OutPointer => Ok(()),
-            ReturnValueSlot::ReturnSlot => Err(Error::UnsupportedTarget {
-                target: "python",
-                shape: self.unsupported_shape(),
-            }),
-            _ => Err(Error::UnsupportedTarget {
-                target: "python",
-                shape: "unknown return stub",
-            }),
-        }
-    }
-
-    fn native(self) -> Result<ReturnedValue> {
-        Ok(ReturnedValue::Native)
-    }
-
-    fn unsupported_shape(self) -> &'static str {
-        match self {
-            Self::Callable => "unknown return stub",
-            Self::FallibleSuccess => "fallible success return",
-        }
+    fn custom(
+        &mut self,
+        _: CustomTypeId,
+        representation: &'plan ParamPlan<Native, IntoRust>,
+    ) -> Self::Output {
+        representation.render_with(self)
     }
 }
 
 struct ReturnedValueRender<'package> {
     package: &'package Package<'package>,
-    delivery: ReturnDelivery,
-}
-
-impl<'package> ReturnedValueRender<'package> {
-    fn new(package: &'package Package<'package>, delivery: ReturnDelivery) -> Self {
-        Self { package, delivery }
-    }
 }
 
 impl<'plan, 'package> ReturnPlanRender<'plan, Native, OutOfRust> for ReturnedValueRender<'package> {
@@ -324,28 +264,24 @@ impl<'plan, 'package> ReturnPlanRender<'plan, Native, OutOfRust> for ReturnedVal
         Ok(ReturnedValue::Void)
     }
 
-    fn direct(&mut self, slot: ReturnValueSlot, _: &DirectValueType) -> Self::Output {
-        self.delivery
-            .slot(slot)
-            .and_then(|()| self.delivery.native())
+    fn direct(&mut self, _: &DirectValueType) -> Self::Output {
+        Ok(ReturnedValue::Native)
     }
 
     fn encoded(
         &mut self,
-        slot: ReturnValueSlot,
         _: &TypeRef,
         codec: &ReadPlan,
         shape: native::BufferShape,
     ) -> Self::Output {
-        self.delivery.slot(slot)?;
         match shape {
             native::BufferShape::Buffer => {
                 if self.package.has_native_encoded_crossing(codec.root())? {
-                    self.delivery.native()
+                    Ok(ReturnedValue::Native)
                 } else {
                     match EncodedCrossing::of(codec.root()) {
                         EncodedCrossing::Utf8Text | EncodedCrossing::Bytes => {
-                            self.delivery.native()
+                            Ok(ReturnedValue::Native)
                         }
                         EncodedCrossing::WireBytes => {
                             ReturnedValue::from_encoded_plan(codec, self.package)
@@ -355,39 +291,45 @@ impl<'plan, 'package> ReturnPlanRender<'plan, Native, OutOfRust> for ReturnedVal
             }
             _ => Err(Error::UnsupportedTarget {
                 target: "python",
-                shape: self.delivery.unsupported_shape(),
+                shape: "unknown return stub",
             }),
         }
     }
 
     fn handle(
         &mut self,
-        slot: ReturnValueSlot,
         target: &HandleTarget,
         _: native::HandleCarrier,
         presence: HandlePresence,
     ) -> Self::Output {
-        self.delivery.slot(slot)?;
         match (target, presence) {
             (HandleTarget::Class(class_id), HandlePresence::Required) => Ok(
                 ReturnedValue::class_handle(self.package.class_name(class_id)?),
             ),
-            _ => self.delivery.native(),
+            _ => Ok(ReturnedValue::Native),
         }
     }
 
     fn scalar_option(&mut self, _: Primitive) -> Self::Output {
-        self.delivery.native()
+        Ok(ReturnedValue::Native)
     }
 
     fn direct_vector(&mut self, _: &DirectVectorElementType) -> Self::Output {
-        self.delivery.native()
+        Ok(ReturnedValue::Native)
     }
 
     fn closure(&mut self, _: &ClosureReturn<Native, OutOfRust>) -> Self::Output {
         Err(Error::UnsupportedTarget {
             target: "python",
-            shape: self.delivery.unsupported_shape(),
+            shape: "closure return",
         })
+    }
+
+    fn custom(
+        &mut self,
+        _: CustomTypeId,
+        representation: &'plan ReturnPlan<Native, OutOfRust>,
+    ) -> Self::Output {
+        representation.render_with(self)
     }
 }

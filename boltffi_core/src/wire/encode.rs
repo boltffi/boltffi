@@ -1,14 +1,17 @@
+use crate::wire::buffer::WireBuffer;
 use crate::wire::constants::*;
 use crate::wire::shape::WireShape;
-use crate::wire::temporal::{DurationWireValue, EpochTimestampWireValue};
+#[cfg(feature = "duration")]
+use crate::wire::temporal::DurationWireValue;
+#[cfg(feature = "system-time")]
+use crate::wire::temporal::EpochTimestampWireValue;
 
-#[cfg(feature = "chrono")]
-use chrono::{DateTime, Utc};
-
-use std::{
-    collections::{BTreeMap, HashMap},
-    time::{Duration, SystemTime},
-};
+use core::mem::ManuallyDrop;
+use std::collections::{BTreeMap, HashMap};
+#[cfg(feature = "duration")]
+use std::time::Duration;
+#[cfg(feature = "system-time")]
+use std::time::SystemTime;
 
 #[cfg(feature = "uuid")]
 use uuid::Uuid;
@@ -22,7 +25,15 @@ pub enum WireEncodingKind {
     Blittable,
 }
 
-pub trait WireEncode {
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not declared for BoltFFI",
+    label = "not declared",
+    note = "add `#[data]` or `#[error]` to a record or enum, or declare a foreign type with \
+            `custom_type!`",
+    note = "a class or callback trait object crosses only on its own, not in a field or inside a \
+            `Vec`, tuple, or map"
+)]
+pub trait WireEncode<Home = ()> {
     const ENCODING_KIND: WireEncodingKind = WireEncodingKind::General;
 
     fn is_fixed_size() -> bool
@@ -42,6 +53,13 @@ pub trait WireEncode {
     fn wire_size(&self) -> usize;
 
     fn encode_to(&self, buf: &mut [u8]) -> usize;
+
+    fn into_wire_bytes(self) -> Vec<u8>
+    where
+        Self: Sized,
+    {
+        WireBuffer::new(&self).into_bytes()
+    }
 }
 
 struct WireWriter<'buffer> {
@@ -69,7 +87,7 @@ impl<'buffer> WireWriter<'buffer> {
     }
 
     #[inline]
-    fn write_value<T: WireEncode + ?Sized>(&mut self, value: &T) {
+    fn write_value<Home, T: WireEncode<Home> + ?Sized>(&mut self, value: &T) {
         let written = value.encode_to(&mut self.buffer[self.offset..]);
         self.offset += written;
     }
@@ -208,8 +226,13 @@ impl WireEncode for String {
     fn encode_to(&self, buf: &mut [u8]) -> usize {
         self.as_str().encode_to(buf)
     }
+
+    fn into_wire_bytes(self) -> Vec<u8> {
+        self.into_bytes().into_wire_bytes()
+    }
 }
 
+#[cfg(feature = "duration")]
 impl WireEncode for Duration {
     #[inline]
     fn is_fixed_size() -> bool {
@@ -232,6 +255,7 @@ impl WireEncode for Duration {
     }
 }
 
+#[cfg(feature = "system-time")]
 impl WireEncode for SystemTime {
     #[inline]
     fn is_fixed_size() -> bool {
@@ -295,30 +319,7 @@ impl WireEncode for Url {
     }
 }
 
-#[cfg(feature = "chrono")]
-impl WireEncode for DateTime<Utc> {
-    #[inline]
-    fn is_fixed_size() -> bool {
-        <DateTime<Utc> as WireShape>::LAYOUT.is_fixed_size()
-    }
-
-    #[inline]
-    fn fixed_size() -> Option<usize> {
-        <DateTime<Utc> as WireShape>::LAYOUT.fixed_size()
-    }
-
-    #[inline]
-    fn wire_size(&self) -> usize {
-        12
-    }
-
-    #[inline]
-    fn encode_to(&self, buffer: &mut [u8]) -> usize {
-        EpochTimestampWireValue::from(*self).write_to(buffer)
-    }
-}
-
-impl<T: WireEncode> WireEncode for Option<T> {
+impl<Home, T: WireEncode<Home>> WireEncode<Home> for Option<T> {
     #[inline]
     fn wire_size(&self) -> usize {
         match self {
@@ -341,7 +342,7 @@ impl<T: WireEncode> WireEncode for Option<T> {
     }
 }
 
-impl<T: WireEncode> WireEncode for Box<T> {
+impl<Home, T: WireEncode<Home>> WireEncode<Home> for Box<T> {
     const ENCODING_KIND: WireEncodingKind = T::ENCODING_KIND;
 
     #[inline]
@@ -365,13 +366,17 @@ impl<T: WireEncode> WireEncode for Box<T> {
     }
 }
 
-impl<T: WireEncode> WireEncode for Vec<T> {
+impl<Home, T: WireEncode<Home>> WireEncode<Home> for Vec<T> {
     #[inline]
     fn wire_size(&self) -> usize {
         match T::ENCODING_KIND {
             WireEncodingKind::Blittable => VEC_COUNT_SIZE + self.len() * core::mem::size_of::<T>(),
             WireEncodingKind::General => {
-                VEC_COUNT_SIZE + self.iter().map(WireEncode::wire_size).sum::<usize>()
+                VEC_COUNT_SIZE
+                    + self
+                        .iter()
+                        .map(|element| element.wire_size())
+                        .sum::<usize>()
             }
         }
     }
@@ -404,15 +409,51 @@ impl<T: WireEncode> WireEncode for Vec<T> {
             }
         }
     }
+
+    fn into_wire_bytes(self) -> Vec<u8> {
+        match (
+            T::ENCODING_KIND,
+            core::mem::size_of::<T>(),
+            core::mem::align_of::<T>(),
+        ) {
+            (WireEncodingKind::Blittable, 1, 1) => {
+                let mut elements = ManuallyDrop::new(self);
+                let count = elements.len();
+                let mut bytes = unsafe {
+                    Vec::from_raw_parts(
+                        elements.as_mut_ptr().cast::<u8>(),
+                        count,
+                        elements.capacity(),
+                    )
+                };
+                bytes.reserve_exact(VEC_COUNT_SIZE);
+                unsafe {
+                    bytes.set_len(count + VEC_COUNT_SIZE);
+                    core::ptr::copy(
+                        bytes.as_ptr(),
+                        bytes.as_mut_ptr().add(VEC_COUNT_SIZE),
+                        count,
+                    );
+                }
+                bytes[..VEC_COUNT_SIZE].copy_from_slice(&(count as u32).to_le_bytes());
+                bytes
+            }
+            _ => WireBuffer::new(&self).into_bytes(),
+        }
+    }
 }
 
-impl<T: WireEncode> WireEncode for [T] {
+impl<Home, T: WireEncode<Home>> WireEncode<Home> for [T] {
     #[inline]
     fn wire_size(&self) -> usize {
         match T::ENCODING_KIND {
             WireEncodingKind::Blittable => VEC_COUNT_SIZE + core::mem::size_of_val(self),
             WireEncodingKind::General => {
-                VEC_COUNT_SIZE + self.iter().map(WireEncode::wire_size).sum::<usize>()
+                VEC_COUNT_SIZE
+                    + self
+                        .iter()
+                        .map(|element| element.wire_size())
+                        .sum::<usize>()
             }
         }
     }
@@ -447,7 +488,11 @@ impl<T: WireEncode> WireEncode for [T] {
     }
 }
 
-impl<K: WireEncode, V: WireEncode> WireEncode for HashMap<K, V> {
+impl<KeyHome, ValueHome, K, V> WireEncode<(KeyHome, ValueHome)> for HashMap<K, V>
+where
+    K: WireEncode<KeyHome>,
+    V: WireEncode<ValueHome>,
+{
     #[inline]
     fn wire_size(&self) -> usize {
         VEC_COUNT_SIZE
@@ -469,7 +514,11 @@ impl<K: WireEncode, V: WireEncode> WireEncode for HashMap<K, V> {
     }
 }
 
-impl<K: WireEncode, V: WireEncode> WireEncode for BTreeMap<K, V> {
+impl<KeyHome, ValueHome, K, V> WireEncode<(KeyHome, ValueHome)> for BTreeMap<K, V>
+where
+    K: WireEncode<KeyHome>,
+    V: WireEncode<ValueHome>,
+{
     #[inline]
     fn wire_size(&self) -> usize {
         VEC_COUNT_SIZE
@@ -491,7 +540,11 @@ impl<K: WireEncode, V: WireEncode> WireEncode for BTreeMap<K, V> {
     }
 }
 
-impl<T: WireEncode, E: WireEncode> WireEncode for Result<T, E> {
+impl<OkHome, ErrHome, T, E> WireEncode<(OkHome, ErrHome)> for Result<T, E>
+where
+    T: WireEncode<OkHome>,
+    E: WireEncode<ErrHome>,
+{
     #[inline]
     fn wire_size(&self) -> usize {
         match self {
@@ -518,8 +571,8 @@ impl<T: WireEncode, E: WireEncode> WireEncode for Result<T, E> {
 }
 
 macro_rules! impl_wire_tuple {
-    ($($name:ident : $index:tt),+ $(,)?) => {
-        impl<$($name: WireEncode),+> WireEncode for ($($name,)+) {
+    ($($name:ident $home:ident : $index:tt),+ $(,)?) => {
+        impl<$($home, $name: WireEncode<$home>),+> WireEncode<($($home,)+)> for ($($name,)+) {
             #[inline]
             fn wire_size(&self) -> usize {
                 0 $(+ self.$index.wire_size())+
@@ -535,18 +588,18 @@ macro_rules! impl_wire_tuple {
     };
 }
 
-impl_wire_tuple!(A: 0);
-impl_wire_tuple!(A: 0, B: 1);
-impl_wire_tuple!(A: 0, B: 1, C: 2);
-impl_wire_tuple!(A: 0, B: 1, C: 2, D: 3);
-impl_wire_tuple!(A: 0, B: 1, C: 2, D: 3, E: 4);
-impl_wire_tuple!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5);
-impl_wire_tuple!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6);
-impl_wire_tuple!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6, H: 7);
-impl_wire_tuple!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6, H: 7, I: 8);
-impl_wire_tuple!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6, H: 7, I: 8, J: 9);
-impl_wire_tuple!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6, H: 7, I: 8, J: 9, K: 10);
-impl_wire_tuple!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6, H: 7, I: 8, J: 9, K: 10, L: 11);
+impl_wire_tuple!(A HA: 0);
+impl_wire_tuple!(A HA: 0, B HB: 1);
+impl_wire_tuple!(A HA: 0, B HB: 1, C HC: 2);
+impl_wire_tuple!(A HA: 0, B HB: 1, C HC: 2, D HD: 3);
+impl_wire_tuple!(A HA: 0, B HB: 1, C HC: 2, D HD: 3, E HE: 4);
+impl_wire_tuple!(A HA: 0, B HB: 1, C HC: 2, D HD: 3, E HE: 4, F HF: 5);
+impl_wire_tuple!(A HA: 0, B HB: 1, C HC: 2, D HD: 3, E HE: 4, F HF: 5, G HG: 6);
+impl_wire_tuple!(A HA: 0, B HB: 1, C HC: 2, D HD: 3, E HE: 4, F HF: 5, G HG: 6, H HH: 7);
+impl_wire_tuple!(A HA: 0, B HB: 1, C HC: 2, D HD: 3, E HE: 4, F HF: 5, G HG: 6, H HH: 7, I HI: 8);
+impl_wire_tuple!(A HA: 0, B HB: 1, C HC: 2, D HD: 3, E HE: 4, F HF: 5, G HG: 6, H HH: 7, I HI: 8, J HJ: 9);
+impl_wire_tuple!(A HA: 0, B HB: 1, C HC: 2, D HD: 3, E HE: 4, F HF: 5, G HG: 6, H HH: 7, I HI: 8, J HJ: 9, K HK: 10);
+impl_wire_tuple!(A HA: 0, B HB: 1, C HC: 2, D HD: 3, E HE: 4, F HF: 5, G HG: 6, H HH: 7, I HI: 8, J HJ: 9, K HK: 10, L HL: 11);
 
 impl WireEncode for () {
     #[inline]
@@ -570,7 +623,7 @@ impl WireEncode for () {
     }
 }
 
-impl<T: WireEncode + ?Sized> WireEncode for &T {
+impl<Home, T: WireEncode<Home> + ?Sized> WireEncode<Home> for &T {
     #[inline]
     fn wire_size(&self) -> usize {
         (*self).wire_size()
@@ -579,6 +632,55 @@ impl<T: WireEncode + ?Sized> WireEncode for &T {
     #[inline]
     fn encode_to(&self, buf: &mut [u8]) -> usize {
         (*self).encode_to(buf)
+    }
+}
+
+#[cfg(test)]
+mod homed_codecs {
+    use std::collections::BTreeMap;
+
+    use crate::wire::{self, DecodeResult, WireDecode, WireEncode};
+
+    enum Registry {}
+
+    #[derive(Debug, PartialEq)]
+    struct Millis(i64);
+
+    impl WireEncode<Registry> for Millis {
+        fn wire_size(&self) -> usize {
+            self.0.wire_size()
+        }
+
+        fn encode_to(&self, buffer: &mut [u8]) -> usize {
+            self.0.encode_to(buffer)
+        }
+    }
+
+    impl WireDecode<Registry> for Millis {
+        fn decode_from(buffer: &[u8]) -> DecodeResult<Self> {
+            i64::decode_from(buffer).map(|(millis, used)| (Millis(millis), used))
+        }
+    }
+
+    #[test]
+    fn a_map_holding_a_custom_value_encodes_through_the_customs_codec() {
+        let schedule = BTreeMap::from([
+            ("start".to_owned(), Millis(5)),
+            ("end".to_owned(), Millis(9)),
+        ]);
+
+        let bytes = wire::encode(&schedule);
+        let decoded: BTreeMap<String, Millis> = wire::decode::<_, _>(&bytes).unwrap();
+
+        assert_eq!(decoded, schedule);
+    }
+
+    #[test]
+    fn a_container_of_builtins_keeps_its_wire_bytes() {
+        let readings = vec![Some(1.5_f64), None];
+        let options: Vec<Option<f64>> = wire::decode::<_, ()>(&wire::encode(&readings)).unwrap();
+
+        assert_eq!(options, readings);
     }
 }
 
@@ -1082,6 +1184,61 @@ mod tests {
 
             let vec: Vec<u8> = vec![1, 2, 3, 4, 5];
             assert_eq!(vec.wire_size(), 4 + 5);
+        }
+    }
+
+    mod owned_encoding {
+        use super::*;
+
+        fn encoded_both_ways<T: WireEncode + Clone>(value: T) -> (Vec<u8>, Vec<u8>) {
+            let borrowed = WireBuffer::new(&value).into_bytes();
+            (value.into_wire_bytes(), borrowed)
+        }
+
+        #[test]
+        fn an_owned_string_encodes_as_a_borrowed_one() {
+            let (owned, borrowed) = encoded_both_ways(String::from("no route to Riyadh"));
+            assert_eq!(owned, borrowed);
+        }
+
+        #[test]
+        fn an_owned_string_with_spare_capacity_encodes_as_a_borrowed_one() {
+            let mut message = String::with_capacity(64);
+            message.push_str("timeout");
+            let (owned, borrowed) = encoded_both_ways(message);
+            assert_eq!(owned, borrowed);
+        }
+
+        #[test]
+        fn an_empty_owned_string_encodes_as_its_length_alone() {
+            let (owned, borrowed) = encoded_both_ways(String::new());
+            assert_eq!(owned, vec![0, 0, 0, 0]);
+            assert_eq!(owned, borrowed);
+        }
+
+        #[test]
+        fn owned_byte_sized_elements_encode_as_borrowed_ones() {
+            let (owned, borrowed) = encoded_both_ways(vec![0_u8, 7, 255]);
+            assert_eq!(owned, borrowed);
+            let (owned, borrowed) = encoded_both_ways(vec![-1_i8, 0, 1]);
+            assert_eq!(owned, borrowed);
+            let (owned, borrowed) = encoded_both_ways(vec![true, false, true]);
+            assert_eq!(owned, borrowed);
+        }
+
+        #[test]
+        fn owned_wider_elements_encode_as_borrowed_ones() {
+            let (owned, borrowed) = encoded_both_ways(vec![1_u32, 65_536, u32::MAX]);
+            assert_eq!(owned, borrowed);
+            let (owned, borrowed) =
+                encoded_both_ways(vec![String::from("north"), String::from("east")]);
+            assert_eq!(owned, borrowed);
+        }
+
+        #[test]
+        fn an_owned_value_without_its_own_bytes_encodes_as_a_borrowed_one() {
+            let (owned, borrowed) = encoded_both_ways(Some(String::from("gate 4")));
+            assert_eq!(owned, borrowed);
         }
     }
 }

@@ -39,12 +39,9 @@ pub fn render(
             invariant: "missing callback protocol",
         })?;
 
-    // Sync-only guard: async callback methods emit completion payloads that are
-    // out of scope. Reject the whole trait rather than partially rendering.
     let has_async = callback.methods().iter().any(|slot| {
         slot.parameter_groups()
             .iter()
-            .chain(slot.return_parameter_groups())
             .any(|group| matches!(group, ParameterGroup::CallbackCompletion(_)))
     });
     if has_async {

@@ -52,7 +52,7 @@ private var {{ callback.vtable() }}: {{ callback.vtable_type() }} = {
             _ = wrapper.retain()
             return handle
         }{% for method in callback.methods() %},
-        {{ method.slot() }}: { handle{% for binding in method.return_bindings() %}, {{ binding }}{% endfor %}{% for parameter in method.parameters() %}{% for binding in parameter.bindings() %}, {{ binding }}{% endfor %}{% endfor %}{% for binding in method.completion_bindings() %}, {{ binding }}{% endfor %} in
+        {{ method.slot() }}: { handle{% for parameter in method.parameters() %}{% for binding in parameter.bindings() %}, {{ binding }}{% endfor %}{% endfor %}{% for binding in method.completion_bindings() %}, {{ binding }}{% endfor %} in
 {{ method.body() }}
         }{% endfor %}
     )

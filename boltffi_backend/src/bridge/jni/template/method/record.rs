@@ -17,7 +17,7 @@ pub struct RecordParameterView {
     pub c_type: Identifier,
     pub pointer: Identifier,
     pub local: Identifier,
-    pub writeback: Option<RecordWritebackView>,
+    pub mutated: bool,
 }
 
 impl RecordParameterView {
@@ -27,16 +27,7 @@ impl RecordParameterView {
             c_type: parameter.c_type().clone(),
             pointer: parameter.pointer().clone(),
             local: parameter.local().clone(),
-            writeback: parameter.writeback().map(|writeback| RecordWritebackView {
-                c_type: parameter.c_type().clone(),
-                local: writeback.local().clone(),
-            }),
+            mutated: parameter.mutated(),
         }
     }
-}
-
-#[derive(Clone)]
-pub struct RecordWritebackView {
-    pub c_type: Identifier,
-    pub local: Identifier,
 }

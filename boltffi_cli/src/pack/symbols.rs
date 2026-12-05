@@ -2345,6 +2345,11 @@ strip = "debuginfo"
             .metadata();
         let _debug_env_guard = EnvVarGuard::unset("CARGO_PROFILE_DEV_DEBUG");
         let _strip_env_guard = EnvVarGuard::unset("CARGO_PROFILE_DEV_STRIP");
+        let cargo_home = temp_root.join("cargo-home");
+        let _cargo_home_guard = EnvVarGuard::set(
+            "CARGO_HOME",
+            cargo_home.to_str().expect("temporary cargo home is UTF-8"),
+        );
 
         let enabled = profile_has_debuginfo(
             &cargo,

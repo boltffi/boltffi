@@ -11,7 +11,7 @@
 
 use crate::{
     bridge::{
-        c::{Expression, Identifier, Literal, Statement, TypeFragment},
+        c::{Expression, Identifier, Literal, TypeFragment},
         jni::ClosureRegistration,
     },
     core::Result,
@@ -20,13 +20,12 @@ use crate::{
 use super::ClosureRegistrationView;
 
 pub struct CallbackClosureHandleView {
-    pub ty: Identifier,
+    pub ty: TypeFragment,
     pub new: Identifier,
     pub ref_: Identifier,
     pub release: Identifier,
     pub call_symbol: Identifier,
     pub release_symbol: Identifier,
-    pub call_field: Statement,
     pub jni_return_type: TypeFragment,
     pub failure_value: Expression,
     pub closure: ClosureRegistrationView,
@@ -44,7 +43,6 @@ impl CallbackClosureHandleView {
                     release: handle.release_function().clone(),
                     call_symbol: handle.call_symbol().as_identifier().clone(),
                     release_symbol: handle.release_symbol().as_identifier().clone(),
-                    call_field: handle.call_field().clone(),
                     jni_return_type: registration.callback_return_type(),
                     failure_value: registration
                         .callback_failure_value()

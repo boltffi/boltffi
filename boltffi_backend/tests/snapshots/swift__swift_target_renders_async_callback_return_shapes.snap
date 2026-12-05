@@ -18,6 +18,41 @@ public struct FfiError: Error {
     }
 }
 
+protocol BoltFFIFallible {
+    init()
+    var outcome: UInt8 { get set }
+    var error: FfiBuf_u8 { get set }
+}
+
+extension BoltFFIFallible {
+    static var succeeded: Self {
+        Self()
+    }
+
+    static func failed(_ error: FfiBuf_u8) -> Self {
+        var fallible = Self()
+        fallible.outcome = 1
+        fallible.error = error
+        return fallible
+    }
+}
+
+protocol BoltFFIFallibleValue: BoltFFIFallible {
+    associatedtype Success
+    var success: Success { get set }
+}
+
+extension BoltFFIFallibleValue {
+    static func succeeded(_ success: Success) -> Self {
+        var fallible = Self()
+        fallible.success = success
+        return fallible
+    }
+}
+
+extension FfiFallible_bool: BoltFFIFallibleValue {}
+extension FfiFallible_FfiBuf_u8: BoltFFIFallibleValue {}
+
 public struct Point: Hashable, Equatable, Sendable {
     public var x: Int32
     public var y: Int32
@@ -103,42 +138,39 @@ private var boltffiListenerVtable: ___ListenerVTable = {
             }
         },
         try_load: { handle, key, completion, completionContext in
-            guard handle != 0 else { completion?(completionContext, FfiStatus(code: 1), FfiBuf_u8()); return }
+            guard handle != 0 else { completion?(completionContext, FfiStatus(code: 0), FfiFallible_FfiBuf_u8.failed(boltffi_callback_error(nil, 0))); return }
             let wrapper = Unmanaged<ListenerWrapper>.fromOpaque(UnsafeRawPointer(bitPattern: UInt(handle))!).takeUnretainedValue()
             _Concurrency.Task {
                 do {
                     let boltffiResult = try await wrapper.impl.tryLoad(key: key)
                     let boltffiResultBytes = boltffiEncode { boltffiResultWriter in boltffiResultWriter.writeString(boltffiResult) }
                     boltffiResultBytes.withUnsafeBufferPointer { boltffiResultBuffer in
-                        completion?(completionContext, FfiStatus(code: 0), boltffi_buf_from_bytes(boltffiResultBuffer.baseAddress, UInt(boltffiResultBuffer.count)))
+                        completion?(completionContext, FfiStatus(code: 0), FfiFallible_FfiBuf_u8.succeeded(boltffi_buf_from_bytes(boltffiResultBuffer.baseAddress, UInt(boltffiResultBuffer.count))))
                     }
                 } catch let error as LoadError {
                     let boltffiErrorBytes = boltffiEncode { boltffiErrorWriter in boltffiErrorWriter.writeI32(error.rawValue) }
                     boltffiErrorBytes.withUnsafeBufferPointer { boltffiErrorBuffer in
-                        completion?(completionContext, FfiStatus(code: 1), boltffi_buf_from_bytes(boltffiErrorBuffer.baseAddress, UInt(boltffiErrorBuffer.count)))
+                        completion?(completionContext, FfiStatus(code: 0), FfiFallible_FfiBuf_u8.failed(boltffi_buf_from_bytes(boltffiErrorBuffer.baseAddress, UInt(boltffiErrorBuffer.count))))
                     }
                 } catch {
-                    completion?(completionContext, FfiStatus(code: 1), boltffiEncodeUnexpectedCallbackError(error))
+                    completion?(completionContext, FfiStatus(code: 0), FfiFallible_FfiBuf_u8.failed(boltffiEncodeUnexpectedCallbackError(error)))
                 }
             }
         },
         check_enabled: { handle, key, completion, completionContext in
-            guard handle != 0 else { completion?(completionContext, FfiStatus(code: 1), FfiBuf_u8()); return }
+            guard handle != 0 else { completion?(completionContext, FfiStatus(code: 0), FfiFallible_bool.failed(boltffi_callback_error(nil, 0))); return }
             let wrapper = Unmanaged<ListenerWrapper>.fromOpaque(UnsafeRawPointer(bitPattern: UInt(handle))!).takeUnretainedValue()
             _Concurrency.Task {
                 do {
                     let boltffiResult = try await wrapper.impl.checkEnabled(key: key)
-                    let boltffiResultBytes = boltffiEncode { boltffiResultWriter in boltffiResultWriter.writeBool(boltffiResult) }
-                    boltffiResultBytes.withUnsafeBufferPointer { boltffiResultBuffer in
-                        completion?(completionContext, FfiStatus(code: 0), boltffi_buf_from_bytes(boltffiResultBuffer.baseAddress, UInt(boltffiResultBuffer.count)))
-                    }
+                    completion?(completionContext, FfiStatus(code: 0), FfiFallible_bool.succeeded(boltffiResult))
                 } catch let error as LoadError {
                     let boltffiErrorBytes = boltffiEncode { boltffiErrorWriter in boltffiErrorWriter.writeI32(error.rawValue) }
                     boltffiErrorBytes.withUnsafeBufferPointer { boltffiErrorBuffer in
-                        completion?(completionContext, FfiStatus(code: 1), boltffi_buf_from_bytes(boltffiErrorBuffer.baseAddress, UInt(boltffiErrorBuffer.count)))
+                        completion?(completionContext, FfiStatus(code: 0), FfiFallible_bool.failed(boltffi_buf_from_bytes(boltffiErrorBuffer.baseAddress, UInt(boltffiErrorBuffer.count))))
                     }
                 } catch {
-                    completion?(completionContext, FfiStatus(code: 1), boltffiEncodeUnexpectedCallbackError(error))
+                    completion?(completionContext, FfiStatus(code: 0), FfiFallible_bool.failed(boltffiEncodeUnexpectedCallbackError(error)))
                 }
             }
         }

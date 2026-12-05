@@ -17,11 +17,11 @@ impl ClosureArgument {
     pub fn jvm_arguments(&self) -> Vec<Expression> {
         match &self.kind {
             ClosureArgumentKind::Scalar(argument) => argument.jvm_arguments(),
+            ClosureArgumentKind::Option(argument) => argument.jvm_arguments(),
             ClosureArgumentKind::Bytes(argument) => argument.jvm_arguments(),
             ClosureArgumentKind::DirectVector(argument) => argument.jvm_arguments(),
             ClosureArgumentKind::Record(argument) => argument.jvm_arguments(),
             ClosureArgumentKind::Closure(argument) => argument.jvm_arguments(),
-            ClosureArgumentKind::SuccessOut(argument) => argument.jvm_arguments(),
         }
     }
 
@@ -34,11 +34,11 @@ impl ClosureArgument {
     pub fn rust_arguments(&self) -> Vec<Expression> {
         match &self.kind {
             ClosureArgumentKind::Scalar(argument) => argument.rust_arguments(),
+            ClosureArgumentKind::Option(argument) => argument.rust_arguments(),
             ClosureArgumentKind::Bytes(argument) => argument.rust_arguments(),
             ClosureArgumentKind::DirectVector(argument) => argument.rust_arguments(),
             ClosureArgumentKind::Record(argument) => argument.rust_arguments(),
             ClosureArgumentKind::Closure(argument) => argument.rust_arguments(),
-            ClosureArgumentKind::SuccessOut(argument) => argument.rust_arguments(),
         }
     }
 
@@ -51,11 +51,11 @@ impl ClosureArgument {
     pub fn jni_signature(&self) -> &'static str {
         match &self.kind {
             ClosureArgumentKind::Scalar(argument) => argument.jni_signature(),
+            ClosureArgumentKind::Option(argument) => argument.jni_signature(),
             ClosureArgumentKind::Bytes(argument) => argument.jni_signature(),
             ClosureArgumentKind::DirectVector(argument) => argument.jni_signature(),
             ClosureArgumentKind::Record(argument) => argument.jni_signature(),
             ClosureArgumentKind::Closure(argument) => argument.jni_signature(),
-            ClosureArgumentKind::SuccessOut(argument) => argument.jni_signature(),
         }
     }
 }

@@ -247,7 +247,7 @@ impl<'a> Scanner<'a> {
             if let Some(index) = self.declared_types.defer_slot(&type_path.path) {
                 return Ok(TypeExpr::record(
                     RecordId::new(format!("$slot:{index}")),
-                    ast_path_without_arguments(&type_path.path),
+                    ast_path_verbatim(&type_path.path),
                 ));
             }
             return Err(ScanError::unsupported_type(source));
@@ -568,7 +568,7 @@ impl<'a> Scanner<'a> {
     fn path_for_custom_remote(&self, ty: &syn::Type, fallback: &str) -> Path {
         match unwrapped(ty) {
             syn::Type::Path(type_path) => ast_path(&type_path.path, self)
-                .unwrap_or_else(|_| ast_path_without_arguments(&type_path.path)),
+                .unwrap_or_else(|_| ast_path_verbatim(&type_path.path)),
             _ => Path::single(fallback),
         }
     }
@@ -708,6 +708,31 @@ fn ast_path(path: &syn::Path, scanner: &Scanner<'_>) -> Result<Path, ScanError> 
     ))
 }
 
+fn ast_path_verbatim(path: &syn::Path) -> Path {
+    Path::new(
+        path_root(path),
+        written_segments(path)
+            .map(|segment| {
+                PathSegment::with_arguments(
+                    NamePart::new(segment.ident.to_string()),
+                    verbatim_arguments(&segment.arguments),
+                )
+            })
+            .collect(),
+    )
+}
+
+fn verbatim_arguments(arguments: &syn::PathArguments) -> Vec<GenericArgument> {
+    match arguments {
+        syn::PathArguments::AngleBracketed(arguments) => arguments
+            .args
+            .iter()
+            .map(|argument| GenericArgument::Verbatim(argument.to_token_stream().to_string()))
+            .collect(),
+        syn::PathArguments::None | syn::PathArguments::Parenthesized(_) => Vec::new(),
+    }
+}
+
 fn ast_path_without_arguments(path: &syn::Path) -> Path {
     Path::new(
         path_root(path),
@@ -746,33 +771,27 @@ fn path_root(path: &syn::Path) -> PathRoot {
     }
 }
 
-fn path_segments<'path>(
-    path: &'path syn::Path,
-    scanner: &'path Scanner<'_>,
-) -> Result<impl Iterator<Item = PathSegment> + 'path, ScanError> {
+fn written_segments(path: &syn::Path) -> impl Iterator<Item = &syn::PathSegment> {
     let skipped_root_segments = match path_root(path) {
         PathRoot::Relative | PathRoot::Absolute => 0,
         PathRoot::Crate | PathRoot::Self_ => 1,
         PathRoot::Super(count) => count.get(),
     };
-    path.segments
-        .iter()
-        .skip(skipped_root_segments)
+    path.segments.iter().skip(skipped_root_segments)
+}
+
+fn path_segments<'path>(
+    path: &'path syn::Path,
+    scanner: &'path Scanner<'_>,
+) -> Result<impl Iterator<Item = PathSegment> + 'path, ScanError> {
+    written_segments(path)
         .map(|segment| ast_segment(segment, scanner))
         .collect::<Result<Vec<_>, _>>()
         .map(IntoIterator::into_iter)
 }
 
 fn path_segments_without_arguments(path: &syn::Path) -> impl Iterator<Item = PathSegment> + '_ {
-    let skipped_root_segments = match path_root(path) {
-        PathRoot::Relative | PathRoot::Absolute => 0,
-        PathRoot::Crate | PathRoot::Self_ => 1,
-        PathRoot::Super(count) => count.get(),
-    };
-    path.segments
-        .iter()
-        .skip(skipped_root_segments)
-        .map(|segment| PathSegment::new(NamePart::new(segment.ident.to_string())))
+    written_segments(path).map(|segment| PathSegment::new(NamePart::new(segment.ident.to_string())))
 }
 
 fn ast_segment(

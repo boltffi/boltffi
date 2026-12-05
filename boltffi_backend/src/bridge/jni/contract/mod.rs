@@ -35,17 +35,16 @@ mod record;
 mod return_value;
 mod scalar;
 mod stream;
-mod success_out;
 
 pub use bridge::JniBridgeContract;
-pub use bytes::{BytesParameter, BytesWriteback};
+pub use bytes::{ByteSlots, BytesParameter, BytesWriteback};
 pub use callback::{
     CallbackArgument, CallbackBytesArgument, CallbackCParameter, CallbackClosureArgument,
     CallbackClosureReturn, CallbackCompletionArgument, CallbackCompletionInvoker,
     CallbackCompletionPayload, CallbackCompletionPayloadValue, CallbackDirectVectorArgument,
     CallbackHandleArgument, CallbackHandleClosureReturn, CallbackHandleCompletion,
-    CallbackHandleLifecycle, CallbackHandleMethod, CallbackMethod, CallbackParameter,
-    CallbackRecordArgument, CallbackRegistration, CallbackReturn,
+    CallbackHandleLifecycle, CallbackHandleMethod, CallbackMethod, CallbackOptionArgument,
+    CallbackParameter, CallbackRecordArgument, CallbackRegistration, CallbackReturn,
 };
 pub(crate) use closure::ClosureRecordArgument;
 pub use closure::{
@@ -53,13 +52,12 @@ pub use closure::{
     ClosureDirectVectorArgument, ClosureHandleArgument, ClosureParameter, ClosureRegistration,
 };
 pub use continuation::ContinuationParameter;
-pub use direct_vector::{DirectVectorParameter, DirectVectorStackCopy};
+pub use direct_vector::{DirectVectorParameter, DirectVectorStackCopy, VectorArray};
 pub use jni_type::JniType;
 pub use jvm::JvmMethodReturn;
 pub use method::NativeMethod;
 pub use parameter::{NativeParameter, NativeParameterKind};
 pub use record::{RecordParameter, RecordValue};
-pub use return_value::{EncodedErrorReturn, NativeReturn, SuccessOutReturn};
-pub use scalar::{ScalarParameter, ScalarReturn};
+pub use return_value::{FallibleReturn, NativeReturn};
+pub use scalar::{OptionArray, OptionParameter, ScalarParameter, ScalarReturn};
 pub use stream::{DirectStreamBatchMethod, StreamProtocolMethods};
-pub use success_out::{SuccessOutArgument, SuccessOutValue, SuccessOutWriter};

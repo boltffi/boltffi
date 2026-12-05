@@ -1,6 +1,7 @@
 use boltffi_binding::{
-    DirectValueType, DirectVectorElementType, Direction, HandlePresence, HandleTarget, Native,
-    OutOfRust, OutgoingParam, ParamDecl, ParamPlanRender, Primitive, Surface, TypeRef,
+    CustomTypeId, DirectValueType, DirectVectorElementType, Direction, HandlePresence,
+    HandleTarget, Native, OutOfRust, OutgoingParam, ParamDecl, ParamPlan, ParamPlanRender,
+    Primitive, Surface, TypeRef,
 };
 
 use crate::{
@@ -131,7 +132,6 @@ impl<'plan> ParamPlanRender<'plan, Native, OutOfRust> for Renderer<'_> {
                     )?,
                 })
             }
-            _ => Err(KotlinHost::unsupported("jvm invocation direct parameter")),
         }
     }
 
@@ -200,38 +200,25 @@ impl<'plan> ParamPlanRender<'plan, Native, OutOfRust> for Renderer<'_> {
             HandleTarget::Stream(_) => {
                 Err(KotlinHost::unsupported("jvm invocation stream parameter"))
             }
-            _ => Err(KotlinHost::unsupported(
-                "unknown jvm invocation handle parameter",
-            )),
         }
     }
 
     fn scalar_option(&mut self, primitive: Primitive) -> Self::Output {
-        let reader = self.source_name.generated("reader")?;
-        let value = self.source_name.generated("value")?;
+        let option = ScalarOption::new(primitive);
         Ok(Parameter {
-            public: SignatureParameter::new(self.name.clone(), ScalarOption::new(primitive).ty()?),
-            jvm: SignatureParameter::new(self.name.clone(), TypeName::byte_array(false)),
-            setup: vec![
-                Statement::value(
-                    reader.clone(),
-                    Expression::construct(
-                        TypeName::new("WireReader"),
-                        [Expression::identifier(self.name.clone())]
-                            .into_iter()
-                            .collect::<ArgumentList>(),
-                    ),
-                ),
-                Statement::value(
-                    value.clone(),
-                    ScalarOption::new(primitive).read_expression(reader)?,
-                ),
-            ],
-            argument: Expression::identifier(value),
+            public: SignatureParameter::new(self.name.clone(), option.ty()?),
+            jvm: SignatureParameter::new(self.name.clone(), option.carrier()?),
+            setup: Vec::new(),
+            argument: option.value(Expression::identifier(self.name.clone()))?,
         })
     }
 
-    fn direct_vector(&mut self, element: &'plan DirectVectorElementType, _: ()) -> Self::Output {
+    fn direct_vector(
+        &mut self,
+        element: &'plan DirectVectorElementType,
+        _: <Native as Surface>::BufferShape,
+        _: (),
+    ) -> Self::Output {
         let vector = DirectVector::from_element(element, self.context)?;
         let decoded = vector.decoded_argument(&self.source_name, self.name.clone())?;
         Ok(Parameter {
@@ -239,6 +226,21 @@ impl<'plan> ParamPlanRender<'plan, Native, OutOfRust> for Renderer<'_> {
             jvm: SignatureParameter::new(self.name.clone(), decoded.jvm_ty().clone()),
             setup: decoded.setup().to_vec(),
             argument: decoded.call_argument().clone(),
+        })
+    }
+
+    fn custom(
+        &mut self,
+        id: CustomTypeId,
+        representation: &'plan ParamPlan<Native, OutOfRust>,
+    ) -> Self::Output {
+        let parameter = representation.render_with(self)?;
+        Ok(Parameter {
+            public: SignatureParameter::new(
+                self.name.clone(),
+                KotlinType::type_ref(&TypeRef::Custom(id), self.context)?,
+            ),
+            ..parameter
         })
     }
 }

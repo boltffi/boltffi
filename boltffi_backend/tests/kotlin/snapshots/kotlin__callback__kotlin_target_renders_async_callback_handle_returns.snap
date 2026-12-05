@@ -12,10 +12,8 @@ import kotlinx.coroutines.launch
 private object Native {
     @JvmStatic external fun boltffi_async_callback_complete_Callback_4demo5Child(callback: Long, context: Long, result: Long): Unit
     @JvmStatic external fun boltffi_async_callback_complete_Callback_4demo5Child_failure(callback: Long, context: Long, exception: Throwable): Unit
-    @JvmStatic external fun boltffi_async_callback_complete_Callback_4demo5Child_error(callback: Long, context: Long, result: Long): Unit
     @JvmStatic external fun boltffi_async_callback_complete_Callback_4demo7Sibling(callback: Long, context: Long, result: Long): Unit
     @JvmStatic external fun boltffi_async_callback_complete_Callback_4demo7Sibling_failure(callback: Long, context: Long, exception: Throwable): Unit
-    @JvmStatic external fun boltffi_async_callback_complete_Callback_4demo7Sibling_error(callback: Long, context: Long, result: Long): Unit
 
     @JvmStatic fun boltffiFutureContinuationCallback(handle: Long, pollResult: Byte) {
         BoltFfiAsync.resume(handle, pollResult)

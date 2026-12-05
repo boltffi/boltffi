@@ -46,7 +46,6 @@ impl ValueExpression {
                 self.value.path(),
                 PositionAccess::TupleElements,
             ),
-            _ => super::super::unsupported("unknown codec value root"),
         }
     }
 
@@ -72,7 +71,6 @@ impl ValueExpression {
                     Identifier::parse(format!("Item{}", position + 1))?
                 }
             },
-            _ => return super::super::unsupported("unknown codec value field"),
         };
         Ok(Expression::new(format!("{expression}.{field}")))
     }

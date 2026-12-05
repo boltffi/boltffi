@@ -72,9 +72,9 @@ mod tests {
     use boltffi_ast::{
         AttributeInput, ClassId, ConstExpr, ConstantId, ConstantOwner, CustomRemoteGenericArgument,
         CustomRemotePath, CustomRemotePathSegment, CustomRemoteType, CustomTypeConverter,
-        CustomTypeId, DefaultValue, DeprecationInfo, EnumId, IntegerLiteral, Literal, Path,
-        PathRoot, PathSegment, Primitive, Receiver, RecordDef, RecordId, ReturnDef, StreamId,
-        StreamMode, TraitId, TypeExpr,
+        CustomTypeId, DefaultValue, DeprecationInfo, EnumId, GenericArgument, IntegerLiteral,
+        Literal, Path, PathRoot, PathSegment, Primitive, Receiver, RecordDef, RecordId, ReturnDef,
+        StreamId, StreamMode, TraitId, TypeExpr,
     };
 
     fn parse(source: &str) -> syn::File {
@@ -543,14 +543,18 @@ mod tests {
             contract.customs[0].converters.try_from_ffi,
             custom_converter("try_from_ffi")
         );
-        assert_eq!(
-            contract.functions[0].parameters[0].type_expr,
-            custom("demo::UtcDateTime", "DateTime")
+        let written = TypeExpr::custom(
+            CustomTypeId::new("demo::UtcDateTime"),
+            Path::new(
+                PathRoot::Relative,
+                vec![PathSegment::with_arguments(
+                    "DateTime",
+                    vec![GenericArgument::Verbatim("Utc".to_owned())],
+                )],
+            ),
         );
-        assert_eq!(
-            value_return(&contract.functions[0].returns),
-            &custom("demo::UtcDateTime", "DateTime")
-        );
+        assert_eq!(contract.functions[0].parameters[0].type_expr, written);
+        assert_eq!(value_return(&contract.functions[0].returns), &written);
     }
 
     #[test]

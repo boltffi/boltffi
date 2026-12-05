@@ -20,12 +20,11 @@ use quote::{format_ident, quote};
 fn main() {
     let paths = BuildPaths::from_env();
     println!("cargo:rustc-check-cfg=cfg(boltffi_pending_constants)");
-    println!("cargo:rustc-check-cfg=cfg(boltffi_pending_closure_return)");
     println!("cargo:rerun-if-changed={}", paths.source.display());
     println!("cargo:rerun-if-changed={}", paths.src.display());
     println!("cargo:rerun-if-changed=tests/callback_class_handles.c");
 
-    let source = source_contract(&paths);
+    let source = boltffi_testing::compiled(source_contract(&paths));
     let bindings = lower::<Native>(&source).expect("test contract lowers");
     let bridge = CBridge::default_header().expect("C bridge");
     let contract = bridge
@@ -63,17 +62,13 @@ struct SignatureMap {
     direct_records: BTreeMap<String, String>,
     c_style_enums: BTreeMap<String, String>,
     callback_vtables: BTreeMap<String, String>,
-    nullable_function_pointers: BTreeSet<(String, usize)>,
+    nullable_closures: BTreeSet<(String, usize)>,
+    span_elements: BTreeMap<(String, usize), Type>,
 }
 
 enum SignaturePosition {
     Input,
     Output,
-}
-
-enum FillBytesHarness {
-    EncodedWriteback,
-    MutableBytes,
 }
 
 impl BuildPaths {
@@ -214,6 +209,7 @@ impl<'paths> GeneratedContract<'paths> {
             .signature_map
             .ty(function.returns(), SignaturePosition::Output);
         quote! {
+            #[allow(clippy::type_complexity)]
             const _: unsafe extern "C" fn(#(#params),*) -> #returns =
                 crate::#symbol;
         }
@@ -227,7 +223,7 @@ impl<'paths> CGlue<'paths> {
 
     fn write(&self, contract: &CBridgeContract, output: &GeneratedOutput) -> io::Result<()> {
         self.write_header(output)?;
-        let source = self.harness_source(contract);
+        let source = self.harness_source();
         let source_path = self.paths.out.join("glue_harness.c");
         let harness_symbols = self.harness_symbols(contract, &source);
         fs::write(&source_path, source)?;
@@ -256,8 +252,8 @@ impl<'paths> CGlue<'paths> {
         })
     }
 
-    fn harness_source(&self, contract: &CBridgeContract) -> String {
-        let fill_bytes = FillBytesHarness::from_contract(contract);
+    fn harness_source(&self) -> String {
+        let fill_bytes = self.fill_bytes_harness();
         let helpers = self.helpers_harness();
         let bytes = self.bytes_harness();
         let primitives = self.primitives_harness();
@@ -431,24 +427,10 @@ int boltffi_tests_run_glue_harness(void) {{
     return 0;
 }
 
-static int boltffi_tests_check_empty_buf(FfiBuf_u8 buf, int code) {
-    if (buf.len != 0) {
-        boltffi_free_buf(buf);
+static int boltffi_tests_check_succeeded(uint8_t outcome, FfiBuf_u8 error, int code) {
+    if (outcome != 0) {
+        boltffi_free_buf(error);
         return code;
-    }
-    return 0;
-}
-
-static int boltffi_tests_check_i64_buf(FfiBuf_u8 buf, int64_t expected, int code) {
-    if (buf.len != sizeof(int64_t)) {
-        boltffi_free_buf(buf);
-        return code;
-    }
-    int64_t value = 0;
-    memcpy(&value, buf.ptr, sizeof(value));
-    boltffi_free_buf(buf);
-    if (value != expected) {
-        return code + 1;
     }
     return 0;
 }
@@ -478,26 +460,6 @@ static FfiBuf_u8 boltffi_tests_string_buf(const char *value, uintptr_t len) {
     memcpy(bytes, &wire_len, sizeof(wire_len));
     memcpy(bytes + sizeof(wire_len), value, len);
     return boltffi_buf_from_bytes(bytes, sizeof(wire_len) + len);
-}
-
-static FfiBuf_u8 boltffi_tests_option_i32_buf(int present, int32_t value) {
-    uint8_t bytes[1 + sizeof(int32_t)] = {0};
-    if (present) {
-        bytes[0] = 1;
-        memcpy(bytes + 1, &value, sizeof(value));
-        return boltffi_buf_from_bytes(bytes, sizeof(bytes));
-    }
-    return boltffi_buf_from_bytes(bytes, 1);
-}
-
-static FfiBuf_u8 boltffi_tests_option_i64_buf(int present, int64_t value) {
-    uint8_t bytes[1 + sizeof(int64_t)] = {0};
-    if (present) {
-        bytes[0] = 1;
-        memcpy(bytes + 1, &value, sizeof(value));
-        return boltffi_buf_from_bytes(bytes, sizeof(bytes));
-    }
-    return boltffi_buf_from_bytes(bytes, 1);
 }
 
 static FfiBuf_u8 boltffi_tests_i32_vec2_buf(int32_t first, int32_t second) {
@@ -539,17 +501,37 @@ static int boltffi_tests_check_i32_vec_buf(FfiBuf_u8 buf, const int32_t *expecte
 "#
     }
 
+    fn fill_bytes_harness(&self) -> &'static str {
+        r#"static int boltffi_tests_check_fill_bytes(void) {
+    uint8_t buffer[6] = {0, 0, 0, 0, 0, 0};
+    uint32_t written = boltffi_function_13boltffi_tests10fill_bytes(boltffi_span_mut(buffer, 6));
+    if (written != 6) {
+        return 44;
+    }
+    uintptr_t index = 0;
+    while (index < 6) {
+        uint8_t expected = (uint8_t)(index * 3 + 1);
+        if (buffer[index] != expected) {
+            return 45;
+        }
+        index += 1;
+    }
+    return 0;
+}
+"#
+    }
+
     fn bytes_harness(&self) -> &'static str {
         r#"static int boltffi_tests_check_bytes(void) {
     const uint8_t data[8] = {4, 0, 0, 0, 1, 2, 3, 4};
-    if (boltffi_function_13boltffi_tests8byte_sum(data, 8) != 10) {
+    if (boltffi_function_13boltffi_tests8byte_sum(boltffi_span(data, 8)) != 10) {
         return 51;
     }
-    if (boltffi_function_13boltffi_tests17borrowed_byte_sum(data, 8) != 10) {
+    if (boltffi_function_13boltffi_tests17borrowed_byte_sum(boltffi_span(data, 8)) != 10) {
         return 52;
     }
     int echoed = boltffi_tests_check_buf(
-        boltffi_function_13boltffi_tests10echo_bytes(data, 8),
+        boltffi_function_13boltffi_tests10echo_bytes(boltffi_span(data, 8)),
         data,
         8,
         53
@@ -603,9 +585,13 @@ static int boltffi_tests_check_i32_vec_buf(FfiBuf_u8 buf, const int32_t *expecte
     if (boltffi_function_13boltffi_tests8read_ref(17) != 17) {
         return 113;
     }
-    FfiStatus bump = boltffi_function_13boltffi_tests13bump_in_place(19);
+    int32_t bumped = 19;
+    FfiStatus bump = boltffi_function_13boltffi_tests13bump_in_place(&bumped);
     if (bump.code != FFI_STATUS_OK.code) {
         return 114;
+    }
+    if (bumped != 20) {
+        return 115;
     }
     boltffi_function_13boltffi_tests4noop();
     return 0;
@@ -642,47 +628,47 @@ static int boltffi_tests_check_direct_records(void) {
 
     fn record_methods_harness(&self) -> &'static str {
         r#"static int boltffi_tests_check_record_methods(void) {
-    ___FixturePoint origin = boltffi_init_record_13boltffi_tests12FixturePoint6origin();
-    double origin_distance = boltffi_method_record_13boltffi_tests12FixturePoint18distance_to_origin(origin);
+    ___FixturePoint origin = boltffi_init_data_13boltffi_tests12FixturePoint6origin();
+    double origin_distance = boltffi_method_data_13boltffi_tests12FixturePoint18distance_to_origin(origin);
     if (origin_distance != 0.0) {
         return 181;
     }
-    ___FixturePoint point = boltffi_init_record_13boltffi_tests12FixturePoint6new_at(3.0, 4.0);
-    double distance = boltffi_method_record_13boltffi_tests12FixturePoint18distance_to_origin(point);
+    ___FixturePoint point = boltffi_init_data_13boltffi_tests12FixturePoint6new_at(3.0, 4.0);
+    double distance = boltffi_method_data_13boltffi_tests12FixturePoint18distance_to_origin(point);
     if (distance != 5.0) {
         return 182;
     }
-    ___FixturePoint scaled = {0};
-    FfiStatus status = boltffi_method_record_13boltffi_tests12FixturePoint5scale(point, &scaled, 2.0);
+    ___FixturePoint scaled = point;
+    FfiStatus status = boltffi_method_data_13boltffi_tests12FixturePoint5scale(&scaled, 2.0);
     if (status.code != FFI_STATUS_OK.code) {
         return 183;
     }
-    double scaled_distance = boltffi_method_record_13boltffi_tests12FixturePoint18distance_to_origin(scaled);
+    double scaled_distance = boltffi_method_data_13boltffi_tests12FixturePoint18distance_to_origin(scaled);
     if (scaled_distance != 10.0) {
         return 184;
     }
     ___FixturePoint first = { 0.0, 2.0 };
     ___FixturePoint second = { 4.0, 6.0 };
-    ___FixturePoint midpoint = boltffi_init_record_13boltffi_tests12FixturePoint11midpoint_to(first, second);
+    ___FixturePoint midpoint = boltffi_init_data_13boltffi_tests12FixturePoint11midpoint_to(first, second);
     if (midpoint.x != 2.0 || midpoint.y != 4.0) {
         return 185;
     }
     FfiBuf_u8 owned = boltffi_tests_string_buf("name", 4);
-    FfiBuf_u8 owned_config = boltffi_init_record_13boltffi_tests19FixtureStringConfig15from_owned_name(owned.ptr, owned.len);
+    FfiBuf_u8 owned_config = boltffi_init_data_13boltffi_tests19FixtureStringConfig15from_owned_name(boltffi_span(owned.ptr, owned.len));
     boltffi_free_buf(owned);
     if (owned_config.len == 0) {
         return 188;
     }
     boltffi_free_buf(owned_config);
     FfiBuf_u8 borrowed = boltffi_tests_string_buf("name", 4);
-    FfiBuf_u8 borrowed_config = boltffi_init_record_13boltffi_tests19FixtureStringConfig18from_borrowed_name(borrowed.ptr, borrowed.len);
+    FfiBuf_u8 borrowed_config = boltffi_init_data_13boltffi_tests19FixtureStringConfig18from_borrowed_name(boltffi_span(borrowed.ptr, borrowed.len));
     boltffi_free_buf(borrowed);
     if (borrowed_config.len == 0) {
         return 189;
     }
     boltffi_free_buf(borrowed_config);
     FfiBuf_u8 string_ref = boltffi_tests_string_buf("name", 4);
-    FfiBuf_u8 string_ref_config = boltffi_init_record_13boltffi_tests19FixtureStringConfig20from_string_ref_name(string_ref.ptr, string_ref.len);
+    FfiBuf_u8 string_ref_config = boltffi_init_data_13boltffi_tests19FixtureStringConfig20from_string_ref_name(boltffi_span(string_ref.ptr, string_ref.len));
     boltffi_free_buf(string_ref);
     if (string_ref_config.len == 0) {
         return 190;
@@ -707,7 +693,24 @@ static int boltffi_tests_check_direct_records(void) {
     if (boltffi_function_13boltffi_tests11next_status(FIXTURE_STATUS_FAILED) != FIXTURE_STATUS_PENDING) {
         return 304;
     }
-    return 0;
+    const uint8_t active[5] = {1, 1, 0, 0, 0};
+    const uint8_t completed[5] = {1, 2, 0, 0, 0};
+    int present = boltffi_tests_check_buf(
+        boltffi_function_13boltffi_tests12status_after(boltffi_span(active, 5)),
+        completed,
+        5,
+        305
+    );
+    if (present != 0) {
+        return present;
+    }
+    const uint8_t absent[1] = {0};
+    return boltffi_tests_check_buf(
+        boltffi_function_13boltffi_tests12status_after(boltffi_span(absent, 1)),
+        absent,
+        1,
+        306
+    );
 }
 "#
     }
@@ -719,15 +722,15 @@ static int boltffi_tests_check_direct_records(void) {
         0, 0, 0, 0, 0, 0, 8, 64,
         0, 0, 0, 0, 0, 0, 16, 64
     };
-    if (boltffi_function_13boltffi_tests4area(rect, 20) != 12.0) {
+    if (boltffi_function_13boltffi_tests4area(boltffi_span(rect, 20)) != 12.0) {
         return 321;
     }
     const uint8_t line[12] = {
         1, 0, 0, 0,
         0, 0, 0, 0, 0, 0, 20, 64
     };
-    FfiBuf_u8 widened = boltffi_function_13boltffi_tests5widen(line, 12, 2.0);
-    double area = boltffi_function_13boltffi_tests4area(widened.ptr, widened.len);
+    FfiBuf_u8 widened = boltffi_function_13boltffi_tests5widen(boltffi_span(line, 12), 2.0);
+    double area = boltffi_function_13boltffi_tests4area(boltffi_span(widened.ptr, widened.len));
     boltffi_free_buf(widened);
     if (area != 7.0) {
         return 322;
@@ -740,12 +743,12 @@ static int boltffi_tests_check_direct_records(void) {
     fn strings_harness(&self) -> &'static str {
         r#"static int boltffi_tests_check_strings(void) {
     const uint8_t hello[9] = {5, 0, 0, 0, 'h', 'e', 'l', 'l', 'o'};
-    if (boltffi_function_13boltffi_tests12borrowed_len(hello, 9) != 5) {
+    if (boltffi_function_13boltffi_tests12borrowed_len(boltffi_span(hello, 9)) != 5) {
         return 401;
     }
     const uint8_t shouted_expected[9] = {5, 0, 0, 0, 'H', 'E', 'L', 'L', 'O'};
     int shouted = boltffi_tests_check_buf(
-        boltffi_function_13boltffi_tests5shout(hello, 9),
+        boltffi_function_13boltffi_tests5shout(boltffi_span(hello, 9)),
         shouted_expected,
         9,
         402
@@ -756,12 +759,12 @@ static int boltffi_tests_check_direct_records(void) {
     uint8_t base[8] = {4, 0, 0, 0, 'b', 'a', 's', 'e'};
     const uint8_t suffix[6] = {2, 0, 0, 0, ':', 'x'};
     const uint8_t rewritten_expected[10] = {6, 0, 0, 0, 'b', 'a', 's', 'e', ':', 'x'};
-    FfiBuf_u8 rewritten = {0};
-    FfiStatus status = boltffi_function_13boltffi_tests7rewrite(base, 8, &rewritten, suffix, 6);
+    FfiWriteback rewritten = boltffi_writeback(base, 8);
+    FfiStatus status = boltffi_function_13boltffi_tests7rewrite(&rewritten, boltffi_span(suffix, 6));
     if (status.code != FFI_STATUS_OK.code) {
         return 405;
     }
-    return boltffi_tests_check_buf(rewritten, rewritten_expected, 10, 406);
+    return boltffi_tests_check_buf(rewritten.output, rewritten_expected, 10, 406);
 }
 "#
     }
@@ -774,12 +777,12 @@ static int boltffi_tests_check_direct_records(void) {
         0, 0, 0, 0, 0, 0, 8, 64,
         2, 0, 0, 0
     };
-    if (boltffi_function_13boltffi_tests10peek_label(record, 27) != 3) {
+    if (boltffi_function_13boltffi_tests10peek_label(boltffi_span(record, 27)) != 3) {
         return 451;
     }
     const uint8_t description_expected[21] = {17, 0, 0, 0, 'o', 'l', 'd', ':', '2', ':', '3', ':', 'C', 'o', 'm', 'p', 'l', 'e', 't', 'e', 'd'};
     int description = boltffi_tests_check_buf(
-        boltffi_function_13boltffi_tests16describe_message(record, 27),
+        boltffi_function_13boltffi_tests16describe_message(boltffi_span(record, 27)),
         description_expected,
         21,
         452
@@ -788,24 +791,24 @@ static int boltffi_tests_check_direct_records(void) {
         return description;
     }
     const uint8_t label[7] = {3, 0, 0, 0, 'n', 'e', 'w'};
-    FfiBuf_u8 relabeled = {0};
-    FfiStatus status = boltffi_function_13boltffi_tests7relabel(record, 27, &relabeled, label, 7);
+    FfiWriteback relabeled = boltffi_writeback(record, 27);
+    FfiStatus status = boltffi_function_13boltffi_tests7relabel(&relabeled, boltffi_span(label, 7));
     if (status.code != FFI_STATUS_OK.code) {
         return 455;
     }
     const uint8_t relabeled_expected[21] = {17, 0, 0, 0, 'n', 'e', 'w', ':', '2', ':', '3', ':', 'C', 'o', 'm', 'p', 'l', 'e', 't', 'e', 'd'};
     int relabeled_description = boltffi_tests_check_buf(
-        boltffi_function_13boltffi_tests16describe_message(relabeled.ptr, relabeled.len),
+        boltffi_function_13boltffi_tests16describe_message(boltffi_span(relabeled.output.ptr, relabeled.output.len)),
         relabeled_expected,
         21,
         456
     );
-    boltffi_free_buf(relabeled);
+    boltffi_free_buf(relabeled.output);
     if (relabeled_description != 0) {
         return relabeled_description;
     }
     const uint8_t made[8] = {4, 0, 0, 0, 'm', 'a', 'd', 'e'};
-    FfiBuf_u8 message = boltffi_function_13boltffi_tests12make_message(made, 8);
+    FfiBuf_u8 message = boltffi_function_13boltffi_tests12make_message(boltffi_span(made, 8));
     if (message.len < 8 || message.ptr[0] != 4 || message.ptr[4] != 'm' || message.ptr[7] != 'e') {
         boltffi_free_buf(message);
         return 459;
@@ -819,11 +822,11 @@ static int boltffi_tests_check_direct_records(void) {
     fn vectors_harness(&self) -> &'static str {
         r#"static int boltffi_tests_check_vectors(void) {
     uint32_t values[4] = {1, 2, 3, 4};
-    if (boltffi_function_13boltffi_tests7sum_u32(values, 4) != 10) {
+    if (boltffi_function_13boltffi_tests7sum_u32(boltffi_span((const uint8_t *)values, sizeof(values) / sizeof(values[0]))) != 10) {
         return 501;
     }
     double floats[3] = {2.0, 4.0, 6.0};
-    FfiBuf_u8 halved = boltffi_function_13boltffi_tests9halve_f64(floats, 3);
+    FfiBuf_u8 halved = boltffi_function_13boltffi_tests9halve_f64(boltffi_span((const uint8_t *)floats, sizeof(floats) / sizeof(floats[0])));
     if (halved.len != sizeof(double) * 3) {
         boltffi_free_buf(halved);
         return 502;
@@ -842,14 +845,14 @@ static int boltffi_tests_check_direct_records(void) {
         {1.0, 1.0, 2.0, 2.0},
         {-1.0, 0.0, 1.0, 5.0},
     };
-    ___FixtureRect bounds = boltffi_function_13boltffi_tests12bounding_box((const uint8_t *)rects, sizeof(rects));
+    ___FixtureRect bounds = boltffi_function_13boltffi_tests12bounding_box(boltffi_span((const uint8_t *)rects, sizeof(rects) / sizeof(rects[0])));
     if (bounds.x != -1.0 || bounds.y != 0.0 || bounds.width != 4.0 || bounds.height != 5.0) {
         return 505;
     }
     const uint8_t labels[14] = {2, 0, 0, 0, 1, 0, 0, 0, 'a', 1, 0, 0, 0, 'b'};
     const uint8_t joined_expected[7] = {3, 0, 0, 0, 'a', '|', 'b'};
     int joined = boltffi_tests_check_buf(
-        boltffi_function_13boltffi_tests11join_labels(labels, 14),
+        boltffi_function_13boltffi_tests11join_labels(boltffi_span(labels, 14)),
         joined_expected,
         7,
         506
@@ -858,10 +861,10 @@ static int boltffi_tests_check_direct_records(void) {
         return joined;
     }
     const uint8_t text[9] = {5, 0, 0, 0, 'a', '|', 'b', '|', 'c'};
-    FfiBuf_u8 split = boltffi_function_13boltffi_tests12split_labels(text, 9);
+    FfiBuf_u8 split = boltffi_function_13boltffi_tests12split_labels(boltffi_span(text, 9));
     const uint8_t roundtrip_expected[9] = {5, 0, 0, 0, 'a', '|', 'b', '|', 'c'};
     int roundtrip = boltffi_tests_check_buf(
-        boltffi_function_13boltffi_tests11join_labels(split.ptr, split.len),
+        boltffi_function_13boltffi_tests11join_labels(boltffi_span(split.ptr, split.len)),
         roundtrip_expected,
         9,
         509
@@ -903,11 +906,11 @@ static int boltffi_tests_check_direct_records(void) {
         3, 0, 0, 0, 'o', 'n', 'e', 1, 0, 0, 0,
         3, 0, 0, 0, 't', 'w', 'o', 2, 0, 0, 0
     };
-    if (boltffi_function_13boltffi_tests5tally(labels, 26) != 3) {
+    if (boltffi_function_13boltffi_tests5tally(boltffi_span(labels, 26)) != 3) {
         return 551;
     }
-    FfiBuf_u8 inverted = boltffi_function_13boltffi_tests6invert(labels, 26);
-    int32_t inverted_total = boltffi_function_13boltffi_tests5tally(inverted.ptr, inverted.len);
+    FfiBuf_u8 inverted = boltffi_function_13boltffi_tests6invert(boltffi_span(labels, 26));
+    int32_t inverted_total = boltffi_function_13boltffi_tests5tally(boltffi_span(inverted.ptr, inverted.len));
     boltffi_free_buf(inverted);
     if (inverted_total != -3) {
         return 552;
@@ -915,7 +918,7 @@ static int boltffi_tests_check_direct_records(void) {
     const uint8_t label[9] = {5, 0, 0, 0, 'l', 'a', 'b', 'e', 'l'};
     const uint8_t pair_expected[15] = {14, 0, 0, 0, 7, 0, 0, 0, 'l', 'a', 'b', 'e', 'l', ':', '7'};
     int pair = boltffi_tests_check_buf(
-        boltffi_function_13boltffi_tests7pair_up(7, label, 9),
+        boltffi_function_13boltffi_tests7pair_up(7, boltffi_span(label, 9)),
         pair_expected,
         15,
         553
@@ -929,7 +932,7 @@ static int boltffi_tests_check_direct_records(void) {
         0,
         1, 3, 0, 0, 0, 'c', 'd', 'e'
     };
-    if (boltffi_function_13boltffi_tests4deep(deep, 20) != 5) {
+    if (boltffi_function_13boltffi_tests4deep(boltffi_span(deep, 20)) != 5) {
         return 556;
     }
     return 0;
@@ -939,44 +942,27 @@ static int boltffi_tests_check_direct_records(void) {
 
     fn options_harness(&self) -> &'static str {
         r#"static int boltffi_tests_check_options(void) {
-    const uint8_t some_expected[5] = {1, 8, 0, 0, 0};
-    int some = boltffi_tests_check_buf(
-        boltffi_function_13boltffi_tests19simple_maybe_double(4),
-        some_expected,
-        5,
-        601
-    );
-    if (some != 0) {
-        return some;
+    FfiOption_int32_t some = boltffi_function_13boltffi_tests19simple_maybe_double(4);
+    if (!some.is_some || some.value != 8) {
+        return 601;
     }
-    const uint8_t none_expected[1] = {0};
-    int none = boltffi_tests_check_buf(
-        boltffi_function_13boltffi_tests19simple_maybe_double(-1),
-        none_expected,
-        1,
-        604
-    );
-    if (none != 0) {
-        return none;
+    if (boltffi_function_13boltffi_tests19simple_maybe_double(-1).is_some) {
+        return 604;
     }
-    const uint8_t encoded_some[5] = {1, 5, 0, 0, 0};
-    const uint8_t encoded_some_expected[5] = {1, 10, 0, 0, 0};
-    int encoded_some_result = boltffi_tests_check_buf(
-        boltffi_function_13boltffi_tests12maybe_double(encoded_some, 5),
-        encoded_some_expected,
-        5,
-        607
-    );
-    if (encoded_some_result != 0) {
-        return encoded_some_result;
+    FfiOption_int32_t five = {true, 5};
+    FfiOption_int32_t doubled = boltffi_function_13boltffi_tests12maybe_double(five);
+    if (!doubled.is_some || doubled.value != 10) {
+        return 607;
     }
-    const uint8_t scale_some[9] = {1, 0, 0, 0, 0, 0, 0, 16, 64};
-    FfiBuf_u8 scaled = boltffi_function_13boltffi_tests11maybe_scale(scale_some, 9);
-    if (scaled.len != 9 || scaled.ptr[0] != 1) {
-        boltffi_free_buf(scaled);
+    FfiOption_int32_t absent = {false, 0};
+    if (boltffi_function_13boltffi_tests12maybe_double(absent).is_some) {
+        return 608;
+    }
+    FfiOption_double four = {true, 4.0};
+    FfiOption_double scaled = boltffi_function_13boltffi_tests11maybe_scale(four);
+    if (!scaled.is_some || scaled.value != 6.0) {
         return 609;
     }
-    boltffi_free_buf(scaled);
     FfiBuf_u8 point = boltffi_function_13boltffi_tests11maybe_point(true);
     if (point.len != 17 || point.ptr[0] != 1) {
         boltffi_free_buf(point);
@@ -986,14 +972,14 @@ static int boltffi_tests_check_direct_records(void) {
     ___FixtureRect rect = {9.0, 8.0, 7.0, 6.0};
     uint8_t optional_rect[1 + sizeof(___FixtureRect)] = {1};
     memcpy(optional_rect + 1, &rect, sizeof(rect));
-    ___FixtureRect returned = boltffi_function_13boltffi_tests15point_or_origin(optional_rect, sizeof(optional_rect));
+    ___FixtureRect returned = boltffi_function_13boltffi_tests15point_or_origin(boltffi_span(optional_rect, sizeof(optional_rect)));
     if (returned.x != 9.0 || returned.y != 8.0 || returned.width != 7.0 || returned.height != 6.0) {
         return 611;
     }
     const uint8_t label[8] = {1, 3, 0, 0, 0, 't', 'a', 'g'};
     const uint8_t label_expected[13] = {1, 8, 0, 0, 0, 't', 'a', 'g', ':', 's', 'e', 'e', 'n'};
     return boltffi_tests_check_buf(
-        boltffi_function_13boltffi_tests11maybe_label(label, 8),
+        boltffi_function_13boltffi_tests11maybe_label(boltffi_span(label, 8)),
         label_expected,
         13,
         612
@@ -1004,14 +990,8 @@ static int boltffi_tests_check_direct_records(void) {
 
     fn customs_harness(&self) -> &'static str {
         r#"static int boltffi_tests_check_customs(void) {
-    const uint8_t instant[8] = {232, 3, 0, 0, 0, 0, 0, 0};
-    int shifted = boltffi_tests_check_i64_buf(
-        boltffi_function_13boltffi_tests13shift_instant(instant, 8, 250),
-        1250,
-        651
-    );
-    if (shifted != 0) {
-        return shifted;
+    if (boltffi_function_13boltffi_tests13shift_instant(1000, 250) != 1250) {
+        return 651;
     }
     const uint8_t maybe_expected[9] = {1, 210, 4, 0, 0, 0, 0, 0, 0};
     int maybe = boltffi_tests_check_buf(
@@ -1029,12 +1009,27 @@ static int boltffi_tests_check_direct_records(void) {
         232, 3, 0, 0, 0, 0, 0, 0,
         208, 7, 0, 0, 0, 0, 0, 0
     };
-    return boltffi_tests_check_buf(
+    int instants = boltffi_tests_check_buf(
         boltffi_function_13boltffi_tests8instants(3),
         instants_expected,
         28,
         656
     );
+    if (instants != 0) {
+        return instants;
+    }
+    const uint8_t borrowed[8] = {232, 3, 0, 0, 0, 0, 0, 0};
+    if (boltffi_function_13boltffi_tests14instant_millis(boltffi_span(borrowed, 8)) != 1000) {
+        return 657;
+    }
+    uint8_t advanced[8] = {232, 3, 0, 0, 0, 0, 0, 0};
+    const uint8_t advanced_expected[8] = {226, 4, 0, 0, 0, 0, 0, 0};
+    FfiWriteback advancing = boltffi_writeback(advanced, 8);
+    FfiStatus status = boltffi_function_13boltffi_tests15advance_instant(&advancing, 250);
+    if (status.code != FFI_STATUS_OK.code) {
+        return 658;
+    }
+    return boltffi_tests_check_buf(advancing.output, advanced_expected, 8, 659);
 }
 "#
     }
@@ -1045,10 +1040,9 @@ static int boltffi_tests_check_direct_records(void) {
     return value + 3;
 }
 
-static FfiBuf_u8 boltffi_tests_closure_uppercase(void *context, const uint8_t *ptr, uintptr_t len) {
+static FfiBuf_u8 boltffi_tests_closure_uppercase(void *context, FfiSpan text) {
     (void)context;
-    (void)ptr;
-    (void)len;
+    (void)text;
     const uint8_t result[12] = {8, 0, 0, 0, 'H', 'E', 'L', 'L', 'O', ':', 'I', 'N'};
     return boltffi_buf_from_bytes(result, 12);
 }
@@ -1057,49 +1051,66 @@ static void boltffi_tests_closure_release(void *context) {
     (void)context;
 }
 
-typedef struct {
-    uint32_t (*invoke)(void *, uint32_t);
-    void *context;
-    void (*release)(void *);
-} BoltffiTestsReturnedU32Closure;
-
 static int boltffi_tests_check_closures(void) {
-    if (boltffi_function_13boltffi_tests5apply(boltffi_tests_closure_add_three, 0, boltffi_tests_closure_release, 10) != 23) {
+    const FfiClosure_U32ToU32 add_three = {
+        .call = boltffi_tests_closure_add_three,
+        .context = 0,
+        .release = boltffi_tests_closure_release,
+    };
+    const FfiClosure_U32ToU32 absent = {0};
+    if (boltffi_function_13boltffi_tests5apply(add_three, 10) != 23) {
         return 681;
     }
-    if (boltffi_function_13boltffi_tests11apply_boxed(boltffi_tests_closure_add_three, 0, boltffi_tests_closure_release, 10) != 26) {
+    if (boltffi_function_13boltffi_tests11apply_boxed(add_three, 10) != 26) {
         return 682;
     }
-    if (boltffi_function_13boltffi_tests14apply_optional(boltffi_tests_closure_add_three, 0, boltffi_tests_closure_release, 10) != 13) {
+    if (boltffi_function_13boltffi_tests14apply_optional(add_three, 10) != 13) {
         return 683;
     }
-    if (boltffi_function_13boltffi_tests14apply_optional(0, 0, 0, 10) != 10) {
+    if (boltffi_function_13boltffi_tests14apply_optional(absent, 10) != 10) {
         return 684;
     }
-    BoltffiTestsReturnedU32Closure adder = {0};
-    FfiStatus adder_status = boltffi_function_13boltffi_tests10make_adder(5, &adder);
-    if (adder_status.code != FFI_STATUS_OK.code || adder.invoke == 0 || adder.release == 0) {
+    FfiClosure_U32ToU32 adder = boltffi_function_13boltffi_tests10make_adder(5);
+    if (adder.call == 0 || adder.release == 0) {
         return 685;
     }
-    uint32_t added = adder.invoke(adder.context, 7);
+    uint32_t added = adder.call(adder.context, 7);
     adder.release(adder.context);
     if (added != 12) {
         return 686;
     }
-    BoltffiTestsReturnedU32Closure boxed = {0};
-    FfiStatus boxed_status = boltffi_function_13boltffi_tests16make_boxed_adder(6, &boxed);
-    if (boxed_status.code != FFI_STATUS_OK.code || boxed.invoke == 0 || boxed.release == 0) {
+    FfiClosure_U32ToU32 boxed = boltffi_function_13boltffi_tests16make_boxed_adder(6);
+    if (boxed.call == 0 || boxed.release == 0) {
         return 687;
     }
-    uint32_t boxed_added = boxed.invoke(boxed.context, 8);
+    uint32_t boxed_added = boxed.call(boxed.context, 8);
     boxed.release(boxed.context);
     if (boxed_added != 14) {
         return 688;
     }
+    FfiFallible_FfiClosure_U32ToU32 tried = boltffi_function_13boltffi_tests14try_make_adder(false);
+    if (tried.outcome != 0 || tried.success.call == 0 || tried.success.release == 0) {
+        return 694;
+    }
+    uint32_t tried_added = tried.success.call(tried.success.context, 4);
+    tried.success.release(tried.success.context);
+    if (tried_added != 5) {
+        return 695;
+    }
+    FfiFallible_FfiClosure_U32ToU32 refused = boltffi_function_13boltffi_tests14try_make_adder(true);
+    if (refused.outcome != 1) {
+        return 698;
+    }
+    boltffi_free_buf(refused.error);
+    const FfiClosure_StringToString uppercase = {
+        .call = boltffi_tests_closure_uppercase,
+        .context = 0,
+        .release = boltffi_tests_closure_release,
+    };
     const uint8_t text[9] = {5, 0, 0, 0, 'h', 'e', 'l', 'l', 'o'};
     const uint8_t expected[12] = {8, 0, 0, 0, 'H', 'E', 'L', 'L', 'O', ':', 'I', 'N'};
     return boltffi_tests_check_buf(
-        boltffi_function_13boltffi_tests9map_label(boltffi_tests_closure_uppercase, 0, boltffi_tests_closure_release, text, 9),
+        boltffi_function_13boltffi_tests9map_label(uppercase, boltffi_span(text, 9)),
         expected,
         12,
         689
@@ -1130,9 +1141,12 @@ static ___FixturePoint boltffi_tests_provider_item(uint64_t handle, uint32_t ind
     return point;
 }
 
-static FfiBuf_u8 boltffi_tests_vec_callback(uint64_t handle, const int32_t *values, uintptr_t len) {
-    (void)len;
-    return boltffi_tests_i32_vec2_buf(values[0] + (int32_t)handle, values[1] + (int32_t)handle);
+static FfiBuf_u8 boltffi_tests_vec_callback(uint64_t handle, FfiSpan values) {
+    const int32_t *elements = (const int32_t *)values.ptr;
+    if (values.len != 2) {
+        return boltffi_tests_i32_vec2_buf(-1, -1);
+    }
+    return boltffi_tests_i32_vec2_buf(elements[0] + (int32_t)handle, elements[1] + (int32_t)handle);
 }
 
 static ___FixturePoint boltffi_tests_struct_callback(uint64_t handle, ___FixturePoint point) {
@@ -1141,8 +1155,9 @@ static ___FixturePoint boltffi_tests_struct_callback(uint64_t handle, ___Fixture
     return result;
 }
 
-static FfiBuf_u8 boltffi_tests_option_callback(uint64_t handle, int32_t key) {
-    return boltffi_tests_option_i32_buf(key > (int32_t)handle, key * 10);
+static FfiOption_int32_t boltffi_tests_option_callback(uint64_t handle, int32_t key) {
+    FfiOption_int32_t option = {key > (int32_t)handle, key * 10};
+    return option;
 }
 
 static ___FixtureStatus boltffi_tests_enum_callback(uint64_t handle, int32_t id) {
@@ -1165,8 +1180,9 @@ static void boltffi_tests_async_fetch(uint64_t handle, uint32_t key, void (*call
     callback(context, FFI_STATUS_OK, handle + key);
 }
 
-static void boltffi_tests_async_find(uint64_t handle, int32_t key, void (*callback)(void *, FfiStatus, FfiBuf_u8), void *context) {
-    callback(context, FFI_STATUS_OK, boltffi_tests_option_i64_buf(key > 0, (int64_t)handle + key * 100));
+static void boltffi_tests_async_find(uint64_t handle, int32_t key, void (*callback)(void *, FfiStatus, FfiOption_int64_t), void *context) {
+    FfiOption_int64_t found = {key > 0, (int64_t)handle + key * 100};
+    callback(context, FFI_STATUS_OK, found);
 }
 
 static void boltffi_tests_async_load(uint64_t handle, int64_t id, void (*callback)(void *, FfiStatus, int64_t), void *context) {
@@ -1183,15 +1199,10 @@ static void boltffi_tests_async_make_callback(uint64_t handle, void (*callback)(
     callback(context, FFI_STATUS_OK, value_callback);
 }
 
-static int32_t boltffi_tests_closure_callback(
-    uint64_t handle,
-    int32_t (*call)(void *, int32_t),
-    void *context,
-    void (*release)(void *)
-) {
-    int32_t first = call(context, 10);
-    int32_t second = call(context, 20);
-    release(context);
+static int32_t boltffi_tests_closure_callback(uint64_t handle, FfiClosure_I32ToI32 closure) {
+    int32_t first = closure.call(closure.context, 10);
+    int32_t second = closure.call(closure.context, 20);
+    closure.release(closure.context);
     return first * second + (int32_t)handle;
 }
 
@@ -1295,7 +1306,7 @@ static int boltffi_tests_check_callbacks(void) {
     int32_t values[2] = {10, 20};
     int32_t expected_values[2] = {13, 23};
     int vec_impl = boltffi_tests_check_i32_vec_buf(
-        boltffi_function_13boltffi_tests15invoke_vec_impl(vec, values, 2),
+        boltffi_function_13boltffi_tests15invoke_vec_impl(vec, boltffi_span((const uint8_t *)values, sizeof(values) / sizeof(values[0]))),
         expected_values,
         2,
         715
@@ -1304,7 +1315,7 @@ static int boltffi_tests_check_callbacks(void) {
         return vec_impl;
     }
     int vec_boxed = boltffi_tests_check_i32_vec_buf(
-        boltffi_function_13boltffi_tests16invoke_vec_boxed(vec, values, 2),
+        boltffi_function_13boltffi_tests16invoke_vec_boxed(vec, boltffi_span((const uint8_t *)values, sizeof(values) / sizeof(values[0]))),
         expected_values,
         2,
         718
@@ -1324,25 +1335,12 @@ static int boltffi_tests_check_callbacks(void) {
         return 724;
     }
     BoltFFICallbackHandle option = boltffi_create_callback_13boltffi_tests18SyncOptionCallback(4);
-    const uint8_t option_expected[5] = {1, 70, 0, 0, 0};
-    int option_impl = boltffi_tests_check_buf(
-        boltffi_function_13boltffi_tests18invoke_option_impl(option, 7),
-        option_expected,
-        5,
-        727
-    );
-    if (option_impl != 0) {
-        return option_impl;
+    FfiOption_int32_t option_impl = boltffi_function_13boltffi_tests18invoke_option_impl(option, 7);
+    if (!option_impl.is_some || option_impl.value != 70) {
+        return 727;
     }
-    const uint8_t none_expected[1] = {0};
-    int option_boxed = boltffi_tests_check_buf(
-        boltffi_function_13boltffi_tests19invoke_option_boxed(option, 3),
-        none_expected,
-        1,
-        730
-    );
-    if (option_boxed != 0) {
-        return option_boxed;
+    if (boltffi_function_13boltffi_tests19invoke_option_boxed(option, 3).is_some) {
+        return 730;
     }
     BoltFFICallbackHandle enum_callback = boltffi_create_callback_13boltffi_tests16SyncEnumCallback(1);
     if (boltffi_function_13boltffi_tests16invoke_enum_impl(enum_callback, 2) != FIXTURE_STATUS_FAILED) {
@@ -1386,9 +1384,9 @@ static int boltffi_tests_check_callbacks(void) {
     if (boltffi_function_13boltffi_tests16invoke_sync_impl(shared, 4) != 15) {
         return 744;
     }
-    BoltFFICallbackHandle fallible = {0};
-    FfiBuf_u8 error = boltffi_function_13boltffi_tests17try_make_callback(false, &fallible);
-    int empty = boltffi_tests_check_empty_buf(error, 745);
+    FfiFallible_BoltFFICallbackHandle fallible_fallible = boltffi_function_13boltffi_tests17try_make_callback(false);
+    BoltFFICallbackHandle fallible = fallible_fallible.success;
+    int empty = boltffi_tests_check_succeeded(fallible_fallible.outcome, fallible_fallible.error, 745);
     if (empty != 0) {
         return empty;
     }
@@ -1424,15 +1422,9 @@ static int boltffi_tests_check_callbacks(void) {
     RustFutureHandle async_option_future = boltffi_function_13boltffi_tests24invoke_async_option_impl(async_option, 2);
     boltffi_async_function_13boltffi_tests24invoke_async_option_impl_poll(async_option_future, 0, boltffi_tests_async_noop);
     FfiStatus async_option_status = FFI_STATUS_INTERNAL_ERROR;
-    const uint8_t async_option_expected[9] = {1, 209, 0, 0, 0, 0, 0, 0, 0};
-    int async_option_check = boltffi_tests_check_buf(
-        boltffi_async_function_13boltffi_tests24invoke_async_option_impl_complete(async_option_future, &async_option_status),
-        async_option_expected,
-        9,
-        750
-    );
+    FfiOption_int64_t async_option_result = boltffi_async_function_13boltffi_tests24invoke_async_option_impl_complete(async_option_future, &async_option_status);
     boltffi_async_function_13boltffi_tests24invoke_async_option_impl_free(async_option_future);
-    if (async_option_status.code != FFI_STATUS_OK.code || async_option_check != 0) {
+    if (async_option_status.code != FFI_STATUS_OK.code || !async_option_result.is_some || async_option_result.value != 209) {
         return 753;
     }
     BoltFFICallbackHandle async_multi = boltffi_create_callback_13boltffi_tests16AsyncMultiMethod(5);
@@ -1471,7 +1463,7 @@ static int boltffi_tests_check_callbacks(void) {
         0, 0, 0, 0, 0, 0, 8, 64,
         2, 0, 0, 0
     };
-    RustFutureHandle echo = boltffi_function_13boltffi_tests25async_echo_message_record(record, 27);
+    RustFutureHandle echo = boltffi_function_13boltffi_tests25async_echo_message_record(boltffi_span(record, 27));
     boltffi_async_function_13boltffi_tests25async_echo_message_record_poll(echo, 0, boltffi_tests_async_noop);
     FfiStatus echo_status = FFI_STATUS_INTERNAL_ERROR;
     int echo_check = boltffi_tests_check_buf(
@@ -1499,16 +1491,10 @@ static int boltffi_tests_check_callbacks(void) {
         boltffi_release_class_13boltffi_tests13SyncProcessor(sync_processor);
         return 761;
     }
-    const uint8_t processor_option_expected[5] = {1, 150, 0, 0, 0};
-    int processor_option_check = boltffi_tests_check_buf(
-        boltffi_method_class_13boltffi_tests13SyncProcessor17apply_option_impl(sync_processor, option, 5),
-        processor_option_expected,
-        5,
-        764
-    );
+    FfiOption_int32_t processor_option = boltffi_method_class_13boltffi_tests13SyncProcessor17apply_option_impl(sync_processor, option, 5);
     boltffi_release_class_13boltffi_tests13SyncProcessor(sync_processor);
-    if (processor_option_check != 0) {
-        return processor_option_check;
+    if (!processor_option.is_some || processor_option.value != 150) {
+        return 764;
     }
     uint64_t async_processor = boltffi_init_class_13boltffi_tests14AsyncProcessor3new(100);
     RustFutureHandle fetched = boltffi_method_class_13boltffi_tests14AsyncProcessor17fetch_with_offset(async_processor, async_fetch, 4);
@@ -1523,16 +1509,10 @@ static int boltffi_tests_check_callbacks(void) {
     RustFutureHandle found = boltffi_method_class_13boltffi_tests14AsyncProcessor16find_with_offset(async_processor, async_option, 2);
     boltffi_async_method_class_13boltffi_tests14AsyncProcessor16find_with_offset_poll(found, 0, boltffi_tests_async_noop);
     FfiStatus found_status = FFI_STATUS_INTERNAL_ERROR;
-    const uint8_t found_expected[9] = {1, 53, 1, 0, 0, 0, 0, 0, 0};
-    int found_check = boltffi_tests_check_buf(
-        boltffi_async_method_class_13boltffi_tests14AsyncProcessor16find_with_offset_complete(found, &found_status),
-        found_expected,
-        9,
-        768
-    );
+    FfiOption_int64_t found_value = boltffi_async_method_class_13boltffi_tests14AsyncProcessor16find_with_offset_complete(found, &found_status);
     boltffi_async_method_class_13boltffi_tests14AsyncProcessor16find_with_offset_free(found);
     boltffi_release_class_13boltffi_tests14AsyncProcessor(async_processor);
-    if (found_status.code != FFI_STATUS_OK.code || found_check != 0) {
+    if (found_status.code != FFI_STATUS_OK.code || !found_value.is_some || found_value.value != 309) {
         return 771;
     }
     return 0;
@@ -1669,7 +1649,7 @@ static int boltffi_tests_check_callbacks(void) {
         return 746;
     }
     FfiBuf_u8 name = boltffi_tests_string_buf("ali", 3);
-    FfiStatus set_name = boltffi_method_class_13boltffi_tests16ClassTestFixture8set_name(fixture, name.ptr, name.len);
+    FfiStatus set_name = boltffi_method_class_13boltffi_tests16ClassTestFixture8set_name(fixture, boltffi_span(name.ptr, name.len));
     boltffi_free_buf(name);
     const uint8_t ali_expected[7] = {3, 0, 0, 0, 'a', 'l', 'i'};
     int name_check = boltffi_tests_check_buf(
@@ -1705,7 +1685,7 @@ static int boltffi_tests_check_callbacks(void) {
         return 757;
     }
     int32_t values[3] = {1, 4, -2};
-    FfiStatus set_values = boltffi_method_class_13boltffi_tests16ClassTestFixture10set_values(fixture, values, 3);
+    FfiStatus set_values = boltffi_method_class_13boltffi_tests16ClassTestFixture10set_values(fixture, boltffi_span((const uint8_t *)values, sizeof(values) / sizeof(values[0])));
     int32_t expected_values[3] = {1, 4, -2};
     int values_check = boltffi_tests_check_i32_vec_buf(
         boltffi_method_class_13boltffi_tests16ClassTestFixture10get_values(fixture),
@@ -1717,17 +1697,10 @@ static int boltffi_tests_check_callbacks(void) {
         boltffi_release_class_13boltffi_tests16ClassTestFixture(fixture);
         return 759;
     }
-    FfiBuf_u8 optional = boltffi_tests_option_i32_buf(1, 99);
-    FfiStatus set_optional = boltffi_method_class_13boltffi_tests16ClassTestFixture12set_optional(fixture, optional.ptr, optional.len);
-    boltffi_free_buf(optional);
-    const uint8_t optional_expected[5] = {1, 99, 0, 0, 0};
-    int optional_check = boltffi_tests_check_buf(
-        boltffi_method_class_13boltffi_tests16ClassTestFixture12get_optional(fixture),
-        optional_expected,
-        5,
-        760
-    );
-    if (set_optional.code != FFI_STATUS_OK.code || optional_check != 0) {
+    FfiOption_int32_t optional = {true, 99};
+    FfiStatus set_optional = boltffi_method_class_13boltffi_tests16ClassTestFixture12set_optional(fixture, optional);
+    FfiOption_int32_t optional_value = boltffi_method_class_13boltffi_tests16ClassTestFixture12get_optional(fixture);
+    if (set_optional.code != FFI_STATUS_OK.code || !optional_value.is_some || optional_value.value != 99) {
         boltffi_release_class_13boltffi_tests16ClassTestFixture(fixture);
         return 763;
     }
@@ -1739,23 +1712,17 @@ static int boltffi_tests_check_callbacks(void) {
         boltffi_release_class_13boltffi_tests16ClassTestFixture(fixture);
         return 765;
     }
-    int32_t value_out = 0;
-    FfiBuf_u8 value_error = boltffi_method_class_13boltffi_tests16ClassTestFixture13try_get_value(fixture, 1, &value_out);
-    int value_empty = boltffi_tests_check_empty_buf(value_error, 766);
+    FfiFallible_int32_t value_out_fallible = boltffi_method_class_13boltffi_tests16ClassTestFixture13try_get_value(fixture, 1);
+    int32_t value_out = value_out_fallible.success;
+    int value_empty = boltffi_tests_check_succeeded(value_out_fallible.outcome, value_out_fallible.error, 766);
     if (value_empty != 0 || value_out != 4) {
         boltffi_release_class_13boltffi_tests16ClassTestFixture(fixture);
         return 767;
     }
-    const uint8_t found_expected[5] = {1, 1, 0, 0, 0};
-    int found = boltffi_tests_check_buf(
-        boltffi_method_class_13boltffi_tests16ClassTestFixture10find_value(fixture, 4),
-        found_expected,
-        5,
-        768
-    );
-    if (found != 0) {
+    FfiOption_int32_t found = boltffi_method_class_13boltffi_tests16ClassTestFixture10find_value(fixture, 4);
+    if (!found.is_some || found.value != 1) {
         boltffi_release_class_13boltffi_tests16ClassTestFixture(fixture);
-        return found;
+        return 768;
     }
     ___FixturePoint near_point = { 2.0, 1.0 };
     int32_t near_expected[2] = {1, -2};
@@ -1771,7 +1738,7 @@ static int boltffi_tests_check_callbacks(void) {
     }
     const uint8_t echo_data[8] = {4, 0, 0, 0, 1, 2, 3, 4};
     int echo = boltffi_tests_check_buf(
-        boltffi_method_class_13boltffi_tests16ClassTestFixture10echo_bytes(fixture, echo_data, 8),
+        boltffi_method_class_13boltffi_tests16ClassTestFixture10echo_bytes(fixture, boltffi_span(echo_data, 8)),
         echo_data,
         8,
         774
@@ -1792,7 +1759,7 @@ static int boltffi_tests_check_callbacks(void) {
     FfiBuf_u8 right = boltffi_tests_string_buf("cd", 2);
     const uint8_t concat_expected[8] = {4, 0, 0, 0, 'a', 'b', 'c', 'd'};
     int concat = boltffi_tests_check_buf(
-        boltffi_method_class_13boltffi_tests16ClassTestFixture13static_concat(left.ptr, left.len, right.ptr, right.len),
+        boltffi_method_class_13boltffi_tests16ClassTestFixture13static_concat(boltffi_span(left.ptr, left.len), boltffi_span(right.ptr, right.len)),
         concat_expected,
         8,
         779
@@ -1813,24 +1780,18 @@ static int boltffi_tests_check_callbacks(void) {
         return 785;
     }
     FfiBuf_u8 parse_text = boltffi_tests_string_buf("123", 3);
-    int32_t parsed = 0;
-    FfiBuf_u8 parse_error = boltffi_method_class_13boltffi_tests16ClassTestFixture16static_try_parse(parse_text.ptr, parse_text.len, &parsed);
+    FfiFallible_int32_t parsed_fallible = boltffi_method_class_13boltffi_tests16ClassTestFixture16static_try_parse(boltffi_span(parse_text.ptr, parse_text.len));
+    int32_t parsed = parsed_fallible.success;
     boltffi_free_buf(parse_text);
-    int parse_empty = boltffi_tests_check_empty_buf(parse_error, 786);
+    int parse_empty = boltffi_tests_check_succeeded(parsed_fallible.outcome, parsed_fallible.error, 786);
     if (parse_empty != 0 || parsed != 123) {
         boltffi_release_class_13boltffi_tests16ClassTestFixture(fixture);
         return 787;
     }
-    const uint8_t maybe_expected[5] = {1, 42, 0, 0, 0};
-    int maybe_value = boltffi_tests_check_buf(
-        boltffi_method_class_13boltffi_tests16ClassTestFixture18static_maybe_value(true),
-        maybe_expected,
-        5,
-        788
-    );
-    if (maybe_value != 0) {
+    FfiOption_int32_t maybe_value = boltffi_method_class_13boltffi_tests16ClassTestFixture18static_maybe_value(true);
+    if (!maybe_value.is_some || maybe_value.value != 42) {
         boltffi_release_class_13boltffi_tests16ClassTestFixture(fixture);
-        return maybe_value;
+        return 788;
     }
     RustFutureHandle async_get_id = boltffi_method_class_13boltffi_tests16ClassTestFixture12async_get_id(fixture);
     boltffi_async_method_class_13boltffi_tests16ClassTestFixture12async_get_id_poll(async_get_id, 0, boltffi_tests_async_noop);
@@ -1865,7 +1826,7 @@ static int boltffi_tests_check_callbacks(void) {
         return 796;
     }
     FfiBuf_u8 zed = boltffi_tests_string_buf("zed", 3);
-    RustFutureHandle async_set_name = boltffi_method_class_13boltffi_tests16ClassTestFixture14async_set_name(fixture, zed.ptr, zed.len);
+    RustFutureHandle async_set_name = boltffi_method_class_13boltffi_tests16ClassTestFixture14async_set_name(fixture, boltffi_span(zed.ptr, zed.len));
     boltffi_free_buf(zed);
     boltffi_async_method_class_13boltffi_tests16ClassTestFixture14async_set_name_poll(async_set_name, 0, boltffi_tests_async_noop);
     FfiStatus async_set_name_status = FFI_STATUS_INTERNAL_ERROR;
@@ -1903,24 +1864,18 @@ static int boltffi_tests_check_callbacks(void) {
     RustFutureHandle async_find = boltffi_method_class_13boltffi_tests16ClassTestFixture10async_find(fixture, 10);
     boltffi_async_method_class_13boltffi_tests16ClassTestFixture10async_find_poll(async_find, 0, boltffi_tests_async_noop);
     FfiStatus async_find_status = FFI_STATUS_INTERNAL_ERROR;
-    const uint8_t async_find_expected[5] = {1, 3, 0, 0, 0};
-    int async_find_check = boltffi_tests_check_buf(
-        boltffi_async_method_class_13boltffi_tests16ClassTestFixture10async_find_complete(async_find, &async_find_status),
-        async_find_expected,
-        5,
-        803
-    );
+    FfiOption_int32_t async_found = boltffi_async_method_class_13boltffi_tests16ClassTestFixture10async_find_complete(async_find, &async_find_status);
     boltffi_async_method_class_13boltffi_tests16ClassTestFixture10async_find_free(async_find);
-    if (async_find_status.code != FFI_STATUS_OK.code || async_find_check != 0) {
+    if (async_find_status.code != FFI_STATUS_OK.code || !async_found.is_some || async_found.value != 3) {
         boltffi_release_class_13boltffi_tests16ClassTestFixture(fixture);
         return 806;
     }
     RustFutureHandle async_try_get = boltffi_method_class_13boltffi_tests16ClassTestFixture13async_try_get(fixture, 3);
     boltffi_async_method_class_13boltffi_tests16ClassTestFixture13async_try_get_poll(async_try_get, 0, boltffi_tests_async_noop);
     FfiStatus async_try_get_status = FFI_STATUS_INTERNAL_ERROR;
-    int32_t async_try_get_value = 0;
-    FfiBuf_u8 async_try_get_error = boltffi_async_method_class_13boltffi_tests16ClassTestFixture13async_try_get_complete(async_try_get, &async_try_get_status, &async_try_get_value);
-    int async_try_get_empty = boltffi_tests_check_empty_buf(async_try_get_error, 807);
+    FfiFallible_int32_t async_try_get_value_fallible = boltffi_async_method_class_13boltffi_tests16ClassTestFixture13async_try_get_complete(async_try_get, &async_try_get_status);
+    int32_t async_try_get_value = async_try_get_value_fallible.success;
+    int async_try_get_empty = boltffi_tests_check_succeeded(async_try_get_value_fallible.outcome, async_try_get_value_fallible.error, 807);
     boltffi_async_method_class_13boltffi_tests16ClassTestFixture13async_try_get_free(async_try_get);
     if (async_try_get_status.code != FFI_STATUS_OK.code || async_try_get_empty != 0 || async_try_get_value != 10) {
         boltffi_release_class_13boltffi_tests16ClassTestFixture(fixture);
@@ -1932,7 +1887,7 @@ static int boltffi_tests_check_callbacks(void) {
         0, 0, 0, 0, 0, 0, 8, 64,
         2, 0, 0, 0
     };
-    RustFutureHandle async_record = boltffi_method_class_13boltffi_tests16ClassTestFixture25async_echo_message_record(fixture, record, 27);
+    RustFutureHandle async_record = boltffi_method_class_13boltffi_tests16ClassTestFixture25async_echo_message_record(fixture, boltffi_span(record, 27));
     boltffi_async_method_class_13boltffi_tests16ClassTestFixture25async_echo_message_record_poll(async_record, 0, boltffi_tests_async_noop);
     FfiStatus async_record_status = FFI_STATUS_INTERNAL_ERROR;
     int async_record_check = boltffi_tests_check_buf(
@@ -1952,7 +1907,7 @@ static int boltffi_tests_check_callbacks(void) {
         return 813;
     }
     boltffi_release_class_13boltffi_tests16ClassTestFixture(with_id);
-    uint64_t named = boltffi_init_class_13boltffi_tests16ClassTestFixture13new_with_name(ali_expected, 7);
+    uint64_t named = boltffi_init_class_13boltffi_tests16ClassTestFixture13new_with_name(boltffi_span(ali_expected, 7));
     if (named == 0) {
         return 794;
     }
@@ -1973,14 +1928,14 @@ static int boltffi_tests_check_callbacks(void) {
     }
     boltffi_release_class_13boltffi_tests16ClassTestFixture(with_status);
     ___FixturePoint full_point = { 1.0, 2.0 };
-    uint64_t full = boltffi_init_class_13boltffi_tests16ClassTestFixture8new_full(321, zed_expected, 7, full_point, FIXTURE_STATUS_FAILED);
+    uint64_t full = boltffi_init_class_13boltffi_tests16ClassTestFixture8new_full(321, boltffi_span(zed_expected, 7), full_point, FIXTURE_STATUS_FAILED);
     if (full == 0 || boltffi_method_class_13boltffi_tests16ClassTestFixture6get_id(full) != 321 || boltffi_method_class_13boltffi_tests16ClassTestFixture10get_status(full) != FIXTURE_STATUS_FAILED) {
         return 818;
     }
     boltffi_release_class_13boltffi_tests16ClassTestFixture(full);
-    uint64_t created = 0;
-    FfiBuf_u8 create_error = boltffi_init_class_13boltffi_tests16ClassTestFixture7try_new(9, &created);
-    int create_empty = boltffi_tests_check_empty_buf(create_error, 796);
+    FfiFallible_uint64_t created_fallible = boltffi_init_class_13boltffi_tests16ClassTestFixture7try_new(9);
+    uint64_t created = created_fallible.success;
+    int create_empty = boltffi_tests_check_succeeded(created_fallible.outcome, created_fallible.error, 796);
     if (create_empty != 0 || created == 0) {
         return 797;
     }
@@ -2028,14 +1983,14 @@ static int boltffi_tests_check_streams(void) {
         return 755;
     }
     int32_t values[2] = {0, 0};
-    uintptr_t count = boltffi_stream_13boltffi_tests13CounterStream9subscribe_pop_batch(subscription, values, 2);
+    uintptr_t count = boltffi_stream_13boltffi_tests13CounterStream9subscribe_pop_batch(subscription, boltffi_span_mut((uint8_t *)values, sizeof(values) / sizeof(values[0])));
     if (count != 2 || values[0] != 10 || values[1] != 20) {
         boltffi_stream_13boltffi_tests13CounterStream9subscribe_free(subscription);
         boltffi_release_class_13boltffi_tests13CounterStream(stream);
         return 756;
     }
     int32_t batch_values[3] = {30, 40, 50};
-    if (boltffi_method_class_13boltffi_tests13CounterStream10emit_batch(stream, batch_values, 3) != 3) {
+    if (boltffi_method_class_13boltffi_tests13CounterStream10emit_batch(stream, boltffi_span((const uint8_t *)batch_values, sizeof(batch_values) / sizeof(batch_values[0]))) != 3) {
         boltffi_stream_13boltffi_tests13CounterStream9subscribe_free(subscription);
         boltffi_release_class_13boltffi_tests13CounterStream(stream);
         return 757;
@@ -2065,7 +2020,7 @@ static int boltffi_tests_check_streams(void) {
         return 761;
     }
     ___FixturePoint point_batch[1] = {0};
-    uintptr_t point_batch_count = boltffi_stream_13boltffi_tests11PointStream9subscribe_pop_batch(point_subscription, point_batch, 1);
+    uintptr_t point_batch_count = boltffi_stream_13boltffi_tests11PointStream9subscribe_pop_batch(point_subscription, boltffi_span_mut((uint8_t *)point_batch, sizeof(point_batch) / sizeof(point_batch[0])));
     if (point_batch_count != 1 || point_batch[0].x != 1.5 || point_batch[0].y != 2.5) {
         boltffi_stream_13boltffi_tests11PointStream9subscribe_free(point_subscription);
         boltffi_release_class_13boltffi_tests11PointStream(point_stream);
@@ -2103,7 +2058,7 @@ static int boltffi_tests_check_streams(void) {
         return 769;
     }
     FfiBuf_u8 label = boltffi_tests_string_buf("one", 3);
-    FfiStatus label_emit = boltffi_method_class_13boltffi_tests11LabelStream4emit(label_stream, label.ptr, label.len);
+    FfiStatus label_emit = boltffi_method_class_13boltffi_tests11LabelStream4emit(label_stream, boltffi_span(label.ptr, label.len));
     boltffi_free_buf(label);
     if (label_emit.code != FFI_STATUS_OK.code) {
         boltffi_stream_13boltffi_tests11LabelStream9subscribe_free(label_subscription);
@@ -2113,7 +2068,7 @@ static int boltffi_tests_check_streams(void) {
     FfiBuf_u8 labels = boltffi_stream_13boltffi_tests11LabelStream9subscribe_pop_batch(label_subscription, 1);
     const uint8_t joined_expected[7] = {3, 0, 0, 0, 'o', 'n', 'e'};
     int joined = boltffi_tests_check_buf(
-        boltffi_function_13boltffi_tests11join_labels(labels.ptr, labels.len),
+        boltffi_function_13boltffi_tests11join_labels(boltffi_span(labels.ptr, labels.len)),
         joined_expected,
         7,
         771
@@ -2125,7 +2080,7 @@ static int boltffi_tests_check_streams(void) {
         return joined;
     }
     FfiBuf_u8 label_again = boltffi_tests_string_buf("two", 3);
-    FfiStatus label_again_emit = boltffi_method_class_13boltffi_tests11LabelStream4emit(label_stream, label_again.ptr, label_again.len);
+    FfiStatus label_again_emit = boltffi_method_class_13boltffi_tests11LabelStream4emit(label_stream, boltffi_span(label_again.ptr, label_again.len));
     boltffi_free_buf(label_again);
     if (label_again_emit.code != FFI_STATUS_OK.code) {
         boltffi_stream_13boltffi_tests11LabelStream9subscribe_free(label_subscription);
@@ -2154,18 +2109,21 @@ static int boltffi_tests_check_streams(void) {
 
     fn results_harness(&self) -> &'static str {
         r#"static int boltffi_tests_check_results(void) {
-    int32_t thiserror_value = 0;
-    FfiBuf_u8 thiserror_success = boltffi_function_13boltffi_tests11try_service(false, &thiserror_value);
-    int thiserror_empty = boltffi_tests_check_empty_buf(thiserror_success, 890);
+    FfiFallible_int32_t thiserror_success = boltffi_function_13boltffi_tests11try_service(false);
+    int thiserror_empty = boltffi_tests_check_succeeded(thiserror_success.outcome, thiserror_success.error, 890);
     if (thiserror_empty != 0) {
         return thiserror_empty;
     }
-    if (thiserror_value != 42) {
+    if (thiserror_success.success != 42) {
         return 891;
     }
     const uint8_t thiserror_expected[15] = {11, 0, 0, 0, 'u', 'n', 'a', 'v', 'a', 'i', 'l', 'a', 'b', 'l', 'e'};
+    FfiFallible_int32_t thiserror_failed = boltffi_function_13boltffi_tests11try_service(true);
+    if (thiserror_failed.outcome != 1) {
+        return 892;
+    }
     int thiserror_failure = boltffi_tests_check_buf(
-        boltffi_function_13boltffi_tests11try_service(true, &thiserror_value),
+        thiserror_failed.error,
         thiserror_expected,
         sizeof(thiserror_expected),
         892
@@ -2173,15 +2131,15 @@ static int boltffi_tests_check_streams(void) {
     if (thiserror_failure != 0) {
         return thiserror_failure;
     }
-    int32_t fixture_error_value = 0;
-    FfiBuf_u8 fixture_error = boltffi_function_13boltffi_tests15fallible_divide(12, 3, &fixture_error_value);
-    int fixture_error_empty = boltffi_tests_check_empty_buf(fixture_error, 690);
+    FfiFallible_int32_t fixture_error_value_fallible = boltffi_function_13boltffi_tests15fallible_divide(12, 3);
+    int32_t fixture_error_value = fixture_error_value_fallible.success;
+    int fixture_error_empty = boltffi_tests_check_succeeded(fixture_error_value_fallible.outcome, fixture_error_value_fallible.error, 690);
     if (fixture_error_empty != 0 || fixture_error_value != 4) {
         return 691;
     }
-    FfiBuf_u8 lookup = {0};
-    FfiBuf_u8 lookup_error = boltffi_function_13boltffi_tests15fallible_lookup(2, &lookup);
-    int lookup_empty = boltffi_tests_check_empty_buf(lookup_error, 692);
+    FfiFallible_FfiBuf_u8 lookup_fallible = boltffi_function_13boltffi_tests15fallible_lookup(2);
+    FfiBuf_u8 lookup = lookup_fallible.success;
+    int lookup_empty = boltffi_tests_check_succeeded(lookup_fallible.outcome, lookup_fallible.error, 692);
     if (lookup_empty != 0) {
         return lookup_empty;
     }
@@ -2190,29 +2148,29 @@ static int boltffi_tests_check_streams(void) {
     if (lookup_check != 0) {
         return lookup_check;
     }
-    int32_t simple_value = 0;
-    FfiBuf_u8 simple_error = boltffi_function_13boltffi_tests17simple_try_divide(9, 3, &simple_value);
-    int simple_empty = boltffi_tests_check_empty_buf(simple_error, 696);
+    FfiFallible_int32_t simple_value_fallible = boltffi_function_13boltffi_tests17simple_try_divide(9, 3);
+    int32_t simple_value = simple_value_fallible.success;
+    int simple_empty = boltffi_tests_check_succeeded(simple_value_fallible.outcome, simple_value_fallible.error, 696);
     if (simple_empty != 0 || simple_value != 3) {
         return 697;
     }
-    int32_t value = 0;
-    FfiBuf_u8 ok_error = boltffi_function_13boltffi_tests10try_divide(12, 3, &value);
-    if (ok_error.len != 0) {
-        boltffi_free_buf(ok_error);
+    FfiFallible_int32_t value_fallible = boltffi_function_13boltffi_tests10try_divide(12, 3);
+    int32_t value = value_fallible.success;
+    if (value_fallible.outcome != 0) {
+        boltffi_free_buf(value_fallible.error);
         return 701;
     }
     if (value != 4) {
         return 702;
     }
-    FfiBuf_u8 ping = boltffi_function_13boltffi_tests8try_ping(false);
-    int ping_empty = boltffi_tests_check_empty_buf(ping, 703);
+    FfiFallible_void ping = boltffi_function_13boltffi_tests8try_ping(false);
+    int ping_empty = boltffi_tests_check_succeeded(ping.outcome, ping.error, 703);
     if (ping_empty != 0) {
         return ping_empty;
     }
-    FfiBuf_u8 greeting = {0};
-    FfiBuf_u8 greeting_error = boltffi_function_13boltffi_tests9try_greet(false, &greeting);
-    int greeting_empty = boltffi_tests_check_empty_buf(greeting_error, 704);
+    FfiFallible_FfiBuf_u8 greeting_fallible = boltffi_function_13boltffi_tests9try_greet(false);
+    FfiBuf_u8 greeting = greeting_fallible.success;
+    int greeting_empty = boltffi_tests_check_succeeded(greeting_fallible.outcome, greeting_fallible.error, 704);
     if (greeting_empty != 0) {
         return greeting_empty;
     }
@@ -2221,18 +2179,18 @@ static int boltffi_tests_check_streams(void) {
     if (greeting_check != 0) {
         return greeting_check;
     }
-    ___FixtureRect rect = {0};
-    FfiBuf_u8 rect_error = boltffi_function_13boltffi_tests8try_rect(false, &rect);
-    int rect_empty = boltffi_tests_check_empty_buf(rect_error, 708);
+    FfiFallible____FixtureRect rect_fallible = boltffi_function_13boltffi_tests8try_rect(false);
+    ___FixtureRect rect = rect_fallible.success;
+    int rect_empty = boltffi_tests_check_succeeded(rect_fallible.outcome, rect_fallible.error, 708);
     if (rect_empty != 0) {
         return rect_empty;
     }
     if (rect.x != 1.0 || rect.y != 2.0 || rect.width != 3.0 || rect.height != 4.0) {
         return 709;
     }
-    FfiBuf_u8 message = {0};
-    FfiBuf_u8 message_error = boltffi_function_13boltffi_tests11try_message(false, &message);
-    int message_empty = boltffi_tests_check_empty_buf(message_error, 710);
+    FfiFallible_FfiBuf_u8 message_fallible = boltffi_function_13boltffi_tests11try_message(false);
+    FfiBuf_u8 message = message_fallible.success;
+    int message_empty = boltffi_tests_check_succeeded(message_fallible.outcome, message_fallible.error, 710);
     if (message_empty != 0) {
         return message_empty;
     }
@@ -2241,10 +2199,13 @@ static int boltffi_tests_check_streams(void) {
         return 711;
     }
     boltffi_free_buf(message);
-    int32_t failed_value = 0;
     const uint8_t error_expected[18] = {14, 0, 0, 0, 'd', 'i', 'v', 'i', 'd', 'e', ' ', 'b', 'y', ' ', 'z', 'e', 'r', 'o'};
+    FfiFallible_int32_t divide_failed = boltffi_function_13boltffi_tests10try_divide(12, 0);
+    if (divide_failed.outcome != 1) {
+        return 712;
+    }
     int divide_error = boltffi_tests_check_buf(
-        boltffi_function_13boltffi_tests10try_divide(12, 0, &failed_value),
+        divide_failed.error,
         error_expected,
         18,
         712
@@ -2252,27 +2213,29 @@ static int boltffi_tests_check_streams(void) {
     if (divide_error != 0) {
         return divide_error;
     }
-    int32_t status_return = 0;
+    FfiFallible_int32_t status_failed = boltffi_function_13boltffi_tests14try_status_err(-1);
+    if (status_failed.outcome != 1) {
+        return 715;
+    }
     int status_error = boltffi_tests_check_i32_buf(
-        boltffi_function_13boltffi_tests14try_status_err(-1, &status_return),
+        status_failed.error,
         FIXTURE_STATUS_FAILED,
         715
     );
     if (status_error != 0) {
         return status_error;
     }
-    int32_t shape_return = 0;
-    FfiBuf_u8 shape_error = boltffi_function_13boltffi_tests13try_shape_err(-5, &shape_return);
-    if (shape_error.len == 0) {
+    FfiFallible_int32_t shape_failed = boltffi_function_13boltffi_tests13try_shape_err(-5);
+    if (shape_failed.outcome != 1 || shape_failed.error.len == 0) {
         return 718;
     }
-    boltffi_free_buf(shape_error);
+    boltffi_free_buf(shape_failed.error);
     RustFutureHandle fetch = boltffi_function_13boltffi_tests20async_fallible_fetch(8);
     boltffi_async_function_13boltffi_tests20async_fallible_fetch_poll(fetch, 0, boltffi_tests_async_noop);
     FfiStatus fetch_status = FFI_STATUS_INTERNAL_ERROR;
-    FfiBuf_u8 fetch_value = {0};
-    FfiBuf_u8 fetch_error = boltffi_async_function_13boltffi_tests20async_fallible_fetch_complete(fetch, &fetch_status, &fetch_value);
-    int fetch_empty = boltffi_tests_check_empty_buf(fetch_error, 719);
+    FfiFallible_FfiBuf_u8 fetch_value_fallible = boltffi_async_function_13boltffi_tests20async_fallible_fetch_complete(fetch, &fetch_status);
+    FfiBuf_u8 fetch_value = fetch_value_fallible.success;
+    int fetch_empty = boltffi_tests_check_succeeded(fetch_value_fallible.outcome, fetch_value_fallible.error, 719);
     if (fetch_status.code != FFI_STATUS_OK.code || fetch_empty != 0) {
         boltffi_async_function_13boltffi_tests20async_fallible_fetch_free(fetch);
         return 720;
@@ -2288,36 +2251,27 @@ static int boltffi_tests_check_streams(void) {
         return 724;
     }
     FfiStatus service_mode = boltffi_method_class_13boltffi_tests15FallibleService16set_failure_mode(service, 0);
-    int32_t service_value = 0;
-    FfiBuf_u8 service_error = boltffi_method_class_13boltffi_tests15FallibleService9get_value(service, 9, &service_value);
-    int service_empty = boltffi_tests_check_empty_buf(service_error, 725);
+    FfiFallible_int32_t service_value_fallible = boltffi_method_class_13boltffi_tests15FallibleService9get_value(service, 9);
+    int32_t service_value = service_value_fallible.success;
+    int service_empty = boltffi_tests_check_succeeded(service_value_fallible.outcome, service_value_fallible.error, 725);
     if (service_mode.code != FFI_STATUS_OK.code || service_empty != 0 || service_value != 18) {
         boltffi_release_class_13boltffi_tests15FallibleService(service);
         return 726;
     }
-    const uint8_t service_option_expected[5] = {1, 15, 0, 0, 0};
-    int service_option = boltffi_tests_check_buf(
-        boltffi_method_class_13boltffi_tests15FallibleService12get_optional(service, 5),
-        service_option_expected,
-        5,
-        727
-    );
-    if (service_option != 0) {
+    FfiOption_int32_t service_option = boltffi_method_class_13boltffi_tests15FallibleService12get_optional(service, 5);
+    if (!service_option.is_some || service_option.value != 15) {
         boltffi_release_class_13boltffi_tests15FallibleService(service);
-        return service_option;
+        return 727;
     }
-    FfiBuf_u8 nested_value = {0};
-    FfiBuf_u8 nested_error = boltffi_method_class_13boltffi_tests15FallibleService17get_nested_result(service, 3, &nested_value);
-    int nested_empty = boltffi_tests_check_empty_buf(nested_error, 730);
-    const uint8_t nested_expected[5] = {1, 12, 0, 0, 0};
-    int nested_check = boltffi_tests_check_buf(nested_value, nested_expected, 5, 731);
-    if (nested_empty != 0 || nested_check != 0) {
+    FfiFallible_FfiOption_int32_t nested = boltffi_method_class_13boltffi_tests15FallibleService17get_nested_result(service, 3);
+    int nested_empty = boltffi_tests_check_succeeded(nested.outcome, nested.error, 730);
+    if (nested_empty != 0 || !nested.success.is_some || nested.success.value != 12) {
         boltffi_release_class_13boltffi_tests15FallibleService(service);
         return 734;
     }
-    uint64_t counter_handle = 0;
-    FfiBuf_u8 counter_error = boltffi_method_class_13boltffi_tests15FallibleService16try_make_counter(service, 7, &counter_handle);
-    int counter_err_empty = boltffi_tests_check_empty_buf(counter_error, 738);
+    FfiFallible_uint64_t counter_handle_fallible = boltffi_method_class_13boltffi_tests15FallibleService16try_make_counter(service, 7);
+    uint64_t counter_handle = counter_handle_fallible.success;
+    int counter_err_empty = boltffi_tests_check_succeeded(counter_handle_fallible.outcome, counter_handle_fallible.error, 738);
     if (counter_err_empty != 0 || counter_handle == 0) {
         boltffi_release_class_13boltffi_tests15FallibleService(service);
         return 740;
@@ -2326,9 +2280,9 @@ static int boltffi_tests_check_streams(void) {
     RustFutureHandle async_service = boltffi_method_class_13boltffi_tests15FallibleService15async_get_value(service, 4);
     boltffi_async_method_class_13boltffi_tests15FallibleService15async_get_value_poll(async_service, 0, boltffi_tests_async_noop);
     FfiStatus async_service_status = FFI_STATUS_INTERNAL_ERROR;
-    int32_t async_service_value = 0;
-    FfiBuf_u8 async_service_error = boltffi_async_method_class_13boltffi_tests15FallibleService15async_get_value_complete(async_service, &async_service_status, &async_service_value);
-    int async_service_empty = boltffi_tests_check_empty_buf(async_service_error, 735);
+    FfiFallible_int32_t async_service_value_fallible = boltffi_async_method_class_13boltffi_tests15FallibleService15async_get_value_complete(async_service, &async_service_status);
+    int32_t async_service_value = async_service_value_fallible.success;
+    int async_service_empty = boltffi_tests_check_succeeded(async_service_value_fallible.outcome, async_service_value_fallible.error, 735);
     boltffi_async_method_class_13boltffi_tests15FallibleService15async_get_value_free(async_service);
     if (async_service_status.code != FFI_STATUS_OK.code || async_service_empty != 0 || async_service_value != 8) {
         boltffi_release_class_13boltffi_tests15FallibleService(service);
@@ -2403,7 +2357,7 @@ static int boltffi_tests_check_streams(void) {
     }
     boltffi_async_function_13boltffi_tests9async_add_free(future);
     const uint8_t ali[7] = {3, 0, 0, 0, 'A', 'l', 'i'};
-    RustFutureHandle greet = boltffi_function_13boltffi_tests11async_greet(ali, 7);
+    RustFutureHandle greet = boltffi_function_13boltffi_tests11async_greet(boltffi_span(ali, 7));
     if (greet == 0) {
         return 804;
     }
@@ -2472,19 +2426,62 @@ impl SignatureMap {
             direct_records: Self::direct_records(bindings, contract),
             c_style_enums: Self::c_style_enums(bindings, contract),
             callback_vtables: Self::callback_vtables(contract),
-            nullable_function_pointers: Self::nullable_function_pointers(bindings, contract),
+            nullable_closures: Self::nullable_closures(bindings, contract),
+            span_elements: Self::span_elements(contract),
         }
     }
 
     fn parameter_ty(&self, symbol: &str, index: usize, ty: &Type) -> TokenStream {
-        let ty = self.ty(ty, SignaturePosition::Input);
-        if self
-            .nullable_function_pointers
-            .contains(&(symbol.to_owned(), index))
-        {
-            quote! { Option<#ty> }
-        } else {
-            ty
+        let key = (symbol.to_owned(), index);
+        match (ty, self.span_elements.get(&key)) {
+            (Type::Closure { call, .. }, _) if self.nullable_closures.contains(&key) => {
+                self.nullable_closure(call)
+            }
+            (Type::Span, Some(element)) => {
+                let element = self.ty(element, SignaturePosition::Input);
+                quote! { ::boltffi::__private::FfiSpan<#element> }
+            }
+            (Type::SpanMut, Some(element)) => {
+                let element = self.ty(element, SignaturePosition::Input);
+                quote! { ::boltffi::__private::FfiSpanMut<#element> }
+            }
+            _ => self.ty(ty, SignaturePosition::Input),
+        }
+    }
+
+    fn span_elements(contract: &CBridgeContract) -> BTreeMap<(String, usize), Type> {
+        let vectors = contract.functions().iter().flat_map(|function| {
+            function
+                .parameter_groups()
+                .iter()
+                .filter_map(|group| match group {
+                    ParameterGroup::DirectVectorSpan(vector) => Some((
+                        (function.name().to_owned(), vector.span().position()),
+                        vector.element().clone(),
+                    )),
+                    _ => None,
+                })
+        });
+        let batches = contract
+            .streams()
+            .iter()
+            .filter_map(|stream| stream.direct_batch())
+            .map(|batch| {
+                (
+                    (
+                        batch.function().name().to_owned(),
+                        batch.function().params().len() - 1,
+                    ),
+                    batch.item().clone(),
+                )
+            });
+        vectors.chain(batches).collect()
+    }
+
+    fn nullable_closure(&self, call: &Type) -> TokenStream {
+        let call = self.ty(call, SignaturePosition::Input);
+        quote! {
+            ::boltffi::__private::FfiClosure<Option<#call>, Option<::boltffi::__private::FfiRelease>>
         }
     }
 
@@ -2507,15 +2504,25 @@ impl SignatureMap {
             Type::Status => quote! { ::boltffi::__private::FfiStatus },
             Type::Buffer => quote! { ::boltffi::__private::FfiBuf },
             Type::Span => quote! { ::boltffi::__private::FfiSpan },
+            Type::SpanMut => quote! { ::boltffi::__private::FfiSpanMut },
+            Type::Writeback => quote! { ::boltffi::__private::FfiWriteback },
+            Type::Option(value) => {
+                let value = self.ty(value, position);
+                quote! { ::boltffi::__private::FfiOption<#value> }
+            }
+            Type::Fallible(success) => {
+                let success = self.ty(success, position);
+                quote! { ::boltffi::__private::FfiFallible<#success> }
+            }
             Type::FutureHandle => quote! { ::boltffi::__private::RustFutureHandle },
             Type::StreamPollResult => quote! { ::boltffi::__private::StreamPollResult },
             Type::WaitResult => quote! { i32 },
             Type::CallbackHandle(_) => quote! { ::boltffi::__private::CallbackHandle },
             Type::DirectRecord(name) => {
-                self.passable(&self.direct_records, name.as_str(), position)
+                self.crossing_slot(&self.direct_records, name.as_str(), position)
             }
             Type::CStyleEnum { name, .. } => {
-                self.passable(&self.c_style_enums, name.as_str(), position)
+                self.crossing_slot(&self.c_style_enums, name.as_str(), position)
             }
             Type::ConstPointer(pointee) => {
                 let pointee = self.pointee_ty(pointee, position);
@@ -2526,6 +2533,13 @@ impl SignatureMap {
                 quote! { *mut #pointee }
             }
             Type::FunctionPointer { returns, params } => self.function_pointer(returns, params),
+            Type::Closure { call, .. } => match position {
+                SignaturePosition::Input => {
+                    let call = self.ty(call, position);
+                    quote! { ::boltffi::__private::FfiClosure<#call> }
+                }
+                SignaturePosition::Output => self.nullable_closure(call),
+            },
             Type::Named(name) => {
                 let ty = self.rust_ty(&self.callback_vtables, name.as_str());
                 quote! { #ty }
@@ -2587,7 +2601,7 @@ impl SignatureMap {
         quote! { unsafe extern "C" fn(#(#params),*) -> #returns }
     }
 
-    fn nullable_function_pointers(
+    fn nullable_closures(
         bindings: &Bindings<Native>,
         contract: &CBridgeContract,
     ) -> BTreeSet<(String, usize)> {
@@ -2601,12 +2615,12 @@ impl SignatureMap {
                     .map(|callable| (function, *callable))
             })
             .flat_map(|(function, callable)| {
-                Self::nullable_function_pointers_for_callable(function, callable)
+                Self::nullable_closures_for_callable(function, callable)
             })
             .collect()
     }
 
-    fn nullable_function_pointers_for_callable(
+    fn nullable_closures_for_callable(
         function: &Function,
         callable: &ExportedCallable<Native>,
     ) -> BTreeSet<(String, usize)> {
@@ -2618,7 +2632,7 @@ impl SignatureMap {
                 skip_receiver = false;
                 return;
             }
-            if let Some((call, release)) = Self::closure_function_pointer_indices(group) {
+            if let ParameterGroup::Closure(closure) = group {
                 if callable
                     .params()
                     .get(source_index)
@@ -2628,8 +2642,7 @@ impl SignatureMap {
                     })
                     .is_some_and(|presence| presence == HandlePresence::Nullable)
                 {
-                    nullable.insert((function.name().to_owned(), call));
-                    nullable.insert((function.name().to_owned(), release));
+                    nullable.insert((function.name().to_owned(), closure.index().position()));
                 }
                 source_index += 1;
             } else if Self::source_parameter_group(group) {
@@ -2639,23 +2652,11 @@ impl SignatureMap {
         nullable
     }
 
-    fn closure_function_pointer_indices(group: &ParameterGroup) -> Option<(usize, usize)> {
-        match group {
-            ParameterGroup::Closure(closure) => {
-                Some((closure.call().position(), closure.release().position()))
-            }
-            _ => None,
-        }
-    }
-
     fn source_parameter_group(group: &ParameterGroup) -> bool {
         matches!(
             group,
             ParameterGroup::Value(_)
-                | ParameterGroup::ByteSlice(_)
-                | ParameterGroup::DirectVector(_)
-                | ParameterGroup::EncodedWriteback(_)
-                | ParameterGroup::DirectWriteback(_)
+                | ParameterGroup::DirectVectorSpan(_)
                 | ParameterGroup::Closure(_)
         )
     }
@@ -2708,7 +2709,6 @@ impl SignatureMap {
                                 )
                             });
                         }
-                        _ => {}
                     },
                     Decl::Enum(enumeration) => match enumeration.as_ref() {
                         EnumDecl::CStyle(enumeration) => {
@@ -2743,7 +2743,6 @@ impl SignatureMap {
                                 )
                             });
                         }
-                        _ => {}
                     },
                     Decl::Class(class) => {
                         class.initializers().iter().for_each(|initializer| {
@@ -2765,7 +2764,6 @@ impl SignatureMap {
                     | Decl::Stream(_)
                     | Decl::Constant(_)
                     | Decl::CustomType(_) => {}
-                    _ => {}
                 }
                 callables
             })
@@ -2787,7 +2785,7 @@ impl SignatureMap {
         matches!(returns, Type::Void) && matches!(params, [Type::Uint64, Type::StreamPollResult])
     }
 
-    fn passable(
+    fn crossing_slot(
         &self,
         names: &BTreeMap<String, String>,
         c_name: &str,
@@ -2795,15 +2793,18 @@ impl SignatureMap {
     ) -> TokenStream {
         let rust_name = names
             .get(c_name)
-            .unwrap_or_else(|| panic!("{c_name} is not mapped to a Rust passable type"));
+            .unwrap_or_else(|| panic!("{c_name} is not mapped to a Rust crossing type"));
         let ty = format_ident!("{}", rust_name);
+        let kind = quote! {
+            { <crate::#ty as ::boltffi::__private::crossing::Crosses<_>>::KIND }
+        };
         match position {
-            SignaturePosition::Input => {
-                quote! { <crate::#ty as ::boltffi::__private::Passable>::In }
-            }
-            SignaturePosition::Output => {
-                quote! { <crate::#ty as ::boltffi::__private::Passable>::Out }
-            }
+            SignaturePosition::Input => quote! {
+                ::boltffi::__private::crossing::IntoRustParam<crate::#ty, #kind>
+            },
+            SignaturePosition::Output => quote! {
+                ::boltffi::__private::crossing::OutOfRustReturn<crate::#ty, #kind>
+            },
         }
     }
 
@@ -2876,88 +2877,6 @@ impl PublishedFunctions for CBridgeContract {
                     .flat_map(|callback| [callback.register(), callback.create_handle()]),
             ),
         )
-    }
-}
-
-impl FillBytesHarness {
-    fn from_contract(contract: &CBridgeContract) -> Self {
-        let function = contract
-            .functions()
-            .iter()
-            .find(|function| function.name() == "boltffi_function_13boltffi_tests10fill_bytes")
-            .expect("fill_bytes C function");
-        match (function.params(), function.returns()) {
-            ([first, second, third], Type::Uint32)
-                if matches!(first.ty(), Type::ConstPointer(pointee) if matches!(pointee.as_ref(), Type::Uint8))
-                    && matches!(second.ty(), Type::PointerWidth)
-                    && matches!(third.ty(), Type::MutPointer(pointee) if matches!(pointee.as_ref(), Type::Buffer)) =>
-            {
-                Self::EncodedWriteback
-            }
-            ([first, second], Type::Uint32)
-                if matches!(first.ty(), Type::MutPointer(pointee) if matches!(pointee.as_ref(), Type::Uint8))
-                    && matches!(second.ty(), Type::PointerWidth) =>
-            {
-                Self::MutableBytes
-            }
-            _ => panic!("unexpected fill_bytes C signature: {function:?}"),
-        }
-    }
-}
-
-impl std::fmt::Display for FillBytesHarness {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::EncodedWriteback => {
-                r#"static int boltffi_tests_check_fill_bytes(void) {
-    uint8_t input[10] = {6, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-    FfiBuf_u8 out = {0};
-    uint32_t written = boltffi_function_13boltffi_tests10fill_bytes(input, 10, &out);
-    if (written != 6) {
-        return 41;
-    }
-    if (out.len != 10) {
-        boltffi_free_buf(out);
-        return 42;
-    }
-    if (out.ptr[0] != 6 || out.ptr[1] != 0 || out.ptr[2] != 0 || out.ptr[3] != 0) {
-        boltffi_free_buf(out);
-        return 43;
-    }
-    uintptr_t index = 0;
-    while (index < 6) {
-        uint8_t expected = (uint8_t)(index * 3 + 1);
-        if (out.ptr[index + 4] != expected) {
-            boltffi_free_buf(out);
-            return 44;
-        }
-        index += 1;
-    }
-    boltffi_free_buf(out);
-    return 0;
-}
-"#
-            }
-            Self::MutableBytes => {
-                r#"static int boltffi_tests_check_fill_bytes(void) {
-    uint8_t buffer[6] = {0, 0, 0, 0, 0, 0};
-    uint32_t written = boltffi_function_13boltffi_tests10fill_bytes(buffer, 6);
-    if (written != 6) {
-        return 44;
-    }
-    uintptr_t index = 0;
-    while (index < 6) {
-        uint8_t expected = (uint8_t)(index * 3 + 1);
-        if (buffer[index] != expected) {
-            return 45;
-        }
-        index += 1;
-    }
-    return 0;
-}
-"#
-            }
-        })
     }
 }
 

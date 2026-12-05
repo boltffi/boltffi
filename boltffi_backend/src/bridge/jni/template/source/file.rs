@@ -22,7 +22,7 @@ use crate::{
                 callback::{CallbackCompletionInvokerView, CallbackRegistrationView},
                 closure::{CallbackClosureHandleView, ClosureRegistrationView},
                 method::NativeMethodView,
-                source::SuccessOutWriterView,
+                option::OptionHelpersView,
                 stream::DirectStreamBatchView,
             },
         },
@@ -42,6 +42,7 @@ struct SourceFileTemplate {
     uses_limits: bool,
     checks_status: bool,
     checks_error_buffer: bool,
+    catches_error_buffers: bool,
     uses_byte_arrays: bool,
     uses_record_arrays: bool,
     uses_direct_buffers: bool,
@@ -54,11 +55,11 @@ struct SourceFileTemplate {
     callback_release_symbol: Identifier,
     callbacks: Vec<CallbackRegistrationView>,
     callback_completions: Vec<CallbackCompletionInvokerView>,
-    success_out_writers: Vec<SuccessOutWriterView>,
     closure_handles: Vec<CallbackClosureHandleView>,
     closures: Vec<ClosureRegistrationView>,
     methods: Vec<NativeMethodView>,
     direct_stream_batches: Vec<DirectStreamBatchView>,
+    options: Vec<OptionHelpersView>,
 }
 
 /// JNI C source rendered from a JNI bridge contract.
@@ -81,11 +82,6 @@ impl SourceFile {
             .callback_completions()
             .iter()
             .map(CallbackCompletionInvokerView::from_invoker)
-            .collect::<Vec<_>>();
-        let success_out_writers = contract
-            .success_out_writers()
-            .iter()
-            .map(SuccessOutWriterView::from_writer)
             .collect::<Vec<_>>();
         let closures = contract
             .closures()
@@ -121,7 +117,6 @@ impl SourceFile {
             &direct_stream_batches,
             &callbacks,
             &callback_completions,
-            &success_out_writers,
             &closures,
             &closure_handles,
         );
@@ -152,6 +147,7 @@ impl SourceFile {
             uses_limits: features.uses_limits,
             checks_status: features.checks_status,
             checks_error_buffer: features.checks_error_buffer,
+            catches_error_buffers: features.catches_error_buffers,
             uses_byte_arrays: features.uses_byte_arrays,
             uses_record_arrays: features.uses_record_arrays,
             uses_direct_buffers: features.uses_direct_buffers,
@@ -164,11 +160,15 @@ impl SourceFile {
             callback_release_symbol: callback_handle_lifecycle.release_symbol().clone(),
             callbacks,
             callback_completions,
-            success_out_writers,
             closure_handles,
             closures,
             methods,
             direct_stream_batches,
+            options: contract
+                .options()
+                .iter()
+                .map(OptionHelpersView::from_option)
+                .collect(),
         }
         .render()?;
 

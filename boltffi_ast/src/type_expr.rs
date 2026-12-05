@@ -256,6 +256,9 @@ pub enum BuiltinType {
 }
 
 impl BuiltinType {
+    /// Every builtin, in declaration order.
+    pub const ALL: [Self; 4] = [Self::Duration, Self::SystemTime, Self::Uuid, Self::Url];
+
     /// Returns the canonical Rust path for this builtin.
     pub const fn rust_path(self) -> &'static str {
         match self {

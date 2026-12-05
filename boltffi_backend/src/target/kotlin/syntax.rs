@@ -322,7 +322,6 @@ impl TypeName {
     /// or its nullable form.
     fn function_arity(name: &str) -> Option<usize> {
         let function = name.strip_suffix('?').unwrap_or(name);
-        // the `>` of an arrow closes nothing
         let parameters = function.strip_prefix("((")?.replace("->", "  ");
         let mut depth = 0usize;
         let mut commas = 0;
@@ -568,6 +567,10 @@ impl Expression {
 
     pub fn throw_illegal_argument(message: Literal) -> Self {
         Self(format!("throw IllegalArgumentException({message})"))
+    }
+
+    pub fn element(self, index: u64) -> Self {
+        Self(format!("{self}[{index}]"))
     }
 
     pub fn convert(self, method: Identifier) -> Self {

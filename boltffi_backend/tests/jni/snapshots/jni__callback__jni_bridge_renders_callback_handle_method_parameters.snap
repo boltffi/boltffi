@@ -172,9 +172,9 @@ JNIEXPORT jint JNICALL Java_com_boltffi_demo_Native_boltffi_1callback_1handle_14
         goto __boltffi_error;
     }
 
-    uint32_t result = vtable->on_value(callback_handle->handle, value);
+    uint32_t __boltffi_result = vtable->on_value(callback_handle->handle, value);
 
-    return (jint)result;
+    return (jint)__boltffi_result;
 __boltffi_error:
     return 0;
 }
@@ -262,7 +262,7 @@ static void ___ListenerVTable_on_child(uint64_t handle, BoltFFICallbackHandle ch
     }
 
     (*env)->CallStaticVoidMethod(env, g____ListenerVTable_class, g____ListenerVTable_on_child_method, (jlong)handle, __boltffi_child_handle);
-    if (boltffi_jni_clear_exception(env)) {
+    if ((*env)->ExceptionCheck(env)) {
         goto __boltffi_fail;
     }
 
@@ -361,7 +361,11 @@ JNIEXPORT void JNICALL JNI_OnUnload(JavaVM *vm, void *reserved) {
         if (boltffi_jni_native_class != NULL) {
             (*env)->DeleteGlobalRef(env, boltffi_jni_native_class);
         }
+        if (boltffi_jni_error_buffer_class != NULL) {
+            (*env)->DeleteGlobalRef(env, boltffi_jni_error_buffer_class);
+        }
     }
     boltffi_jni_vm = NULL;
     boltffi_jni_native_class = NULL;
+    boltffi_jni_error_buffer_class = NULL;
 }

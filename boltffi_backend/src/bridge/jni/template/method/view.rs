@@ -15,7 +15,7 @@ use crate::{
     bridge::{
         c::{ArgumentList, Expression, Identifier, TypeFragment},
         jni::{
-            NativeMethod, SuccessOutReturn,
+            FallibleReturn, NativeMethod,
             template::method::{
                 BorrowedArrayParameterView, DirectBufferParameterView, NativeParameterView,
                 RecordParameterView,
@@ -44,8 +44,7 @@ pub struct NativeMethodView {
     pub return_value: Expression,
     pub checks_status: bool,
     pub checks_completion_status: bool,
-    pub checks_error_buffer: bool,
-    pub success_out: Option<SuccessOutReturn>,
+    pub fallible: Option<FallibleReturn>,
     pub uses_callback_parameters: bool,
     pub uses_continuations: bool,
     pub has_error_label: bool,
@@ -111,8 +110,7 @@ impl NativeMethodView {
             ))?,
             checks_status: method.checks_status(),
             checks_completion_status: method.checks_completion_status(),
-            checks_error_buffer: method.checks_error_buffer(),
-            success_out: method.success_out().cloned(),
+            fallible: method.fallible().cloned(),
             uses_callback_parameters: method
                 .parameters()
                 .iter()

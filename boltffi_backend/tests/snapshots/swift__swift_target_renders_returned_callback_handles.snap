@@ -1,5 +1,6 @@
 ---
 source: boltffi_backend/tests/swift.rs
+assertion_line: 345
 expression: "rendered_partial_fixture(\"callback/callback_handle_return\")"
 ---
 ===== DemoFFI.swift =====
@@ -64,7 +65,7 @@ private final class ListenerProxy: Listener, ListenerBridgeable {
         }
         let boltffiNameBytes = boltffiEncode { boltffiNameWriter in boltffiNameWriter.writeString(name) }
         boltffiNameBytes.withUnsafeBufferPointer { boltffiNameBuffer -> Void in
-            invoke(self.handle.handle, boltffiNameBuffer.baseAddress!, UInt(boltffiNameBuffer.count))
+            invoke(self.handle.handle, FfiSpan(ptr: boltffiNameBuffer.baseAddress, len: UInt(boltffiNameBuffer.count)))
         }
     }
 }
@@ -86,10 +87,10 @@ private var boltffiListenerVtable: ___ListenerVTable = {
             let wrapper = Unmanaged<ListenerWrapper>.fromOpaque(UnsafeRawPointer(bitPattern: UInt(handle))!).takeUnretainedValue()
             return wrapper.impl.onValue(value: value)
         },
-        on_name: { handle, name_ptr, name_len in
+        on_name: { handle, name in
             guard handle != 0 else { fatalError("invalid callback handle") }
             let wrapper = Unmanaged<ListenerWrapper>.fromOpaque(UnsafeRawPointer(bitPattern: UInt(handle))!).takeUnretainedValue()
-            var boltffiNameReader: WireReader = WireReader(ptr: name_ptr!, len: Int(name_len))
+            var boltffiNameReader: WireReader = WireReader(ptr: name.ptr!, len: Int(name.len))
             wrapper.impl.onName(name: boltffiNameReader.readString())
         }
     )

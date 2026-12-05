@@ -9,7 +9,6 @@ package com.boltffi.demo
 @Suppress("FunctionName")
 private object Native {
     @JvmStatic external fun boltffi_function_4demo5apply(callback: Long, value: Int): Int
-    @JvmStatic external fun boltffi_success_i32(returnOut: Long, value: Int): Unit
 }
 
 fun interface ClosureI32ToResultI32ErrMathError {
@@ -32,9 +31,9 @@ private object ClosureI32ToResultI32ErrDemoMathErrorCallbacks {
     }
 
     @JvmStatic
-    fun call(handle: Long, arg0: Int, return_out: Long): ByteArray {
+    fun call(handle: Long, arg0: Int): Int {
         val impl = map[handle] ?: error("ClosureI32ToResultI32ErrDemoMathErrorCallbacks: invalid handle $handle")
-        return try { run { Native.boltffi_success_i32(return_out, impl.invoke(arg0)); ByteArray(0) } } catch (__boltffi_closure_error: MathError) { run { val __boltffi_closure_wire = WireWriterPool.acquire(4); val __boltffi_closure_writer = __boltffi_closure_wire.writer; __boltffi_closure_writer.writeI32(__boltffi_closure_error.value); val __boltffi_closure_error_bytes = __boltffi_closure_wire.bytes(); __boltffi_closure_wire.close(); __boltffi_closure_error_bytes } }
+        return try { impl.invoke(arg0) } catch (__boltffi_closure_error: MathError) { throw BoltFfiErrorBufferException(run { val __boltffi_closure_wire = WireWriterPool.acquire(4); val __boltffi_closure_writer = __boltffi_closure_wire.writer; __boltffi_closure_writer.writeI32(__boltffi_closure_error.value); val __boltffi_closure_error_bytes = __boltffi_closure_wire.bytes(); __boltffi_closure_wire.close(); __boltffi_closure_error_bytes }) }
     }
 }
 

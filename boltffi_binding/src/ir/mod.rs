@@ -70,8 +70,6 @@
 //! lives. [`Surface`], [`Native`], and [`Wasm32`] gate the target
 //! divergence.
 
-#![allow(dead_code)]
-
 mod callable;
 mod closure;
 mod codec;
@@ -99,9 +97,9 @@ mod types;
 pub use boltffi_ast::{BuiltinType, MapKind};
 pub use callable::{
     CallableDecl, ClosureForm, ClosureParameter, ClosureRegistration, ClosureReturn, ErrorChannel,
-    ErrorDecl, ErrorPlacement, ExecutionDecl, ExportedCallable, ImportedCallable, IncomingParam,
-    OutgoingParam, ParamDecl, ParamDirection, ParamPlan, ParamPlanRender, Receive, ReturnDecl,
-    ReturnPlan, ReturnPlanRender, ReturnValueSlot,
+    ErrorDecl, ExecutionDecl, ExportedCallable, ImportedCallable, IncomingParam, OutgoingParam,
+    ParamDecl, ParamDirection, ParamPlan, ParamPlanRender, Receive, ReturnDecl, ReturnPlan,
+    ReturnPlanRender,
 };
 pub use closure::ClosureSignature;
 pub use codec::{
@@ -142,13 +140,12 @@ pub use primitive::{IntegerRepr, Primitive};
 pub use reachable::reachable_from;
 pub use reference::DeclarationShape;
 pub use source_fragment::{
-    SELF_ID, SLOT_ID_PREFIX, SourceFragment, SourceFragmentError, TypeNode, aggregate_invocation,
-    aggregate_records,
+    MethodsTarget, SELF_ID, SLOT_ID_PREFIX, SourceFragment, SourceFragmentError, TypeNode,
+    aggregate_records, aggregate_signature,
 };
 pub use source_record::{
-    RawSourceRecord, RecordStore, SOURCE_RECORD_MAGIC, SOURCE_SECTION_MACH_O_NAME,
-    SOURCE_SECTION_OBJECT_NAME, SourceRecordError, SourceRecordSectionBytes,
-    is_source_record_section,
+    RawSourceRecord, SOURCE_RECORD_MAGIC, SOURCE_SECTION_MACH_O_NAME, SOURCE_SECTION_OBJECT_NAME,
+    SourceRecordError, SourceRecordSectionBytes, is_source_record_section,
 };
 pub use surface::{
     AsyncProtocolIntrospect, BufferShapeRules, CallbackProtocolIntrospect,

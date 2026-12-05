@@ -480,7 +480,6 @@ impl Delivery {
             StreamMode::Callback => Self::Callback {
                 cancellable: TypeName::new(format!("{ty}Cancellable")),
             },
-            _ => return Err(SwiftHost::unsupported("unknown stream mode")),
         })
     }
 }
@@ -497,7 +496,6 @@ impl<'plan> StreamItemPlanRender<'plan, Native> for StreamItemRenderer<'_, '_> {
             DirectValueType::Enum(enumeration) => {
                 Batch::direct_enum(*enumeration, self.bridge, self.context)?
             }
-            _ => return Err(SwiftHost::unsupported("unknown direct stream item")),
         };
         StreamItem::new(ty, batch)
     }

@@ -18,6 +18,40 @@ public struct FfiError: Error {
     }
 }
 
+protocol BoltFFIFallible {
+    init()
+    var outcome: UInt8 { get set }
+    var error: FfiBuf_u8 { get set }
+}
+
+extension BoltFFIFallible {
+    static var succeeded: Self {
+        Self()
+    }
+
+    static func failed(_ error: FfiBuf_u8) -> Self {
+        var fallible = Self()
+        fallible.outcome = 1
+        fallible.error = error
+        return fallible
+    }
+}
+
+protocol BoltFFIFallibleValue: BoltFFIFallible {
+    associatedtype Success
+    var success: Success { get set }
+}
+
+extension BoltFFIFallibleValue {
+    static func succeeded(_ success: Success) -> Self {
+        var fallible = Self()
+        fallible.success = success
+        return fallible
+    }
+}
+
+extension FfiFallible_FfiBuf_u8: BoltFFIFallibleValue {}
+
 public protocol MessageMapper: AnyObject {
     func mapMessage(key: Int32) throws -> String
 }
@@ -42,20 +76,19 @@ private var boltffiMessageMapperVtable: ___MessageMapperVTable = {
             _ = wrapper.retain()
             return handle
         },
-        map_message: { handle, return_out, key in
+        map_message: { handle, key in
             guard handle != 0 else { fatalError("invalid callback handle") }
             let wrapper = Unmanaged<MessageMapperWrapper>.fromOpaque(UnsafeRawPointer(bitPattern: UInt(handle))!).takeUnretainedValue()
             do {
                 let boltffiResult = try wrapper.impl.mapMessage(key: key)
                 let boltffiResultBytes = boltffiEncode { boltffiResultWriter in boltffiResultWriter.writeString(boltffiResult) }
-                boltffiResultBytes.withUnsafeBufferPointer { boltffiResultBuffer in
-                    return_out?.pointee = boltffi_buf_from_bytes(boltffiResultBuffer.baseAddress, UInt(boltffiResultBuffer.count))
+                return boltffiResultBytes.withUnsafeBufferPointer { boltffiResultBuffer in
+                    FfiFallible_FfiBuf_u8.succeeded(boltffi_buf_from_bytes(boltffiResultBuffer.baseAddress, UInt(boltffiResultBuffer.count)))
                 }
-                return FfiBuf_u8()
             } catch {
                 let boltffiErrorBytes = boltffiEncode { boltffiErrorWriter in boltffiErrorWriter.writeString((error as? FfiError)?.message ?? String(describing: error)) }
                 return boltffiErrorBytes.withUnsafeBufferPointer { boltffiErrorBuffer in
-                    boltffi_buf_from_bytes(boltffiErrorBuffer.baseAddress, UInt(boltffiErrorBuffer.count))
+                    FfiFallible_FfiBuf_u8.failed(boltffi_buf_from_bytes(boltffiErrorBuffer.baseAddress, UInt(boltffiErrorBuffer.count)))
                 }
             }
         }

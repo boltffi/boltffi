@@ -16,7 +16,7 @@ fn bindings(source: &str) -> Bindings<Native> {
         PackageInfo::new("demo", None),
     )
     .expect("source should scan");
-    lower::<Native>(&source).expect("source should lower")
+    lower::<Native>(&boltffi_testing::compiled(source)).expect("source should lower")
 }
 
 fn target(host: CSharpHost) -> Target<CSharpHost, CBridge> {
@@ -336,6 +336,177 @@ fn csharp_module_class_cannot_shadow_stream_companions() {
             "module class {name} must not shadow a stream companion"
         );
     }
+}
+
+#[test]
+fn csharp_direct_stream_batches_lend_a_pinned_span() {
+    let bindings = bindings(
+        r#"
+        use boltffi::EventSubscription;
+        use std::sync::Arc;
+
+        #[repr(C)]
+        #[data]
+        pub struct Point {
+            pub x: f64,
+            pub y: f64,
+        }
+
+        #[repr(i32)]
+        #[data]
+        pub enum Phase {
+            Idle,
+            Running,
+        }
+
+        pub struct Engine;
+
+        #[export]
+        impl Engine {
+            #[ffi_stream(item = i32, mode = "batch")]
+            pub fn counts(&self) -> Arc<EventSubscription<i32>> { loop {} }
+
+            #[ffi_stream(item = bool, mode = "batch")]
+            pub fn flags(&self) -> Arc<EventSubscription<bool>> { loop {} }
+
+            #[ffi_stream(item = Phase, mode = "batch")]
+            pub fn phases(&self) -> Arc<EventSubscription<Phase>> { loop {} }
+
+            #[ffi_stream(item = Point, mode = "batch")]
+            pub fn points(&self) -> Arc<EventSubscription<Point>> { loop {} }
+
+            #[ffi_stream(item = String, mode = "batch")]
+            pub fn names(&self) -> Arc<EventSubscription<String>> { loop {} }
+        }
+        "#,
+    );
+    let output = target(CSharpHost::new())
+        .render(&bindings)
+        .expect("direct stream batches render");
+    let sources = output
+        .files()
+        .iter()
+        .map(|file| file.contents())
+        .collect::<String>();
+    [
+        ("Counts", "int"),
+        ("Flags", "bool"),
+        ("Phases", "Phase"),
+        ("Points", "Point"),
+    ]
+    .into_iter()
+    .for_each(|(stream, item)| {
+        [
+            format!(
+                "internal static extern nuint NativeEngine{stream}PopBatch(ulong subscription, FfiSpan output);"
+            ),
+            format!("using PinnedArray<{item}> itemsPinned = new PinnedArray<{item}>(items);"),
+            format!(
+                "nuint count = NativeMethods.NativeEngine{stream}PopBatch(subscription, itemsPinned.Span);"
+            ),
+        ]
+        .into_iter()
+        .for_each(|line| assert!(sources.contains(&line), "missing {line}"));
+    });
+    assert!(sources.contains(
+        "internal static extern FfiBuf NativeEngineNamesPopBatch(ulong subscription, nuint maxCount);"
+    ));
+    assert!(!sources.contains("outputCapacity"));
+    compile_csharp_with_dotnet_when_available(&output, "csharp-direct-stream-batches");
+}
+
+#[test]
+fn csharp_direct_stream_batches_marshal_records_with_bool_fields() {
+    let bindings = bindings(
+        r#"
+        use boltffi::EventSubscription;
+        use std::sync::Arc;
+
+        #[repr(C)]
+        #[data]
+        pub struct Switches {
+            pub mask: u32,
+            pub first: bool,
+            pub second: bool,
+            pub third: bool,
+            pub fourth: bool,
+        }
+
+        pub struct Panel;
+
+        #[export]
+        impl Panel {
+            #[ffi_stream(item = Switches, mode = "batch")]
+            pub fn switches(&self) -> Arc<EventSubscription<Switches>> { loop {} }
+        }
+        "#,
+    );
+    let output = target(CSharpHost::new())
+        .render(&bindings)
+        .expect("direct record stream batches render");
+    let sources = output
+        .files()
+        .iter()
+        .map(|file| file.contents())
+        .collect::<String>();
+    [
+        "[field: MarshalAs(UnmanagedType.I1)] bool First",
+        "internal static extern nuint NativePanelSwitchesPopBatch(ulong subscription, FfiSpan output);",
+        "int itemSize = global::System.Runtime.InteropServices.Marshal.SizeOf<Switches>();",
+        "nuint storageLength = checked(maxCount * (nuint)itemSize);",
+        "nint storage = global::System.Runtime.InteropServices.Marshal.AllocHGlobal(checked((nint)storageLength));",
+        "nuint count = NativeMethods.NativePanelSwitchesPopBatch(subscription, new FfiSpan { ptr = storage, len = maxCount });",
+        "items[index] = global::System.Runtime.InteropServices.Marshal.PtrToStructure<Switches>(storage + index * itemSize);",
+        "global::System.Runtime.InteropServices.Marshal.FreeHGlobal(storage);",
+    ]
+    .into_iter()
+    .for_each(|line| assert!(sources.contains(line), "missing {line}"));
+    assert!(!sources.contains("PinnedArray<Switches>"));
+    compile_csharp_with_dotnet_when_available(&output, "csharp-direct-stream-bool-records");
+}
+
+#[test]
+fn csharp_record_vectors_with_bool_fields_cross_through_marshalled_memory() {
+    let bindings = bindings(
+        r#"
+        #[repr(C)]
+        #[data]
+        pub struct Switches {
+            pub mask: u32,
+            pub first: bool,
+            pub second: bool,
+            pub third: bool,
+            pub fourth: bool,
+        }
+
+        #[export]
+        pub fn count_on(switches: Vec<Switches>) -> u32 { 0 }
+
+        #[export]
+        pub fn all_off() -> Vec<Switches> { Vec::new() }
+
+        #[export]
+        pub fn flip_all(switches: &mut [Switches]) {}
+        "#,
+    );
+    let output = target(CSharpHost::new())
+        .render(&bindings)
+        .expect("record slices with bool fields render");
+    let sources = output
+        .files()
+        .iter()
+        .map(|file| file.contents())
+        .collect::<String>();
+    [
+        "using MarshalledArray<global::Demo.Switches> switchesPinned = new MarshalledArray<global::Demo.Switches>(switches);",
+        "ReadMarshalledArray<global::Demo.Switches>()",
+        "FfiStatus status = NativeMethods.NativeFlipAll(ref switchesWriteback);",
+    ]
+    .into_iter()
+    .for_each(|line| assert!(sources.contains(line), "missing {line}"));
+    assert!(!sources.contains("PinnedArray<global::Demo.Switches>"));
+    assert!(!sources.contains("ReadRawArray<global::Demo.Switches>"));
+    compile_csharp_with_dotnet_when_available(&output, "csharp-record-vectors-bool-fields");
 }
 
 #[test]

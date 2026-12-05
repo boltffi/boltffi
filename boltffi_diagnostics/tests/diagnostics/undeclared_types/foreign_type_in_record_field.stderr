@@ -1,20 +1,61 @@
-error: cannot find macro `IpAddr` in this scope
- --> tests/diagnostics/undeclared_types/foreign_type_in_record_field.rs:8:18
+error[E0277]: `IpAddr` has no canonical id, so it cannot cross the FFI boundary
+ --> tests/diagnostics/undeclared_types/foreign_type_in_record_field.rs:5:1
   |
-8 |     pub address: IpAddr,
-  |                  ^^^^^^
+5 | #[boltffi::data]
+  | ^^^^^^^^^^^^^^^^ no canonical id
   |
-note: `IpAddr` is imported here, but it is an enum, not a macro
- --> tests/diagnostics/undeclared_types/foreign_type_in_record_field.rs:3:5
-  |
-3 | use std::net::IpAddr;
-  |     ^^^^^^^^^^^^^^^^
+  = help: the trait `boltffi::__private::capture::type_info::TypeDesc<_>` is not implemented for `IpAddr`
+  = note: annotate `IpAddr` with `#[data]`, or declare it with `custom_type!` if it is foreign
+  = help: the following other types implement trait `boltffi::__private::capture::type_info::TypeDesc<Tag>`:
+            `Arc<T>` implements `boltffi::__private::capture::type_info::TypeDesc<Tag>`
+            `BTreeMap<K, V>` implements `boltffi::__private::capture::type_info::TypeDesc<(KeyTag, ValueTag)>`
+            `Box<T>` implements `boltffi::__private::capture::type_info::TypeDesc<Tag>`
+            `HashMap<K, V>` implements `boltffi::__private::capture::type_info::TypeDesc<(KeyTag, ValueTag)>`
+            `Option<T>` implements `boltffi::__private::capture::type_info::TypeDesc<Tag>`
+            `Peer` implements `boltffi::__private::capture::type_info::TypeDesc<Peer>`
+            `Result<T, E>` implements `boltffi::__private::capture::type_info::TypeDesc<(OkTag, ErrTag)>`
+            `String` implements `boltffi::__private::capture::type_info::TypeDesc<()>`
+          and $N others
+  = note: this error originates in the attribute macro `boltffi::data` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error[E0277]: `IpAddr` is not declared for BoltFFI
- --> tests/diagnostics/undeclared_types/foreign_type_in_record_field.rs:8:18
+ --> tests/diagnostics/undeclared_types/foreign_type_in_record_field.rs:5:1
   |
-8 |     pub address: IpAddr,
-  |                  ^^^^^^ not declared
+5 | #[boltffi::data]
+  | ^^^^^^^^^^^^^^^^ not declared
   |
-  = help: the trait `boltffi::__private::capture::type_info::Declared<_>` is not implemented for `IpAddr`
-  = note: add `#[data]` or `#[error]` to a record or enum, `#[export]` to a class, or declare a foreign type with `custom_type!`
+  = help: the trait `boltffi::__private::wire::encode::WireEncode<_>` is not implemented for `IpAddr`
+  = note: add `#[data]` or `#[error]` to a record or enum, or declare a foreign type with `custom_type!`
+  = note: a class or callback trait object crosses only on its own, not in a field or inside a `Vec`, tuple, or map
+  = help: the following other types implement trait `boltffi::__private::wire::encode::WireEncode<Home>`:
+            `&T` implements `boltffi::__private::wire::encode::WireEncode<Home>`
+            `()` implements `boltffi::__private::wire::encode::WireEncode`
+            `(A, B)` implements `boltffi::__private::wire::encode::WireEncode<(HA, HB)>`
+            `(A, B, C)` implements `boltffi::__private::wire::encode::WireEncode<(HA, HB, HC)>`
+            `(A, B, C, D)` implements `boltffi::__private::wire::encode::WireEncode<(HA, HB, HC, HD)>`
+            `(A, B, C, D, E)` implements `boltffi::__private::wire::encode::WireEncode<(HA, HB, HC, HD, HE)>`
+            `(A, B, C, D, E, F)` implements `boltffi::__private::wire::encode::WireEncode<(HA, HB, HC, HD, HE, HF)>`
+            `(A, B, C, D, E, F, G)` implements `boltffi::__private::wire::encode::WireEncode<(HA, HB, HC, HD, HE, HF, HG)>`
+          and $N others
+  = note: this error originates in the attribute macro `boltffi::data` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: `IpAddr` is not declared for BoltFFI
+ --> tests/diagnostics/undeclared_types/foreign_type_in_record_field.rs:5:1
+  |
+5 | #[boltffi::data]
+  | ^^^^^^^^^^^^^^^^ not declared
+  |
+  = help: the trait `boltffi::__private::wire::decode::WireDecode<_>` is not implemented for `IpAddr`
+  = note: add `#[data]` or `#[error]` to a record or enum, or declare a foreign type with `custom_type!`
+  = note: a class or callback trait object crosses only on its own, not in a field or inside a `Vec`, tuple, or map
+  = help: the following other types implement trait `boltffi::__private::wire::decode::WireDecode<Home>`:
+            `()` implements `boltffi::__private::wire::decode::WireDecode`
+            `(A, B)` implements `boltffi::__private::wire::decode::WireDecode<(HA, HB)>`
+            `(A, B, C)` implements `boltffi::__private::wire::decode::WireDecode<(HA, HB, HC)>`
+            `(A, B, C, D)` implements `boltffi::__private::wire::decode::WireDecode<(HA, HB, HC, HD)>`
+            `(A, B, C, D, E)` implements `boltffi::__private::wire::decode::WireDecode<(HA, HB, HC, HD, HE)>`
+            `(A, B, C, D, E, F)` implements `boltffi::__private::wire::decode::WireDecode<(HA, HB, HC, HD, HE, HF)>`
+            `(A, B, C, D, E, F, G)` implements `boltffi::__private::wire::decode::WireDecode<(HA, HB, HC, HD, HE, HF, HG)>`
+            `(A, B, C, D, E, F, G, H)` implements `boltffi::__private::wire::decode::WireDecode<(HA, HB, HC, HD, HE, HF, HG, HH)>`
+          and $N others
+  = note: this error originates in the attribute macro `boltffi::data` (in Nightly builds, run with -Z macro-backtrace for more info)

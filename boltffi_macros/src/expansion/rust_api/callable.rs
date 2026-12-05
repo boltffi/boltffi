@@ -8,7 +8,7 @@ use boltffi_ast::{
 use boltffi_binding::{CanonicalName, HandlePresence, HandleTarget, Primitive, Receive};
 use syn::{Ident, Type, parse_str};
 
-use super::{Closure, DecodeTarget, TypeTokens};
+use super::{Closure, IncomingEncodedType, TypeTokens};
 use crate::expansion::error::Error;
 
 #[derive(Clone, Copy)]
@@ -28,7 +28,7 @@ pub enum CallableOwner<'source> {
 #[derive(Clone, Copy)]
 enum CallableReturn<'source> {
     Declaration(&'source ReturnDef),
-    Constant(&'source TypeExpr),
+    Value(&'source TypeExpr),
 }
 
 pub struct MethodDeclarations<'source> {
@@ -47,7 +47,7 @@ impl<'source> Callable<'source> {
     pub fn constant(constant: &'source ConstantDef) -> Self {
         Self {
             parameters: &[],
-            returns: CallableReturn::Constant(&constant.type_expr),
+            returns: CallableReturn::Value(&constant.type_expr),
             owner: None,
         }
     }
@@ -58,32 +58,16 @@ impl<'source> Callable<'source> {
     ) -> Self {
         Self {
             parameters: &[],
-            returns: CallableReturn::Constant(&constant.type_expr),
+            returns: CallableReturn::Value(&constant.type_expr),
             owner: Some(owner),
         }
     }
 
-    pub fn record_method(method: &'source MethodDef, record: &'source RecordDef) -> Self {
+    pub fn method(method: &'source MethodDef, owner: CallableOwner<'source>) -> Self {
         Self {
             parameters: &method.parameters,
             returns: CallableReturn::Declaration(&method.returns),
-            owner: Some(CallableOwner::Record(record)),
-        }
-    }
-
-    pub fn enum_method(method: &'source MethodDef, enumeration: &'source EnumDef) -> Self {
-        Self {
-            parameters: &method.parameters,
-            returns: CallableReturn::Declaration(&method.returns),
-            owner: Some(CallableOwner::Enum(enumeration)),
-        }
-    }
-
-    pub fn class_method(method: &'source MethodDef, class: &'source ClassDef) -> Self {
-        Self {
-            parameters: &method.parameters,
-            returns: CallableReturn::Declaration(&method.returns),
-            owner: Some(CallableOwner::Class(class)),
+            owner: Some(owner),
         }
     }
 
@@ -103,22 +87,8 @@ impl<'source> Callable<'source> {
 }
 
 impl<'source> MethodDeclarations<'source> {
-    pub fn record(record: &'source RecordDef) -> Self {
-        Self {
-            owner: CallableOwner::Record(record),
-        }
-    }
-
-    pub fn enumeration(enumeration: &'source EnumDef) -> Self {
-        Self {
-            owner: CallableOwner::Enum(enumeration),
-        }
-    }
-
-    pub fn class(class: &'source ClassDef) -> Self {
-        Self {
-            owner: CallableOwner::Class(class),
-        }
+    pub fn of(owner: CallableOwner<'source>) -> Self {
+        Self { owner }
     }
 
     pub fn resolve(&self, name: &CanonicalName) -> Result<&'source MethodDef, Error> {
@@ -167,8 +137,8 @@ impl<'source> Parameter<'source> {
         TypeTokens::new(self.type_expr().as_ref()).map(TypeTokens::into_type)
     }
 
-    pub fn decode_target(self, receive: Receive) -> Result<DecodeTarget, Error> {
-        DecodeTarget::new(self.definition.passing, receive, self.type_expr().as_ref())
+    pub fn incoming_encoded_type(self) -> IncomingEncodedType {
+        IncomingEncodedType::new(self.type_expr().as_ref())
     }
 
     pub fn closure(self, presence: HandlePresence) -> Result<Closure, Error> {
@@ -184,24 +154,21 @@ impl<'source> Parameter<'source> {
         target: &HandleTarget,
         presence: HandlePresence,
         receive: Receive,
-    ) -> Result<ClassHandle, Error> {
+    ) -> Result<Type, Error> {
         self.handle(target, presence)?;
         let source_type = self.type_expr();
         let handle = Handle::new(source_type.as_ref());
         let type_expr = handle.source_for_presence(presence)?;
-        let ty = match (self.definition.passing, receive) {
+        match (self.definition.passing, receive) {
             (ParameterPassing::Value, Receive::ByValue)
             | (ParameterPassing::Ref, Receive::ByRef)
             | (ParameterPassing::RefMut, Receive::ByMutRef) => {
-                TypeTokens::new(type_expr)?.into_type()
+                Ok(TypeTokens::new(type_expr)?.into_type())
             }
-            _ => {
-                return Err(Error::SourceSyntaxMismatch(
-                    "source class handle passing does not match binding receive mode",
-                ));
-            }
-        };
-        Ok(ClassHandle { ty, presence })
+            _ => Err(Error::SourceSyntaxMismatch(
+                "source class handle passing does not match binding receive mode",
+            )),
+        }
     }
 
     pub fn callback_object(
@@ -235,33 +202,8 @@ impl<'source> Parameter<'source> {
             ))
     }
 
-    pub fn direct_vec_element_type(self) -> Result<Type, Error> {
-        let source_type = self.type_expr();
-        let (TypeExpr::Vec(element) | TypeExpr::Slice(element)) = source_type.as_ref() else {
-            return Err(Error::SourceSyntaxMismatch(
-                "source direct-vector parameter is missing element type",
-            ));
-        };
-        TypeTokens::new(element).map(TypeTokens::into_type)
-    }
-
     fn type_expr(&self) -> Cow<'source, TypeExpr> {
         SelfTypeSubstitution::from_owner(self.owner).type_expr(&self.definition.type_expr)
-    }
-}
-
-pub struct ClassHandle {
-    ty: Type,
-    presence: HandlePresence,
-}
-
-impl ClassHandle {
-    pub fn ty(&self) -> &Type {
-        &self.ty
-    }
-
-    pub const fn presence(&self) -> HandlePresence {
-        self.presence
     }
 }
 
@@ -420,11 +362,6 @@ impl CallbackObject {
     }
 }
 
-pub enum HandleReturn {
-    Class(Box<Type>),
-    Callback(Box<CallbackReturn>),
-}
-
 pub struct CallbackReturn {
     form: CallbackCarrier,
     presence: HandlePresence,
@@ -443,7 +380,6 @@ impl CallbackReturn {
         })
     }
 
-    /// The trait-site function that registers a Rust implementation for the foreign side.
     pub fn local_handle(&self) -> proc_macro2::TokenStream {
         let trait_object = &self.trait_object;
         quote::quote! {
@@ -509,8 +445,8 @@ impl<'source> Return<'source> {
     pub fn borrowed_value(self) -> Result<bool, Error> {
         match self.definition {
             CallableReturn::Declaration(ReturnDef::Value(TypeExpr::Str | TypeExpr::Slice(_)))
-            | CallableReturn::Constant(TypeExpr::Str | TypeExpr::Slice(_)) => Ok(true),
-            CallableReturn::Declaration(ReturnDef::Value(_)) | CallableReturn::Constant(_) => {
+            | CallableReturn::Value(TypeExpr::Str | TypeExpr::Slice(_)) => Ok(true),
+            CallableReturn::Declaration(ReturnDef::Value(_)) | CallableReturn::Value(_) => {
                 Ok(false)
             }
             CallableReturn::Declaration(ReturnDef::Void) => Ok(false),
@@ -526,7 +462,7 @@ impl<'source> Return<'source> {
             CallableReturn::Declaration(ReturnDef::Void) => Err(Error::SourceSyntaxMismatch(
                 "source return does not have a value type",
             )),
-            CallableReturn::Constant(type_expr) => Ok(substitution.type_expr(type_expr)),
+            CallableReturn::Value(type_expr) => Ok(substitution.type_expr(type_expr)),
         }
     }
 
@@ -539,13 +475,13 @@ impl<'source> Return<'source> {
         }
     }
 
-    pub fn handle_return(
+    pub fn callback_return(
         self,
         target: &HandleTarget,
         presence: HandlePresence,
-    ) -> Result<HandleReturn, Error> {
+    ) -> Result<CallbackReturn, Error> {
         let value = self.value_type()?;
-        Handle::new(value.as_ref()).return_shape(target, presence)
+        Handle::new(value.as_ref()).callback_return(target, presence)
     }
 
     pub fn scalar_option(self, primitive: Primitive) -> Result<(), Error> {
@@ -578,6 +514,16 @@ impl<'source> Return<'source> {
             ));
         };
         TypeTokens::new(element.as_ref()).map(TypeTokens::into_type)
+    }
+
+    pub fn ok(self) -> Result<Self, Error> {
+        match self.definition {
+            CallableReturn::Declaration(ReturnDef::Value(TypeExpr::Result { ok, .. }))
+            | CallableReturn::Value(TypeExpr::Result { ok, .. }) => {
+                Ok(Self::with_owner(CallableReturn::Value(ok), self.owner))
+            }
+            _ => Err(Error::SourceSyntaxMismatch("source return is not a Result")),
+        }
     }
 
     pub fn fallible(self) -> Result<Fallible<'source>, Error> {
@@ -622,23 +568,6 @@ impl<'source> Fallible<'source> {
 
     pub fn error_written_type(&self) -> Result<Type, Error> {
         TypeTokens::new(self.error()).map(TypeTokens::into_type)
-    }
-
-    pub fn ok_closure(&self, presence: HandlePresence) -> Result<Closure, Error> {
-        match self {
-            Self::Borrowed { ok, .. } => Closure::new(ok, presence),
-            Self::Owned { .. } => Err(Error::UnsupportedExpansion(
-                "self-referential fallible closure return",
-            )),
-        }
-    }
-
-    pub fn ok_handle_return(
-        &self,
-        target: &HandleTarget,
-        presence: HandlePresence,
-    ) -> Result<HandleReturn, Error> {
-        Handle::new(self.ok()).return_shape(target, presence)
     }
 }
 
@@ -859,32 +788,23 @@ impl<'source> Handle<'source> {
                 TypeExpr::Option(inner) => Ok(inner),
                 _ => Err(Error::SourceSyntaxMismatch("source type is not optional")),
             },
-            _ => Err(Error::UnsupportedExpansion("unknown handle presence")),
         }
     }
 
-    fn return_shape(
+    fn callback_return(
         &self,
         target: &HandleTarget,
         presence: HandlePresence,
-    ) -> Result<HandleReturn, Error> {
+    ) -> Result<CallbackReturn, Error> {
         match target {
-            HandleTarget::Class(_) => {
-                let type_expr = self.source_for_presence(presence)?;
-                self.matches(target, presence)?;
-                TypeTokens::new(type_expr)
-                    .map(TypeTokens::into_type)
-                    .map(Box::new)
-                    .map(HandleReturn::Class)
-            }
             HandleTarget::Callback(_) => {
                 let type_expr = self.source_for_presence(presence)?;
                 self.matches(target, presence)?;
                 CallbackReturn::new(presence, type_expr)
-                    .map(Box::new)
-                    .map(HandleReturn::Callback)
             }
-            _ => Err(Error::UnsupportedExpansion("unknown handle return target")),
+            HandleTarget::Class(_) | HandleTarget::Stream(_) => Err(Error::SourceSyntaxMismatch(
+                "handle return is not a callback",
+            )),
         }
     }
 

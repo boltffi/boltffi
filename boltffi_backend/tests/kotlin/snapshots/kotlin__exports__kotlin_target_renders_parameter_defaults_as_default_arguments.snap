@@ -1,5 +1,6 @@
 ---
 source: boltffi_backend/tests/kotlin/exports.rs
+assertion_line: 622
 expression: rendered
 ---
 ===== com/boltffi/demo/Demo.kt =====
@@ -10,26 +11,26 @@ package com.boltffi.demo
 import kotlinx.coroutines.launch
 @Suppress("FunctionName")
 private object Native {
-    @JvmStatic external fun boltffi_init_record_4demo13DefaultAmount17with_scaled_value(value: Int): ByteArray?
-    @JvmStatic external fun boltffi_method_record_4demo13DefaultAmount16try_scaled_value(value: Int): ByteArray?
-    @JvmStatic external fun boltffi_method_record_4demo13DefaultAmount6offset(`receiver`: java.nio.ByteBuffer, step: Int): Int
-    @JvmStatic external fun boltffi_init_record_4demo11NamedAmount5empty(): ByteArray?
-    @JvmStatic external fun boltffi_init_record_4demo11NamedAmount4load(value: Int): Long
-    @JvmStatic external fun boltffi_async_init_record_4demo11NamedAmount4load_poll(handle: Long, callback_data: Long): Byte
-    @JvmStatic external fun boltffi_async_init_record_4demo11NamedAmount4load_complete(handle: Long): ByteArray?
-    @JvmStatic external fun boltffi_async_init_record_4demo11NamedAmount4load_cancel(handle: Long): Unit
-    @JvmStatic external fun boltffi_async_init_record_4demo11NamedAmount4load_free(handle: Long): Unit
-    @JvmStatic external fun boltffi_async_init_record_4demo11NamedAmount4load_panic_message(handle: Long): ByteArray?
-    @JvmStatic external fun boltffi_init_record_4demo11NamedAmount10with_value(value: Int): ByteArray?
-    @JvmStatic external fun boltffi_init_enum_4demo11DefaultMode9with_mode(mode: Byte): Byte
-    @JvmStatic external fun boltffi_init_enum_4demo11DefaultMode3new(mode: Byte): Byte
-    @JvmStatic external fun boltffi_init_enum_4demo11DefaultMode4load(mode: Byte): Long
-    @JvmStatic external fun boltffi_async_init_enum_4demo11DefaultMode4load_poll(handle: Long, callback_data: Long): Byte
-    @JvmStatic external fun boltffi_async_init_enum_4demo11DefaultMode4load_complete(handle: Long): Byte
-    @JvmStatic external fun boltffi_async_init_enum_4demo11DefaultMode4load_cancel(handle: Long): Unit
-    @JvmStatic external fun boltffi_async_init_enum_4demo11DefaultMode4load_free(handle: Long): Unit
-    @JvmStatic external fun boltffi_async_init_enum_4demo11DefaultMode4load_panic_message(handle: Long): ByteArray?
-    @JvmStatic external fun boltffi_method_enum_4demo11DefaultMode7matches(`receiver`: Byte, mode: Byte): Boolean
+    @JvmStatic external fun boltffi_init_data_4demo13DefaultAmount17with_scaled_value(value: Int): ByteArray?
+    @JvmStatic external fun boltffi_method_data_4demo13DefaultAmount16try_scaled_value(value: Int): ByteArray?
+    @JvmStatic external fun boltffi_method_data_4demo13DefaultAmount6offset(`receiver`: java.nio.ByteBuffer, step: Int): Int
+    @JvmStatic external fun boltffi_init_data_4demo11NamedAmount5empty(): ByteArray?
+    @JvmStatic external fun boltffi_init_data_4demo11NamedAmount4load(value: Int): Long
+    @JvmStatic external fun boltffi_async_init_data_4demo11NamedAmount4load_poll(handle: Long, callback_data: Long): Byte
+    @JvmStatic external fun boltffi_async_init_data_4demo11NamedAmount4load_complete(handle: Long): ByteArray?
+    @JvmStatic external fun boltffi_async_init_data_4demo11NamedAmount4load_cancel(handle: Long): Unit
+    @JvmStatic external fun boltffi_async_init_data_4demo11NamedAmount4load_free(handle: Long): Unit
+    @JvmStatic external fun boltffi_async_init_data_4demo11NamedAmount4load_panic_message(handle: Long): ByteArray?
+    @JvmStatic external fun boltffi_init_data_4demo11NamedAmount10with_value(value: Int): ByteArray?
+    @JvmStatic external fun boltffi_init_data_4demo11DefaultMode9with_mode(mode: Byte): Byte
+    @JvmStatic external fun boltffi_init_data_4demo11DefaultMode3new(mode: Byte): Byte
+    @JvmStatic external fun boltffi_init_data_4demo11DefaultMode4load(mode: Byte): Long
+    @JvmStatic external fun boltffi_async_init_data_4demo11DefaultMode4load_poll(handle: Long, callback_data: Long): Byte
+    @JvmStatic external fun boltffi_async_init_data_4demo11DefaultMode4load_complete(handle: Long): Byte
+    @JvmStatic external fun boltffi_async_init_data_4demo11DefaultMode4load_cancel(handle: Long): Unit
+    @JvmStatic external fun boltffi_async_init_data_4demo11DefaultMode4load_free(handle: Long): Unit
+    @JvmStatic external fun boltffi_async_init_data_4demo11DefaultMode4load_panic_message(handle: Long): ByteArray?
+    @JvmStatic external fun boltffi_method_data_4demo11DefaultMode7matches(`receiver`: Byte, mode: Byte): Boolean
     @JvmStatic external fun boltffi_release_class_4demo6Server(handle: Long): Unit
     @JvmStatic external fun boltffi_init_class_4demo6Server3new(port: Short): Long
     @JvmStatic external fun boltffi_init_class_4demo6Server5start(port: Short, first: Long, second: Long): Long
@@ -51,8 +52,8 @@ private object Native {
     @JvmStatic external fun boltffi_async_method_class_4demo14DefaultCounter12async_offset_cancel(handle: Long): Unit
     @JvmStatic external fun boltffi_async_method_class_4demo14DefaultCounter12async_offset_free(handle: Long): Unit
     @JvmStatic external fun boltffi_async_method_class_4demo14DefaultCounter12async_offset_panic_message(handle: Long): ByteArray?
-    @JvmStatic external fun boltffi_function_4demo5greet(name: java.nio.ByteBuffer, __boltffi_name_len: Int, greeting: java.nio.ByteBuffer, __boltffi_greeting_len: Int, times: Int, offset: Long, shout: Boolean, ratio: Float, mode: Byte, suffix: java.nio.ByteBuffer, __boltffi_suffix_len: Int, limit: java.nio.ByteBuffer, __boltffi_limit_len: Int): ByteArray?
-    @JvmStatic external fun boltffi_function_4demo15format_defaults(name: java.nio.ByteBuffer, __boltffi_name_len: Int, greeting: java.nio.ByteBuffer, __boltffi_greeting_len: Int, enabled: Boolean, ratio: Float, mode: Byte, weight: java.nio.ByteBuffer, __boltffi_weight_len: Int, handler: Long): ByteArray?
+    @JvmStatic external fun boltffi_function_4demo5greet(name: java.nio.ByteBuffer, __boltffi_name_len: Int, greeting: java.nio.ByteBuffer, __boltffi_greeting_len: Int, times: Int, offset: Long, shout: Boolean, ratio: Float, mode: Byte, suffix: java.nio.ByteBuffer, __boltffi_suffix_len: Int, limit: ShortArray?): ByteArray?
+    @JvmStatic external fun boltffi_function_4demo15format_defaults(name: java.nio.ByteBuffer, __boltffi_name_len: Int, greeting: java.nio.ByteBuffer, __boltffi_greeting_len: Int, enabled: Boolean, ratio: Float, mode: Byte, weight: DoubleArray?, handler: Long): ByteArray?
     @JvmStatic external fun boltffi_function_4demo13async_default(value: Int): Long
     @JvmStatic external fun boltffi_async_function_4demo13async_default_poll(handle: Long, callback_data: Long): Byte
     @JvmStatic external fun boltffi_async_function_4demo13async_default_complete(handle: Long): Int
@@ -162,12 +163,12 @@ data class DefaultAmount(
         }
 
         fun withScaledValue(value: Int = 2): DefaultAmount {
-            val __boltffi_result = Native.boltffi_init_record_4demo13DefaultAmount17with_scaled_value(value) ?: throw IllegalStateException("null buffer returned")
+            val __boltffi_result = Native.boltffi_init_data_4demo13DefaultAmount17with_scaled_value(value) ?: throw IllegalStateException("null buffer returned")
             return DefaultAmount.fromByteArray(__boltffi_result)
         }
 
         fun tryScaledValue(value: Int = 2): DefaultAmount? {
-            val __boltffi_result = Native.boltffi_method_record_4demo13DefaultAmount16try_scaled_value(value) ?: throw IllegalStateException("null buffer returned")
+            val __boltffi_result = Native.boltffi_method_data_4demo13DefaultAmount16try_scaled_value(value) ?: throw IllegalStateException("null buffer returned")
             val __boltffi_reader = WireReader(__boltffi_result)
             return __boltffi_reader.readOptionalValue({ __boltffi_reader -> DefaultAmount.fromReader(__boltffi_reader) })
         }
@@ -175,7 +176,7 @@ data class DefaultAmount(
 
     fun offset(step: Int = 2): Int {
         val __boltffi_receiver = this.toDirectBuffer()
-        return Native.boltffi_method_record_4demo13DefaultAmount6offset(__boltffi_receiver, step)
+        return Native.boltffi_method_data_4demo13DefaultAmount6offset(__boltffi_receiver, step)
     }
 }
 
@@ -221,27 +222,27 @@ data class NamedAmount(
         }
 
         fun empty(): NamedAmount {
-            val __boltffi_result = Native.boltffi_init_record_4demo11NamedAmount5empty() ?: throw IllegalStateException("null buffer returned")
+            val __boltffi_result = Native.boltffi_init_data_4demo11NamedAmount5empty() ?: throw IllegalStateException("null buffer returned")
             return NamedAmount.fromByteArray(__boltffi_result)
         }
 
         suspend fun load(value: Int = 6): NamedAmount {
             return boltffiCallAsync(
                 createFuture = {
-                    Native.boltffi_init_record_4demo11NamedAmount4load(value)
+                    Native.boltffi_init_data_4demo11NamedAmount4load(value)
                 },
-                poll = { future, contHandle -> Native.boltffi_async_init_record_4demo11NamedAmount4load_poll(future, contHandle) },
+                poll = { future, contHandle -> Native.boltffi_async_init_data_4demo11NamedAmount4load_poll(future, contHandle) },
                 complete = { future ->
-                    val __boltffi_result = Native.boltffi_async_init_record_4demo11NamedAmount4load_complete(future) ?: throw IllegalStateException("null buffer returned")
+                    val __boltffi_result = Native.boltffi_async_init_data_4demo11NamedAmount4load_complete(future) ?: throw IllegalStateException("null buffer returned")
                     NamedAmount.fromByteArray(__boltffi_result)
                 },
-                free = { future -> Native.boltffi_async_init_record_4demo11NamedAmount4load_free(future) },
-                cancel = { future -> Native.boltffi_async_init_record_4demo11NamedAmount4load_cancel(future) },
+                free = { future -> Native.boltffi_async_init_data_4demo11NamedAmount4load_free(future) },
+                cancel = { future -> Native.boltffi_async_init_data_4demo11NamedAmount4load_cancel(future) },
             )
         }
 
         fun withValue(value: Int = 5): NamedAmount {
-            val __boltffi_result = Native.boltffi_init_record_4demo11NamedAmount10with_value(value) ?: throw IllegalStateException("null buffer returned")
+            val __boltffi_result = Native.boltffi_init_data_4demo11NamedAmount10with_value(value) ?: throw IllegalStateException("null buffer returned")
             return NamedAmount.fromByteArray(__boltffi_result)
         }
     }
@@ -434,30 +435,30 @@ enum class DefaultMode(val value: Byte) {
             entries.first { it.value == value }
 
         fun withMode(mode: DefaultMode = DefaultMode.LOUD): DefaultMode {
-            return DefaultMode.fromValue(Native.boltffi_init_enum_4demo11DefaultMode9with_mode(mode.value.toByte()))
+            return DefaultMode.fromValue(Native.boltffi_init_data_4demo11DefaultMode9with_mode(mode.value.toByte()))
         }
 
         fun new(mode: DefaultMode = DefaultMode.QUIET): DefaultMode {
-            return DefaultMode.fromValue(Native.boltffi_init_enum_4demo11DefaultMode3new(mode.value.toByte()))
+            return DefaultMode.fromValue(Native.boltffi_init_data_4demo11DefaultMode3new(mode.value.toByte()))
         }
 
         suspend fun load(mode: DefaultMode = DefaultMode.QUIET): DefaultMode {
             return boltffiCallAsync(
                 createFuture = {
-                    Native.boltffi_init_enum_4demo11DefaultMode4load(mode.value.toByte())
+                    Native.boltffi_init_data_4demo11DefaultMode4load(mode.value.toByte())
                 },
-                poll = { future, contHandle -> Native.boltffi_async_init_enum_4demo11DefaultMode4load_poll(future, contHandle) },
+                poll = { future, contHandle -> Native.boltffi_async_init_data_4demo11DefaultMode4load_poll(future, contHandle) },
                 complete = { future ->
-                    DefaultMode.fromValue(Native.boltffi_async_init_enum_4demo11DefaultMode4load_complete(future))
+                    DefaultMode.fromValue(Native.boltffi_async_init_data_4demo11DefaultMode4load_complete(future))
                 },
-                free = { future -> Native.boltffi_async_init_enum_4demo11DefaultMode4load_free(future) },
-                cancel = { future -> Native.boltffi_async_init_enum_4demo11DefaultMode4load_cancel(future) },
+                free = { future -> Native.boltffi_async_init_data_4demo11DefaultMode4load_free(future) },
+                cancel = { future -> Native.boltffi_async_init_data_4demo11DefaultMode4load_cancel(future) },
             )
         }
     }
 
     fun matches(mode: DefaultMode = DefaultMode.QUIET): Boolean {
-        return Native.boltffi_method_enum_4demo11DefaultMode7matches(this.value.toByte(), mode.value.toByte())
+        return Native.boltffi_method_data_4demo11DefaultMode7matches(this.value.toByte(), mode.value.toByte())
     }
 }
 
@@ -684,18 +685,14 @@ fun greet(name: String, greeting: String = "world", times: UInt = 3u, offset: Lo
     val __boltffi_suffix_wire = WireWriterPool.acquire(1 + (suffix?.let { __boltffi_value_0 -> 4 + Utf8Codec.maxBytes(__boltffi_value_0) } ?: 0))
     val __boltffi_suffix_writer = __boltffi_suffix_wire.writer
     __boltffi_suffix_writer.writeOptionalValue(suffix, { __boltffi_suffix_writer, __boltffi_value_0 -> __boltffi_suffix_writer.writeString(__boltffi_value_0) })
-    val __boltffi_limit_wire = WireWriterPool.acquire(if (limit == null) 1 else 3)
-    val __boltffi_limit_writer = __boltffi_limit_wire.writer
-    __boltffi_limit_writer.writeOptionalU16(limit)
     try {
-        val __boltffi_result = Native.boltffi_function_4demo5greet(__boltffi_name_wire.directBuffer(), __boltffi_name_wire.size(), __boltffi_greeting_wire.directBuffer(), __boltffi_greeting_wire.size(), times.toInt(), offset, shout, ratio, mode.value.toByte(), __boltffi_suffix_wire.directBuffer(), __boltffi_suffix_wire.size(), __boltffi_limit_wire.directBuffer(), __boltffi_limit_wire.size()) ?: throw IllegalStateException("null buffer returned")
+        val __boltffi_result = Native.boltffi_function_4demo5greet(__boltffi_name_wire.directBuffer(), __boltffi_name_wire.size(), __boltffi_greeting_wire.directBuffer(), __boltffi_greeting_wire.size(), times.toInt(), offset, shout, ratio, mode.value.toByte(), __boltffi_suffix_wire.directBuffer(), __boltffi_suffix_wire.size(), limit?.let({ present -> shortArrayOf(present.toShort()) })) ?: throw IllegalStateException("null buffer returned")
         val __boltffi_reader = WireReader(__boltffi_result)
         return __boltffi_reader.readString()
     } finally {
         __boltffi_name_wire.close()
         __boltffi_greeting_wire.close()
         __boltffi_suffix_wire.close()
-        __boltffi_limit_wire.close()
     }
 }
 
@@ -706,17 +703,13 @@ fun formatDefaults(name: String, greeting: String = "hello", enabled: Boolean = 
     val __boltffi_greeting_wire = WireWriterPool.acquire(4 + Utf8Codec.maxBytes(greeting))
     val __boltffi_greeting_writer = __boltffi_greeting_wire.writer
     __boltffi_greeting_writer.writeString(greeting)
-    val __boltffi_weight_wire = WireWriterPool.acquire(if (weight == null) 1 else 9)
-    val __boltffi_weight_writer = __boltffi_weight_wire.writer
-    __boltffi_weight_writer.writeOptionalF64(weight)
     try {
-        val __boltffi_result = Native.boltffi_function_4demo15format_defaults(__boltffi_name_wire.directBuffer(), __boltffi_name_wire.size(), __boltffi_greeting_wire.directBuffer(), __boltffi_greeting_wire.size(), enabled, ratio, mode.value.toByte(), __boltffi_weight_wire.directBuffer(), __boltffi_weight_wire.size(), handler?.let { __boltffi_callback -> DefaultHandlerBridge.create(__boltffi_callback) } ?: 0L) ?: throw IllegalStateException("null buffer returned")
+        val __boltffi_result = Native.boltffi_function_4demo15format_defaults(__boltffi_name_wire.directBuffer(), __boltffi_name_wire.size(), __boltffi_greeting_wire.directBuffer(), __boltffi_greeting_wire.size(), enabled, ratio, mode.value.toByte(), weight?.let({ present -> doubleArrayOf(present) }), handler?.let { __boltffi_callback -> DefaultHandlerBridge.create(__boltffi_callback) } ?: 0L) ?: throw IllegalStateException("null buffer returned")
         val __boltffi_reader = WireReader(__boltffi_result)
         return __boltffi_reader.readString()
     } finally {
         __boltffi_name_wire.close()
         __boltffi_greeting_wire.close()
-        __boltffi_weight_wire.close()
     }
 }
 

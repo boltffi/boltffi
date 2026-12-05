@@ -20,6 +20,7 @@ thiserror.workspace = true
 [dev-dependencies]
 boltffi_ast.workspace = true
 boltffi_scan.workspace = true
+boltffi_testing.workspace = true
 insta.workspace = true
 serde_json.workspace = true
 syn.workspace = true

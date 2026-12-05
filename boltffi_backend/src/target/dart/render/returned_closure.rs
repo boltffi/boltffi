@@ -4,7 +4,7 @@ use boltffi_binding::{
 };
 
 use crate::{
-    bridge::c::{CBridgeContract, ClosureReturnParameter},
+    bridge::c::{CBridgeContract, ClosureCall},
     core::{Error, RenderContext, Result},
 };
 
@@ -26,7 +26,6 @@ struct ReturnedClosureRegistrationTemplate<'a> {
 
 struct ReturnedClosureRegistration {
     presence: HandlePresence,
-    storage: Identifier,
     registration: Identifier,
     returned: Identifier,
     owner: Identifier,
@@ -36,8 +35,7 @@ struct ReturnedClosureRegistration {
 
 pub struct ReturnedClosure {
     pub public_type: TypeFragment,
-    pub before_call: Vec<String>,
-    pub arguments: Vec<String>,
+    pub call_result: String,
     pub after_call: Vec<String>,
     pub expression: String,
 }
@@ -45,7 +43,7 @@ pub struct ReturnedClosure {
 impl ReturnedClosure {
     pub fn from_declaration(
         closure: &BindingClosureReturn<Native, OutOfRust>,
-        protocol: &ClosureReturnParameter,
+        protocol: &ClosureCall,
         bridge: &CBridgeContract,
         context: &RenderContext<Native>,
     ) -> Result<Self> {
@@ -94,17 +92,12 @@ impl ReturnedClosure {
                 .iter()
                 .map(|parameter| parameter.public_type().clone()),
         );
-        let presence = match closure.presence() {
-            HandlePresence::Required => HandlePresence::Required,
-            HandlePresence::Nullable => HandlePresence::Nullable,
-            _ => return super::super::unsupported("unknown returned-closure presence"),
-        };
+        let presence = closure.presence();
         let public_type = match presence {
             HandlePresence::Nullable => closure_type.optional(),
             _ => closure_type,
         };
         let native_signature = NativeFunctionSignature::from_pointer(protocol.call_type())?;
-        let storage = Identifier::parse("_l$returnedClosureStorage")?;
         let registration = Identifier::parse("_l$returnedClosureRegistration")?;
         let returned = Identifier::parse("_l$returnedClosure")?;
         let owner = Identifier::parse("_l$returnedClosureOwner")?;
@@ -147,7 +140,6 @@ impl ReturnedClosure {
                 body.push(format!("return {expression};"));
             }
         } else {
-            // `after_call` can throw; pooled arg/return storage still releases.
             let mut inner = vec![match &returns.call_result {
                 Some(result) => format!("final {result} = {invocation};"),
                 None => format!("{invocation};"),
@@ -180,7 +172,6 @@ impl ReturnedClosure {
 
         let registration = ReturnedClosureRegistration {
             presence,
-            storage,
             registration,
             returned,
             owner,
@@ -194,11 +185,7 @@ impl ReturnedClosure {
 
         Ok(Self {
             public_type,
-            before_call: vec![format!(
-                "final {} = _$$BoltCallocPtr<_$$BoltReturnedClosureRegistration>.alloc($$ffi.sizeOf<_$$BoltReturnedClosureRegistration>());",
-                registration.storage
-            )],
-            arguments: vec![format!("{}.ptr.cast<$$ffi.Void>()", registration.storage)],
+            call_result: registration.registration.to_string(),
             after_call,
             expression: registration.returned.to_string(),
         })

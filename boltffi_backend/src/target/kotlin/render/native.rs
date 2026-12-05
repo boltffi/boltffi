@@ -13,7 +13,6 @@ use crate::{
             CallbackCompletionInvoker, CallbackCompletionPayload, CallbackCompletionPayloadValue,
             CallbackHandleLifecycle, CallbackHandleMethod, DirectStreamBatchMethod,
             JniBridgeContract, JniType, NativeMethod, NativeParameter, NativeParameterKind,
-            SuccessOutValue, SuccessOutWriter,
         },
     },
     core::{Error, Result},
@@ -26,7 +25,7 @@ use crate::{
     },
 };
 
-const JNI_BRIDGE: &str = "jni";
+use crate::bridge::jni::JNI_BRIDGE;
 
 pub struct NativeMethods<'bridge> {
     bridge: &'bridge JniBridgeContract,
@@ -112,10 +111,6 @@ impl<'bridge> NativeMethods<'bridge> {
             ConstantValueDecl::Accessor { symbol, .. } => {
                 self.symbol(symbol).map(|function| vec![function])
             }
-            _ => Err(Error::BrokenBridgeContract {
-                bridge: JNI_BRIDGE,
-                invariant: "unknown constant declaration value",
-            }),
         }
     }
 
@@ -134,14 +129,6 @@ impl<'bridge> NativeMethods<'bridge> {
             .map(NativeFunction::from_callback_completion_invoker)
             .collect::<Result<Vec<_>>>()
             .map(|functions| functions.into_iter().flatten().collect())
-    }
-
-    pub fn success_out_writers(&self) -> Result<Vec<NativeFunction>> {
-        self.bridge
-            .success_out_writers()
-            .iter()
-            .map(NativeFunction::from_success_out_writer)
-            .collect()
     }
 
     fn exported(
@@ -245,17 +232,6 @@ impl NativeFunction {
         .collect()
     }
 
-    pub fn from_success_out_writer(writer: &SuccessOutWriter) -> Result<Self> {
-        Self::new(
-            Identifier::escape(writer.method().as_str())?,
-            vec![
-                NativeFunctionParameter::wide("returnOut", TypeName::long())?,
-                NativeFunctionParameter::success_out_value(writer.value())?,
-            ],
-            TypeName::unit(),
-        )
-    }
-
     pub fn from_callback_completion_invoker(
         invoker: &CallbackCompletionInvoker,
     ) -> Result<Vec<Self>> {
@@ -268,10 +244,6 @@ impl NativeFunction {
             Some(Self::callback_failure_function(
                 invoker.failure_method().as_str(),
             )?),
-            invoker
-                .error_method()
-                .map(|method| Self::callback_completion_function(method.as_str(), payload))
-                .transpose()?,
         ]
         .into_iter()
         .flatten()
@@ -367,6 +339,11 @@ impl NativeFunctionParameter {
                 ty: KotlinType::jni(parameter.ty())?,
                 slot_width: Self::jni_slot_width(parameter.ty()),
             }]),
+            NativeParameterKind::Option(parameter) => Ok(vec![Self {
+                name: Identifier::escape(parameter.name().as_str())?,
+                ty: KotlinType::jni_array(parameter.value().element())?.nullable(),
+                slot_width: SlotWidth::Single,
+            }]),
             NativeParameterKind::Bytes(parameter) => Ok(vec![
                 Self {
                     name: Identifier::escape(parameter.name().as_str())?,
@@ -424,6 +401,10 @@ impl NativeFunctionParameter {
             CallbackCompletionPayloadValue::Scalar(jni_type) => {
                 (KotlinType::jni(jni_type)?, Self::jni_slot_width(jni_type))
             }
+            CallbackCompletionPayloadValue::Option(element) => (
+                KotlinType::jni_array(element)?.nullable(),
+                SlotWidth::Single,
+            ),
             CallbackCompletionPayloadValue::Bytes | CallbackCompletionPayloadValue::Record => {
                 (TypeName::byte_array(false), SlotWidth::Single)
             }
@@ -442,22 +423,6 @@ impl NativeFunctionParameter {
 
     pub fn ty(&self) -> &TypeName {
         &self.ty
-    }
-
-    fn success_out_value(value: &SuccessOutValue) -> Result<Self> {
-        let (ty, slot_width) = match value {
-            SuccessOutValue::Scalar { jni_type, .. } => {
-                (KotlinType::jni(*jni_type)?, Self::jni_slot_width(*jni_type))
-            }
-            SuccessOutValue::Bytes | SuccessOutValue::Record { .. } => {
-                (TypeName::byte_array(false), SlotWidth::Single)
-            }
-        };
-        Ok(Self {
-            name: Identifier::parse("value")?,
-            ty,
-            slot_width,
-        })
     }
 
     fn wide(name: &str, ty: TypeName) -> Result<Self> {

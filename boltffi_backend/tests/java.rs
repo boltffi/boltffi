@@ -1194,7 +1194,7 @@ fn bindings(source: &str) -> boltffi_binding::Bindings<Native> {
     let file = syn::parse_str(source).expect("valid Java source fixture");
     let source = boltffi_scan::scan_file(file, PackageInfo::new("demo", None))
         .expect("Java fixture should scan");
-    lower::<Native>(&source).expect("Java fixture should lower")
+    lower::<Native>(&boltffi_testing::compiled(source)).expect("Java fixture should lower")
 }
 
 fn host() -> JavaHost {
@@ -2258,12 +2258,15 @@ fn java_target_renders_encoded_and_fallible_callbacks_through_codec_plans() {
     assert!(formatter.contains("WireReader __boltffi_value_reader"));
     assert!(formatter.contains("writer.writeString(__boltffi_result)"));
     assert!(option.contains("java.util.Optional<Integer> find(int key)"));
-    assert!(option.contains("writer.writeOptional"));
-    assert!(result.contains("byte[] compute(long handle, long return_out, int value)"));
-    assert!(result.contains("Native.boltffi_success_i32(return_out, __boltffi_result)"));
+    assert!(option.contains("? new int[] { __boltffi_result.get() } : null"));
+    assert!(result.contains("static int compute(long handle, int value)"));
+    assert!(result.contains("return implementation.compute(value);"));
     assert!(result.contains("catch (MathError.Exception __boltffi_error)"));
     assert!(result.contains("__boltffi_error.getError()"));
-    assert!(module.contains("static native void boltffi_success_i32(long returnOut, int value)"));
+    assert!(
+        result.contains("throw new BoltFfiErrorBufferException(__boltffi_compute_wire.bytes());")
+    );
+    assert!(!module.contains("boltffi_success_"));
 }
 
 #[test]
@@ -2307,8 +2310,11 @@ fn java_target_renders_closures_from_shared_signatures_and_jni_registrations() {
     );
     assert!(text.contains("WireReader __boltffi_arg0_reader"));
     assert!(text.contains("writer.writeString(__boltffi_result)"));
-    assert!(fallible.contains("Native.boltffi_success_i32(return_out, __boltffi_result)"));
+    assert!(fallible.contains("static int call(long handle, int arg0)"));
     assert!(fallible.contains("catch (MathError.Exception __boltffi_error)"));
+    assert!(
+        fallible.contains("throw new BoltFfiErrorBufferException(__boltffi_closure_wire.bytes());")
+    );
 }
 
 #[test]
@@ -2487,7 +2493,10 @@ fn java_target_renders_async_callbacks_from_completion_protocols() {
     assert!(callback.contains("BoltFfiCallbackFailure.unwrap"));
     assert!(callback.contains("instanceof AsyncCallbackError.Exception"));
     assert!(module.contains("boltffi_async_callback_complete_U32"));
-    assert!(module.contains("boltffi_async_callback_complete_Bytes_error"));
+    assert!(module.contains("boltffi_async_callback_complete_Fallible_Bytes"));
+    assert!(callback.contains(
+        "Native.boltffi_async_callback_complete_Fallible_Bytes_failure(callbackToken, callbackContext, new BoltFfiErrorBufferException("
+    ));
     assert!(output.coverage().unsupported().is_empty());
 }
 
@@ -2886,7 +2895,7 @@ fn java_partial_target_rejects_async_closure_returns_before_building_the_bridge(
         error,
         Error::UnsupportedBridge {
             bridge: "jni",
-            shape: "closure return out-pointer on a native method",
+            shape: "closure return on a native method",
         }
     );
 

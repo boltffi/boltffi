@@ -1,8 +1,8 @@
 //! Nested closure handles passed into JVM-owned closures.
 //!
 //! A closure argument can itself be another closure. Native code carries the
-//! nested closure as call, context, and release values; the JVM closure method
-//! receives one handle token with generated call and release helpers.
+//! nested closure as one `FfiClosure` value; the JVM closure method receives
+//! one handle token with generated call and release helpers.
 //!
 //! This module keeps that handle token tied to the native closure pieces and the
 //! registered nested signature. The template can then expose the nested closure
@@ -22,9 +22,7 @@ use crate::{
 pub struct ClosureHandleArgument {
     handle: Identifier,
     parameter: Identifier,
-    call: ClosureCParameter,
-    context: ClosureCParameter,
-    release: ClosureCParameter,
+    closure: ClosureCParameter,
     handle_new: Identifier,
     handle_release: Identifier,
     call_function: Identifier,
@@ -32,12 +30,10 @@ pub struct ClosureHandleArgument {
 }
 
 impl ClosureHandleArgument {
-    /// Creates a nested closure argument from its C ABI triple and JNI handle contract.
+    /// Creates a nested closure argument from its `FfiClosure` parameter and JNI handle contract.
     pub fn new(
         name: &str,
-        call: ClosureCParameter,
-        context: ClosureCParameter,
-        release: ClosureCParameter,
+        closure: ClosureCParameter,
         handle: &CallbackClosureHandle,
         call_function: Identifier,
         release_function: Identifier,
@@ -45,9 +41,7 @@ impl ClosureHandleArgument {
         Ok(Self {
             handle: Identifier::parse(format!("__boltffi_{name}_handle"))?,
             parameter: Identifier::escape(name)?,
-            call,
-            context,
-            release,
+            closure,
             handle_new: handle.new_function().clone(),
             handle_release: handle.release_function().clone(),
             call_function,
@@ -60,19 +54,9 @@ impl ClosureHandleArgument {
         &self.handle
     }
 
-    /// Returns the nested closure call parameter.
-    pub fn call(&self) -> &Identifier {
-        self.call.name()
-    }
-
-    /// Returns the nested closure context parameter.
-    pub fn context(&self) -> &Identifier {
-        self.context.name()
-    }
-
-    /// Returns the nested closure release parameter.
-    pub fn release(&self) -> &Identifier {
-        self.release.name()
+    /// Returns the nested `FfiClosure_*` parameter.
+    pub fn closure(&self) -> &Identifier {
+        self.closure.name()
     }
 
     /// Returns the helper that stores this nested closure behind a JNI handle.
@@ -87,11 +71,7 @@ impl ClosureHandleArgument {
 
     /// Returns the C parameters accepted by the foreign closure call trampoline.
     pub fn c_parameters(&self) -> Vec<ClosureCParameter> {
-        vec![
-            self.call.clone(),
-            self.context.clone(),
-            self.release.clone(),
-        ]
+        vec![self.closure.clone()]
     }
 
     /// Returns the JNI parameters accepted by the Rust-owned closure handle entrypoint.
@@ -109,14 +89,15 @@ impl ClosureHandleArgument {
 
     /// Returns the expressions passed into the Rust closure call function.
     pub fn rust_arguments(&self) -> Vec<Expression> {
-        vec![
+        vec![Expression::closure(
+            self.closure.ty(),
             Expression::identifier(self.call_function.clone()),
             Expression::cast(
                 TypeFragment::new("void *"),
                 Expression::identifier(self.parameter.clone()),
             ),
             Expression::identifier(self.release_function.clone()),
-        ]
+        )]
     }
 
     /// Returns the JNI method descriptor segment for this closure handle.

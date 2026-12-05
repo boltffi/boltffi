@@ -177,9 +177,6 @@ impl Delivery {
             StreamMode::Callback => Self::Callback {
                 cancellable: TypeName::new(format!("{name}Cancellable")),
             },
-            _ => {
-                return Err(KotlinHost::unsupported("unknown stream mode"));
-            }
         })
     }
 }
@@ -213,9 +210,6 @@ impl StreamItemRenderer<'_> {
                     .direct_vector_call("readByteArray", bytes)?
                     .convert(Identifier::parse("toUByteArray")?)
                     .convert(Identifier::parse("toList")?));
-            }
-            _ => {
-                return Err(KotlinHost::unsupported("unknown direct stream primitive"));
             }
         };
         let items = self.direct_vector_call(method, bytes)?;
@@ -309,7 +303,6 @@ impl<'plan> StreamItemPlanRender<'plan, Native> for StreamItemRenderer<'_> {
                 setup: Vec::new(),
                 items: self.direct_enum_items(*enumeration)?,
             }),
-            _ => Err(KotlinHost::unsupported("unknown direct stream item")),
         }
     }
 

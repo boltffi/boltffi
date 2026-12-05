@@ -7,6 +7,7 @@ name = "boltffi"
 version = "0.32.1"
 dependencies = [
  "boltffi_core",
+ "boltffi_dart_runtime",
  "boltffi_macros",
 ]
 
@@ -34,6 +35,10 @@ dependencies = [
  "url",
  "uuid",
 ]
+
+[[package]]
+name = "boltffi_dart_runtime"
+version = "0.32.1"
 
 [[package]]
 name = "boltffi_macros"

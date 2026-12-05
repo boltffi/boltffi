@@ -1,8 +1,5 @@
-//! Exports that name their types through aliases.
-//!
-//! A type alias reaches no lane, so a build expands these exports only from the record
-//! store `boltffi generate` keeps. A fresh checkout has none, so `boltffi build` has to
-//! prepare it before it compiles.
+//! Exports that name their types through aliases. Each alias crosses through the
+//! crossing of the type it names, so a fresh checkout builds before any bindings exist.
 
 boltffi::scaffolding!();
 

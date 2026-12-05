@@ -3,7 +3,7 @@ use boltffi_binding::{DirectVectorElementType, DirectVectorPrimitive, Native, Re
 use crate::{
     core::{RenderContext, Result},
     target::java::{
-        JavaHost, JavaVersion,
+        JavaVersion,
         primitive::Primitive,
         render::Record,
         syntax::{ArgumentList, Expression, Identifier, Statement, TypeIdentifier, TypeName},
@@ -31,7 +31,6 @@ impl DirectVector {
         match element {
             DirectVectorElementType::Primitive(primitive) => Self::from_primitive(*primitive),
             DirectVectorElementType::Record(record) => Self::from_record(*record, version, context),
-            _ => Err(JavaHost::unsupported("unknown direct vector element")),
         }
     }
 

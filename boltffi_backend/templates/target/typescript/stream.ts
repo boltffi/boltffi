@@ -4,8 +4,9 @@ const {{ factory }} = ({% match owner %}{% when Some with (_) %}ownerHandle: num
     handle,
     (subscription, maxCount) => {
 {% if item.size > 0 %}      const allocation = _module.allocStreamBuffer(maxCount, {{ item.size }});
+      const slots = _module.lendSpan(allocation.ptr, maxCount);
       try {
-        const count = (_exports.{{ pop_batch }} as Function)(subscription, allocation.ptr, maxCount) as number;
+        const count = (_exports.{{ pop_batch }} as Function)(subscription, slots) as number;
         if (count === 0) {
           return [];
         }
@@ -14,17 +15,19 @@ const {{ factory }} = ({% match owner %}{% when Some with (_) %}ownerHandle: num
 {% match item.direct_decode %}{% when Some with (decode) %}        return Array.from({ length: count }, () => {{ decode }});
 {% when None %}        return [];
 {% endmatch %}{% endmatch %}      } finally {
+        _module.releaseLent(slots);
         _module.freeAlloc(allocation);
       }
-{% else %}      const packed = (_exports.{{ pop_batch }} as Function)(subscription, maxCount) as bigint;
-      if (packed === 0n) {
-        return [];
+{% else %}      const returned = _module.reserveReturn({{ returned_buffer_size }});
+      try {
+        (_exports.{{ pop_batch }} as Function)(returned, subscription, maxCount);
+{% match item.encoded_array %}{% when Some with (array) %}        return _module.takeBatch(returned, (reader) => Array.from(reader.{{ array }}()));
+{% when None %}{% match item.encoded_decode %}{% when Some with (decode) %}        return _module.takeBatch(returned, (reader) => reader.readArray(() => {{ decode }}));
+{% when None %}        return [];
+{% endmatch %}{% endmatch %}      } finally {
+        _module.releaseReturn(returned);
       }
-      const reader = _module.takePackedBuffer(packed);
-{% match item.encoded_array %}{% when Some with (array) %}      return Array.from(reader.{{ array }}());
-{% when None %}{% match item.encoded_decode %}{% when Some with (decode) %}      return reader.readArray(() => {{ decode }});
-{% when None %}      return [];
-{% endmatch %}{% endmatch %}{% endif %}    },
+{% endif %}    },
     (subscription) => {
       (_exports.{{ poll }} as Function)(subscription);
     },

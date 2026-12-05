@@ -1,6 +1,6 @@
 use boltffi_binding::Primitive;
 
-use crate::core::{Error, Result};
+use crate::core::Result;
 
 use super::syntax::{Expression, Identifier, TypeName};
 
@@ -25,11 +25,11 @@ impl Scalar {
             | Primitive::USize
             | Primitive::F32
             | Primitive::F64 => Ok(Self { primitive }),
-            _ => Err(Error::UnsupportedTarget {
-                target: "typescript",
-                shape: "unknown primitive",
-            }),
         }
+    }
+
+    pub fn primitive(self) -> Primitive {
+        self.primitive
     }
 
     pub fn ty(self) -> TypeName {
@@ -58,6 +58,23 @@ impl Scalar {
         }
     }
 
+    /// The wasm value a public value of this scalar crosses as.
+    pub fn lower(self, value: Expression) -> Expression {
+        match self.primitive {
+            Primitive::Bool => value.conditional(Expression::integer(1), Expression::integer(0)),
+            _ => value,
+        }
+    }
+
+    /// The reader method that reads this scalar as the wasm value it crosses
+    /// as, which `lift` then turns into the public value.
+    pub fn read_carrier_method(self) -> Identifier {
+        match self.primitive {
+            Primitive::Bool => Identifier::known("readU8"),
+            _ => self.read_method(),
+        }
+    }
+
     pub fn read_method(self) -> Identifier {
         Identifier::known(match self.primitive {
             Primitive::Bool => "readBool",
@@ -73,7 +90,6 @@ impl Scalar {
             Primitive::USize => "readUSize",
             Primitive::F32 => "readF32",
             Primitive::F64 => "readF64",
-            _ => unreachable!(),
         })
     }
 
@@ -92,7 +108,6 @@ impl Scalar {
             Primitive::USize => "writeUSize",
             Primitive::F32 => "writeF32",
             Primitive::F64 => "writeF64",
-            _ => unreachable!(),
         })
     }
 
@@ -111,24 +126,22 @@ impl Scalar {
             Primitive::USize => "readUSizeArray",
             Primitive::F32 => "readF32Array",
             Primitive::F64 => "readF64Array",
-            _ => unreachable!(),
         })
     }
 
     pub fn take_optional_method(self) -> Identifier {
         Identifier::known(match self.primitive {
-            Primitive::Bool => "takePackedOptionalBool",
-            Primitive::I8 => "takePackedOptionalI8",
-            Primitive::U8 => "takePackedOptionalU8",
-            Primitive::I16 => "takePackedOptionalI16",
-            Primitive::U16 => "takePackedOptionalU16",
-            Primitive::I32 | Primitive::ISize => "takePackedOptionalI32",
-            Primitive::U32 | Primitive::USize => "takePackedOptionalU32",
-            Primitive::I64 => "takePackedOptionalI64",
-            Primitive::U64 => "takePackedOptionalU64",
-            Primitive::F32 => "takePackedOptionalF32",
-            Primitive::F64 => "takePackedOptionalF64",
-            _ => unreachable!(),
+            Primitive::Bool => "takeOptionalBool",
+            Primitive::I8 => "takeOptionalI8",
+            Primitive::U8 => "takeOptionalU8",
+            Primitive::I16 => "takeOptionalI16",
+            Primitive::U16 => "takeOptionalU16",
+            Primitive::I32 | Primitive::ISize => "takeOptionalI32",
+            Primitive::U32 | Primitive::USize => "takeOptionalU32",
+            Primitive::I64 => "takeOptionalI64",
+            Primitive::U64 => "takeOptionalU64",
+            Primitive::F32 => "takeOptionalF32",
+            Primitive::F64 => "takeOptionalF64",
         })
     }
 
@@ -145,7 +158,6 @@ impl Scalar {
             Primitive::U64 => "BigUint64Array",
             Primitive::F32 => "Float32Array",
             Primitive::F64 => "Float64Array",
-            _ => unreachable!(),
         }))
     }
 }

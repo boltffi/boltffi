@@ -1,10 +1,10 @@
 use std::collections::{HashMap, HashSet};
 
 use boltffi_binding::{
-    BuiltinType, ClosureReturn, DeclarationId, DeclarationRef, DirectValueType,
+    BuiltinType, ClosureReturn, CustomTypeId, DeclarationId, DeclarationRef, DirectValueType,
     DirectVectorElementType, Direction, ErrorChannel, HandlePresence, HandleTarget, Native,
-    ParamDirection, ParamPlanRender, Primitive, RecordDecl, ReturnPlanRender, ReturnValueSlot,
-    TypeRef, native,
+    ParamDirection, ParamPlan, ParamPlanRender, Primitive, RecordDecl, ReturnPlan,
+    ReturnPlanRender, TypeRef, native,
 };
 
 use crate::{
@@ -370,8 +370,21 @@ impl<'plan, D: Direction> ParamPlanRender<'plan, Native, D> for ValueTypes<'_, '
         Ok(())
     }
 
-    fn direct_vector(&mut self, _: &'plan DirectVectorElementType, _: D::Receive) -> Self::Output {
+    fn direct_vector(
+        &mut self,
+        _: &'plan DirectVectorElementType,
+        _: native::BufferShape,
+        _: D::Receive,
+    ) -> Self::Output {
         Ok(())
+    }
+
+    fn custom(
+        &mut self,
+        _: CustomTypeId,
+        representation: &'plan ParamPlan<Native, D>,
+    ) -> Self::Output {
+        representation.render_with(self)
     }
 }
 
@@ -385,13 +398,12 @@ where
         Ok(())
     }
 
-    fn direct(&mut self, _: ReturnValueSlot, _: &'plan DirectValueType) -> Self::Output {
+    fn direct(&mut self, _: &'plan DirectValueType) -> Self::Output {
         Ok(())
     }
 
     fn encoded(
         &mut self,
-        _: ReturnValueSlot,
         ty: &'plan TypeRef,
         _: &'plan D::Codec,
         _: native::BufferShape,
@@ -401,7 +413,6 @@ where
 
     fn handle(
         &mut self,
-        _: ReturnValueSlot,
         _: &'plan HandleTarget,
         _: native::HandleCarrier,
         _: HandlePresence,
@@ -426,5 +437,13 @@ where
             target: "c",
             shape: "closure value declarations",
         })
+    }
+
+    fn custom(
+        &mut self,
+        _: CustomTypeId,
+        representation: &'plan ReturnPlan<Native, D>,
+    ) -> Self::Output {
+        representation.render_with(self)
     }
 }

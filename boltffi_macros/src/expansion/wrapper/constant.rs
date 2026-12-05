@@ -8,7 +8,10 @@ use crate::expansion::{
     contract::{DeclarationPair, Expansion},
     error::Error,
     rust_api,
-    wrapper::{export, names},
+    wrapper::{
+        export::{Callee, Export, ExportSurface},
+        names,
+    },
 };
 
 pub struct Constant<'expansion, 'lowered, S: boltffi_binding::SurfaceLower> {
@@ -43,12 +46,14 @@ impl<'expansion, 'lowered, S: boltffi_binding::SurfaceLower> Constant<'expansion
     }
 
     fn constant_ident(source: &ConstantDef) -> Result<syn::Ident, Error> {
-        names::SourceSpelling::new(&source.name)
-            .ident("source constant name is not a Rust identifier")
+        names::source(
+            &source.name,
+            "source constant name is not a Rust identifier",
+        )
     }
 }
 
-impl<'expansion, 'lowered> Constant<'expansion, 'lowered, boltffi_binding::Native> {
+impl<'expansion, 'lowered, S: ExportSurface> Constant<'expansion, 'lowered, S> {
     pub fn render(self) -> Result<TokenStream, Error> {
         match self.pair.binding().value() {
             ConstantValueDecl::Inline { .. } => Ok(TokenStream::new()),
@@ -59,57 +64,27 @@ impl<'expansion, 'lowered> Constant<'expansion, 'lowered, boltffi_binding::Nativ
                     || rust_api::Callable::constant(source),
                     |owner| rust_api::Callable::associated_constant(source, owner.callable),
                 );
-                let rust_call = match self.owner {
-                    Some(owner) => export::RustCall::associated_constant(owner.rust_type, constant),
-                    None => export::RustCall::constant(constant),
+                let path = match self.owner {
+                    Some(owner) => {
+                        let owner = owner.rust_type;
+                        quote! { #owner::#constant }
+                    }
+                    None => quote! { #constant },
                 };
-                export::Export::<boltffi_binding::Native>::new(
+                let callee = Callee::Constant {
+                    path,
+                    name: constant,
+                };
+                Export::new(
                     symbol,
                     callable,
                     source_callable,
-                    rust_call,
-                    export::ReceiverTokens::none(),
+                    callee,
                     rust_api::VisibilityTokens::new(&source.source.visibility).into_tokens()?,
                     self.expansion,
                 )
                 .render()
             }
-            _ => Err(Error::UnsupportedExpansion(
-                "unknown constant value delivery",
-            )),
-        }
-    }
-}
-
-impl<'expansion, 'lowered> Constant<'expansion, 'lowered, boltffi_binding::Wasm32> {
-    pub fn render(self) -> Result<TokenStream, Error> {
-        match self.pair.binding().value() {
-            ConstantValueDecl::Inline { .. } => Ok(TokenStream::new()),
-            ConstantValueDecl::Accessor { symbol, callable } => {
-                let source = self.pair.source();
-                let constant = Self::constant_ident(source)?;
-                let source_callable = self.owner.as_ref().map_or_else(
-                    || rust_api::Callable::constant(source),
-                    |owner| rust_api::Callable::associated_constant(source, owner.callable),
-                );
-                let rust_call = match self.owner {
-                    Some(owner) => export::RustCall::associated_constant(owner.rust_type, constant),
-                    None => export::RustCall::constant(constant),
-                };
-                export::Export::<boltffi_binding::Wasm32>::new(
-                    symbol,
-                    callable,
-                    source_callable,
-                    rust_call,
-                    export::ReceiverTokens::none(),
-                    rust_api::VisibilityTokens::new(&source.source.visibility).into_tokens()?,
-                    self.expansion,
-                )
-                .render()
-            }
-            _ => Err(Error::UnsupportedExpansion(
-                "unknown constant value delivery",
-            )),
         }
     }
 }

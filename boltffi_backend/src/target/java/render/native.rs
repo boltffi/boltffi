@@ -7,7 +7,7 @@ use crate::{
     bridge::jni::{
         CallbackCompletionInvoker, CallbackCompletionPayloadValue, CallbackHandleLifecycle,
         CallbackHandleMethod, DirectStreamBatchMethod, JniBridgeContract, NativeMethod,
-        NativeParameter, NativeParameterKind, NativeReturn, SuccessOutValue, SuccessOutWriter,
+        NativeParameter, NativeParameterKind, NativeReturn,
     },
     core::{Error, Result},
     target::java::{
@@ -199,34 +199,10 @@ impl Method {
                 )),
                 version,
             )?),
-            invoker
-                .error_method()
-                .map(|method| Self::callback_completion_method(method.as_str(), payload, version))
-                .transpose()?,
         ]
         .into_iter()
         .flatten()
         .collect())
-    }
-
-    pub fn from_success_out_writer(
-        writer: &SuccessOutWriter,
-        version: JavaVersion,
-    ) -> Result<Self> {
-        Self::new(
-            Identifier::parse_for(writer.method().as_str(), version)?,
-            vec![
-                Parameter::new(
-                    Identifier::known("returnOut"),
-                    Carrier::Primitive(Primitive::Long),
-                ),
-                Parameter::new(
-                    Identifier::known("value"),
-                    Carrier::from_success_out(writer.value()),
-                ),
-            ],
-            MethodReturn::Void,
-        )
     }
 
     pub fn validate_return(&self, returns: &ReturnType) -> Result<()> {
@@ -305,6 +281,10 @@ impl Method {
                 Identifier::escape_for(parameter.name().as_str(), version)?,
                 Carrier::Primitive(Primitive::from(scalar.ty())),
             )]),
+            NativeParameterKind::Option(option) => Ok(vec![Parameter::new(
+                Identifier::escape_for(option.name().as_str(), version)?,
+                Carrier::PrimitiveArray(Primitive::from(option.value().element())),
+            )]),
             NativeParameterKind::Bytes(bytes) => Ok(vec![
                 Parameter::new(
                     Identifier::escape_for(bytes.name().as_str(), version)?,
@@ -380,16 +360,21 @@ impl MethodReturn {
     fn from_contract(returns: &NativeReturn) -> Result<Self> {
         match returns {
             NativeReturn::Void => Ok(Self::Void),
-            NativeReturn::Status | NativeReturn::EncodedError => Ok(Self::CheckedVoid),
+            NativeReturn::Status => Ok(Self::CheckedVoid),
             NativeReturn::Value(scalar) => Ok(Self::Value(Carrier::Primitive(Primitive::from(
                 scalar.jni_type(),
             )))),
+            NativeReturn::Option(option) => Ok(Self::Value(Carrier::PrimitiveArray(
+                Primitive::from(option.element()),
+            ))),
             NativeReturn::Callback(_) => Ok(Self::Value(Carrier::Primitive(Primitive::Long))),
             NativeReturn::Bytes | NativeReturn::Record(_) | NativeReturn::StatusWriteback(_) => {
                 Ok(Self::Value(Carrier::ByteArray))
             }
-            NativeReturn::StatusValue(value) => Self::from_contract(value.value()),
-            NativeReturn::EncodedErrorValue(value) => Self::from_contract(value.success().value()),
+            NativeReturn::Fallible(fallible) => match fallible.success() {
+                NativeReturn::Void => Ok(Self::CheckedVoid),
+                success => Self::from_contract(success),
+            },
         }
     }
 
@@ -421,6 +406,9 @@ impl Carrier {
     fn from_completion(value: CallbackCompletionPayloadValue) -> Self {
         match value {
             CallbackCompletionPayloadValue::Scalar(ty) => Self::Primitive(Primitive::from(ty)),
+            CallbackCompletionPayloadValue::Option(element) => {
+                Self::PrimitiveArray(Primitive::from(element))
+            }
             CallbackCompletionPayloadValue::Bytes | CallbackCompletionPayloadValue::Record => {
                 Self::ByteArray
             }
@@ -428,18 +416,11 @@ impl Carrier {
         }
     }
 
-    fn from_success_out(value: &SuccessOutValue) -> Self {
-        match value {
-            SuccessOutValue::Scalar { jni_type, .. } => Self::Primitive(Primitive::from(*jni_type)),
-            SuccessOutValue::Bytes | SuccessOutValue::Record { .. } => Self::ByteArray,
-        }
-    }
-
     fn matches(self, value: &ValueType) -> bool {
         match (self, value) {
             (Self::Primitive(native), ValueType::Primitive(public)) => native == *public,
             (Self::ByteArray | Self::DirectBuffer, ValueType::Record(_))
-            | (Self::ByteArray, ValueType::Reference(_)) => true,
+            | (Self::ByteArray | Self::PrimitiveArray(_), ValueType::Reference(_)) => true,
             _ => false,
         }
     }

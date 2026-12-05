@@ -120,6 +120,9 @@ pub trait Direction:
     /// the value from the wire so there is nothing to bind.
     fn make_codec(value: ValueRef, root: CodecNode) -> Self::Codec;
 
+    /// Returns the root node of a direction-specific codec.
+    fn codec_root(codec: &Self::Codec) -> &CodecNode;
+
     /// Returns whether a direction-specific codec includes a result container.
     fn codec_uses_result(codec: &Self::Codec) -> bool;
 
@@ -160,6 +163,10 @@ impl Direction for IntoRust {
         WritePlan::new(value, root)
     }
 
+    fn codec_root(codec: &WritePlan) -> &CodecNode {
+        codec.root()
+    }
+
     fn codec_uses_result(codec: &WritePlan) -> bool {
         codec.uses_result()
     }
@@ -193,6 +200,10 @@ impl Direction for OutOfRust {
 
     fn make_codec(_value: ValueRef, root: CodecNode) -> ReadPlan {
         ReadPlan::new(root)
+    }
+
+    fn codec_root(codec: &ReadPlan) -> &CodecNode {
+        codec.root()
     }
 
     fn codec_uses_result(codec: &ReadPlan) -> bool {

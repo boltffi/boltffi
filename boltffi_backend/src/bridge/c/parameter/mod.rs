@@ -1,27 +1,19 @@
-mod byte_slice;
 mod callback_completion;
 mod closure;
-mod closure_return;
 mod continuation;
 mod direct_vector;
-mod direct_writeback;
-mod encoded_writeback;
 mod group;
 
 use crate::core::Result;
 
-use boltffi_binding::{ClosureSignature, HandlePresence};
+use boltffi_binding::HandlePresence;
 
-use super::{Identifier, ReturnChannel, Type};
+use super::{Identifier, Type};
 
-pub use byte_slice::ByteSliceParameter;
 pub use callback_completion::CallbackCompletionParameter;
-pub use closure::ClosureParameter;
-pub use closure_return::ClosureReturnParameter;
+pub use closure::{ClosureCall, ClosureParameter};
 pub use continuation::ContinuationParameter;
-pub use direct_vector::{DirectVectorElementAbi, DirectVectorParameter};
-pub use direct_writeback::DirectWritebackParameter;
-pub use encoded_writeback::EncodedWritebackParameter;
+pub use direct_vector::DirectVectorSpanParameter;
 pub use group::ParameterGroup;
 
 /// A C function parameter.
@@ -44,35 +36,19 @@ pub struct ParameterIndex {
 enum ParameterRole {
     Value,
     OwnedClass(Identifier),
-    BytePointer(Identifier),
-    ByteLength(Identifier),
-    DirectVectorPointer {
+    DirectVectorSpan {
         name: Identifier,
-        element: DirectVectorElementAbi,
+        element: Type,
     },
-    DirectVectorLength(Identifier),
-    EncodedWriteback(Identifier),
-    SuccessOut,
     CompletionStatusOut,
     CallbackCompletionCallback(Identifier),
     CallbackCompletionContext(Identifier),
     ContinuationData(Identifier),
     ContinuationCallback(Identifier),
-    ClosureCall {
+    Closure {
         name: Identifier,
-        signature: ClosureSignature,
         presence: HandlePresence,
-        parameters: Vec<Parameter>,
-        return_channel: ReturnChannel,
-    },
-    ClosureContext(Identifier),
-    ClosureRelease(Identifier),
-    ClosureReturn {
-        name: Identifier,
-        signature: ClosureSignature,
-        call_type: Type,
-        parameters: Vec<Parameter>,
-        return_channel: ReturnChannel,
+        call: Box<ClosureCall>,
     },
 }
 
@@ -97,81 +73,17 @@ impl Parameter {
         }
     }
 
-    /// Creates the pointer half of a borrowed byte-slice C ABI parameter group.
-    pub fn byte_pointer(name: &str) -> Result<Self> {
-        Self::byte_pointer_with_type(name, Type::ConstPointer(Box::new(Type::Uint8)))
-    }
-
-    /// Creates the pointer half of a mutable byte-slice C ABI parameter group.
-    pub fn mutable_byte_pointer(name: &str) -> Result<Self> {
-        Self::byte_pointer_with_type(name, Type::MutPointer(Box::new(Type::Uint8)))
-    }
-
-    fn byte_pointer_with_type(name: &str, ty: Type) -> Result<Self> {
+    /// Creates a direct vector lent as one span holding the elements and
+    /// how many there are: `FfiSpan` when Rust reads the elements,
+    /// `FfiSpanMut` when it writes into them.
+    pub fn direct_vector_span(name: &str, span: Type, element: Type) -> Result<Self> {
         Self::with_role(
-            format!("{name}_ptr"),
-            ty,
-            ParameterRole::BytePointer(Identifier::escape(name)?),
-        )
-    }
-
-    /// Creates the length half of a borrowed byte-slice C ABI parameter group.
-    pub fn byte_length(name: &str) -> Result<Self> {
-        Self::with_role(
-            format!("{name}_len"),
-            Type::PointerWidth,
-            ParameterRole::ByteLength(Identifier::escape(name)?),
-        )
-    }
-
-    /// Creates the pointer half of a borrowed direct-vector C ABI parameter group.
-    pub fn direct_vector_pointer(name: &str, element: DirectVectorElementAbi) -> Result<Self> {
-        Self::direct_vector_pointer_with_type(name, element.clone(), element.pointer_type())
-    }
-
-    /// Creates the pointer half of a mutable direct-vector C ABI parameter group.
-    pub fn mutable_direct_vector_pointer(
-        name: &str,
-        element: DirectVectorElementAbi,
-    ) -> Result<Self> {
-        Self::direct_vector_pointer_with_type(name, element.clone(), element.mutable_pointer_type())
-    }
-
-    fn direct_vector_pointer_with_type(
-        name: &str,
-        element: DirectVectorElementAbi,
-        ty: Type,
-    ) -> Result<Self> {
-        Self::with_role(
-            format!("{name}_ptr"),
-            ty,
-            ParameterRole::DirectVectorPointer {
+            name,
+            span,
+            ParameterRole::DirectVectorSpan {
                 name: Identifier::escape(name)?,
                 element,
             },
-        )
-    }
-
-    /// Creates the length half of a borrowed direct-vector C ABI parameter group.
-    pub fn direct_vector_length(name: &str, element: &DirectVectorElementAbi) -> Result<Self> {
-        Self::with_role(
-            element.length_name(name),
-            Type::PointerWidth,
-            ParameterRole::DirectVectorLength(Identifier::escape(name)?),
-        )
-    }
-
-    /// Creates caller-owned storage for a fallible success value.
-    pub fn success_out(name: &str, ty: Type) -> Result<Self> {
-        Self::with_role(name, ty, ParameterRole::SuccessOut)
-    }
-
-    /// Creates caller-owned storage for an encoded mutation result.
-    pub fn encoded_writeback(name: &str) -> Result<Self> {
-        Self::with_role(
-            format!("{name}_out"),
-            Type::MutPointer(Box::new(Type::Buffer)),
-            ParameterRole::EncodedWriteback(Identifier::escape(name)?),
         )
     }
 
@@ -223,66 +135,15 @@ impl Parameter {
         )
     }
 
-    /// Creates the call function pointer in a closure C ABI parameter group.
-    pub fn closure_call(
-        name: &str,
-        signature: &ClosureSignature,
-        presence: HandlePresence,
-        ty: Type,
-        parameters: Vec<Parameter>,
-        return_channel: ReturnChannel,
-    ) -> Result<Self> {
-        Self::with_role(
-            format!("{name}_call"),
-            ty,
-            ParameterRole::ClosureCall {
-                name: Identifier::escape(name)?,
-                signature: signature.clone(),
-                presence,
-                parameters,
-                return_channel,
-            },
-        )
-    }
-
-    /// Creates the context pointer in a closure C ABI parameter group.
-    pub fn closure_context(name: &str) -> Result<Self> {
-        Self::with_role(
-            format!("{name}_context"),
-            Type::MutPointer(Box::new(Type::Void)),
-            ParameterRole::ClosureContext(Identifier::escape(name)?),
-        )
-    }
-
-    /// Creates the release function pointer in a closure C ABI parameter group.
-    pub fn closure_release(name: &str) -> Result<Self> {
-        Self::with_role(
-            format!("{name}_release"),
-            Type::FunctionPointer {
-                returns: Box::new(Type::Void),
-                params: vec![Type::MutPointer(Box::new(Type::Void))],
-            },
-            ParameterRole::ClosureRelease(Identifier::escape(name)?),
-        )
-    }
-
-    /// Creates the out-pointer for a closure return C ABI parameter group.
-    pub fn closure_return(
-        name: &str,
-        signature: &ClosureSignature,
-        call_type: Type,
-        parameters: Vec<Parameter>,
-        return_channel: ReturnChannel,
-    ) -> Result<Self> {
+    /// Creates the parameter that carries one closure.
+    pub fn closure(name: &str, presence: HandlePresence, call: ClosureCall) -> Result<Self> {
         Self::with_role(
             name,
-            Type::MutPointer(Box::new(Type::Void)),
-            ParameterRole::ClosureReturn {
+            call.carrier().clone(),
+            ParameterRole::Closure {
                 name: Identifier::escape(name)?,
-                signature: signature.clone(),
-                call_type,
-                parameters,
-                return_channel,
+                presence,
+                call: Box::new(call),
             },
         )
     }
@@ -318,31 +179,11 @@ impl ParameterIndex {
 }
 
 impl ParameterRole {
-    fn is_byte_length(&self, expected: &Identifier) -> bool {
-        matches!(self, Self::ByteLength(name) if name == expected)
-    }
-
-    fn is_direct_vector_length(&self, expected: &Identifier) -> bool {
-        matches!(self, Self::DirectVectorLength(name) if name == expected)
-    }
-
-    fn is_encoded_writeback(&self, expected: &Identifier) -> bool {
-        matches!(self, Self::EncodedWriteback(name) if name == expected)
-    }
-
     fn is_callback_completion_context(&self, expected: &Identifier) -> bool {
         matches!(self, Self::CallbackCompletionContext(name) if name == expected)
     }
 
     fn is_continuation_callback(&self, expected: &Identifier) -> bool {
         matches!(self, Self::ContinuationCallback(name) if name == expected)
-    }
-
-    fn is_closure_context(&self, expected: &Identifier) -> bool {
-        matches!(self, Self::ClosureContext(name) if name == expected)
-    }
-
-    fn is_closure_release(&self, expected: &Identifier) -> bool {
-        matches!(self, Self::ClosureRelease(name) if name == expected)
     }
 }

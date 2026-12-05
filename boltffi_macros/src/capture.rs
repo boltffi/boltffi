@@ -3,6 +3,7 @@
 //! source. Invocations the capture cannot describe yet emit an unsupported marker, which
 //! makes bindgen refuse the crate rather than ship a partial contract.
 
+use boltffi_ast::RecordDef;
 use boltffi_binding::SourceFragment;
 use boltffi_scan::{
     ClassDeclaration, capture_class, capture_class_methods, capture_constant, capture_enum,
@@ -12,13 +13,13 @@ use boltffi_scan::{
 use proc_macro2::{Literal, TokenStream};
 use quote::{format_ident, quote};
 
-/// Resolves the facade crate's path at the invocation site, honoring renames.
+use crate::expansion::crossing::{record_fields, record_repr};
+
 pub(crate) fn facade() -> TokenStream {
     let name = format_ident!("{}", facade_name());
     quote! { ::#name }
 }
 
-/// The name the user's crate depends on the `boltffi` facade under.
 pub(crate) fn facade_name() -> String {
     match proc_macro_crate::crate_name("boltffi") {
         Ok(proc_macro_crate::FoundCrate::Name(name)) => name,
@@ -26,27 +27,19 @@ pub(crate) fn facade_name() -> String {
     }
 }
 
-/// What an invocation declares, where its item's syntax alone does not say.
 pub(crate) enum Capture {
-    /// The item declares what its syntax says: a record, enum, function, trait or constant.
     Item,
-    /// `#[export]` on a struct or enum declares a class. Carries the export marker's
-    /// argument tokens for the thread-safety choice.
     Class(TokenStream),
-    /// `#[data(impl)]` adds methods to a type whose identity the `#[data]` site owns.
     Methods,
-    /// `#[export] impl` adds methods to a class its struct or enum declares.
     ClassMethods,
 }
 
-/// The source records `item` contributes, rendered from its [`fragments`] alongside the
-/// identity of the type it declares.
 pub(crate) fn item_tokens(
-    item: proc_macro::TokenStream,
+    item: &TokenStream,
     capture: Capture,
-    error: bool,
+    captured: &Result<Fragments, syn::Error>,
 ) -> TokenStream {
-    let Ok(item) = syn::parse::<syn::Item>(item) else {
+    let Ok(item) = syn::parse2::<syn::Item>(item.clone()) else {
         return TokenStream::new();
     };
     let name = match &item {
@@ -58,22 +51,13 @@ pub(crate) fn item_tokens(
         syn::Item::Const(item) => item.ident.to_string(),
         _ => return TokenStream::new(),
     };
-    let described =
-        fragments(&item, &capture, error).map_err(|reason| SourceFragment::Unsupported {
-            name: name.clone(),
-            reason: reason.to_string(),
-        });
-    let fingerprint = match &described {
-        Ok(fragments) => fingerprint(fragments.iter().map(|(fragment, _)| fragment)),
-        Err(unsupported) => fingerprint([unsupported]),
-    };
     let identity = match (&item, &capture) {
         (
             syn::Item::Struct(syn::ItemStruct { ident, .. })
             | syn::Item::Enum(syn::ItemEnum { ident, .. }),
             Capture::Class(_),
         ) => {
-            let identity = local_identity_tokens(ident, &name, &fingerprint, &[]);
+            let identity = local_identity_tokens(ident, &name);
             let class = class_identity_tokens(ident);
             Some(quote! { #identity #class })
         }
@@ -81,56 +65,41 @@ pub(crate) fn item_tokens(
             syn::Item::Struct(syn::ItemStruct { ident, .. })
             | syn::Item::Enum(syn::ItemEnum { ident, .. }),
             _,
-        ) => Some(local_identity_tokens(ident, &name, &fingerprint, &[])),
+        ) => Some(local_identity_tokens(ident, &name)),
         (syn::Item::Impl(item), capture) => {
             matches!(capture, Capture::ClassMethods).then(|| exported_class_tokens(&item.self_ty))
         }
         _ => None,
     };
-    let records = match described {
-        Ok(fragments) => fragments
-            .iter()
-            .map(|(fragment, slots)| record_tokens(fragment, slots))
-            .collect(),
-        Err(unsupported) => record_tokens(&unsupported, &[]),
-    };
+    let frames = frames(captured, &name);
     quote! {
         #identity
-        #records
+        #frames
     }
 }
 
-/// A short hash of the fragments that declare a type. A type's descriptor carries it, so a
-/// wrapper expanded from stored records notices when the declaration it read has changed.
-fn fingerprint<'fragment>(
-    fragments: impl IntoIterator<Item = &'fragment SourceFragment>,
-) -> String {
-    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const PRIME: u64 = 0x0100_0000_01b3;
-    let hash = fragments
-        .into_iter()
-        .filter_map(|fragment| serde_json::to_vec(fragment).ok())
-        .flatten()
-        .fold(OFFSET, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(PRIME)
-        });
-    format!("{hash:016x}")
+fn frames(captured: &Result<Fragments, syn::Error>, name: &str) -> TokenStream {
+    match captured {
+        Ok(fragments) => fragments
+            .iter()
+            .map(|(fragment, slots)| match fragment {
+                SourceFragment::Record(record) => {
+                    let crossing = record_crossing_tokens(record);
+                    let record = record_tokens(fragment, slots);
+                    quote! {
+                        #record
+                        #crossing
+                    }
+                }
+                _ => record_tokens(fragment, slots),
+            })
+            .collect(),
+        Err(reason) => unsupported_tokens(name, &reason.to_string()),
+    }
 }
 
-fn slot_types(slots: &[boltffi_scan::SlotSource]) -> Vec<&syn::Type> {
-    slots
-        .iter()
-        .filter_map(|slot| match slot {
-            boltffi_scan::SlotSource::Type(ty) => Some(&**ty),
-            boltffi_scan::SlotSource::TraitValue(_) => None,
-        })
-        .collect()
-}
-
-/// What one invocation declares, as fragments paired with their written references.
 pub(crate) type Fragments = Vec<(SourceFragment, Vec<boltffi_scan::SlotSource>)>;
 
-/// The fragments `item` contributes, the same ones its source record carries.
 pub(crate) fn fragments(
     item: &syn::Item,
     capture: &Capture,
@@ -177,26 +146,24 @@ pub(crate) fn fragments(
     }
 }
 
-pub(crate) fn interned_string_pool_tokens(item: proc_macro::TokenStream) -> TokenStream {
+pub(crate) fn interned_string_pool_tokens(captured: &Result<Fragments, syn::Error>) -> TokenStream {
     if proc_macro_crate::crate_name("boltffi").is_err() {
         return TokenStream::new();
     }
-    match boltffi_scan::capture_interned_string_pool(proc_macro2::TokenStream::from(item)) {
-        Ok(pool) => {
-            let ident = format_ident!("{}", pool.name);
-            let fragment = SourceFragment::InternedStringPool {
-                id: format!("$self::{}", pool.name),
-                values: pool.values,
-            };
-            let identity =
-                local_identity_tokens(&ident, &pool.name, &fingerprint([&fragment]), &[]);
-            let record = record_tokens(&fragment, &[]);
-            quote! {
-                #identity
-                #record
-            }
-        }
-        Err(error) => unsupported_tokens("interned_string_pool", &error.to_string()),
+    let pool = captured
+        .iter()
+        .flatten()
+        .find_map(|(fragment, _)| match fragment {
+            SourceFragment::InternedStringPool { id, .. } => id
+                .strip_prefix(boltffi_binding::SELF_ID)?
+                .strip_prefix("::"),
+            _ => None,
+        });
+    let identity = pool.map(|pool| local_identity_tokens(&format_ident!("{}", pool), pool));
+    let frames = frames(captured, "interned_string_pool");
+    quote! {
+        #identity
+        #frames
     }
 }
 
@@ -228,26 +195,47 @@ pub(crate) fn scaffolding_tokens() -> TokenStream {
             ::core::compile_error!("BoltFFI: `CARGO_CRATE_NAME` is not set");
         },
     };
-    let store = crate::lane::Store::find().map(|store| {
-        let path = store.path().to_string_lossy().into_owned();
-        quote! {
-            const _: &[u8] = ::core::include_bytes!(#path);
-        }
-    });
     quote! {
         #[doc(hidden)]
         pub enum BoltffiScaffolding {}
+        #[doc(hidden)]
+        pub struct __BoltffiCustom<ReprHome: ?::core::marker::Sized>(
+            ::core::marker::PhantomData<ReprHome>,
+        );
         #linkage
-        #store
     }
 }
 
-/// Lays a record out field by field so only the module path and slot descriptors, the parts
-/// rustc alone knows, are computed in const context; the bytes match `capture::record`.
+fn record_crossing_tokens(record: &RecordDef) -> TokenStream {
+    let facade = facade();
+    let fields = match record_fields(record) {
+        Ok(fields) => fields,
+        Err(error) => return unsupported_tokens(record.id.as_str(), &error.to_string()),
+    };
+    let repr = record_repr(record);
+    let id = record.id.as_str();
+    let crossing = quote! { #facade::__private::crossing };
+    frame_tokens(
+        quote! {
+            (&#facade::__private::capture::DescBuf::record_crossing(
+                #id,
+                #crossing::MemoryLayout::of(#repr, #fields),
+            ))
+                .as_bytes()
+        },
+        &[],
+    )
+}
+
 fn record_tokens(fragment: &SourceFragment, slots: &[boltffi_scan::SlotSource]) -> TokenStream {
     let Ok(json) = serde_json::to_vec(fragment) else {
         return TokenStream::new();
     };
+    let json = Literal::byte_string(&json);
+    frame_tokens(quote! { #json }, slots)
+}
+
+fn frame_tokens(json: TokenStream, slots: &[boltffi_scan::SlotSource]) -> TokenStream {
     let facade = facade();
     let prefixed = |value: String| {
         let mut bytes = (value.len() as u16).to_le_bytes().to_vec();
@@ -257,9 +245,6 @@ fn record_tokens(fragment: &SourceFragment, slots: &[boltffi_scan::SlotSource]) 
     let (package, package_len) = prefixed(std::env::var("CARGO_PKG_NAME").unwrap_or_default());
     let (version, version_len) = prefixed(std::env::var("CARGO_PKG_VERSION").unwrap_or_default());
     let slot_count = slots.len() as u16;
-    let json_len = json.len();
-    let json_len_bytes = json_len as u32;
-    let json = Literal::byte_string(&json);
     let descs = slots
         .iter()
         .enumerate()
@@ -303,6 +288,7 @@ fn record_tokens(fragment: &SourceFragment, slots: &[boltffi_scan::SlotSource]) 
         const _: () = {
             #(#descs)*
             const MODULE: &[u8] = ::core::module_path!().as_bytes();
+            const JSON: &[u8] = #json;
             #[repr(C)]
             struct Record {
                 magic: [u8; 8],
@@ -314,7 +300,7 @@ fn record_tokens(fragment: &SourceFragment, slots: &[boltffi_scan::SlotSource]) 
                 slot_count: [u8; 2],
                 #(#slot_fields)*
                 json_len: [u8; 4],
-                json: [u8; #json_len],
+                json: [u8; JSON.len()],
             }
             #[cfg_attr(
                 target_vendor = "apple",
@@ -334,8 +320,8 @@ fn record_tokens(fragment: &SourceFragment, slots: &[boltffi_scan::SlotSource]) 
                 module: *MODULE.first_chunk().unwrap(),
                 slot_count: #slot_count.to_le_bytes(),
                 #(#slot_values)*
-                json_len: #json_len_bytes.to_le_bytes(),
-                json: *#json,
+                json_len: (JSON.len() as u32).to_le_bytes(),
+                json: *JSON.first_chunk().unwrap(),
             };
         };
     };
@@ -344,69 +330,34 @@ fn record_tokens(fragment: &SourceFragment, slots: &[boltffi_scan::SlotSource]) 
     }
 }
 
-pub(crate) fn custom_ffi_tokens(item: proc_macro::TokenStream) -> TokenStream {
-    let Ok(item) = syn::parse::<syn::ItemImpl>(item) else {
+pub(crate) fn custom_ffi_tokens(
+    item: &TokenStream,
+    captured: &Result<Fragments, syn::Error>,
+) -> TokenStream {
+    let Ok(item) = syn::parse2::<syn::ItemImpl>(item.clone()) else {
         return unsupported_tokens("custom_ffi", "custom_ffi impl did not parse");
     };
     let self_ty = &*item.self_ty;
     let name = type_leaf_name(self_ty).unwrap_or_else(|| "custom_ffi".to_owned());
-    let (fragment, slots) = match boltffi_scan::capture_custom_ffi(&item) {
-        Ok(captured) => (SourceFragment::Custom(captured.def), captured.slots),
-        Err(error) => (
-            SourceFragment::Unsupported {
-                name: name.clone(),
-                reason: error.to_string(),
-            },
-            Vec::new(),
-        ),
-    };
-    let identity = local_identity_tokens(
-        self_ty,
-        &name,
-        &fingerprint([&fragment]),
-        &slot_types(&slots),
-    );
-    let record = record_tokens(&fragment, &slots);
+    let identity = local_identity_tokens(self_ty, &name);
+    let frames = frames(captured, &name);
     quote! {
         #identity
-        #record
+        #frames
     }
 }
 
-pub(crate) fn custom_type_tokens(item: proc_macro::TokenStream) -> TokenStream {
-    let Ok(spec) = crate::custom::r#type::parse_spec(item.clone()) else {
+pub(crate) fn custom_type_tokens(
+    item: &TokenStream,
+    captured: &Result<Fragments, syn::Error>,
+) -> TokenStream {
+    let Ok(spec) = crate::custom::r#type::parse_spec(item.clone().into()) else {
         return unsupported_tokens("custom_type!", "custom_type! spec did not parse");
     };
     let remote = &spec.remote;
     let name = spec.name.to_string();
-    let (fragment, slots) = match boltffi_scan::capture_custom(proc_macro2::TokenStream::from(item))
-    {
-        Ok(captured) => (SourceFragment::Custom(captured.def), captured.slots),
-        Err(error) => (
-            SourceFragment::Unsupported {
-                name: name.clone(),
-                reason: error.to_string(),
-            },
-            Vec::new(),
-        ),
-    };
-    let fingerprint = fingerprint([&fragment]);
-    let uses = slot_types(&slots);
     let facade = facade();
-    let desc = match uses.is_empty() {
-        true => quote! {
-            #facade::__private::capture::DescBuf::declared(::core::module_path!(), #name, #fingerprint)
-        },
-        false => quote! {
-            #facade::__private::capture::DescBuf::declared_using(
-                ::core::module_path!(),
-                #name,
-                #fingerprint,
-                &[#(<#uses as #facade::__private::capture::TypeDesc<_>>::DESC),*],
-            )
-        },
-    };
-    let record = record_tokens(&fragment, &slots);
+    let frames = frames(captured, &name);
     quote! {
         #[allow(deprecated)]
         const _: () = {
@@ -416,28 +367,19 @@ pub(crate) fn custom_type_tokens(item: proc_macro::TokenStream) -> TokenStream {
             }
 
             impl #facade::__private::capture::TypeDesc<crate::BoltffiScaffolding> for #remote {
-                const DESC: #facade::__private::capture::DescBuf = #desc;
+                const DESC: #facade::__private::capture::DescBuf =
+                    #facade::__private::capture::DescBuf::declared(::core::module_path!(), #name);
             }
         };
-        #record
+        #frames
     }
 }
 
-/// A trait's descriptor lives in the value namespace under the trait's own
-/// name, so use sites reach it through the same written path as the bound —
-/// with no dyn-compatibility requirement on the trait.
 pub(crate) fn trait_identity_tokens(item: &syn::ItemTrait) -> TokenStream {
     let vis = &item.vis;
     let ident = &item.ident;
     let marker = trait_marker(ident);
     let name = ident.to_string();
-    let fingerprint = match fragments(&syn::Item::Trait(item.clone()), &Capture::Item, false) {
-        Ok(fragments) => fingerprint(fragments.iter().map(|(fragment, _)| fragment)),
-        Err(reason) => fingerprint([&SourceFragment::Unsupported {
-            name: name.clone(),
-            reason: reason.to_string(),
-        }]),
-    };
     let facade = facade();
     quote! {
         #[doc(hidden)]
@@ -447,11 +389,7 @@ pub(crate) fn trait_identity_tokens(item: &syn::ItemTrait) -> TokenStream {
 
         impl #facade::__private::capture::TraitDesc for #marker {
             const DESC: #facade::__private::capture::DescBuf =
-                #facade::__private::capture::DescBuf::declared(
-                    ::core::module_path!(),
-                    #name,
-                    #fingerprint,
-                );
+                #facade::__private::capture::DescBuf::declared(::core::module_path!(), #name);
         }
 
         #[doc(hidden)]
@@ -460,17 +398,11 @@ pub(crate) fn trait_identity_tokens(item: &syn::ItemTrait) -> TokenStream {
     }
 }
 
-/// The type of the value a callback trait's export site defines under the trait's name.
 pub(crate) fn trait_marker(trait_ident: &syn::Ident) -> syn::Ident {
     format_ident!("__BoltffiTrait{}", trait_ident)
 }
 
-fn local_identity_tokens<T: quote::ToTokens>(
-    self_ty: &T,
-    name: &str,
-    fingerprint: &str,
-    uses: &[&syn::Type],
-) -> TokenStream {
+fn local_identity_tokens<T: quote::ToTokens>(self_ty: &T, name: &str) -> TokenStream {
     let facade = facade();
     let module = quote! {
         <#self_ty as #facade::__private::capture::TypeInfo<#self_ty>>::MODULE
@@ -478,18 +410,8 @@ fn local_identity_tokens<T: quote::ToTokens>(
     let named = quote! {
         <#self_ty as #facade::__private::capture::TypeInfo<#self_ty>>::NAME
     };
-    let desc = match uses.is_empty() {
-        true => quote! {
-            #facade::__private::capture::DescBuf::declared(#module, #named, #fingerprint)
-        },
-        false => quote! {
-            #facade::__private::capture::DescBuf::declared_using(
-                #module,
-                #named,
-                #fingerprint,
-                &[#(<#uses as #facade::__private::capture::TypeDesc<_>>::DESC),*],
-            )
-        },
+    let desc = quote! {
+        #facade::__private::capture::DescBuf::declared(#module, #named)
     };
     quote! {
         #[allow(deprecated)]
@@ -506,8 +428,6 @@ fn local_identity_tokens<T: quote::ToTokens>(
     }
 }
 
-/// Marks a type as a class at the struct or enum that declares it, which is what an
-/// `#[export] impl` block requires of its target.
 fn class_identity_tokens<T: quote::ToTokens>(self_ty: &T) -> TokenStream {
     let facade = facade();
     quote! {
@@ -521,8 +441,6 @@ fn class_identity_tokens<T: quote::ToTokens>(self_ty: &T) -> TokenStream {
     }
 }
 
-/// Requires an `#[export] impl` block's target to be a declared class, in every build, so a
-/// type without `#[export]` is reported as such next to its missing lane.
 fn exported_class_tokens(self_ty: &syn::Type) -> TokenStream {
     let facade = facade();
     quote! {
@@ -545,8 +463,6 @@ fn type_leaf_name(ty: &syn::Type) -> Option<String> {
     }
 }
 
-/// `code` plus the marker each of its callback traits gets at its export site, for
-/// tests that compile expander output without going through the attribute.
 #[cfg(test)]
 pub(crate) fn with_trait_identities(code: TokenStream) -> TokenStream {
     let identities = syn::parse2::<syn::File>(code.clone())

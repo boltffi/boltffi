@@ -35,8 +35,6 @@
 //! let wasm   = boltffi_binding::lower::<boltffi_binding::Wasm32>(&source)?;
 //! ```
 
-#![allow(dead_code)]
-
 mod async_protocol;
 mod callable;
 mod callbacks;
@@ -66,11 +64,13 @@ use boltffi_ast::SourceContract;
 
 use crate::{BindingError, Bindings, CanonicalName, Decl, PackageInfo};
 
+pub use self::callable::{lower_param, lower_return};
 pub use self::callbacks::has_local_protocol;
 pub use self::error::{
     DeclarationFamily, LowerError, LowerErrorKind, SourceLocation, SourcePosition, UnsupportedType,
 };
-pub use self::records::direct_record_fields;
+pub use self::records::RecordCrossing;
+pub use self::streams::lower_stream_item;
 pub use self::surface::SurfaceLower;
 pub use self::symbol::linkage_anchor;
 
@@ -155,14 +155,24 @@ pub fn lower_with_declarations<S: SurfaceLower>(
 /// questions for the selected ones, which never look past a referenced declaration's
 /// own fields. `shallow` names selected declarations that arrived lookup-only, such as
 /// a `#[data(impl)]` target, and lower without fields or variants. Customs always
-/// lower, since expansion reads their conversions.
+/// lower, since expansion reads their conversions. A record not yet compiled lowers
+/// encoded: the invocation renders the encoding, and rustc chooses between the
+/// record's memory and that encoding when it compiles the record.
 pub fn lower_invocation<S: SurfaceLower>(
     source: &SourceContract,
     selected: &std::collections::HashSet<String>,
     shallow: &std::collections::HashSet<String>,
 ) -> Result<LoweredInvocation<S>, LowerError> {
     let ids = DeclarationIds::from_source(source)?;
-    let index = Index::new(source).lowering(selected, shallow);
+    let uncompiled = source
+        .records
+        .iter()
+        .filter(|record| record.compiled.is_none())
+        .map(|record| (record.id.clone(), RecordCrossing::Encoded))
+        .collect::<Vec<_>>();
+    let index = Index::new(source)
+        .lowering(selected, shallow)
+        .deciding(&uncompiled);
     let decls = lower_decls::<S>(&index, &ids)?;
     Ok(LoweredInvocation {
         decls: Bindings::check_invocation_decls(package_info(source), decls)?,
@@ -287,7 +297,7 @@ mod tests {
             .iter()
             .filter_map(|decl| match decl {
                 Decl::Function(function) => match function.callable().returns().plan() {
-                    ReturnPlan::ClosureViaOutPointer(closure) => Some(
+                    ReturnPlan::ClosureViaReturnSlot(closure) => Some(
                         closure
                             .registration()
                             .shape()
@@ -323,7 +333,7 @@ mod tests {
         let none = std::collections::HashSet::new();
 
         let crate_wide = closure_exports(
-            lower::<crate::Wasm32>(&source)
+            lower::<crate::Wasm32>(&boltffi_testing::compiled(source.clone()))
                 .expect("two closure makers lower together")
                 .decls(),
         );
@@ -379,7 +389,8 @@ mod tests {
         let mut source = SourceContract::new(SourcePackage::new("demo", None));
         source.functions.push(function);
 
-        let bindings = lower::<Native>(&source).expect("lowered bindings");
+        let bindings =
+            lower::<Native>(&boltffi_testing::compiled(source.clone())).expect("lowered bindings");
         let function = match bindings.decls().first() {
             Some(Decl::Function(function)) => function,
             other => panic!("expected function declaration, got {other:?}"),
@@ -393,7 +404,7 @@ mod tests {
                     ValueRef::named(CanonicalName::single("value")),
                     CodecNode::Builtin(BuiltinType::Duration)
                 ),
-                shape: native::BufferShape::Slice,
+                shape: native::BufferShape::Span,
                 receive: crate::Receive::ByValue,
             }
         );

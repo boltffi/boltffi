@@ -1,5 +1,5 @@
 export interface {{ name }} {
-{% for method in methods %}  {{ method.name }}({% for parameter in method.parameters %}{{ parameter.name }}: {{ parameter.public_type }}{% if !loop.last %}, {% endif %}{% endfor %}): {{ method.public_return }};
+{% for method in methods %}  {{ method.name }}({% for parameter in method.parameters %}{{ parameter.name }}: {{ parameter.public_type }}{% if !loop.last %}, {% endif %}{% endfor %}): {{ method.returns.public() }};
 {% endfor %}{% for method in async_methods %}  {{ method.name }}({% for parameter in method.parameters %}{{ parameter.name }}: {{ parameter.public_type }}{% if !loop.last %}, {% endif %}{% endfor %}): Promise<{{ method.public_return }}>;
 {% endfor %}}
 
@@ -22,8 +22,8 @@ _callbackImports[{{ clone_import }}] = (handle: number): number => {
   return {{ registry }}.retain(handle);
 };
 
-{% for method in methods %}_callbackImports[{{ method.import }}] = (handle: number{% match method.return_pointer %}{% when Some with (pointer) %}, {{ pointer }}: number{% when None %}{% endmatch %}{% for parameter in method.parameters %}{% for binding in parameter.bindings %}, {{ binding.name }}: {{ binding.carrier_type }}{% endfor %}{% endfor %}): {{ method.carrier_return }} => {
-{% let guarded = method.transfers_classes() || method.fallible.is_some() %}{% let body_indent %}{% if guarded %}    {% else %}  {% endif %}{% endlet %}{% if method.transfers_classes() %}  let __boltffiClassesDelivered = false;
+{% for method in methods %}_callbackImports[{{ method.import }}] = ({% if method.returns.written() %}returned: number, {% endif %}handle: number{% for parameter in method.parameters %}{% for binding in parameter.bindings %}, {{ binding.name }}: {{ binding.carrier_type }}{% endfor %}{% endfor %}): {{ method.returns.carrier() }} => {
+{% let recovers = !method.returns.recovery().is_empty() %}{% let guarded = method.transfers_classes() || recovers %}{% let body_indent %}{% if guarded %}    {% else %}  {% endif %}{% endlet %}{% if method.transfers_classes() %}  let __boltffiClassesDelivered = false;
 {% for parameter in method.parameters %}{% if parameter.class_release.is_some() %}  let {{ parameter.argument }}!: {{ parameter.public_type }};
 {% endif %}{% endfor %}{% endif %}{% if guarded %}  try {
 {% endif %}{% for parameter in method.parameters %}{% if parameter.class_release.is_some() %}{% for statement in parameter.setup %}{{ body_indent }}{{ statement }}
@@ -33,36 +33,12 @@ _callbackImports[{{ clone_import }}] = (handle: number): number => {
     if (typeof __boltffiInvoke !== "function") throw new TypeError("callback method is not callable");
 {% endif %}{% for parameter in method.parameters %}{% if parameter.class_release.is_none() %}{% for statement in parameter.setup %}{{ body_indent }}{{ statement }}
 {% endfor %}{% endif %}{% endfor %}{% if method.transfers_classes() %}    __boltffiClassesDelivered = true;
-{% endif %}{% match method.fallible %}{% when Some with (fallible) %}    const result = {{ method.invocation }};
-    return matchWireResult(result, (success) => {
-{% for statement in fallible.success_setup %}      {{ statement }}
-{% endfor %}{% if fallible.encoded_success %}      _module.writeU64(successPointer, (BigInt(resultWriter.len) << 32n) | BigInt(resultWriter.ptr >>> 0));
-{% endif %}      return 0n;
-    }, (error) => {
-{% for statement in fallible.error_setup %}      {{ statement }}
-{% endfor %}      return (BigInt(resultWriter.len) << 32n) | BigInt(resultWriter.ptr >>> 0);
-    });
-{% when None %}{% if method.returns_void %}{{ body_indent }}{{ method.invocation }};
-{% else if method.returns_string %}{{ body_indent }}const result = {{ method.invocation }};
-{{ body_indent }}const allocation = _module.allocOwnedString(result);
-{{ body_indent }}return (BigInt(allocation.len) << 32n) | BigInt(allocation.ptr >>> 0);
-{% else if method.returns_direct_record %}{{ body_indent }}const result = {{ method.invocation }};
-{% for statement in method.encoded_setup %}{{ body_indent }}{{ statement }}
-{% endfor %}
-{% else if method.returns_encoded %}{{ body_indent }}const result = {{ method.invocation }};
-{% for statement in method.encoded_setup %}{{ body_indent }}{{ statement }}
-{% endfor %}{% match method.return_pointer %}{% when Some with (pointer) %}{{ body_indent }}_module.writeCallbackBuffer({{ pointer }}, resultWriter.ptr, resultWriter.len, resultWriter.capacity);
-{% when None %}{% endmatch %}{% else if method.returns_scalar_option %}{{ body_indent }}const result = {{ method.invocation }};
-{{ body_indent }}return _module.{{ method.scalar_option_pack }}(result);
-{% else %}{% match method.vector_return %}{% when Some with (vector) %}{{ body_indent }}const result = {{ method.invocation }};
-{{ body_indent }}const allocation = {{ vector.allocation }};
-{{ body_indent }}_module.{{ vector.write_method }}(allocation, {{ vector.alignment }});
-{% when None %}{{ body_indent }}return {{ method.invocation }};
-{% endmatch %}
-{% endif %}{% endmatch %}{% if method.fallible.is_some() %}  } catch (error) {
-    const errorWriter = writeUnexpectedCallbackError(_module, error);
-    return (BigInt(errorWriter.len) << 32n) | BigInt(errorWriter.ptr >>> 0);
-{% endif %}{% if method.transfers_classes() %}  } finally {
+{% endif %}{% if method.returns.binds_result() %}{{ body_indent }}const result = {{ method.invocation }};
+{% else %}{{ body_indent }}{{ method.invocation }};
+{% endif %}{% for statement in method.returns.statements() %}{{ body_indent }}{{ statement }}
+{% endfor %}{% if recovers %}  } catch (error) {
+{% for statement in method.returns.recovery() %}    {{ statement }}
+{% endfor %}{% endif %}{% if method.transfers_classes() %}  } finally {
     if (!__boltffiClassesDelivered) {
 {% for parameter in method.parameters %}{% if let Some(release) = parameter.class_release %}      {{ parameter.argument }}?.dispose();
       if ({{ parameter.bindings[0].name }} !== 0) (_exports.{{ release }} as Function)({{ parameter.bindings[0].name }});

@@ -271,7 +271,7 @@ mod tests {
             PackageInfo::new("demo", None),
         )
         .expect("source should scan");
-        lower::<Native>(&source).expect("source should lower")
+        lower::<Native>(&boltffi_testing::compiled(source)).expect("source should lower")
     }
 
     fn target() -> Target<PythonCExtHost, BridgeLayer<CBridge, PythonCExtBridge>> {
@@ -752,13 +752,13 @@ mod tests {
         ));
         assert!(extension.contains("item = boltffi_python_box_point(values[index]);"));
         assert!(extension.contains(
-            "typedef FfiBuf_u8 (*boltffi_python_boltffi_function_4demo11echo_points_fn)(const uint8_t *, uintptr_t);"
+            "typedef FfiBuf_u8 (*boltffi_python_boltffi_function_4demo11echo_points_fn)(FfiSpan);"
         ));
         assert!(extension.contains(
-            "boltffi_python_wire_vec_point(args[0], &values_wire, &values_ptr, &values_len)"
+            "boltffi_python_parse_vec_point(args[0], &values_wire, &values_ptr, &values_len)"
         ));
         assert!(extension.contains(
-            "result = boltffi_python_decode_owned_vec_point(boltffi_python_boltffi_function_4demo11echo_points(values_ptr, values_len));"
+            "result = boltffi_python_decode_owned_vec_point(boltffi_python_boltffi_function_4demo11echo_points(boltffi_span(values_ptr, values_len)));"
         ));
         assert!(stub.contains("from collections.abc import Sequence"));
         assert!(stub.contains("def echo_points(values: Sequence[Point]) -> list[Point]: ..."));
@@ -786,7 +786,7 @@ mod tests {
             "boltffi_python_parse_vec_i32(args[0], &values_wire, &values_ptr, &values_len)"
         ));
         assert!(extension.contains(
-            "result = boltffi_python_decode_owned_vec_i32(boltffi_python_boltffi_function_4demo12echo_numbers((const int32_t *)values_ptr, values_len));"
+            "result = boltffi_python_decode_owned_vec_i32(boltffi_python_boltffi_function_4demo12echo_numbers(boltffi_span(values_ptr, values_len)));"
         ));
         assert!(stub.contains("from collections.abc import Sequence"));
         assert!(stub.contains("def echo_numbers(values: Sequence[int]) -> list[int]: ..."));
@@ -808,7 +808,7 @@ mod tests {
         let stub = file(&output, "demo/__init__.pyi");
 
         assert!(extension.contains(
-            "FfiStatus status = boltffi_python_boltffi_function_4demo9increment((uint64_t *)values_ptr, values_len);"
+            "FfiStatus status = boltffi_python_boltffi_function_4demo9increment(boltffi_span_mut((uint8_t *)values_ptr, values_len));"
         ));
         assert!(extension.contains(
             "result = boltffi_python_box_vec_u64((const uint64_t *)values_ptr, values_len);"
@@ -906,26 +906,26 @@ mod tests {
         let stub = file(&output, "demo/__init__.pyi");
 
         assert!(extension.contains(
-            "static PyObject *boltffi_python_callable_wrapper_boltffi_init_record_4demo5Point6origin"
+            "static PyObject *boltffi_python_callable_wrapper_boltffi_init_data_4demo5Point6origin"
         ));
         assert!(extension.contains(
-            "static PyObject *boltffi_python_callable_wrapper_boltffi_method_record_4demo5Point18distance_to_origin"
+            "static PyObject *boltffi_python_callable_wrapper_boltffi_method_data_4demo5Point18distance_to_origin"
         ));
         assert!(extension.contains(
-            "static PyObject *boltffi_python_callable_wrapper_boltffi_init_record_4demo5Point11midpoint_to"
+            "static PyObject *boltffi_python_callable_wrapper_boltffi_init_data_4demo5Point11midpoint_to"
         ));
         assert!(extension.contains(
-            "static PyObject *boltffi_python_callable_wrapper_boltffi_method_record_4demo5Point5sum_x"
+            "static PyObject *boltffi_python_callable_wrapper_boltffi_method_data_4demo5Point5sum_x"
         ));
         assert!(extension.contains("boltffi_python_parse_point(args[0], &receiver)"));
         assert!(extension.contains(
-            "boltffi_python_boltffi_method_record_4demo5Point18distance_to_origin(receiver)"
+            "boltffi_python_boltffi_method_data_4demo5Point18distance_to_origin(receiver)"
         ));
         assert!(extension.contains(
-            "{\"_boltffi_point_origin\", (PyCFunction)boltffi_python_callable_wrapper_boltffi_init_record_4demo5Point6origin, METH_FASTCALL, NULL}"
+            "{\"_boltffi_point_origin\", (PyCFunction)boltffi_python_callable_wrapper_boltffi_init_data_4demo5Point6origin, METH_FASTCALL, NULL}"
         ));
         assert!(extension.contains(
-            "{\"_boltffi_point_distance_to_origin\", (PyCFunction)boltffi_python_callable_wrapper_boltffi_method_record_4demo5Point18distance_to_origin, METH_FASTCALL, NULL}"
+            "{\"_boltffi_point_distance_to_origin\", (PyCFunction)boltffi_python_callable_wrapper_boltffi_method_data_4demo5Point18distance_to_origin, METH_FASTCALL, NULL}"
         ));
         assert!(init.contains("def _boltffi_attach_Point_origin(cls) -> \"Point\":"));
         assert!(init.contains("return _native._boltffi_point_origin()"));
@@ -950,7 +950,7 @@ mod tests {
     }
 
     #[test]
-    fn python_target_renders_direct_record_mut_receiver_writeback() {
+    fn python_target_passes_a_mutable_direct_record_receiver_by_address() {
         let output = target()
             .render(&bindings(
                 r#"
@@ -975,13 +975,13 @@ mod tests {
         let init = file(&output, "demo/__init__.py");
 
         assert!(extension.contains(
-            "typedef FfiStatus (*boltffi_python_boltffi_method_record_4demo5Point5scale_fn)(___Point, ___Point *, double);"
+            "typedef FfiStatus (*boltffi_python_boltffi_method_data_4demo5Point5scale_fn)(___Point *, double);"
         ));
-        assert!(extension.contains("___Point receiver_out = {0};"));
+        assert!(!extension.contains("receiver_out"));
         assert!(extension.contains(
-            "FfiStatus status = boltffi_python_boltffi_method_record_4demo5Point5scale(receiver, &receiver_out, factor);"
+            "FfiStatus status = boltffi_python_boltffi_method_data_4demo5Point5scale(&receiver, factor);"
         ));
-        assert!(extension.contains("result = boltffi_python_box_point(receiver_out);"));
+        assert!(extension.contains("result = boltffi_python_box_point(receiver);"));
         assert!(init.contains("def _boltffi_attach_Point_scale(self, factor: float) -> Point:"));
         assert!(init.contains("return _native._boltffi_point_scale(self, factor)"));
         assert!(init.contains("Point.scale = _boltffi_attach_Point_scale"));
@@ -1079,7 +1079,7 @@ mod tests {
             )
         );
         assert!(extension.contains(
-            "result = boltffi_python_decode_owned_raw_wire(boltffi_python_boltffi_function_4demo13echo_statuses(values_ptr, values_len));"
+            "result = boltffi_python_decode_owned_raw_wire(boltffi_python_boltffi_function_4demo13echo_statuses(boltffi_span(values_ptr, values_len)));"
         ));
         assert!(init.contains(
             "_boltffi_wire_sequence(values, len(values), lambda __boltffi_value_0: _boltffi_wire_i32(_boltffi_enum_value(__boltffi_value_0, Status, \"Status\")))"
@@ -1129,27 +1129,27 @@ mod tests {
         let stub = file(&output, "demo/__init__.pyi");
 
         assert!(extension.contains(
-            "static PyObject *boltffi_python_callable_wrapper_boltffi_init_enum_4demo9Direction5north"
+            "static PyObject *boltffi_python_callable_wrapper_boltffi_init_data_4demo9Direction5north"
         ));
         assert!(extension.contains(
-            "static PyObject *boltffi_python_callable_wrapper_boltffi_method_enum_4demo9Direction8opposite"
+            "static PyObject *boltffi_python_callable_wrapper_boltffi_method_data_4demo9Direction8opposite"
         ));
         assert!(extension.contains(
-            "static PyObject *boltffi_python_callable_wrapper_boltffi_init_enum_4demo9Direction6choose"
+            "static PyObject *boltffi_python_callable_wrapper_boltffi_init_data_4demo9Direction6choose"
         ));
         assert!(extension.contains(
-            "static PyObject *boltffi_python_callable_wrapper_boltffi_method_enum_4demo9Direction8is_north"
+            "static PyObject *boltffi_python_callable_wrapper_boltffi_method_data_4demo9Direction8is_north"
         ));
         assert!(extension.contains("boltffi_python_parse_direction(args[0], &receiver)"));
         assert!(
             extension
-                .contains("boltffi_python_boltffi_method_enum_4demo9Direction8opposite(receiver)")
+                .contains("boltffi_python_boltffi_method_data_4demo9Direction8opposite(receiver)")
         );
         assert!(extension.contains(
-            "{\"_boltffi_direction_north\", (PyCFunction)boltffi_python_callable_wrapper_boltffi_init_enum_4demo9Direction5north, METH_FASTCALL, NULL}"
+            "{\"_boltffi_direction_north\", (PyCFunction)boltffi_python_callable_wrapper_boltffi_init_data_4demo9Direction5north, METH_FASTCALL, NULL}"
         ));
         assert!(extension.contains(
-            "{\"_boltffi_direction_opposite\", (PyCFunction)boltffi_python_callable_wrapper_boltffi_method_enum_4demo9Direction8opposite, METH_FASTCALL, NULL}"
+            "{\"_boltffi_direction_opposite\", (PyCFunction)boltffi_python_callable_wrapper_boltffi_method_data_4demo9Direction8opposite, METH_FASTCALL, NULL}"
         ));
         assert!(init.contains("class Direction(IntEnum):"));
         assert!(init.contains("def north(cls) -> \"Direction\":"));
@@ -1523,6 +1523,12 @@ mod tests {
         ));
         assert!(extension.contains("boltffi_python_parse_usize(args[1], &output_capacity)"));
         assert!(extension.contains("int32_t *items = NULL;"));
+        assert!(extension.contains(
+            "typedef uintptr_t (*boltffi_python_boltffi_stream_4demo8EventBus16subscribe_values_pop_batch_fn)(uint64_t, FfiSpanMut);"
+        ));
+        assert!(extension.contains(
+            "item_count = boltffi_python_boltffi_stream_4demo8EventBus16subscribe_values_pop_batch(subscription, boltffi_span_mut((uint8_t *)items, output_capacity));"
+        ));
         assert!(extension.contains("boltffi_python_box_i32(items[item_index])"));
         assert!(extension.contains(
             "{\"event_bus_subscribe_values\", (PyCFunction)boltffi_python_stream_wrapper_boltffi_stream_4demo8EventBus16subscribe_values_subscribe, METH_FASTCALL, NULL}"
@@ -1584,7 +1590,6 @@ mod tests {
         let extension = extension(&output);
         let init = file(&output, "demo/__init__.py");
 
-        // the accessors carry the owner, so neither registration shadows the other
         assert!(extension.contains("{\"ints_items\", (PyCFunction)"));
         assert!(extension.contains("{\"floats_items\", (PyCFunction)"));
         assert!(!extension.contains("{\"items\", (PyCFunction)"));
@@ -1594,7 +1599,6 @@ mod tests {
         assert!(init.contains(
             "return FloatsItemsSubscription._from_handle(_native.floats_items(self._handle))"
         ));
-        // …and each subscription pops through its own item decoder
         assert!(
             init.contains("return _native.ints_items_pop_batch(self._require_handle(), max_count)")
         );
@@ -1960,9 +1964,7 @@ Coordinates are plain `f64`.
             extension.matches("if (!PyCallable_Check(value))").count(),
             2
         );
-        assert!(extension.contains(
-            "*out_call = NULL;\n        *out_context = NULL;\n        *out_release = NULL;"
-        ));
+        assert!(extension.contains("*out = (FfiClosure_I32ToI32){0};"));
         let stub = file(&output, "demo/__init__.pyi");
         assert!(stub.contains("def optional(callback: Callable[..., object] | None = None)"));
         assert!(stub.contains("def required(callback: Callable[..., object])"));
@@ -2537,7 +2539,7 @@ Coordinates are plain `f64`.
                 .contains("boltffi_python_wire_string(args[0], &name_wire, &name_ptr, &name_len)")
         );
         assert!(extension.contains(
-            "result = boltffi_python_decode_owned_utf8(boltffi_python_boltffi_function_4demo5greet(name_ptr, name_len));"
+            "result = boltffi_python_decode_owned_utf8(boltffi_python_boltffi_function_4demo5greet(boltffi_span(name_ptr, name_len)));"
         ));
         assert!(extension.contains("Py_XDECREF(name_wire);"));
         assert!(extension.contains("boltffi_python_boltffi_free_buf(buffer);"));
@@ -2573,7 +2575,7 @@ Coordinates are plain `f64`.
             )
         );
         assert!(extension.contains(
-            "result = boltffi_python_decode_owned_bytes(boltffi_python_boltffi_function_4demo4echo(bytes_ptr, bytes_len));"
+            "result = boltffi_python_decode_owned_bytes(boltffi_python_boltffi_function_4demo4echo(boltffi_span(bytes_ptr, bytes_len)));"
         ));
         assert!(extension.contains("Py_XDECREF(bytes_wire);"));
         assert!(init.contains("return _native.echo(bytes)"));
@@ -2609,13 +2611,13 @@ Coordinates are plain `f64`.
             "boltffi_python_list_wire_str(args[0], &names_wire, &names_ptr, &names_len)"
         ));
         assert!(extension.contains(
-            "result = boltffi_python_list_decode_str(boltffi_python_boltffi_function_4demo5names(names_ptr, names_len));"
+            "result = boltffi_python_list_decode_str(boltffi_python_boltffi_function_4demo5names(boltffi_span(names_ptr, names_len)));"
         ));
         assert!(extension.contains(
             "boltffi_python_list_wire_bytes(args[0], &chunks_wire, &chunks_ptr, &chunks_len)"
         ));
         assert!(extension.contains(
-            "result = boltffi_python_list_decode_bytes(boltffi_python_boltffi_function_4demo6chunks(chunks_ptr, chunks_len));"
+            "result = boltffi_python_list_decode_bytes(boltffi_python_boltffi_function_4demo6chunks(boltffi_span(chunks_ptr, chunks_len)));"
         ));
         assert!(init.contains("return _native.names(names)"));
         assert!(init.contains("return _native.chunks(chunks)"));

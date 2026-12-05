@@ -30,3 +30,4 @@ pub use function::Function;
 pub use module::Module;
 pub use record::Record;
 pub use stream::Stream;
+pub use type_name::KotlinType;

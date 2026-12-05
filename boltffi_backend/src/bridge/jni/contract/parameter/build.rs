@@ -16,13 +16,13 @@ use crate::{
         jni::{
             BytesParameter, CallbackParameter, ClosureParameter, ClosureRegistration,
             ContinuationParameter, DirectVectorParameter, NativeParameter, NativeParameterKind,
-            RecordParameter, ScalarParameter,
+            OptionParameter, RecordParameter, ScalarParameter,
         },
     },
     core::{Error, Result},
 };
 
-const JNI_BRIDGE: &str = "jni";
+use crate::bridge::jni::JNI_BRIDGE;
 
 impl NativeParameter {
     /// Creates JNI parameters from C ABI parameter groups.
@@ -49,23 +49,11 @@ impl NativeParameter {
             c::ParameterGroup::Value(index) => {
                 Self::from_value_parameter(function.parameter(*index), callbacks).map(Some)
             }
-            c::ParameterGroup::ByteSlice(bytes) => BytesParameter::from_c_group(bytes)
-                .map(|bytes| Some(Self::new(NativeParameterKind::Bytes(bytes)))),
-            c::ParameterGroup::EncodedWriteback(writeback) => {
-                BytesParameter::from_c_writeback(writeback)
-                    .map(|bytes| Some(Self::new(NativeParameterKind::Bytes(bytes))))
-            }
-            c::ParameterGroup::DirectVector(vector) => {
-                DirectVectorParameter::from_c_group(vector, function)
+            c::ParameterGroup::DirectVectorSpan(vector) => {
+                DirectVectorParameter::from_c_span(vector, function)
                     .map(|vector| Some(Self::new(NativeParameterKind::DirectVector(vector))))
             }
-            c::ParameterGroup::SuccessOut(_) | c::ParameterGroup::CompletionStatusOut(_) => {
-                Ok(None)
-            }
-            c::ParameterGroup::DirectWriteback(writeback) => {
-                RecordParameter::from_c_writeback(writeback, function)
-                    .map(|record| Some(Self::new(NativeParameterKind::Record(record))))
-            }
+            c::ParameterGroup::CompletionStatusOut(_) => Ok(None),
             c::ParameterGroup::CallbackCompletion(_) => Err(Error::BrokenBridgeContract {
                 bridge: JNI_BRIDGE,
                 invariant: "callback completion parameter group cannot appear on a JNI native method",
@@ -79,14 +67,24 @@ impl NativeParameter {
                 ClosureParameter::from_c_group(closure, closures)
                     .map(|closure| Some(Self::new(NativeParameterKind::Closure(closure))))
             }
-            c::ParameterGroup::ClosureReturn(_) => Err(Error::UnsupportedBridge {
-                bridge: JNI_BRIDGE,
-                shape: "closure return out-pointer on a native method",
-            }),
         }
     }
 
     fn from_value_parameter(parameter: &c::Parameter, callbacks: &[c::Callback]) -> Result<Self> {
+        match parameter.ty() {
+            c::Type::Span | c::Type::SpanMut => {
+                return BytesParameter::from_c_span(parameter)
+                    .map(|bytes| Self::new(NativeParameterKind::Bytes(bytes)));
+            }
+            c::Type::MutPointer(target) if target.as_ref() == &c::Type::Writeback => {
+                return BytesParameter::from_c_writeback(parameter)
+                    .map(|bytes| Self::new(NativeParameterKind::Bytes(bytes)));
+            }
+            _ => {}
+        }
+        if let Some(option) = OptionParameter::from_c_parameter(parameter)? {
+            return Ok(Self::new(NativeParameterKind::Option(option)));
+        }
         match RecordParameter::from_c_parameter(parameter)? {
             Some(record) => Ok(Self::new(NativeParameterKind::Record(record))),
             None => match CallbackParameter::from_c_parameter(parameter, callbacks)? {

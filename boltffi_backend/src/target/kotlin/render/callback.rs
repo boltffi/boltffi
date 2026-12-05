@@ -1,17 +1,16 @@
 use askama::Template as AskamaTemplate;
 use boltffi_binding::{
-    CallbackDecl, CallbackId, ClosureReturn, DirectValueType, DirectVectorElementType, Direction,
-    EnumId, ErrorChannel, ErrorPlacement, ExecutionDecl, HandlePresence, HandleTarget,
-    ImportedMethodDecl, IntoRust, Native, OutOfRust, OutgoingParam, ParamDecl, ParamPlanRender,
-    Primitive, ReadPlan, ReturnPlanRender, ReturnValueSlot, Surface, TypeRef, VTableSlot,
-    WritePlan,
+    CallbackDecl, CallbackId, ClosureReturn, CustomTypeId, DirectValueType,
+    DirectVectorElementType, Direction, EnumId, ErrorChannel, ExecutionDecl, HandlePresence,
+    HandleTarget, ImportedMethodDecl, IntoRust, Native, OutOfRust, OutgoingParam, ParamDecl,
+    ParamPlan, ParamPlanRender, Primitive, ReadPlan, ReturnPlan as BindingReturnPlan,
+    ReturnPlanRender, Surface, TypeRef, VTableSlot, WritePlan,
 };
 
 use crate::{
     bridge::jni::{
-        CallbackCompletionArgument, CallbackCompletionInvoker, CallbackCompletionPayloadValue,
-        CallbackHandleMethod as JniCallbackHandleMethod, CallbackMethod as JniCallbackMethod,
-        CallbackRegistration, JniBridgeContract, SuccessOutArgument,
+        CallbackCompletionPayloadValue, CallbackHandleMethod as JniCallbackHandleMethod,
+        CallbackMethod as JniCallbackMethod, CallbackRegistration, JniBridgeContract,
     },
     core::{Emitted, Error, RenderContext, Result},
     target::kotlin::{
@@ -100,7 +99,6 @@ struct ReturnRender<'context> {
     source_name: Name,
     host: &'context KotlinHost,
     context: &'context RenderContext<'context, Native>,
-    fallible_success_out: bool,
 }
 
 struct HandleParameterRender<'context> {
@@ -132,10 +130,7 @@ enum ReturnConversion {
         codec: <IntoRust as Direction>::Codec,
         source_name: Name,
     },
-    ScalarOption {
-        primitive: Primitive,
-        source_name: Name,
-    },
+    ScalarOption(Primitive),
     DirectVector(DirectVector),
     ClassHandle(ClassHandle),
     CallbackHandle(CallbackHandle),
@@ -143,7 +138,6 @@ enum ReturnConversion {
 
 struct FallibleReturn<'error> {
     source_name: Name,
-    success_out: Option<SuccessOutArgument>,
     error_ty: &'error TypeRef,
     error_codec: &'error WritePlan,
 }
@@ -176,7 +170,6 @@ enum HandleReturnConversion {
 struct AsyncCompletion {
     success: Identifier,
     failure: Identifier,
-    error: Option<Identifier>,
     payload: Option<CallbackCompletionPayloadValue>,
     callback: Identifier,
     context: Identifier,
@@ -381,9 +374,6 @@ impl Method {
         let asynchronous = match callable.execution() {
             ExecutionDecl::Synchronous(_) => false,
             ExecutionDecl::Asynchronous(_) => true,
-            _ => {
-                return Err(KotlinHost::unsupported("unknown callback method execution"));
-            }
         };
         let async_completion = if asynchronous {
             Some(AsyncCompletion::from_method(method, bridge)?)
@@ -407,12 +397,11 @@ impl Method {
         }
         let source_name = Name::new(source.name());
         let fallible =
-            FallibleReturn::from_method(source_name.clone(), callable.error().channel(), method)?;
+            FallibleReturn::from_channel(source_name.clone(), callable.error().channel())?;
         let return_value = callable.returns().plan().render_with(&mut ReturnRender {
             source_name,
             host,
             context,
-            fallible_success_out: fallible.is_some(),
         })?;
         let implementation = Expression::identifier(Identifier::parse("impl")?);
         let interface_call = Expression::call(
@@ -423,14 +412,14 @@ impl Method {
                 .map(|parameter| parameter.argument().clone())
                 .collect::<ArgumentList>(),
         );
+        let interface_call = match &fallible {
+            Some(fallible) => fallible.guard(interface_call, host, context)?,
+            None => interface_call,
+        };
         let public_return = return_value.public_ty.clone();
-        let jvm_parameters = fallible
-            .as_ref()
-            .map(FallibleReturn::parameter)
-            .transpose()?
-            .into_iter()
-            .flatten()
-            .chain(parameters.iter().map(|parameter| parameter.jvm().clone()))
+        let jvm_parameters = parameters
+            .iter()
+            .map(|parameter| parameter.jvm().clone())
             .chain(
                 async_completion
                     .as_ref()
@@ -438,27 +427,14 @@ impl Method {
                     .unwrap_or_default(),
             )
             .collect();
-        let call_return = match (&fallible, &async_completion) {
-            (_, Some(_)) => Vec::new(),
-            (Some(fallible), None) => return_value.throwing_fallible_statements(
-                interface_call.clone(),
-                fallible,
-                host,
-                context,
-            )?,
-            (None, None) => return_value.statements(interface_call.clone(), host, context)?,
+        let call_return = match &async_completion {
+            Some(_) => Vec::new(),
+            None => return_value.statements(interface_call.clone(), host, context)?,
         };
         let async_body = async_completion
             .as_ref()
             .map(|completion| {
-                AsyncMethodBody::from_call(
-                    interface_call,
-                    &return_value,
-                    fallible.as_ref(),
-                    completion,
-                    host,
-                    context,
-                )
+                AsyncMethodBody::from_call(interface_call, &return_value, completion, host, context)
             })
             .transpose()?;
         Ok(Self {
@@ -478,10 +454,7 @@ impl Method {
             jvm_return: if asynchronous {
                 None
             } else {
-                fallible
-                    .as_ref()
-                    .map(|_| TypeName::byte_array(false))
-                    .or_else(|| return_value.jvm_ty.clone())
+                return_value.jvm_ty.clone()
             },
             call_return,
             asynchronous,
@@ -495,20 +468,13 @@ impl AsyncMethodBody {
     fn from_call(
         call: Expression,
         return_value: &ReturnValue,
-        fallible: Option<&FallibleReturn<'_>>,
         completion: &AsyncCompletion,
         host: &KotlinHost,
         context: &RenderContext<Native>,
     ) -> Result<Self> {
         Ok(Self {
-            statements: match fallible {
-                Some(fallible) => return_value.throwing_completion_fallible_statements(
-                    call, fallible, completion, host, context,
-                )?,
-                None => {
-                    return_value.completion_success_statements(call, completion, host, context)?
-                }
-            },
+            statements: return_value
+                .completion_success_statements(call, completion, host, context)?,
             failure: completion
                 .failure_statement(Expression::identifier(Identifier::parse("throwable")?)),
         })
@@ -533,14 +499,10 @@ impl AsyncCompletion {
                 });
             }
         };
-        let invoker = Self::invoker(completion, bridge)?;
+        let invoker = bridge.callback_completion(completion)?;
         Ok(Self {
             success: Identifier::escape(invoker.success_method().as_str())?,
             failure: Identifier::escape(invoker.failure_method().as_str())?,
-            error: invoker
-                .error_method()
-                .map(|method| Identifier::escape(method.as_str()))
-                .transpose()?,
             payload: invoker.payload().map(|payload| payload.value()),
             callback: Identifier::parse("callbackToken")?,
             context: Identifier::parse("callbackContext")?,
@@ -560,16 +522,6 @@ impl AsyncCompletion {
         self.call(&self.success, payload)
     }
 
-    fn error_statement(&self, payload: Expression) -> Result<Statement> {
-        self.error
-            .as_ref()
-            .map(|method| self.call(method, Some(payload)))
-            .ok_or(Error::BrokenBridgeContract {
-                bridge: "jni",
-                invariant: "fallible async callback method has no JNI error completion invoker",
-            })
-    }
-
     fn failure_statement(&self, exception: Expression) -> Statement {
         self.call(&self.failure, Some(exception))
     }
@@ -584,60 +536,43 @@ impl AsyncCompletion {
         .collect::<Vec<_>>();
         Statement::expression(NativeCall::new(method.clone(), arguments).expression())
     }
-
-    fn invoker<'bridge>(
-        completion: &CallbackCompletionArgument<'_>,
-        bridge: &'bridge JniBridgeContract,
-    ) -> Result<&'bridge CallbackCompletionInvoker> {
-        bridge
-            .callback_completions()
-            .iter()
-            .find(|invoker| invoker.payload() == completion.payload())
-            .ok_or(Error::BrokenBridgeContract {
-                bridge: "jni",
-                invariant: "async callback completion has no shared JNI invoker",
-            })
-    }
 }
 
 impl<'error> FallibleReturn<'error> {
-    fn from_method(
+    fn from_channel(
         source_name: Name,
         channel: ErrorChannel<'error, Native, IntoRust>,
-        method: &JniCallbackMethod,
     ) -> Result<Option<Self>> {
         match channel {
             ErrorChannel::None => Ok(None),
-            ErrorChannel::Encoded {
-                placement: ErrorPlacement::ReturnSlot,
-                ty,
-                codec,
-                ..
-            } => Ok(Some(Self {
+            ErrorChannel::Encoded { ty, codec, .. } => Ok(Some(Self {
                 source_name,
-                success_out: method.success_out(),
                 error_ty: ty,
                 error_codec: codec,
             })),
-            ErrorChannel::Encoded { .. } | ErrorChannel::Status => {
-                Err(KotlinHost::unsupported("callback method error return"))
-            }
-            _ => Err(KotlinHost::unsupported(
-                "unknown callback method error return",
-            )),
         }
     }
 
-    fn parameter(&self) -> Result<Option<Parameter>> {
-        self.success_out
-            .as_ref()
-            .map(|success_out| {
-                Ok(Parameter::new(
-                    Identifier::escape(success_out.name().as_str())?,
-                    KotlinType::jni(success_out.jni_type())?,
-                ))
-            })
-            .transpose()
+    fn guard(
+        &self,
+        call: Expression,
+        host: &KotlinHost,
+        context: &RenderContext<Native>,
+    ) -> Result<Expression> {
+        let error = self.source_name.generated("error")?;
+        let bytes = self.error_expression(
+            self.error_payload(Expression::identifier(error.clone()))?,
+            host,
+            context,
+        )?;
+        Ok(call.try_catch(
+            error,
+            self.catch_type(host, context)?,
+            Expression::throwing(Expression::construct(
+                TypeName::new("BoltFfiErrorBufferException"),
+                [bytes].into_iter().collect::<ArgumentList>(),
+            )),
+        ))
     }
 }
 
@@ -761,7 +696,6 @@ impl CallbackHandle {
         match self.presence {
             HandlePresence::Required => Ok(self.ty.clone()),
             HandlePresence::Nullable => Ok(self.ty.clone().nullable()),
-            _ => Err(KotlinHost::unsupported("unknown callback handle presence")),
         }
     }
 
@@ -787,9 +721,6 @@ impl CallbackHandle {
                 ),
                 Expression::long(0),
             ),
-            _ => {
-                return Err(KotlinHost::unsupported("unknown callback handle presence"));
-            }
         })
     }
 
@@ -805,9 +736,6 @@ impl CallbackHandle {
                 Expression::null(),
                 handle,
             ),
-            _ => {
-                return Err(KotlinHost::unsupported("unknown callback handle presence"));
-            }
         })
     }
 
@@ -906,9 +834,6 @@ impl<'plan> ParamPlanRender<'plan, Native, OutOfRust> for HandleParameterRender<
                     cleanup: Vec::new(),
                 })
             }
-            _ => Err(KotlinHost::unsupported(
-                "callback handle method direct parameter",
-            )),
         }
     }
 
@@ -976,25 +901,26 @@ impl<'plan> ParamPlanRender<'plan, Native, OutOfRust> for HandleParameterRender<
             HandleTarget::Stream(_) => Err(KotlinHost::unsupported(
                 "callback handle method stream parameter",
             )),
-            _ => Err(KotlinHost::unsupported(
-                "unknown callback handle method handle parameter",
-            )),
         }
     }
 
     fn scalar_option(&mut self, primitive: Primitive) -> Self::Output {
-        let write = ScalarOption::new(primitive).write(&self.source_name)?;
-        let (setup, native_arguments, cleanup) = write.into_direct_parts();
+        let option = ScalarOption::new(primitive);
         Ok(HandleParameter {
             owned_class: None,
-            public: Parameter::new(self.name.clone(), ScalarOption::new(primitive).ty()?),
-            native_arguments,
-            setup,
-            cleanup,
+            public: Parameter::new(self.name.clone(), option.ty()?),
+            native_arguments: vec![option.argument(Expression::identifier(self.name.clone()))?],
+            setup: Vec::new(),
+            cleanup: Vec::new(),
         })
     }
 
-    fn direct_vector(&mut self, element: &'plan DirectVectorElementType, _: ()) -> Self::Output {
+    fn direct_vector(
+        &mut self,
+        element: &'plan DirectVectorElementType,
+        _: <Native as Surface>::BufferShape,
+        _: (),
+    ) -> Self::Output {
         let vector = DirectVector::from_element(element, self.context)?;
         Ok(HandleParameter {
             owned_class: None,
@@ -1004,6 +930,21 @@ impl<'plan> ParamPlanRender<'plan, Native, OutOfRust> for HandleParameterRender<
             ],
             setup: Vec::new(),
             cleanup: Vec::new(),
+        })
+    }
+
+    fn custom(
+        &mut self,
+        id: CustomTypeId,
+        representation: &'plan ParamPlan<Native, OutOfRust>,
+    ) -> Self::Output {
+        let parameter = representation.render_with(self)?;
+        Ok(HandleParameter {
+            public: Parameter::new(
+                self.name.clone(),
+                KotlinType::type_ref(&TypeRef::Custom(id), self.context)?,
+            ),
+            ..parameter
         })
     }
 }
@@ -1019,21 +960,14 @@ impl<'plan> ReturnPlanRender<'plan, Native, IntoRust> for ReturnRender<'_> {
         })
     }
 
-    fn direct(&mut self, slot: ReturnValueSlot, ty: &'plan DirectValueType) -> Self::Output {
-        self.require_supported_slot(slot, "callback method out-pointer return")?;
-        match (slot, ty) {
-            (
-                ReturnValueSlot::ReturnSlot | ReturnValueSlot::OutPointer,
-                DirectValueType::Primitive(primitive),
-            ) => Ok(ReturnValue {
+    fn direct(&mut self, ty: &'plan DirectValueType) -> Self::Output {
+        match ty {
+            DirectValueType::Primitive(primitive) => Ok(ReturnValue {
                 public_ty: Some(KotlinPrimitive::new(*primitive).api_type()?),
                 jvm_ty: Some(KotlinPrimitive::new(*primitive).native_type()?),
                 conversion: ReturnConversion::Direct(ty.clone()),
             }),
-            (
-                ReturnValueSlot::ReturnSlot | ReturnValueSlot::OutPointer,
-                DirectValueType::Record(record),
-            ) => {
+            DirectValueType::Record(record) => {
                 let ty = Record::type_name_from_id(*record, self.context)
                     .map(|name| self.host.generated_type(name))?;
                 Ok(ReturnValue {
@@ -1042,22 +976,18 @@ impl<'plan> ReturnPlanRender<'plan, Native, IntoRust> for ReturnRender<'_> {
                     conversion: ReturnConversion::DirectRecord,
                 })
             }
-            (
-                ReturnValueSlot::ReturnSlot | ReturnValueSlot::OutPointer,
-                DirectValueType::Enum(enumeration),
-            ) => Self::direct_enum(*enumeration, self.host, self.context),
-            _ => Err(KotlinHost::unsupported("callback method direct return")),
+            DirectValueType::Enum(enumeration) => {
+                Self::direct_enum(*enumeration, self.host, self.context)
+            }
         }
     }
 
     fn encoded(
         &mut self,
-        slot: ReturnValueSlot,
         ty: &'plan TypeRef,
         codec: &'plan <IntoRust as Direction>::Codec,
         _shape: <Native as Surface>::BufferShape,
     ) -> Self::Output {
-        self.require_supported_slot(slot, "callback method out-pointer encoded return")?;
         Ok(ReturnValue {
             public_ty: Some(KotlinType::type_ref(ty, self.context)?),
             jvm_ty: Some(TypeName::byte_array(false)),
@@ -1070,12 +1000,10 @@ impl<'plan> ReturnPlanRender<'plan, Native, IntoRust> for ReturnRender<'_> {
 
     fn handle(
         &mut self,
-        slot: ReturnValueSlot,
         target: &'plan HandleTarget,
         _carrier: <Native as Surface>::HandleCarrier,
         presence: HandlePresence,
     ) -> Self::Output {
-        self.require_supported_slot(slot, "callback method out-pointer handle return")?;
         match target {
             HandleTarget::Class(class) => {
                 let handle = ClassHandle::new(*class, presence, self.context)?;
@@ -1096,20 +1024,15 @@ impl<'plan> ReturnPlanRender<'plan, Native, IntoRust> for ReturnRender<'_> {
             HandleTarget::Stream(_) => {
                 Err(KotlinHost::unsupported("callback method stream return"))
             }
-            _ => Err(KotlinHost::unsupported(
-                "unknown callback method handle return",
-            )),
         }
     }
 
     fn scalar_option(&mut self, primitive: Primitive) -> Self::Output {
+        let option = ScalarOption::new(primitive);
         Ok(ReturnValue {
-            public_ty: Some(ScalarOption::new(primitive).ty()?),
-            jvm_ty: Some(TypeName::byte_array(false)),
-            conversion: ReturnConversion::ScalarOption {
-                primitive,
-                source_name: self.source_name.clone(),
-            },
+            public_ty: Some(option.ty()?),
+            jvm_ty: Some(option.carrier()?),
+            conversion: ReturnConversion::ScalarOption(primitive),
         })
     }
 
@@ -1125,6 +1048,18 @@ impl<'plan> ReturnPlanRender<'plan, Native, IntoRust> for ReturnRender<'_> {
     fn closure(&mut self, _closure: &'plan ClosureReturn<Native, IntoRust>) -> Self::Output {
         Err(KotlinHost::unsupported("callback method closure return"))
     }
+
+    fn custom(
+        &mut self,
+        id: CustomTypeId,
+        representation: &'plan BindingReturnPlan<Native, IntoRust>,
+    ) -> Self::Output {
+        let returned = representation.render_with(self)?;
+        Ok(ReturnValue {
+            public_ty: Some(KotlinType::type_ref(&TypeRef::Custom(id), self.context)?),
+            ..returned
+        })
+    }
 }
 
 impl<'plan> ReturnPlanRender<'plan, Native, IntoRust> for HandleReturnRender<'_> {
@@ -1137,12 +1072,7 @@ impl<'plan> ReturnPlanRender<'plan, Native, IntoRust> for HandleReturnRender<'_>
         })
     }
 
-    fn direct(&mut self, slot: ReturnValueSlot, ty: &'plan DirectValueType) -> Self::Output {
-        if !matches!(slot, ReturnValueSlot::ReturnSlot) {
-            return Err(KotlinHost::unsupported(
-                "callback handle method out-pointer return",
-            ));
-        }
+    fn direct(&mut self, ty: &'plan DirectValueType) -> Self::Output {
         match ty {
             DirectValueType::Primitive(primitive) => Ok(HandleReturn {
                 ty: Some(KotlinPrimitive::new(*primitive).api_type()?),
@@ -1163,24 +1093,15 @@ impl<'plan> ReturnPlanRender<'plan, Native, IntoRust> for HandleReturnRender<'_>
                     conversion: HandleReturnConversion::DirectEnum(ty),
                 })
             }
-            _ => Err(KotlinHost::unsupported(
-                "callback handle method direct return",
-            )),
         }
     }
 
     fn encoded(
         &mut self,
-        slot: ReturnValueSlot,
         ty: &'plan TypeRef,
         codec: &'plan <IntoRust as Direction>::Codec,
         _shape: <Native as Surface>::BufferShape,
     ) -> Self::Output {
-        if !matches!(slot, ReturnValueSlot::ReturnSlot) {
-            return Err(KotlinHost::unsupported(
-                "callback handle method out-pointer encoded return",
-            ));
-        }
         Ok(HandleReturn {
             ty: Some(KotlinType::type_ref(ty, self.context)?),
             conversion: HandleReturnConversion::Encoded(codec.read_plan()),
@@ -1189,16 +1110,10 @@ impl<'plan> ReturnPlanRender<'plan, Native, IntoRust> for HandleReturnRender<'_>
 
     fn handle(
         &mut self,
-        slot: ReturnValueSlot,
         target: &'plan HandleTarget,
         _carrier: <Native as Surface>::HandleCarrier,
         presence: HandlePresence,
     ) -> Self::Output {
-        if !matches!(slot, ReturnValueSlot::ReturnSlot) {
-            return Err(KotlinHost::unsupported(
-                "callback handle method out-pointer handle return",
-            ));
-        }
         match target {
             HandleTarget::Class(class) => {
                 let handle = ClassHandle::new(*class, presence, self.context)?;
@@ -1216,9 +1131,6 @@ impl<'plan> ReturnPlanRender<'plan, Native, IntoRust> for HandleReturnRender<'_>
             }
             HandleTarget::Stream(_) => Err(KotlinHost::unsupported(
                 "callback handle method stream return",
-            )),
-            _ => Err(KotlinHost::unsupported(
-                "unknown callback handle method handle return",
             )),
         }
     }
@@ -1243,20 +1155,21 @@ impl<'plan> ReturnPlanRender<'plan, Native, IntoRust> for HandleReturnRender<'_>
             "callback handle method closure return",
         ))
     }
+
+    fn custom(
+        &mut self,
+        id: CustomTypeId,
+        representation: &'plan BindingReturnPlan<Native, IntoRust>,
+    ) -> Self::Output {
+        let returned = representation.render_with(self)?;
+        Ok(HandleReturn {
+            ty: Some(KotlinType::type_ref(&TypeRef::Custom(id), self.context)?),
+            ..returned
+        })
+    }
 }
 
 impl ReturnRender<'_> {
-    fn require_supported_slot(&self, slot: ReturnValueSlot, shape: &'static str) -> Result<()> {
-        match slot {
-            ReturnValueSlot::ReturnSlot => Ok(()),
-            ReturnValueSlot::OutPointer if self.fallible_success_out => Ok(()),
-            ReturnValueSlot::OutPointer => Err(KotlinHost::unsupported(shape)),
-            _ => Err(KotlinHost::unsupported(
-                "unknown callback method return slot",
-            )),
-        }
-    }
-
     fn direct_enum(
         enumeration: EnumId,
         host: &KotlinHost,
@@ -1274,28 +1187,6 @@ impl ReturnRender<'_> {
 }
 
 impl ReturnValue {
-    fn throwing_fallible_statements(
-        &self,
-        call: Expression,
-        fallible: &FallibleReturn,
-        host: &KotlinHost,
-        context: &RenderContext<Native>,
-    ) -> Result<Vec<Statement>> {
-        let error = fallible.source_name.generated("error")?;
-        Ok(vec![Statement::return_value(
-            self.fallible_success_expression(call, fallible, host, context)?
-                .try_catch(
-                    error.clone(),
-                    fallible.catch_type(host, context)?,
-                    fallible.error_expression(
-                        fallible.error_payload(Expression::identifier(error))?,
-                        host,
-                        context,
-                    )?,
-                ),
-        )])
-    }
-
     fn completion_success_statements(
         &self,
         call: Expression,
@@ -1312,14 +1203,6 @@ impl ReturnValue {
                 bridge: "jni",
                 invariant: "async callback return payload is missing",
             }),
-            Some(CallbackCompletionPayloadValue::Bytes)
-                if matches!(&self.conversion, ReturnConversion::Void) =>
-            {
-                Ok(vec![
-                    Statement::expression(call),
-                    completion.success_statement(Some(Self::empty_error_payload())),
-                ])
-            }
             Some(_) => {
                 let result = Identifier::parse("__boltffi_result")?;
                 let (setup, payload, cleanup) =
@@ -1331,61 +1214,6 @@ impl ReturnValue {
                     .collect())
             }
         }
-    }
-
-    fn throwing_completion_fallible_statements(
-        &self,
-        call: Expression,
-        fallible: &FallibleReturn,
-        completion: &AsyncCompletion,
-        host: &KotlinHost,
-        context: &RenderContext<Native>,
-    ) -> Result<Vec<Statement>> {
-        let error = fallible.source_name.generated("error")?;
-        Ok(vec![Statement::expression(
-            self.fallible_completion_success_expression(call, fallible, completion, host, context)?
-                .try_catch(
-                    error.clone(),
-                    fallible.catch_type(host, context)?,
-                    fallible.completion_error_expression(
-                        fallible.error_payload(Expression::identifier(error))?,
-                        completion,
-                        host,
-                        context,
-                    )?,
-                ),
-        )])
-    }
-
-    fn fallible_completion_success_expression(
-        &self,
-        value: Expression,
-        fallible: &FallibleReturn,
-        completion: &AsyncCompletion,
-        host: &KotlinHost,
-        context: &RenderContext<Native>,
-    ) -> Result<Expression> {
-        let statements = match &self.conversion {
-            ReturnConversion::Void => {
-                self.fallible_completion_success_value(value, fallible, completion, host, context)?
-            }
-            _ => {
-                let result = Identifier::parse("__boltffi_result")?;
-                std::iter::once(Statement::value(result.clone(), value))
-                    .chain(self.fallible_completion_success_value(
-                        Expression::identifier(result),
-                        fallible,
-                        completion,
-                        host,
-                        context,
-                    )?)
-                    .collect()
-            }
-        };
-        Ok(Expression::run(
-            statements,
-            Expression::identifier(Identifier::parse("Unit")?),
-        ))
     }
 
     fn statements(
@@ -1428,24 +1256,9 @@ impl ReturnValue {
                     )))
                     .collect())
             }
-            ReturnConversion::ScalarOption {
-                primitive,
-                source_name,
-            } => {
-                let result = source_name.generated("result")?;
-                let bytes = source_name.generated("bytes")?;
-                let write = ScalarOption::new(*primitive)
-                    .write_value(source_name, Expression::identifier(result.clone()))?;
-                let (setup, expression, cleanup) = write.into_array_parts();
-                Ok(std::iter::once(Statement::value(result, call))
-                    .chain(setup)
-                    .chain(std::iter::once(Statement::value(bytes.clone(), expression)))
-                    .chain(cleanup)
-                    .chain(std::iter::once(Statement::return_value(
-                        Expression::identifier(bytes),
-                    )))
-                    .collect())
-            }
+            ReturnConversion::ScalarOption(primitive) => Ok(vec![Statement::return_value(
+                ScalarOption::new(*primitive).argument(call)?,
+            )]),
             ReturnConversion::DirectVector(vector) => Ok(vec![Statement::return_value(
                 vector.byte_array_expression(call)?,
             )]),
@@ -1460,134 +1273,6 @@ impl ReturnValue {
             ReturnConversion::Direct(_) => {
                 Err(KotlinHost::unsupported("callback method direct return"))
             }
-        }
-    }
-
-    fn fallible_success_expression(
-        &self,
-        value: Expression,
-        fallible: &FallibleReturn,
-        host: &KotlinHost,
-        context: &RenderContext<Native>,
-    ) -> Result<Expression> {
-        let ReturnConversion::Void = &self.conversion else {
-            let success_out = fallible
-                .success_out
-                .as_ref()
-                .ok_or(Error::BrokenBridgeContract {
-                    bridge: "jni",
-                    invariant: "fallible callback method has no success out-pointer",
-                })?;
-            let result = fallible.source_name.generated("result")?;
-            let (setup, payload, cleanup) =
-                self.success_value(Expression::identifier(result.clone()), host, context)?;
-            let write = Statement::expression(Expression::call(
-                "Native",
-                Identifier::escape(success_out.writer().as_str())?,
-                [
-                    Expression::identifier(Identifier::escape(success_out.name().as_str())?),
-                    payload,
-                ]
-                .into_iter()
-                .collect::<ArgumentList>(),
-            ));
-            return Ok(Expression::run(
-                std::iter::once(Statement::value(result, value))
-                    .chain(setup)
-                    .chain(std::iter::once(write))
-                    .chain(cleanup)
-                    .collect(),
-                Self::empty_error_payload(),
-            ));
-        };
-        Ok(Expression::run(
-            vec![Statement::expression(value)],
-            Self::empty_error_payload(),
-        ))
-    }
-
-    fn completion_success_value(
-        &self,
-        value: Expression,
-        completion: &AsyncCompletion,
-        host: &KotlinHost,
-        context: &RenderContext<Native>,
-    ) -> Result<Vec<Statement>> {
-        match completion.payload {
-            None if matches!(&self.conversion, ReturnConversion::Void) => Ok(vec![
-                Statement::expression(value),
-                completion.success_statement(None),
-            ]),
-            None => Err(Error::BrokenBridgeContract {
-                bridge: "jni",
-                invariant: "async callback return payload is missing",
-            }),
-            Some(CallbackCompletionPayloadValue::Bytes)
-                if matches!(&self.conversion, ReturnConversion::Void) =>
-            {
-                Ok(vec![
-                    Statement::expression(value),
-                    completion.success_statement(Some(Self::empty_error_payload())),
-                ])
-            }
-            Some(_) => {
-                let (setup, payload, cleanup) = self.success_value(value, host, context)?;
-                Ok(setup
-                    .into_iter()
-                    .chain(std::iter::once(completion.success_statement(Some(payload))))
-                    .chain(cleanup)
-                    .collect())
-            }
-        }
-    }
-
-    fn fallible_completion_success_value(
-        &self,
-        value: Expression,
-        fallible: &FallibleReturn,
-        completion: &AsyncCompletion,
-        host: &KotlinHost,
-        context: &RenderContext<Native>,
-    ) -> Result<Vec<Statement>> {
-        match completion.payload {
-            Some(CallbackCompletionPayloadValue::Bytes) => {
-                let (setup, payload, cleanup) =
-                    self.byte_success_value(value, fallible, host, context)?;
-                Ok(setup
-                    .into_iter()
-                    .chain(std::iter::once(completion.success_statement(Some(payload))))
-                    .chain(cleanup)
-                    .collect())
-            }
-            _ => self.completion_success_value(value, completion, host, context),
-        }
-    }
-
-    fn byte_success_value(
-        &self,
-        value: Expression,
-        fallible: &FallibleReturn,
-        host: &KotlinHost,
-        context: &RenderContext<Native>,
-    ) -> Result<(Vec<Statement>, Expression, Vec<Statement>)> {
-        match &self.conversion {
-            ReturnConversion::Void => Ok((
-                vec![Statement::expression(value)],
-                Self::empty_error_payload(),
-                Vec::new(),
-            )),
-            ReturnConversion::Direct(DirectValueType::Primitive(primitive)) => {
-                Self::primitive_bytes(&fallible.source_name, *primitive, value)
-            }
-            ReturnConversion::DirectEnum { repr } => Self::native_primitive_bytes(
-                &fallible.source_name,
-                *repr,
-                Expression::property(value, Identifier::parse("value")?),
-            ),
-            ReturnConversion::DirectRecord => {
-                Ok((Vec::new(), Record::encode_expression(value)?, Vec::new()))
-            }
-            _ => self.success_value(value, host, context),
         }
     }
 
@@ -1615,12 +1300,11 @@ impl ReturnValue {
             ReturnConversion::Encoded { codec, source_name } => Ok(WireBuffer::new(source_name)?
                 .write_value(codec, value, host, context)?
                 .into_array_parts()),
-            ReturnConversion::ScalarOption {
-                primitive,
-                source_name,
-            } => Ok(ScalarOption::new(*primitive)
-                .write_value(source_name, value)?
-                .into_array_parts()),
+            ReturnConversion::ScalarOption(primitive) => Ok((
+                Vec::new(),
+                ScalarOption::new(*primitive).argument(value)?,
+                Vec::new(),
+            )),
             ReturnConversion::DirectVector(vector) => {
                 Ok((Vec::new(), vector.byte_array_expression(value)?, Vec::new()))
             }
@@ -1634,62 +1318,6 @@ impl ReturnValue {
                 "fallible callback method success return",
             )),
         }
-    }
-
-    fn empty_error_payload() -> Expression {
-        Expression::construct(
-            TypeName::byte_array(false),
-            [Expression::integer(0)]
-                .into_iter()
-                .collect::<ArgumentList>(),
-        )
-    }
-
-    fn primitive_bytes(
-        source_name: &Name,
-        primitive: Primitive,
-        value: Expression,
-    ) -> Result<(Vec<Statement>, Expression, Vec<Statement>)> {
-        Self::primitive_bytes_with_method(
-            source_name,
-            primitive,
-            value,
-            KotlinPrimitive::new(primitive).wire_method_suffix()?,
-        )
-    }
-
-    fn native_primitive_bytes(
-        source_name: &Name,
-        primitive: Primitive,
-        value: Expression,
-    ) -> Result<(Vec<Statement>, Expression, Vec<Statement>)> {
-        Self::primitive_bytes_with_method(
-            source_name,
-            primitive,
-            value,
-            KotlinPrimitive::new(primitive).native_wire_method_suffix()?,
-        )
-    }
-
-    fn primitive_bytes_with_method(
-        source_name: &Name,
-        primitive: Primitive,
-        value: Expression,
-        suffix: &str,
-    ) -> Result<(Vec<Statement>, Expression, Vec<Statement>)> {
-        let buffer = WireBuffer::new(source_name)?;
-        let writer = buffer.writer().clone();
-        let encoded = buffer
-            .write_statements(
-                Expression::integer(i128::from(KotlinPrimitive::new(primitive).wire_size()?)),
-                vec![Statement::expression(Expression::call(
-                    Expression::identifier(writer),
-                    Identifier::parse(format!("write{suffix}"))?,
-                    [value].into_iter().collect::<ArgumentList>(),
-                ))],
-            )?
-            .into_array_parts();
-        Ok(encoded)
     }
 }
 
@@ -1749,34 +1377,6 @@ impl FallibleReturn<'_> {
                 .chain(cleanup)
                 .collect(),
             Expression::identifier(bytes),
-        ))
-    }
-
-    fn completion_error_expression(
-        &self,
-        value: Expression,
-        completion: &AsyncCompletion,
-        host: &KotlinHost,
-        context: &RenderContext<Native>,
-    ) -> Result<Expression> {
-        let bytes = self.source_name.generated("error_bytes")?;
-        let write = WireBuffer::new(&self.source_name)?.write_value(
-            self.error_codec,
-            value,
-            host,
-            context,
-        )?;
-        let (setup, expression, cleanup) = write.into_array_parts();
-        Ok(Expression::run(
-            setup
-                .into_iter()
-                .chain(std::iter::once(Statement::value(bytes.clone(), expression)))
-                .chain(std::iter::once(
-                    completion.error_statement(Expression::identifier(bytes))?,
-                ))
-                .chain(cleanup)
-                .collect(),
-            Expression::identifier(Identifier::parse("Unit")?),
         ))
     }
 }
@@ -1856,9 +1456,9 @@ impl HandleReturn {
             }
             HandleReturnConversion::ClassHandle(handle) => handle.value_statements(call),
             HandleReturnConversion::CallbackHandle(handle) => handle.value_statements(call),
-            HandleReturnConversion::ScalarOption(primitive) => {
-                ScalarOption::new(*primitive).read_value(call)
-            }
+            HandleReturnConversion::ScalarOption(primitive) => Ok(vec![Statement::expression(
+                ScalarOption::new(*primitive).value(call)?,
+            )]),
         }
     }
 }

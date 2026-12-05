@@ -24,7 +24,7 @@ use crate::{
 
 use super::{
     CallbackCompletionInvoker, CallbackHandleLifecycle, CallbackRegistration, ClosureRegistration,
-    JniBridgeContract, NativeMethod, StreamProtocolMethods, SuccessOutWriter, index::SourceIndex,
+    JniBridgeContract, NativeMethod, OptionArray, StreamProtocolMethods, index::SourceIndex,
 };
 
 impl JniBridgeContract {
@@ -59,7 +59,6 @@ impl JniBridgeContract {
             .then(|| CallbackHandleLifecycle::new(&class))
             .transpose()?;
         let callback_completions = CallbackCompletionInvoker::from_callbacks(&class, &callbacks)?;
-        let success_out_writers = SuccessOutWriter::from_c_bridge(&class, c_bridge)?;
         let methods = c_bridge
             .functions()
             .iter()
@@ -83,6 +82,11 @@ impl JniBridgeContract {
                 )
             })
             .collect::<Result<Vec<_>>>()?;
+        let options = c_bridge
+            .options()
+            .map(OptionArray::from_c_type)
+            .filter_map(Result::transpose)
+            .collect::<Result<Vec<_>>>()?;
         let source_index = SourceIndex::new(&callbacks, &methods, &streams)?;
         Ok(Self {
             capabilities: c_bridge
@@ -97,9 +101,9 @@ impl JniBridgeContract {
             callback_handle_lifecycle,
             callbacks,
             callback_completions,
-            success_out_writers,
             methods,
             streams,
+            options,
             source_index,
             closures,
             class,

@@ -25,7 +25,6 @@ use crate::{
     serialize = "S::BufferShape: Serialize, S::HandleCarrier: Serialize, S::AsyncProtocol: Serialize, S::CallbackProtocol: Serialize",
     deserialize = "S::BufferShape: serde::de::DeserializeOwned, S::HandleCarrier: serde::de::DeserializeOwned, S::AsyncProtocol: serde::de::DeserializeOwned, S::CallbackProtocol: serde::de::DeserializeOwned"
 ))]
-#[non_exhaustive]
 pub enum Decl<S: Surface> {
     /// Record declaration.
     Record(Box<RecordDecl<S>>),
@@ -72,7 +71,6 @@ pub enum DeclarationRef<'a, S: Surface> {
 
 /// The role a declaration plays in the lowered contract.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[non_exhaustive]
 pub enum DeclarationRole {
     /// A declaration exported as part of the user-facing API.
     #[default]
@@ -518,7 +516,6 @@ impl<S: Surface> Decl<S> {
     serialize = "S::BufferShape: Serialize, S::HandleCarrier: Serialize, S::AsyncProtocol: Serialize",
     deserialize = "S::BufferShape: serde::de::DeserializeOwned, S::HandleCarrier: serde::de::DeserializeOwned, S::AsyncProtocol: serde::de::DeserializeOwned"
 ))]
-#[non_exhaustive]
 pub enum RecordDecl<S: Surface> {
     /// Crosses by raw memory.
     Direct(Box<DirectRecordDecl<S>>),
@@ -957,7 +954,6 @@ impl<S: Surface> EncodedRecordDecl<S> {
 
 /// How a field is named inside a record or variant payload.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[non_exhaustive]
 pub enum FieldKey {
     /// Named field.
     Named(CanonicalName),
@@ -1072,7 +1068,6 @@ impl EncodedFieldDecl {
     serialize = "S::BufferShape: Serialize, S::HandleCarrier: Serialize, S::AsyncProtocol: Serialize",
     deserialize = "S::BufferShape: serde::de::DeserializeOwned, S::HandleCarrier: serde::de::DeserializeOwned, S::AsyncProtocol: serde::de::DeserializeOwned"
 ))]
-#[non_exhaustive]
 pub enum EnumDecl<S: Surface> {
     /// Fieldless enum represented by an integer discriminant.
     CStyle(CStyleEnumDecl<S>),
@@ -1506,10 +1501,6 @@ impl<S: Surface> DataEnumDecl<S> {
 pub struct VariantTag(u32);
 
 impl VariantTag {
-    pub(crate) fn new(tag: u32) -> Self {
-        Self(tag)
-    }
-
     pub(crate) fn from_index(index: usize) -> Option<Self> {
         u32::try_from(index).ok().map(Self)
     }
@@ -1579,7 +1570,6 @@ impl DataVariantDecl {
 
 /// The data carried by one variant of a data enum.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[non_exhaustive]
 pub enum DataVariantPayload {
     /// Variant without payload.
     Unit,
@@ -1800,13 +1790,15 @@ impl<S: Surface> ClassCallables<S> {
         }
     }
 
+    fn borrows_mutably(&self) -> bool {
+        self.methods
+            .iter()
+            .any(|method| method.callable().receiver() == Some(Receive::ByMutRef))
+    }
+
     fn invalid(&self) -> Option<InvalidClassDecl> {
-        (self.thread_safety.requires_send_sync()
-            && self
-                .methods
-                .iter()
-                .any(|method| method.callable().receiver() == Some(Receive::ByMutRef)))
-        .then_some(InvalidClassDecl::MutableReceiverRequiresUnsafeSingleThreaded)
+        (self.thread_safety.requires_send_sync() && self.borrows_mutably())
+            .then_some(InvalidClassDecl::MutableReceiverRequiresUnsafeSingleThreaded)
     }
 
     fn validate(&self) -> Result<(), crate::BindingError> {
@@ -1850,6 +1842,11 @@ impl<S: Surface> ClassDecl<S> {
     /// Returns the class thread-safety policy.
     pub const fn thread_safety(&self) -> ClassThreadSafety {
         self.callables.thread_safety
+    }
+
+    /// Returns whether a method takes `&mut self`.
+    pub fn borrows_mutably(&self) -> bool {
+        self.callables.borrows_mutably()
     }
 
     pub(crate) fn validate(&self) -> Result<(), crate::BindingError> {
@@ -2336,7 +2333,6 @@ impl<S: Surface> StreamDecl<S> {
 
 /// Source mode requested for a stream.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[non_exhaustive]
 pub enum StreamMode {
     /// Values are surfaced as an asynchronous sequence.
     #[default]
@@ -2353,7 +2349,6 @@ pub enum StreamMode {
     serialize = "S::BufferShape: Serialize",
     deserialize = "S::BufferShape: serde::de::DeserializeOwned"
 ))]
-#[non_exhaustive]
 pub enum StreamItemPlan<S: Surface> {
     /// Items are copied directly into the batch output buffer.
     Direct {
@@ -2395,7 +2390,7 @@ impl<S: Surface> StreamItemPlan<S> {
     pub(crate) fn validate(&self) -> Result<(), crate::BindingError> {
         match self.buffer_shape() {
             Some(shape) if !shape.is_valid_in_return() => Err(crate::BindingError::new(
-                crate::BindingErrorKind::SliceInReturnPosition,
+                crate::BindingErrorKind::BorrowedBufferInReturnPosition,
             )),
             _ => Ok(()),
         }
@@ -2640,7 +2635,6 @@ impl<S: Surface> ConstantDecl<S> {
     serialize = "S::BufferShape: Serialize, S::HandleCarrier: Serialize, S::AsyncProtocol: Serialize",
     deserialize = "S::BufferShape: serde::de::DeserializeOwned, S::HandleCarrier: serde::de::DeserializeOwned, S::AsyncProtocol: serde::de::DeserializeOwned"
 ))]
-#[non_exhaustive]
 pub enum ConstantValueDecl<S: Surface> {
     /// Emit the literal value directly in generated source.
     Inline {

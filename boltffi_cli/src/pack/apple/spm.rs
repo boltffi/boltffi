@@ -101,8 +101,6 @@ impl<'a> SpmPackageGenerator<'a> {
     }
 
     fn generate_module_discovery(&self) -> Result<()> {
-        // SwiftPM passes a C target's module map to downstream dependency scanners.
-        // Keep this outside Sources so Swift wrapper targets never mix C and Swift.
         let discovery = self.config.apple_spm_output().join("FFI");
         write_generated_file(
             &discovery.join("include/module.modulemap"),

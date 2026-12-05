@@ -26,6 +26,10 @@ impl NativeParameterView {
                 name: parameter.name().clone(),
                 ty: parameter.ty().as_type_fragment(),
             }],
+            NativeParameterKind::Option(parameter) => vec![Self {
+                name: parameter.name().clone(),
+                ty: parameter.value().jni_type(),
+            }],
             NativeParameterKind::Bytes(parameter) => vec![
                 Self {
                     name: parameter.name().clone(),

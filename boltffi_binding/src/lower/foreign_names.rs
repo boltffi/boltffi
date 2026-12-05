@@ -91,7 +91,8 @@ mod tests {
             RecordDef::new("shapes::Point".into(), name("Point")),
         ];
 
-        let error = lower::<Native>(&contract).expect_err("two records bind as Point");
+        let error = lower::<Native>(&boltffi_testing::compiled(contract.clone()))
+            .expect_err("two records bind as Point");
 
         assert!(
             matches!(
@@ -111,7 +112,8 @@ mod tests {
             RecordDef::new("app::video::Point".into(), name("Point")),
         ];
 
-        lower::<Native>(&contract).expect("one crate's same-named records lower");
+        lower::<Native>(&boltffi_testing::compiled(contract.clone()))
+            .expect("one crate's same-named records lower");
     }
 
     #[test]
@@ -120,6 +122,7 @@ mod tests {
         contract.records = vec![RecordDef::new("app::Point".into(), name("Point"))];
         contract.functions = vec![FunctionDef::new("shapes::point".into(), name("point"))];
 
-        lower::<Native>(&contract).expect("a function and a record live in separate namespaces");
+        lower::<Native>(&boltffi_testing::compiled(contract.clone()))
+            .expect("a function and a record live in separate namespaces");
     }
 }

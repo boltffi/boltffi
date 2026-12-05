@@ -167,13 +167,13 @@ mod tests {
     fn lower_class<S: SurfaceLower>(class: ClassDef) -> Bindings<S> {
         let mut contract = package();
         contract.classes.push(class);
-        lower::<S>(&contract).expect("class should lower")
+        lower::<S>(&boltffi_testing::compiled(contract.clone())).expect("class should lower")
     }
 
     fn lower_contract<S: SurfaceLower>(
         contract: SourceContract,
     ) -> Result<Bindings<S>, LowerError> {
-        lower::<S>(&contract)
+        lower::<S>(&boltffi_testing::compiled(contract.clone()))
     }
 
     fn class_by_id<S: Surface>(bindings: &Bindings<S>, id: ClassId) -> &ClassDecl<S> {
@@ -312,7 +312,7 @@ mod tests {
     }
 
     #[test]
-    fn result_self_initializer_uses_handle_out_and_encoded_error() {
+    fn result_self_initializer_carries_the_handle_beside_the_encoded_error() {
         let try_new = method(
             "try_new",
             Receiver::None,
@@ -333,7 +333,7 @@ mod tests {
         );
         assert_eq!(
             initializer.callable().returns().plan(),
-            &ReturnPlan::HandleViaOutPointer {
+            &ReturnPlan::HandleViaReturnSlot {
                 target: HandleTarget::Class(ClassId::from_raw(0)),
                 carrier: native::HandleCarrier::U64,
                 presence: HandlePresence::Required,

@@ -195,38 +195,30 @@ static FfiBuf_u8 encoded_point(double x, double y, bool active) {
     return (FfiBuf_u8){bytes, 17, 17, 1};
 }
 
-FfiBuf_u8 boltffi_init_record_4demo12EncodedPoint3new(double x, double y, bool active) {
+FfiBuf_u8 boltffi_init_data_4demo12EncodedPoint3new(double x, double y, bool active) {
     return encoded_point(x, y, active);
 }
 
-double boltffi_method_record_4demo12EncodedPoint3sum(
-    const uint8_t *receiver_ptr,
-    uintptr_t receiver_len
-) {
-    if (receiver_len != 17) return -1.0;
-    return read_f64_le(receiver_ptr) + read_f64_le(receiver_ptr + 8);
+double boltffi_method_data_4demo12EncodedPoint3sum(FfiSpan receiver) {
+    if (receiver.len != 17) return -1.0;
+    return read_f64_le(receiver.ptr) + read_f64_le(receiver.ptr + 8);
 }
 
-FfiStatus boltffi_method_record_4demo12EncodedPoint5scale(
-    const uint8_t *receiver_ptr,
-    uintptr_t receiver_len,
-    FfiBuf_u8 *receiver_out,
+FfiStatus boltffi_method_data_4demo12EncodedPoint5scale(
+    FfiWriteback *receiver,
     double factor
 ) {
-    if (receiver_len != 17 || receiver_out == NULL) return FFI_STATUS_INVALID_ARG;
-    *receiver_out = encoded_point(
-        read_f64_le(receiver_ptr) * factor,
-        read_f64_le(receiver_ptr + 8) * factor,
-        receiver_ptr[16] != 0
+    if (receiver == NULL || receiver->input.len != 17) return FFI_STATUS_INVALID_ARG;
+    receiver->output = encoded_point(
+        read_f64_le(receiver->input.ptr) * factor,
+        read_f64_le(receiver->input.ptr + 8) * factor,
+        receiver->input.ptr[16] != 0
     );
     return FFI_STATUS_OK;
 }
 
-FfiBuf_u8 boltffi_function_4demo24round_trip_encoded_point(
-    const uint8_t *value_ptr,
-    uintptr_t value_len
-) {
-    return boltffi_buf_from_bytes(value_ptr, value_len);
+FfiBuf_u8 boltffi_function_4demo24round_trip_encoded_point(FfiSpan value) {
+    return boltffi_buf_from_bytes(value.ptr, value.len);
 }
 
 bool boltffi_function_4demo15round_trip_bool(bool value) {
@@ -958,7 +950,8 @@ impl RuntimeFixture {
         let file = syn::parse_str(RUST_SOURCE).expect("valid Java runtime source fixture");
         let scanned = boltffi_scan::scan_file(file, PackageInfo::new("demo", None))
             .expect("Java runtime fixture should scan");
-        let bindings = lower::<Native>(&scanned).expect("Java runtime fixture should lower");
+        let bindings = lower::<Native>(&boltffi_testing::compiled(scanned))
+            .expect("Java runtime fixture should lower");
         let host = JavaHost::new(JAVA_PACKAGE, "Demo")
             .expect("Java runtime host")
             .c_header("native/boltffi.h")

@@ -76,7 +76,7 @@ mod tests {
             PackageInfo::new("demo", None),
         )
         .expect("source scans");
-        lower::<Wasm32>(&source).expect("source lowers")
+        lower::<Wasm32>(&boltffi_testing::compiled(source)).expect("source lowers")
     }
 
     #[test]

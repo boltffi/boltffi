@@ -32,6 +32,7 @@ fn pure_packages_preserve_cargo_artifacts_and_survive_failed_repacking() {
         .args(["build", "wasm"])
         .current_dir(&fixture)
         .env("CARGO_TARGET_DIR", target)
+        .env("CARGO_BUILD_BUILD_DIR", target)
         .output()
         .unwrap();
     assert!(
@@ -47,6 +48,7 @@ fn pure_packages_preserve_cargo_artifacts_and_survive_failed_repacking() {
         .args(["pack", "wasm", "--no-build"])
         .current_dir(&fixture)
         .env("CARGO_TARGET_DIR", target)
+        .env("CARGO_BUILD_BUILD_DIR", target)
         .env(
             "BOLTFFI_WASM_BINDGEN",
             package.path().join("no-cli-installed"),

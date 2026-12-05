@@ -91,7 +91,7 @@ impl<'bindings> WasmImports<'bindings> {
                 self.insert_imported(closure.invoke());
             }
         });
-        if let ReturnPlan::ClosureViaOutPointer(closure) = callable.returns().plan() {
+        if let ReturnPlan::ClosureViaReturnSlot(closure) = callable.returns().plan() {
             self.insert_exported(closure.invoke());
         }
     }
@@ -102,7 +102,7 @@ impl<'bindings> WasmImports<'bindings> {
                 self.insert_exported(closure.invoke());
             }
         });
-        if let ReturnPlan::ClosureViaOutPointer(closure) = callable.returns().plan() {
+        if let ReturnPlan::ClosureViaReturnSlot(closure) = callable.returns().plan() {
             let registration = closure.registration().shape();
             self.insert_closure(WasmIncomingClosure::Return(closure));
             self.insert(registration.call());

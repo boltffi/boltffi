@@ -4,20 +4,25 @@ expression: "rendered_fixture(\"exports/direct_vector_closure_parameter\")"
 ---
 ===== jni/demo.h =====
 <c abi support declarations>
-FfiStatus boltffi_function_4demo7install(uint32_t (*callback_call)(void *, const uint32_t *, uintptr_t), void *callback_context, void (*callback_release)(void *));
+typedef struct {
+    uint32_t (*call)(void *, FfiSpan);
+    void *context;
+    void (*release)(void *);
+} FfiClosure_VecU32ToU32;
+FfiStatus boltffi_function_4demo7install(FfiClosure_VecU32ToU32 callback);
 
 ===== jni/jni_glue.c =====
 <jni source includes>
 <jni thread runtime>
 <jni exception helpers>
 <jni status helper>
-static uint32_t boltffi_jni____closure__vec_u32_to_u32_call(void *user_data, const uint32_t *arg0_ptr, uintptr_t arg0_len);
+static uint32_t boltffi_jni____closure__vec_u32_to_u32_call(void *user_data, FfiSpan arg0);
 static void boltffi_jni____closure__vec_u32_to_u32_release(void *user_data);
 
 static jclass g____closure__vec_u32_to_u32_class = NULL;
 static jmethodID g____closure__vec_u32_to_u32_call_method = NULL;
 static jmethodID g____closure__vec_u32_to_u32_free_method = NULL;
-static uint32_t boltffi_jni____closure__vec_u32_to_u32_call(void *user_data, const uint32_t *arg0_ptr, uintptr_t arg0_len) {
+static uint32_t boltffi_jni____closure__vec_u32_to_u32_call(void *user_data, FfiSpan arg0) {
     JNIEnv *env = NULL;
     int attached = 0;
     if (!boltffi_jni_enter(&env, &attached)) {
@@ -25,35 +30,35 @@ static uint32_t boltffi_jni____closure__vec_u32_to_u32_call(void *user_data, con
     }
     jlong handle = (jlong)(uintptr_t)user_data;
 
-    jintArray arg0 = NULL;
+    jintArray __boltffi_arg0_array = NULL;
 
-    if (arg0_len > (uintptr_t)INT32_MAX) {
+    if (arg0.len > (uintptr_t)INT32_MAX) {
         boltffi_jni_throw_runtime(env, "BoltFFI vector argument too large for Java array");
         goto __boltffi_fail;
     }
-    arg0 = (*env)->NewIntArray(env, (jsize)arg0_len);
-    if (arg0 == NULL) {
+    __boltffi_arg0_array = (*env)->NewIntArray(env, (jsize)arg0.len);
+    if (__boltffi_arg0_array == NULL) {
         goto __boltffi_fail;
     }
-    (*env)->SetIntArrayRegion(env, arg0, 0, (jsize)arg0_len, (const jint *)arg0_ptr);
+    (*env)->SetIntArrayRegion(env, __boltffi_arg0_array, 0, (jsize)arg0.len, (const jint *)arg0.ptr);
     if ((*env)->ExceptionCheck(env)) {
         goto __boltffi_fail;
     }
 
-    uint32_t result = (uint32_t)(*env)->CallStaticIntMethod(env, g____closure__vec_u32_to_u32_class, g____closure__vec_u32_to_u32_call_method, handle, arg0);
+    uint32_t result = (uint32_t)(*env)->CallStaticIntMethod(env, g____closure__vec_u32_to_u32_class, g____closure__vec_u32_to_u32_call_method, handle, __boltffi_arg0_array);
     if ((*env)->ExceptionCheck(env)) {
         goto __boltffi_fail;
     }
 
-    if (arg0 != NULL) {
-        (*env)->DeleteLocalRef(env, arg0);
+    if (__boltffi_arg0_array != NULL) {
+        (*env)->DeleteLocalRef(env, __boltffi_arg0_array);
     }
     boltffi_jni_exit(env, attached);
     return result;
 __boltffi_fail:;
 
-    if (arg0 != NULL) {
-        (*env)->DeleteLocalRef(env, arg0);
+    if (__boltffi_arg0_array != NULL) {
+        (*env)->DeleteLocalRef(env, __boltffi_arg0_array);
     }
     boltffi_jni_clear_exception(env);
     boltffi_jni_exit(env, attached);
@@ -127,15 +132,19 @@ JNIEXPORT void JNICALL JNI_OnUnload(JavaVM *vm, void *reserved) {
         if (boltffi_jni_native_class != NULL) {
             (*env)->DeleteGlobalRef(env, boltffi_jni_native_class);
         }
+        if (boltffi_jni_error_buffer_class != NULL) {
+            (*env)->DeleteGlobalRef(env, boltffi_jni_error_buffer_class);
+        }
     }
     boltffi_jni_vm = NULL;
     boltffi_jni_native_class = NULL;
+    boltffi_jni_error_buffer_class = NULL;
 }
 
 JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14demo7install(JNIEnv *env, jclass cls, jlong callback) {
     (void)cls;
 
-    FfiStatus __boltffi_status = boltffi_function_4demo7install(boltffi_jni____closure__vec_u32_to_u32_call, (void *)callback, boltffi_jni____closure__vec_u32_to_u32_release);
+    FfiStatus __boltffi_status = boltffi_function_4demo7install((FfiClosure_VecU32ToU32){ .call = boltffi_jni____closure__vec_u32_to_u32_call, .context = (void *)callback, .release = boltffi_jni____closure__vec_u32_to_u32_release });
 
     if (__boltffi_status.code != 0) {
         boltffi_jni_throw_status(env, __boltffi_status);

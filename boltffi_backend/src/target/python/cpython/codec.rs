@@ -86,10 +86,6 @@ impl EncodedCodecField {
         match key {
             FieldKey::Named(name) => Name::new(name).function(),
             FieldKey::Position(position) => Name::position_field(*position),
-            _ => Err(Error::UnsupportedTarget {
-                target: "python",
-                shape: "unknown record field key",
-            }),
         }
     }
 }
@@ -397,8 +393,6 @@ impl NativeSequence {
         })
     }
 
-    // The `boltffi_python_list_` prefix keeps these apart from the record
-    // codecs, which are named after records and could spell any other name.
     fn of_strings() -> Result<Self> {
         Ok(Self {
             encoder: Identifier::parse("boltffi_python_list_wire_str")?,

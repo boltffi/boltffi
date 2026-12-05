@@ -11,12 +11,10 @@
 
 use crate::{
     bridge::c::{self, Expression, Identifier},
-    core::{Error, Result},
+    core::Result,
 };
 
-use super::{RecordValue, RecordWriteback};
-
-const JNI_BRIDGE: &str = "jni";
+use super::RecordValue;
 
 /// JNI parameter carrying one direct record value.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -26,7 +24,6 @@ pub struct RecordParameter {
     value: RecordValue,
     pointer: Identifier,
     local: Identifier,
-    writeback: Option<RecordWriteback>,
 }
 
 impl RecordParameter {
@@ -55,9 +52,10 @@ impl RecordParameter {
         self.value.c_argument(self.local.clone())
     }
 
-    /// Returns the mutation writeback contract when the C bridge expects one.
-    pub fn writeback(&self) -> Option<&RecordWriteback> {
-        self.writeback.as_ref()
+    /// Whether Rust writes into the record, so the native value is copied
+    /// back into the Java byte array after the call.
+    pub fn mutated(&self) -> bool {
+        self.value.mutated()
     }
 
     /// Creates a record parameter from one direct-record C ABI parameter.
@@ -71,31 +69,6 @@ impl RecordParameter {
             pointer: Identifier::parse(format!("__boltffi_{}_ptr", name.as_str()))?,
             name,
             value,
-            writeback: None,
         }))
-    }
-
-    /// Creates a record parameter from one direct-record C ABI writeback group.
-    pub fn from_c_writeback(
-        writeback: &c::DirectWritebackParameter,
-        function: &c::Function,
-    ) -> Result<Self> {
-        let input = function.parameter(writeback.input());
-        let Some(value) = RecordValue::from_c_type(input.ty()) else {
-            return Err(Error::BrokenBridgeContract {
-                bridge: JNI_BRIDGE,
-                invariant: "direct writeback input is not a direct record",
-            });
-        };
-        let name = Identifier::escape(writeback.name())?;
-        Ok(Self {
-            local: Identifier::parse(format!("__boltffi_{}_value", name.as_str()))?,
-            pointer: Identifier::parse(format!("__boltffi_{}_ptr", name.as_str()))?,
-            name,
-            value,
-            writeback: Some(RecordWriteback::from_c_parameter(
-                function.parameter(writeback.output()),
-            )?),
-        })
     }
 }

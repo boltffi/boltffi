@@ -4,29 +4,34 @@ expression: "rendered_fixture(\"exports/nested_closure_parameter\")"
 ---
 ===== jni/demo.h =====
 <c abi support declarations>
-FfiStatus boltffi_function_4demo7install(uint32_t (*callback_call)(void *, uint32_t (*)(void *, uint32_t), void *, void (*)(void *)), void *callback_context, void (*callback_release)(void *));
+typedef struct {
+    uint32_t (*call)(void *, uint32_t);
+    void *context;
+    void (*release)(void *);
+} FfiClosure_U32ToU32;
+typedef struct {
+    uint32_t (*call)(void *, FfiClosure_U32ToU32);
+    void *context;
+    void (*release)(void *);
+} FfiClosure_BoxClosureToU32;
+FfiStatus boltffi_function_4demo7install(FfiClosure_BoxClosureToU32 callback);
 
 ===== jni/jni_glue.c =====
 <jni source includes>
 <jni thread runtime>
 <jni exception helpers>
 <jni status helper>
-static uint32_t boltffi_jni____closure__box_closure_to_u32_call(void *user_data, uint32_t (*arg0_call)(void *, uint32_t), void *arg0_context, void (*arg0_release)(void *));
+static uint32_t boltffi_jni____closure__box_closure_to_u32_call(void *user_data, FfiClosure_U32ToU32 arg0);
 static void boltffi_jni____closure__box_closure_to_u32_release(void *user_data);
 static uint32_t boltffi_jni____closure__u32_to_u32_call(void *user_data, uint32_t arg0);
 static void boltffi_jni____closure__u32_to_u32_release(void *user_data);
 
-typedef struct {
-    uint32_t (*call)(void *, uint32_t);
-    void *context;
-    void (*release)(void *);
-} BoltFFIJniClosure___closure__u32_to_u32;
-static BoltFFIJniClosure___closure__u32_to_u32 *boltffi_jni____closure__u32_to_u32_handle_ref(jlong value) {
-    return value == 0 ? NULL : (BoltFFIJniClosure___closure__u32_to_u32 *)(uintptr_t)value;
+static FfiClosure_U32ToU32 *boltffi_jni____closure__u32_to_u32_handle_ref(jlong value) {
+    return value == 0 ? NULL : (FfiClosure_U32ToU32 *)(uintptr_t)value;
 }
 
 static void boltffi_jni____closure__u32_to_u32_handle_release(jlong value) {
-    BoltFFIJniClosure___closure__u32_to_u32 *closure = boltffi_jni____closure__u32_to_u32_handle_ref(value);
+    FfiClosure_U32ToU32 *closure = boltffi_jni____closure__u32_to_u32_handle_ref(value);
     if (closure == NULL) {
         return;
     }
@@ -36,18 +41,16 @@ static void boltffi_jni____closure__u32_to_u32_handle_release(jlong value) {
     free(closure);
 }
 
-static jlong boltffi_jni____closure__u32_to_u32_handle_new(JNIEnv *env, uint32_t (*call)(void *, uint32_t), void *context, void (*release)(void *)) {
-    BoltFFIJniClosure___closure__u32_to_u32 *closure = (BoltFFIJniClosure___closure__u32_to_u32 *)malloc(sizeof(BoltFFIJniClosure___closure__u32_to_u32));
+static jlong boltffi_jni____closure__u32_to_u32_handle_new(JNIEnv *env, FfiClosure_U32ToU32 value) {
+    FfiClosure_U32ToU32 *closure = (FfiClosure_U32ToU32 *)malloc(sizeof(FfiClosure_U32ToU32));
     if (closure == NULL) {
-        if (release != NULL) {
-            release(context);
+        if (value.release != NULL) {
+            value.release(value.context);
         }
         boltffi_jni_throw_runtime(env, "failed to allocate BoltFFI closure handle");
         return 0;
     }
-    closure->call = call;
-    closure->context = context;
-    closure->release = release;
+    *closure = value;
     return (jlong)(uintptr_t)closure;
 }
 
@@ -60,7 +63,7 @@ JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1callback_1closure_1
 JNIEXPORT jint JNICALL Java_com_boltffi_demo_Native_boltffi_1callback_1closure_1_1_1_1closure_1_1u32_1to_1u32_1call(JNIEnv *env, jclass cls, jlong value, jint arg0) {
     (void)env;
     (void)cls;
-    BoltFFIJniClosure___closure__u32_to_u32 *closure = boltffi_jni____closure__u32_to_u32_handle_ref(value);
+    FfiClosure_U32ToU32 *closure = boltffi_jni____closure__u32_to_u32_handle_ref(value);
     if (closure == NULL || closure->call == NULL) {
         return 0;
     }
@@ -73,7 +76,7 @@ JNIEXPORT jint JNICALL Java_com_boltffi_demo_Native_boltffi_1callback_1closure_1
 static jclass g____closure__box_closure_to_u32_class = NULL;
 static jmethodID g____closure__box_closure_to_u32_call_method = NULL;
 static jmethodID g____closure__box_closure_to_u32_free_method = NULL;
-static uint32_t boltffi_jni____closure__box_closure_to_u32_call(void *user_data, uint32_t (*arg0_call)(void *, uint32_t), void *arg0_context, void (*arg0_release)(void *)) {
+static uint32_t boltffi_jni____closure__box_closure_to_u32_call(void *user_data, FfiClosure_U32ToU32 arg0) {
     JNIEnv *env = NULL;
     int attached = 0;
     if (!boltffi_jni_enter(&env, &attached)) {
@@ -83,7 +86,7 @@ static uint32_t boltffi_jni____closure__box_closure_to_u32_call(void *user_data,
 
     jlong __boltffi_arg0_handle = 0;
 
-    __boltffi_arg0_handle = boltffi_jni____closure__u32_to_u32_handle_new(env, arg0_call, (void *)arg0_context, arg0_release);
+    __boltffi_arg0_handle = boltffi_jni____closure__u32_to_u32_handle_new(env, arg0);
     if ((*env)->ExceptionCheck(env)) {
         goto __boltffi_fail;
     }
@@ -242,15 +245,19 @@ JNIEXPORT void JNICALL JNI_OnUnload(JavaVM *vm, void *reserved) {
         if (boltffi_jni_native_class != NULL) {
             (*env)->DeleteGlobalRef(env, boltffi_jni_native_class);
         }
+        if (boltffi_jni_error_buffer_class != NULL) {
+            (*env)->DeleteGlobalRef(env, boltffi_jni_error_buffer_class);
+        }
     }
     boltffi_jni_vm = NULL;
     boltffi_jni_native_class = NULL;
+    boltffi_jni_error_buffer_class = NULL;
 }
 
 JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14demo7install(JNIEnv *env, jclass cls, jlong callback) {
     (void)cls;
 
-    FfiStatus __boltffi_status = boltffi_function_4demo7install(boltffi_jni____closure__box_closure_to_u32_call, (void *)callback, boltffi_jni____closure__box_closure_to_u32_release);
+    FfiStatus __boltffi_status = boltffi_function_4demo7install((FfiClosure_BoxClosureToU32){ .call = boltffi_jni____closure__box_closure_to_u32_call, .context = (void *)callback, .release = boltffi_jni____closure__box_closure_to_u32_release });
 
     if (__boltffi_status.code != 0) {
         boltffi_jni_throw_status(env, __boltffi_status);

@@ -54,7 +54,7 @@ private final class ListenerProxy: Listener, ListenerBridgeable {
             fatalError("missing callback vtable entry")
         }
         return values.withUnsafeBufferPointer { boltffiValuesBuffer in
-            return invoke(self.handle.handle, boltffiValuesBuffer.baseAddress, UInt(boltffiValuesBuffer.count))
+            return invoke(self.handle.handle, FfiSpan(ptr: UnsafeRawPointer(boltffiValuesBuffer.baseAddress)?.assumingMemoryBound(to: UInt8.self), len: UInt(boltffiValuesBuffer.count)))
         }
     }
 }
@@ -71,11 +71,11 @@ private var boltffiListenerVtable: ___ListenerVTable = {
             _ = wrapper.retain()
             return handle
         },
-        process: { handle, values_ptr, values_len in
+        process: { handle, values in
             guard handle != 0 else { fatalError("invalid callback handle") }
             let wrapper = Unmanaged<ListenerWrapper>.fromOpaque(UnsafeRawPointer(bitPattern: UInt(handle))!).takeUnretainedValue()
-            let boltffiValuesCount = Int(values_len)
-            let boltffiValuesValue = boltffiValuesCount == 0 ? [] : Array(UnsafeBufferPointer(start: values_ptr!, count: boltffiValuesCount))
+            let boltffiValuesCount = Int(values.len)
+            let boltffiValuesValue = boltffiValuesCount == 0 ? [] : Array(UnsafeBufferPointer(start: UnsafeRawPointer(values.ptr!).assumingMemoryBound(to: Int32.self), count: boltffiValuesCount))
             return wrapper.impl.process(values: boltffiValuesValue)
         }
     )

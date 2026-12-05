@@ -82,10 +82,32 @@ done:
     return error.ptr != NULL ? error : {{ callback_error }}(NULL, 0);
 }
 
+static bool boltffi_jni_declared_callback_error(JNIEnv *env, jthrowable exception, FfiBuf_u8 *error) {
+    if (exception == NULL || boltffi_jni_error_buffer_class == NULL || !(*env)->IsInstanceOf(env, exception, boltffi_jni_error_buffer_class)) {
+        return false;
+    }
+    jfieldID field = (*env)->GetFieldID(env, boltffi_jni_error_buffer_class, "bytes", "[B");
+    jbyteArray bytes = field == NULL ? NULL : (jbyteArray)(*env)->GetObjectField(env, exception, field);
+    if (bytes == NULL) {
+        boltffi_jni_clear_exception(env);
+        return false;
+    }
+    jsize length = (*env)->GetArrayLength(env, bytes);
+    *error = {{ buffer_with_len }}((uintptr_t)length);
+    if (length > 0) {
+        (*env)->GetByteArrayRegion(env, bytes, 0, length, (jbyte *)error->ptr);
+    }
+    (*env)->DeleteLocalRef(env, bytes);
+    return true;
+}
+
 static FfiBuf_u8 boltffi_jni_callback_error(JNIEnv *env) {
     jthrowable exception = (*env)->ExceptionOccurred(env);
     (*env)->ExceptionClear(env);
-    FfiBuf_u8 error = boltffi_jni_encode_callback_error(env, exception);
+    FfiBuf_u8 error = {0};
+    if (!boltffi_jni_declared_callback_error(env, exception, &error)) {
+        error = boltffi_jni_encode_callback_error(env, exception);
+    }
     (*env)->DeleteLocalRef(env, exception);
     return error;
 }

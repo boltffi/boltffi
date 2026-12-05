@@ -4,6 +4,8 @@ mod check;
 mod cli;
 mod commands;
 mod config;
+#[cfg(test)]
+mod demo_build;
 mod pack;
 #[cfg(test)]
 mod process_environment;

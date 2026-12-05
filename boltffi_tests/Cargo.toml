@@ -14,6 +14,7 @@ boltffi_ast.workspace = true
 boltffi_backend.workspace = true
 boltffi_binding.workspace = true
 boltffi_scan.workspace = true
+boltffi_testing.workspace = true
 cc = "1.2"
 proc-macro2.workspace = true
 quote.workspace = true
@@ -24,6 +25,7 @@ boltffi_ast.workspace = true
 boltffi_backend.workspace = true
 boltffi_binding.workspace = true
 boltffi_scan.workspace = true
+boltffi_testing.workspace = true
 syn.workspace = true
 
 [lints]
