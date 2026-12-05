@@ -31,8 +31,8 @@ typedef struct {
 } FfiFallible____Point;
 FfiFallible_int32_t boltffi_function_4demo11checked_add(int32_t left, int32_t right);
 FfiFallible____Point boltffi_function_4demo11parse_point(FfiSpan text);
-FfiFallible_FfiBuf_u8 boltffi_function_4demo13validate_name(FfiSpan name);
 FfiFallible_void boltffi_function_4demo10store_name(FfiSpan name);
+FfiFallible_FfiBuf_u8 boltffi_function_4demo13validate_name(FfiSpan name);
 
 ===== jni/jni_glue.c =====
 <jni source includes>
@@ -110,6 +110,27 @@ __boltffi_error:
     return NULL;
 }
 
+JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14demo10store_1name(JNIEnv *env, jclass cls, jobject name, jint __boltffi_name_len) {
+    (void)cls;
+
+    void *__boltffi_name_ptr = NULL;
+
+    if (!boltffi_jni_direct_buffer_address(env, name, (jlong)__boltffi_name_len, &__boltffi_name_ptr)) {
+        goto __boltffi_error;
+    }
+
+    FfiFallible_void __boltffi_fallible = boltffi_function_4demo10store_name(boltffi_span((const uint8_t *)__boltffi_name_ptr, (uintptr_t)__boltffi_name_len));
+
+    if (__boltffi_fallible.outcome != 0) {
+        boltffi_jni_throw_outcome(env, __boltffi_fallible.outcome, __boltffi_fallible.error);
+        return;
+    }
+
+    return;
+__boltffi_error:
+    return;
+}
+
 JNIEXPORT jbyteArray JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14demo13validate_1name(JNIEnv *env, jclass cls, jobject name, jint __boltffi_name_len) {
     (void)cls;
 
@@ -130,25 +151,4 @@ JNIEXPORT jbyteArray JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14de
     return boltffi_jni_buffer_to_byte_array(env, __boltffi_result);
 __boltffi_error:
     return NULL;
-}
-
-JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14demo10store_1name(JNIEnv *env, jclass cls, jobject name, jint __boltffi_name_len) {
-    (void)cls;
-
-    void *__boltffi_name_ptr = NULL;
-
-    if (!boltffi_jni_direct_buffer_address(env, name, (jlong)__boltffi_name_len, &__boltffi_name_ptr)) {
-        goto __boltffi_error;
-    }
-
-    FfiFallible_void __boltffi_fallible = boltffi_function_4demo10store_name(boltffi_span((const uint8_t *)__boltffi_name_ptr, (uintptr_t)__boltffi_name_len));
-
-    if (__boltffi_fallible.outcome != 0) {
-        boltffi_jni_throw_outcome(env, __boltffi_fallible.outcome, __boltffi_fallible.error);
-        return;
-    }
-
-    return;
-__boltffi_error:
-    return;
 }

@@ -114,6 +114,21 @@ public func parsePoint(text: String) throws -> Point {
     }
 }
 
+public func storeName(name: String) throws {
+    let boltffiNameBytes = boltffiEncode { boltffiNameWriter in boltffiNameWriter.writeString(name) }
+    try boltffiNameBytes.withUnsafeBufferPointer { boltffiNameBuffer -> Void in
+        let boltffiFallible = boltffi_function_4demo10store_name(FfiSpan(ptr: boltffiNameBuffer.baseAddress, len: UInt(boltffiNameBuffer.count)))
+        if boltffiFallible.outcome != 0 {
+            let boltffiError = boltffiFallible.error
+            defer { boltffi_free_buf(boltffiError) }
+            guard boltffiFallible.outcome == 1 else {
+                throw FfiError(message: "BoltFFI rejected the call arguments")
+            }
+            throw boltffiDecodeOwnedBuf(boltffiError.ptr, Int(boltffiError.len)) { boltffiErrorReader in MathError(rawValue: boltffiErrorReader.readI32())! }
+        }
+    }
+}
+
 public func validateName(name: String) throws -> String {
     let boltffiNameBytes = boltffiEncode { boltffiNameWriter in boltffiNameWriter.writeString(name) }
     return try boltffiNameBytes.withUnsafeBufferPointer { boltffiNameBuffer in
@@ -129,20 +144,5 @@ public func validateName(name: String) throws -> String {
         let boltffiResult = boltffiFallible.success
         defer { boltffi_free_buf(boltffiResult) }
         return boltffiDecodeOwnedBuf(boltffiResult.ptr, Int(boltffiResult.len)) { boltffiReader in boltffiReader.readString() }
-    }
-}
-
-public func storeName(name: String) throws {
-    let boltffiNameBytes = boltffiEncode { boltffiNameWriter in boltffiNameWriter.writeString(name) }
-    try boltffiNameBytes.withUnsafeBufferPointer { boltffiNameBuffer -> Void in
-        let boltffiFallible = boltffi_function_4demo10store_name(FfiSpan(ptr: boltffiNameBuffer.baseAddress, len: UInt(boltffiNameBuffer.count)))
-        if boltffiFallible.outcome != 0 {
-            let boltffiError = boltffiFallible.error
-            defer { boltffi_free_buf(boltffiError) }
-            guard boltffiFallible.outcome == 1 else {
-                throw FfiError(message: "BoltFFI rejected the call arguments")
-            }
-            throw boltffiDecodeOwnedBuf(boltffiError.ptr, Int(boltffiError.len)) { boltffiErrorReader in MathError(rawValue: boltffiErrorReader.readI32())! }
-        }
     }
 }

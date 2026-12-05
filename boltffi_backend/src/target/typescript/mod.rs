@@ -174,7 +174,7 @@ mod tests {
     use super::TypeScriptHost;
 
     fn bindings() -> Bindings<Wasm32> {
-        let source = boltffi_scan::scan_file(
+        let source = boltffi_test_source::scan_file(
             syn::parse_str(
                 r#"
                 #[export]
@@ -263,7 +263,7 @@ mod tests {
     }
 
     fn custom_type_default_bindings() -> Bindings<Wasm32> {
-        let source = boltffi_scan::scan_file(
+        let source = boltffi_test_source::scan_file(
             syn::parse_str(include_str!(
                 "../../../tests/fixtures/source/records/custom_type_default.rs"
             ))
@@ -276,7 +276,7 @@ mod tests {
     }
 
     fn constant_bindings() -> Bindings<Wasm32> {
-        let source = boltffi_scan::scan_file(
+        let source = boltffi_test_source::scan_file(
             syn::parse_str(
                 r#"
                 #[export]
@@ -337,7 +337,7 @@ mod tests {
     }
 
     fn associated_constant_bindings() -> Bindings<Wasm32> {
-        let source = boltffi_scan::scan_file(
+        let source = boltffi_test_source::scan_file(
             syn::parse_str(include_str!(
                 "../../../tests/fixtures/source/constant/associated.rs"
             ))
@@ -349,7 +349,7 @@ mod tests {
     }
 
     fn partially_supported_constant_bindings() -> Bindings<Wasm32> {
-        let source = boltffi_scan::scan_file(
+        let source = boltffi_test_source::scan_file(
             syn::parse_str(
                 r#"
                 #[export]
@@ -372,7 +372,7 @@ mod tests {
     }
 
     fn byte_return_bindings() -> Bindings<Wasm32> {
-        let source = boltffi_scan::scan_file(
+        let source = boltffi_test_source::scan_file(
             syn::parse_str(
                 r#"
                 #[export]
@@ -393,7 +393,7 @@ mod tests {
     }
 
     fn record_bindings() -> Bindings<Wasm32> {
-        let source = boltffi_scan::scan_file(
+        let source = boltffi_test_source::scan_file(
             syn::parse_str(
                 r#"
                 #[data]
@@ -499,9 +499,10 @@ mod tests {
     }
 
     fn class_bindings() -> Bindings<Wasm32> {
-        let source = boltffi_scan::scan_file(
+        let source = boltffi_test_source::scan_file(
             syn::parse_str(
                 r#"
+                #[export]
                 pub struct Counter(i32);
 
                 #[export]
@@ -531,7 +532,7 @@ mod tests {
     }
 
     fn custom_bindings() -> Bindings<Wasm32> {
-        let source = boltffi_scan::scan_file(
+        let source = boltffi_test_source::scan_file(
             syn::parse_str(
                 r#"
                 custom_type!(
@@ -554,7 +555,7 @@ mod tests {
     }
 
     fn async_bindings() -> Bindings<Wasm32> {
-        let source = boltffi_scan::scan_file(
+        let source = boltffi_test_source::scan_file(
             syn::parse_str(
                 r#"
                 #[export]
@@ -579,6 +580,7 @@ mod tests {
                 #[export]
                 pub async fn async_point(value: AsyncPoint) -> AsyncPoint { value }
 
+                #[export]
                 pub struct Worker(i32);
 
                 #[export]
@@ -598,8 +600,48 @@ mod tests {
         lower::<Wasm32>(&boltffi_testing::compiled(source)).expect("source lowers")
     }
 
+    fn c_style_enum_return_bindings() -> Bindings<Wasm32> {
+        let source = boltffi_test_source::scan_file(
+            syn::parse_str(
+                r#"
+                #[data]
+                pub enum Mode {
+                    Fast,
+                    Slow,
+                }
+
+                #[export]
+                pub fn sync_mode() -> Mode { Mode::Fast }
+
+                #[export]
+                pub async fn async_mode() -> Mode { Mode::Slow }
+
+                #[export]
+                pub fn sync_mode_result() -> Result<Mode, String> { Ok(Mode::Fast) }
+
+                #[export]
+                pub async fn async_mode_result() -> Result<Mode, String> { Ok(Mode::Slow) }
+
+                #[data]
+                #[repr(u32)]
+                pub enum Level {
+                    Low,
+                    High,
+                }
+
+                #[export]
+                pub fn sync_level_result() -> Result<Level, String> { Ok(Level::High) }
+                "#,
+            )
+            .expect("valid source"),
+            PackageInfo::new("demo", None),
+        )
+        .expect("source scans");
+        lower::<Wasm32>(&source).expect("source lowers")
+    }
+
     fn fallible_bindings() -> Bindings<Wasm32> {
-        let source = boltffi_scan::scan_file(
+        let source = boltffi_test_source::scan_file(
             syn::parse_str(
                 r#"
                 #[data]
@@ -621,6 +663,7 @@ mod tests {
                     pub code: i32,
                 }
 
+                #[export]
                 pub struct FallibleCounter(i32);
 
                 #[export]
@@ -663,7 +706,7 @@ mod tests {
     }
 
     fn reserved_member_bindings() -> Bindings<Wasm32> {
-        let source = boltffi_scan::scan_file(
+        let source = boltffi_test_source::scan_file(
             syn::parse_str(
                 r#"
                 #[export]
@@ -685,7 +728,7 @@ mod tests {
     }
 
     fn stream_bindings() -> Bindings<Wasm32> {
-        let source = boltffi_scan::scan_file(
+        let source = boltffi_test_source::scan_file(
             syn::parse_str(
                 r#"
                 use std::sync::Arc;
@@ -704,6 +747,7 @@ mod tests {
                     pub values: Vec<i32>,
                 }
 
+                #[export]
                 pub struct EventBus;
 
                 #[export]
@@ -1491,7 +1535,7 @@ mod tests {
     }
 
     fn async_bindings_with_options_param() -> Bindings<Wasm32> {
-        let source = boltffi_scan::scan_file(
+        let source = boltffi_test_source::scan_file(
             syn::parse_str(
                 r#"
                 #[export]
@@ -1507,7 +1551,10 @@ mod tests {
 
     #[test]
     fn falls_back_to_a_double_underscore_options_name_when_the_plain_fallback_also_collides() {
-        let source = boltffi_scan::scan_file(
+        // A callable declaring both `options` and `boltffi_options` would
+        // make a plain `boltffiOptions` fallback collide too -- the
+        // generated name must stay collision-free either way.
+        let source = boltffi_test_source::scan_file(
             syn::parse_str(
                 r#"
                 #[export]
@@ -1534,6 +1581,41 @@ mod tests {
         assert!(browser.contents().contains(
             "export async function asyncEcho(options: string, boltffiOptions: string, __boltffiOptions?: { signal?: AbortSignal; cancelId?: number }): Promise<string>"
         ));
+    }
+
+    #[test]
+    fn renders_c_style_enum_results_as_the_enum_type() {
+        let output = TypeScriptHost::new("demo")
+            .expect("host constructs")
+            .into_target()
+            .render(&c_style_enum_return_bindings())
+            .expect("target renders");
+        let browser = output
+            .files()
+            .iter()
+            .find(|file| file.path().as_path().ends_with("demo.ts"))
+            .expect("browser module");
+
+        // A fallible return's Ok value is read from the out pointer. An enum
+        // there is a wire discriminant, so it must be cast to the enum type
+        // like the plain return is, not handed back as a bare number.
+        assert_eq!(
+            browser
+                .contents()
+                .matches("readerAt((__boltffiReturn + 4)).readI32() as Mode;")
+                .count(),
+            2,
+            "both the sync and the async result return the enum type"
+        );
+
+        // An unsigned repr is lifted the way a plain return is, so the value
+        // is read as unsigned before it is cast to the enum type.
+        assert!(
+            browser.contents().contains(
+                "return (_module.readerAt((__boltffiReturn + 4)).readU32() >>> 0) as Level;"
+            ),
+            "an unsigned enum result is lifted like the plain return"
+        );
     }
 
     #[test]
@@ -1652,7 +1734,7 @@ mod tests {
 
     #[test]
     fn renders_callable_defaults_from_shared_fixture() {
-        let source = boltffi_scan::scan_file(
+        let source = boltffi_test_source::scan_file(
             syn::parse_str(include_str!(
                 "../../../tests/fixtures/source/exports/parameter_defaults.rs"
             ))

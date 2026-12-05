@@ -197,6 +197,7 @@ pub(crate) fn scaffolding_tokens() -> TokenStream {
     };
     quote! {
         #[doc(hidden)]
+        #[allow(clippy::empty_enums)]
         pub enum BoltffiScaffolding {}
         #[doc(hidden)]
         pub struct __BoltffiCustom<ReprHome: ?::core::marker::Sized>(

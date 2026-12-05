@@ -123,6 +123,27 @@ public final class Validator {
     }
 }
 
+public func countIds(ids: [Int64]) throws -> UInt64 {
+    return try ids.withUnsafeBufferPointer { boltffiIdsBuffer in
+        let boltffiFallible = boltffi_function_4demo9count_ids(FfiSpan(ptr: UnsafeRawPointer(boltffiIdsBuffer.baseAddress)?.assumingMemoryBound(to: UInt8.self), len: UInt(boltffiIdsBuffer.count)))
+        if boltffiFallible.outcome != 0 {
+            let boltffiError = boltffiFallible.error
+            defer { boltffi_free_buf(boltffiError) }
+            guard boltffiFallible.outcome == 1 else {
+                throw FfiError(message: "BoltFFI rejected the call arguments")
+            }
+            throw boltffiDecodeOwnedBuf(boltffiError.ptr, Int(boltffiError.len)) { boltffiErrorReader in ValidationError(rawValue: boltffiErrorReader.readI32())! }
+        }
+        return boltffiFallible.success
+    }
+}
+
+public func discardIds(ids: [Int64]) {
+    _ = ids.withUnsafeBufferPointer { boltffiIdsBuffer in
+        boltffi_function_4demo11discard_ids(FfiSpan(ptr: UnsafeRawPointer(boltffiIdsBuffer.baseAddress)?.assumingMemoryBound(to: UInt8.self), len: UInt(boltffiIdsBuffer.count)))
+    }
+}
+
 public func validateIds(ids: [Int64]) throws {
     _ = try ids.withUnsafeBufferPointer { boltffiIdsBuffer in
         let boltffiFallible = boltffi_function_4demo12validate_ids(FfiSpan(ptr: UnsafeRawPointer(boltffiIdsBuffer.baseAddress)?.assumingMemoryBound(to: UInt8.self), len: UInt(boltffiIdsBuffer.count)))
@@ -133,6 +154,37 @@ public func validateIds(ids: [Int64]) throws {
                 throw FfiError(message: "BoltFFI rejected the call arguments")
             }
             throw boltffiDecodeOwnedBuf(boltffiError.ptr, Int(boltffiError.len)) { boltffiErrorReader in ValidationError(rawValue: boltffiErrorReader.readI32())! }
+        }
+    }
+}
+
+public func validateMutableSlice(ids: inout [Int64]) throws {
+    _ = try ids.withUnsafeMutableBufferPointer { boltffiIdsBuffer in
+        let boltffiFallible = boltffi_function_4demo22validate_mutable_slice(FfiSpanMut(ptr: UnsafeMutableRawPointer(boltffiIdsBuffer.baseAddress)?.assumingMemoryBound(to: UInt8.self), len: UInt(boltffiIdsBuffer.count)))
+        if boltffiFallible.outcome != 0 {
+            let boltffiError = boltffiFallible.error
+            defer { boltffi_free_buf(boltffiError) }
+            guard boltffiFallible.outcome == 1 else {
+                throw FfiError(message: "BoltFFI rejected the call arguments")
+            }
+            throw boltffiDecodeOwnedBuf(boltffiError.ptr, Int(boltffiError.len)) { boltffiErrorReader in ValidationError(rawValue: boltffiErrorReader.readI32())! }
+        }
+    }
+}
+
+public func validateNames(ids: [Int64], names: [String]) throws {
+    _ = try ids.withUnsafeBufferPointer { boltffiIdsBuffer in
+        let boltffiNamesBytes = boltffiEncode { boltffiNamesWriter in boltffiNamesWriter.writeArray(names) { boltffiNamesWriter, boltffiValue0 in boltffiNamesWriter.writeString(boltffiValue0) } }
+        try boltffiNamesBytes.withUnsafeBufferPointer { boltffiNamesBuffer -> Void in
+            let boltffiFallible = boltffi_function_4demo14validate_names(FfiSpan(ptr: UnsafeRawPointer(boltffiIdsBuffer.baseAddress)?.assumingMemoryBound(to: UInt8.self), len: UInt(boltffiIdsBuffer.count)), FfiSpan(ptr: boltffiNamesBuffer.baseAddress, len: UInt(boltffiNamesBuffer.count)))
+            if boltffiFallible.outcome != 0 {
+                let boltffiError = boltffiFallible.error
+                defer { boltffi_free_buf(boltffiError) }
+                guard boltffiFallible.outcome == 1 else {
+                    throw FfiError(message: "BoltFFI rejected the call arguments")
+                }
+                throw boltffiDecodeOwnedBuf(boltffiError.ptr, Int(boltffiError.len)) { boltffiErrorReader in ValidationError(rawValue: boltffiErrorReader.readI32())! }
+            }
         }
     }
 }
@@ -172,23 +224,6 @@ public func validatePoints(points: [Point]) throws {
     }
 }
 
-public func validateNames(ids: [Int64], names: [String]) throws {
-    _ = try ids.withUnsafeBufferPointer { boltffiIdsBuffer in
-        let boltffiNamesBytes = boltffiEncode { boltffiNamesWriter in boltffiNamesWriter.writeArray(names) { boltffiNamesWriter, boltffiValue0 in boltffiNamesWriter.writeString(boltffiValue0) } }
-        try boltffiNamesBytes.withUnsafeBufferPointer { boltffiNamesBuffer -> Void in
-            let boltffiFallible = boltffi_function_4demo14validate_names(FfiSpan(ptr: UnsafeRawPointer(boltffiIdsBuffer.baseAddress)?.assumingMemoryBound(to: UInt8.self), len: UInt(boltffiIdsBuffer.count)), FfiSpan(ptr: boltffiNamesBuffer.baseAddress, len: UInt(boltffiNamesBuffer.count)))
-            if boltffiFallible.outcome != 0 {
-                let boltffiError = boltffiFallible.error
-                defer { boltffi_free_buf(boltffiError) }
-                guard boltffiFallible.outcome == 1 else {
-                    throw FfiError(message: "BoltFFI rejected the call arguments")
-                }
-                throw boltffiDecodeOwnedBuf(boltffiError.ptr, Int(boltffiError.len)) { boltffiErrorReader in ValidationError(rawValue: boltffiErrorReader.readI32())! }
-            }
-        }
-    }
-}
-
 public func validateSlice(ids: [Int64]) throws {
     _ = try ids.withUnsafeBufferPointer { boltffiIdsBuffer in
         let boltffiFallible = boltffi_function_4demo14validate_slice(FfiSpan(ptr: UnsafeRawPointer(boltffiIdsBuffer.baseAddress)?.assumingMemoryBound(to: UInt8.self), len: UInt(boltffiIdsBuffer.count)))
@@ -200,40 +235,5 @@ public func validateSlice(ids: [Int64]) throws {
             }
             throw boltffiDecodeOwnedBuf(boltffiError.ptr, Int(boltffiError.len)) { boltffiErrorReader in ValidationError(rawValue: boltffiErrorReader.readI32())! }
         }
-    }
-}
-
-public func validateMutableSlice(ids: inout [Int64]) throws {
-    _ = try ids.withUnsafeMutableBufferPointer { boltffiIdsBuffer in
-        let boltffiFallible = boltffi_function_4demo22validate_mutable_slice(FfiSpanMut(ptr: UnsafeMutableRawPointer(boltffiIdsBuffer.baseAddress)?.assumingMemoryBound(to: UInt8.self), len: UInt(boltffiIdsBuffer.count)))
-        if boltffiFallible.outcome != 0 {
-            let boltffiError = boltffiFallible.error
-            defer { boltffi_free_buf(boltffiError) }
-            guard boltffiFallible.outcome == 1 else {
-                throw FfiError(message: "BoltFFI rejected the call arguments")
-            }
-            throw boltffiDecodeOwnedBuf(boltffiError.ptr, Int(boltffiError.len)) { boltffiErrorReader in ValidationError(rawValue: boltffiErrorReader.readI32())! }
-        }
-    }
-}
-
-public func countIds(ids: [Int64]) throws -> UInt64 {
-    return try ids.withUnsafeBufferPointer { boltffiIdsBuffer in
-        let boltffiFallible = boltffi_function_4demo9count_ids(FfiSpan(ptr: UnsafeRawPointer(boltffiIdsBuffer.baseAddress)?.assumingMemoryBound(to: UInt8.self), len: UInt(boltffiIdsBuffer.count)))
-        if boltffiFallible.outcome != 0 {
-            let boltffiError = boltffiFallible.error
-            defer { boltffi_free_buf(boltffiError) }
-            guard boltffiFallible.outcome == 1 else {
-                throw FfiError(message: "BoltFFI rejected the call arguments")
-            }
-            throw boltffiDecodeOwnedBuf(boltffiError.ptr, Int(boltffiError.len)) { boltffiErrorReader in ValidationError(rawValue: boltffiErrorReader.readI32())! }
-        }
-        return boltffiFallible.success
-    }
-}
-
-public func discardIds(ids: [Int64]) {
-    _ = ids.withUnsafeBufferPointer { boltffiIdsBuffer in
-        boltffi_function_4demo11discard_ids(FfiSpan(ptr: UnsafeRawPointer(boltffiIdsBuffer.baseAddress)?.assumingMemoryBound(to: UInt8.self), len: UInt(boltffiIdsBuffer.count)))
     }
 }

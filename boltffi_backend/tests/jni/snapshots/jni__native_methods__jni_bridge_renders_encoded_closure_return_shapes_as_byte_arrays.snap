@@ -15,8 +15,8 @@ typedef struct {
     void *context;
     void (*release)(void *);
 } FfiClosure_ToOptI32;
-FfiStatus boltffi_function_4demo11install_vec(FfiClosure_ToVecU32 callback);
 FfiStatus boltffi_function_4demo14install_option(FfiClosure_ToOptI32 callback);
+FfiStatus boltffi_function_4demo11install_vec(FfiClosure_ToVecU32 callback);
 
 ===== jni/jni_glue.c =====
 <jni source includes>
@@ -233,10 +233,10 @@ JNIEXPORT void JNICALL JNI_OnUnload(JavaVM *vm, void *reserved) {
     boltffi_jni_error_buffer_class = NULL;
 }
 
-JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14demo11install_1vec(JNIEnv *env, jclass cls, jlong callback) {
+JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14demo14install_1option(JNIEnv *env, jclass cls, jlong callback) {
     (void)cls;
 
-    FfiStatus __boltffi_status = boltffi_function_4demo11install_vec((FfiClosure_ToVecU32){ .call = boltffi_jni____closure__to_vec_u32_call, .context = (void *)callback, .release = boltffi_jni____closure__to_vec_u32_release });
+    FfiStatus __boltffi_status = boltffi_function_4demo14install_option((FfiClosure_ToOptI32){ .call = boltffi_jni____closure__to_opt_i32_call, .context = (void *)callback, .release = boltffi_jni____closure__to_opt_i32_release });
 
     if (__boltffi_status.code != 0) {
         boltffi_jni_throw_status(env, __boltffi_status);
@@ -246,10 +246,10 @@ JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14demo11in
     return;
 }
 
-JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14demo14install_1option(JNIEnv *env, jclass cls, jlong callback) {
+JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14demo11install_1vec(JNIEnv *env, jclass cls, jlong callback) {
     (void)cls;
 
-    FfiStatus __boltffi_status = boltffi_function_4demo14install_option((FfiClosure_ToOptI32){ .call = boltffi_jni____closure__to_opt_i32_call, .context = (void *)callback, .release = boltffi_jni____closure__to_opt_i32_release });
+    FfiStatus __boltffi_status = boltffi_function_4demo11install_vec((FfiClosure_ToVecU32){ .call = boltffi_jni____closure__to_vec_u32_call, .context = (void *)callback, .release = boltffi_jni____closure__to_vec_u32_release });
 
     if (__boltffi_status.code != 0) {
         boltffi_jni_throw_status(env, __boltffi_status);

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["boltffi", "boltffi_core", "boltffi_macros", "boltffi_bindgen", "boltffi_cli", "boltffi_ast", "boltffi_binding", "boltffi_backend", "boltffi_scan", "boltffi_testing", "boltffi_verify", "boltffi_tests", "boltffi_diagnostics", "runtime/dart"]
+members = ["boltffi", "boltffi_core", "boltffi_macros", "boltffi_bindgen", "boltffi_cli", "boltffi_ast", "boltffi_binding", "boltffi_backend", "boltffi_scan", "boltffi_testing", "boltffi_test_source", "boltffi_verify", "boltffi_tests", "boltffi_diagnostics", "runtime/dart"]
 exclude = [
   "benchmarks/adapters/uniffi",
   "examples/demo",
@@ -25,6 +25,7 @@ boltffi_binding = { version = "0.32.1", path = "boltffi_binding" }
 boltffi_backend = { version = "0.32.1", path = "boltffi_backend" }
 boltffi_scan = { version = "0.32.1", path = "boltffi_scan" }
 boltffi_testing = { path = "boltffi_testing" }
+boltffi_test_source = { path = "boltffi_test_source" }
 boltffi_verify = { version = "0.32.1", path = "boltffi_verify" }
 boltffi_dart_runtime = { version = "0.32.1", path = "runtime/dart" }
 serde = { version = "1.0", features = ["derive"] }
