@@ -1,7 +1,10 @@
 use core::marker::PhantomData;
+#[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
 use core::ptr::NonNull;
 
-use super::{Crossing, CrossingMut, CrossingRef, LendingRef, Rejected, kind, present};
+#[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
+use super::present;
+use super::{Crossing, CrossingMut, CrossingRef, LendingRef, Rejected, kind};
 
 /// A number or `bool` that crosses as itself, in every position.
 ///
