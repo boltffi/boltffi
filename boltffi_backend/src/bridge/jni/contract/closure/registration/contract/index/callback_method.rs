@@ -23,38 +23,18 @@ impl ClosureRegistrationIndex {
         returned_callback: bool,
         callbacks: &[c::Callback],
     ) -> Result<Self> {
-        method.parameter_groups().iter().try_fold(
+        let mut index = method.parameter_groups().iter().try_fold(
             self,
             |mut index, group| -> Result<ClosureRegistrationIndex> {
-                index.insert_callback_group(class, method, group, returned_callback, callbacks)?;
+                if let c::ParameterGroup::Closure(closure) = group {
+                    index.insert_closure(class, closure.call(), true, callbacks)?;
+                }
                 Ok(index)
             },
-        )
-    }
-
-    fn insert_callback_group(
-        &mut self,
-        class: &JvmClassPath,
-        method: &c::CallbackSlot,
-        group: &c::ParameterGroup,
-        returned_callback: bool,
-        callbacks: &[c::Callback],
-    ) -> Result<()> {
-        match group {
-            c::ParameterGroup::Closure(closure) => {
-                self.insert_closure_parameter(
-                    class,
-                    method.parameter(closure.call()).ty(),
-                    closure,
-                    true,
-                    callbacks,
-                )?;
-            }
-            c::ParameterGroup::ClosureReturn(returned) => {
-                self.insert_closure_return(class, returned, returned_callback, callbacks)?;
-            }
-            _ => {}
+        )?;
+        if let Some(returned) = method.returned_closure() {
+            index.insert_closure(class, returned, returned_callback, callbacks)?;
         }
-        Ok(())
+        Ok(index)
     }
 }

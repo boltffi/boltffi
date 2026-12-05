@@ -8,6 +8,7 @@
 //! handle, and the foreign-type association used to move between the Rust-facing
 //! callback type and its generated wrapper.
 
+mod error;
 mod foreign;
 mod handle;
 mod native;
@@ -15,9 +16,11 @@ mod ownership;
 #[cfg(target_arch = "wasm32")]
 mod wasm;
 
+pub use error::{
+    CallbackErrorOf, ClassifiedCallbackError, ClassifyCallbackError, DeclaredCallbackError,
+};
 pub use foreign::{
-    CallbackForeignType, CallbackLocalHandle, CallbackMarker, ClassHandle, callback_arc,
-    callback_box,
+    CallbackForeignType, CallbackLocalHandle, CallbackMarker, callback_arc, callback_box,
 };
 pub use handle::CallbackHandle;
 pub use native::NativeCallbackOwner;

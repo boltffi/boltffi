@@ -19,30 +19,21 @@ public struct FfiError: Error {
 }
 
 public func makeCounter() -> (UInt32) -> UInt32 {
-    struct BoltFFIReturnedClosureU32ToU32 {
-        var invoke: (@convention(c) (UnsafeMutableRawPointer?, UInt32) -> UInt32)? = nil
-        var context: UnsafeMutableRawPointer? = nil
-        var release: (@convention(c) (UnsafeMutableRawPointer?) -> Void)? = nil
-    }
-    final class BoltFFIReturnedClosureU32ToU32Owner {
-        var storage: BoltFFIReturnedClosureU32ToU32
-        init(_ storage: BoltFFIReturnedClosureU32ToU32) {
-            self.storage = storage
+    final class BoltFFIReturnedClosureU32ToU32 {
+        var closure: FfiClosure_U32ToU32
+        init(_ closure: FfiClosure_U32ToU32) {
+            self.closure = closure
         }
         deinit {
-            storage.release?(storage.context)
+            closure.release?(closure.context)
         }
     }
-    var boltffiResult: BoltFFIReturnedClosureU32ToU32 = BoltFFIReturnedClosureU32ToU32()
-    let boltffiClosureStatus = boltffi_function_4demo12make_counter(&boltffiResult)
-    guard boltffiClosureStatus.code == 0 else {
-        fatalError("returned closure registration failed with code \(boltffiClosureStatus.code)")
-    }
-    let boltffiResultOwner = BoltFFIReturnedClosureU32ToU32Owner(boltffiResult)
+    let boltffiResult = boltffi_function_4demo12make_counter()
+    let boltffiResultOwner = BoltFFIReturnedClosureU32ToU32(boltffiResult)
     return { arg0 in
-        guard let boltffiClosureInvoke = boltffiResultOwner.storage.invoke else {
+        guard let boltffiClosureInvoke = boltffiResultOwner.closure.call else {
             fatalError("returned closure was released")
         }
-        return boltffiClosureInvoke(boltffiResultOwner.storage.context, arg0)
+        return boltffiClosureInvoke(boltffiResultOwner.closure.context, arg0)
     }
 }

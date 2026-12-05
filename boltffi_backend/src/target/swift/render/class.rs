@@ -177,7 +177,6 @@ impl ClassHandle {
         match self.presence {
             HandlePresence::Required => self.ty.clone(),
             HandlePresence::Nullable => self.ty.clone().optional(),
-            _ => self.ty.clone(),
         }
     }
 
@@ -188,7 +187,6 @@ impl ClassHandle {
                 Expression::member(Expression::new(format!("{value}?")), "handle"),
                 Self::empty(),
             ),
-            _ => value,
         }
     }
 
@@ -206,7 +204,6 @@ impl ClassHandle {
                 Expression::nil(),
                 wrapped,
             ),
-            _ => wrapped,
         }
     }
 
@@ -222,7 +219,6 @@ impl ClassHandle {
                 ]
                 .join("\n"))
             }
-            _ => Ok(Statement::returns(self.wrap(handle)).indented(indent)),
         }
     }
 

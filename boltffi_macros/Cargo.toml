@@ -25,6 +25,7 @@ serde_json = { workspace = true, features = ["raw_value"] }
 
 [dev-dependencies]
 boltffi_test_source.workspace = true
+boltffi_testing.workspace = true
 
 [lints]
 workspace = true

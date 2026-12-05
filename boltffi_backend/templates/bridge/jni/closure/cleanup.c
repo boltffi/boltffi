@@ -13,6 +13,11 @@
         (*env)->DeleteLocalRef(env, {{ record.array }});
     }
 {%- endfor %}
+{%- for option in closure.option_arrays %}
+    if ({{ option.array }} != NULL) {
+        (*env)->DeleteLocalRef(env, {{ option.array }});
+    }
+{%- endfor %}
 {%- for handle in closure.closure_handles %}
     {{ handle.handle_release }}({{ handle.handle }});
 {%- endfor %}

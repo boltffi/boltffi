@@ -1,6 +1,7 @@
-#[cfg(feature = "chrono")]
-use chrono::{DateTime, Utc};
-use std::time::{Duration, SystemTime};
+#[cfg(feature = "duration")]
+use std::time::Duration;
+#[cfg(feature = "system-time")]
+use std::time::SystemTime;
 #[cfg(feature = "url")]
 use url::Url;
 #[cfg(feature = "uuid")]
@@ -13,10 +14,10 @@ pub(crate) enum FixedWireShape {
     },
     Bool,
     PointerInteger,
+    #[cfg(feature = "duration")]
     Duration,
+    #[cfg(feature = "system-time")]
     SystemTime,
-    #[cfg(feature = "chrono")]
-    DateTimeUtc,
     #[cfg(feature = "uuid")]
     Uuid,
     Unit,
@@ -28,9 +29,10 @@ impl FixedWireShape {
             Self::Primitive { bytes } => bytes,
             Self::Bool => 1,
             Self::PointerInteger => 8,
-            Self::Duration | Self::SystemTime => 12,
-            #[cfg(feature = "chrono")]
-            Self::DateTimeUtc => 12,
+            #[cfg(feature = "duration")]
+            Self::Duration => 12,
+            #[cfg(feature = "system-time")]
+            Self::SystemTime => 12,
             #[cfg(feature = "uuid")]
             Self::Uuid => 16,
             Self::Unit => 0,
@@ -104,10 +106,12 @@ impl WireShape for String {
     const LAYOUT: WireLayout = WireLayout::Variable(VariableWireShape::Utf8String);
 }
 
+#[cfg(feature = "duration")]
 impl WireShape for Duration {
     const LAYOUT: WireLayout = WireLayout::Fixed(FixedWireShape::Duration);
 }
 
+#[cfg(feature = "system-time")]
 impl WireShape for SystemTime {
     const LAYOUT: WireLayout = WireLayout::Fixed(FixedWireShape::SystemTime);
 }
@@ -120,11 +124,6 @@ impl WireShape for Uuid {
 #[cfg(feature = "url")]
 impl WireShape for Url {
     const LAYOUT: WireLayout = WireLayout::Variable(VariableWireShape::Url);
-}
-
-#[cfg(feature = "chrono")]
-impl WireShape for DateTime<Utc> {
-    const LAYOUT: WireLayout = WireLayout::Fixed(FixedWireShape::DateTimeUtc);
 }
 
 impl<T> WireShape for Option<T> {

@@ -10,10 +10,10 @@ typedef uint32_t ___Message;
 #define MESSAGE_NAMED ((___Message)2)
 typedef uint32_t ___Shape;
 #define SHAPE_LABEL ((___Shape)0)
-FfiBuf_u8 boltffi_function_4demo10echo_bytes(const uint8_t *bytes_ptr, uintptr_t bytes_len);
-FfiBuf_u8 boltffi_function_4demo12echo_message(const uint8_t *message_ptr, uintptr_t message_len);
-FfiBuf_u8 boltffi_function_4demo11keep_person(const uint8_t *person_ptr, uintptr_t person_len);
-FfiBuf_u8 boltffi_function_4demo10keep_shape(const uint8_t *shape_ptr, uintptr_t shape_len);
+FfiBuf_u8 boltffi_function_4demo10echo_bytes(FfiSpan bytes);
+FfiBuf_u8 boltffi_function_4demo12echo_message(FfiSpan message);
+FfiBuf_u8 boltffi_function_4demo11keep_person(FfiSpan person);
+FfiBuf_u8 boltffi_function_4demo10keep_shape(FfiSpan shape);
 
 ===== jni/jni_glue.c =====
 <jni source includes>
@@ -55,7 +55,7 @@ JNIEXPORT jbyteArray JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14de
     }
 
     (void)env;
-    FfiBuf_u8 __boltffi_result = boltffi_function_4demo10echo_bytes((const uint8_t *)__boltffi_bytes_ptr, (uintptr_t)__boltffi_bytes_len);
+    FfiBuf_u8 __boltffi_result = boltffi_function_4demo10echo_bytes(boltffi_span((const uint8_t *)__boltffi_bytes_ptr, (uintptr_t)__boltffi_bytes_len));
 
     return boltffi_jni_buffer_to_byte_array(env, __boltffi_result);
 __boltffi_error:
@@ -72,7 +72,7 @@ JNIEXPORT jbyteArray JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14de
     }
 
     (void)env;
-    FfiBuf_u8 __boltffi_result = boltffi_function_4demo12echo_message((const uint8_t *)__boltffi_message_ptr, (uintptr_t)__boltffi_message_len);
+    FfiBuf_u8 __boltffi_result = boltffi_function_4demo12echo_message(boltffi_span((const uint8_t *)__boltffi_message_ptr, (uintptr_t)__boltffi_message_len));
 
     return boltffi_jni_buffer_to_byte_array(env, __boltffi_result);
 __boltffi_error:
@@ -89,7 +89,7 @@ JNIEXPORT jbyteArray JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14de
     }
 
     (void)env;
-    FfiBuf_u8 __boltffi_result = boltffi_function_4demo11keep_person((const uint8_t *)__boltffi_person_ptr, (uintptr_t)__boltffi_person_len);
+    FfiBuf_u8 __boltffi_result = boltffi_function_4demo11keep_person(boltffi_span((const uint8_t *)__boltffi_person_ptr, (uintptr_t)__boltffi_person_len));
 
     return boltffi_jni_buffer_to_byte_array(env, __boltffi_result);
 __boltffi_error:
@@ -106,7 +106,7 @@ JNIEXPORT jbyteArray JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14de
     }
 
     (void)env;
-    FfiBuf_u8 __boltffi_result = boltffi_function_4demo10keep_shape((const uint8_t *)__boltffi_shape_ptr, (uintptr_t)__boltffi_shape_len);
+    FfiBuf_u8 __boltffi_result = boltffi_function_4demo10keep_shape(boltffi_span((const uint8_t *)__boltffi_shape_ptr, (uintptr_t)__boltffi_shape_len));
 
     return boltffi_jni_buffer_to_byte_array(env, __boltffi_result);
 __boltffi_error:

@@ -1,17 +1,19 @@
-use boltffi_ast::{FieldDef, MethodDef, Path as SourcePath, RecordDef, TypeExpr};
-use boltffi_binding::{
-    CanonicalName, CodecNode, DirectRecordDecl, EncodedFieldDecl, EncodedRecordDecl, ExecutionDecl,
-    FieldKey, Native, Receive, RecordDecl, SourcePosition, Wasm32, WritePlan,
-};
+use boltffi_ast::{FieldDef, RecordDef, ReprItem};
+use boltffi_binding::{CanonicalName, EncodedFieldDecl, FieldKey, RecordDecl, SourcePosition};
 use proc_macro2::TokenStream;
 use quote::quote;
-use syn::{Ident, Type};
+use syn::Type;
 
 use crate::expansion::{
     contract::{DeclarationPair, Expansion},
+    crossing::{record_fields, record_repr},
     error::Error,
     rust_api,
-    wrapper::{self, associated_fn, encoded, export, names},
+    wrapper::{
+        encoded,
+        export::{Export, ExportSurface},
+        names,
+    },
 };
 
 pub struct Record<'expansion, 'lowered, S: boltffi_binding::SurfaceLower> {
@@ -19,46 +21,9 @@ pub struct Record<'expansion, 'lowered, S: boltffi_binding::SurfaceLower> {
     expansion: &'expansion Expansion<'lowered, S>,
 }
 
-#[derive(Clone, Copy)]
-struct Direct<'expansion, 'lowered, S: boltffi_binding::SurfaceLower> {
-    source: &'lowered RecordDef,
-    binding: &'lowered DirectRecordDecl<S>,
-    expansion: &'expansion Expansion<'lowered, S>,
-}
-
-#[derive(Clone, Copy)]
-struct Encoded<'expansion, 'lowered, S: boltffi_binding::SurfaceLower> {
-    source: &'lowered RecordDef,
-    binding: &'lowered EncodedRecordDecl<S>,
-    expansion: &'expansion Expansion<'lowered, S>,
-}
-
-struct EncodedField<'expansion, 'lowered, S: boltffi_binding::SurfaceLower> {
+struct EncodedField<'lowered> {
     source: &'lowered FieldDef,
     binding: &'lowered EncodedFieldDecl,
-    expansion: &'expansion Expansion<'lowered, S>,
-}
-
-struct EncodedFieldTokens {
-    fixed_size_check: TokenStream,
-    fixed_size: TokenStream,
-    wire_size: TokenStream,
-    encode_to: TokenStream,
-    decode_from: TokenStream,
-    initializer: Ident,
-}
-
-struct RecordOwner<'lowered> {
-    source: &'lowered RecordDef,
-    record: TokenStream,
-    rust_type: Type,
-    receiver: ReceiverKind<'lowered>,
-}
-
-#[derive(Clone, Copy)]
-enum ReceiverKind<'lowered> {
-    Direct,
-    Encoded { codec: &'lowered WritePlan },
 }
 
 impl<'expansion, 'lowered, S: boltffi_binding::SurfaceLower> Record<'expansion, 'lowered, S> {
@@ -70,728 +35,188 @@ impl<'expansion, 'lowered, S: boltffi_binding::SurfaceLower> Record<'expansion, 
     }
 
     pub fn render_runtime(self) -> Result<TokenStream, Error> {
-        match self.pair.binding() {
-            RecordDecl::Direct(binding) => Direct {
-                source: self.pair.source(),
-                binding,
-                expansion: self.expansion,
-            }
-            .runtime(),
-            RecordDecl::Encoded(binding) => Encoded {
-                source: self.pair.source(),
-                binding,
-                expansion: self.expansion,
-            }
-            .runtime(),
-            _ => Err(Error::UnsupportedExpansion("unknown record declaration")),
-        }
-    }
-}
-
-impl<'expansion, 'lowered> Record<'expansion, 'lowered, Native> {
-    pub fn render_exports(self, rust_type: Type) -> Result<TokenStream, Error> {
-        match self.pair.binding() {
-            RecordDecl::Direct(binding) => Direct {
-                source: self.pair.source(),
-                binding,
-                expansion: self.expansion,
-            }
-            .exports(rust_type),
-            RecordDecl::Encoded(binding) => Encoded {
-                source: self.pair.source(),
-                binding,
-                expansion: self.expansion,
-            }
-            .exports(rust_type),
-            _ => Err(Error::UnsupportedExpansion("unknown record declaration")),
-        }
-    }
-}
-
-impl<'expansion, 'lowered> Record<'expansion, 'lowered, Wasm32> {
-    pub fn render_exports(self, rust_type: Type) -> Result<TokenStream, Error> {
-        match self.pair.binding() {
-            RecordDecl::Direct(binding) => Direct {
-                source: self.pair.source(),
-                binding,
-                expansion: self.expansion,
-            }
-            .exports(rust_type),
-            RecordDecl::Encoded(binding) => Encoded {
-                source: self.pair.source(),
-                binding,
-                expansion: self.expansion,
-            }
-            .exports(rust_type),
-            _ => Err(Error::UnsupportedExpansion("unknown record declaration")),
-        }
-    }
-}
-
-impl<'expansion, 'lowered, S: boltffi_binding::SurfaceLower> Direct<'expansion, 'lowered, S> {
-    fn runtime(self) -> Result<TokenStream, Error> {
-        let record = names::SourceSpelling::new(&self.source.name)
-            .ident("source record name is not a Rust identifier")?;
-        let layout = LayoutCheck::new(
-            self.binding.layout().size().get(),
-            self.binding.layout().alignment().get(),
-        )?;
-        let size = layout.size();
-        let alignment = layout.alignment();
-        let field_offsets = self
-            .source
+        self.require_supported_fields()?;
+        let source = self.pair.source();
+        let record = names::source(&source.name, "source record name is not a Rust identifier")?;
+        let crossing = quote! { ::boltffi::__private::crossing };
+        let wire = quote! { ::boltffi::__private::wire };
+        let repr = record_repr(source);
+        let field_layouts = record_fields(source)?;
+        let packed = source
+            .repr
+            .items
+            .iter()
+            .any(|item| matches!(item, ReprItem::Packed(_)))
+            .then(|| {
+                quote! {
+                    const _: () = ::core::assert!(
+                        <#record as #crossing::DeclaredRecord>::CROSSES_AS_MEMORY,
+                        "#[data] supports repr(packed) only when packing leaves the repr(C) layout unchanged; remove the packed modifier"
+                    );
+                }
+            });
+        let field_idents = source
             .fields
             .iter()
-            .zip(self.binding.layout().fields())
-            .map(|(source, field)| {
-                let ident = names::SourceSpelling::new(&source.name)
-                    .ident("source record field name is not a Rust identifier")?;
-                let offset = LayoutCheck::bytes(field.offset().get())?;
-                Ok(quote! {
-                    const _: [(); #offset] = [(); ::core::mem::offset_of!(#record, #ident)];
-                })
+            .map(|field| names::source(&field.name, "source field name is not a Rust identifier"))
+            .collect::<Result<Vec<_>, Error>>()?;
+        let field_types = source
+            .fields
+            .iter()
+            .map(|field| {
+                rust_api::IncomingEncodedType::new(&field.type_expr).require_supported()?;
+                Ok(rust_api::TypeTokens::new(&field.type_expr)?.into_type())
             })
             .collect::<Result<Vec<_>, Error>>()?;
+        let decoded_lengths = field_idents
+            .iter()
+            .map(|field| names::derived(field, "used"))
+            .collect::<Vec<_>>();
+        let field_positions = 0..field_idents.len();
+        let declared = quote! { <#record as #crossing::DeclaredRecord> };
         Ok(quote! {
-            const _: [(); #size] = [(); ::core::mem::size_of::<#record>()];
-            const _: [(); 0] = [(); #alignment % ::core::mem::align_of::<#record>()];
-            #(#field_offsets)*
-
-            unsafe impl ::boltffi::__private::Passable for #record {
-                type In = #record;
-                type Out = #record;
-
-                unsafe fn unpack(input: #record) -> Self {
-                    input
-                }
-
-                fn pack(self) -> #record {
-                    self
-                }
+            unsafe impl #crossing::DeclaredRecord for #record {
+                const REPR: &'static [#crossing::Repr] = #repr;
+                const FIELDS: &'static [::core::option::Option<#crossing::FieldLayout>] =
+                    #field_layouts;
             }
 
-            unsafe impl ::boltffi::__private::wire::Blittable for #record {}
+            const _: () = {
+                fn copied<Record, Decision: #crossing::Copied<Record>>() {}
+                let _ = copied::<#record, #crossing::Decided<{ #declared::CROSSES_AS_MEMORY }>>;
+            };
 
-            impl ::boltffi::__private::wire::WireEncode for #record {
-                const ENCODING_KIND: ::boltffi::__private::wire::WireEncodingKind =
-                    ::boltffi::__private::wire::WireEncodingKind::Blittable;
+            #packed
+
+            const _: () = if let ::core::option::Option::Some(memory) = #declared::MEMORY {
+                ::core::assert!(
+                    ::core::mem::size_of::<#record>() as u64 == memory.size(),
+                    "BoltFFI: the record's memory is not the size foreign code reads"
+                );
+                ::core::assert!(
+                    memory.alignment() % ::core::mem::align_of::<#record>() as u64 == 0,
+                    "BoltFFI: the record's memory is not aligned the way foreign code reads it"
+                );
+                #(
+                    ::core::assert!(
+                        ::core::matches!(
+                            memory.offset(#field_positions),
+                            ::core::option::Option::Some(offset)
+                                if offset == ::core::mem::offset_of!(#record, #field_idents) as u64
+                        ),
+                        "BoltFFI: a field of the record is not where foreign code reads it"
+                    );
+                )*
+            };
+
+            impl #wire::WireEncode for #record {
+                const ENCODING_KIND: #wire::WireEncodingKind = if #declared::CROSSES_AS_MEMORY {
+                    #wire::WireEncodingKind::Blittable
+                } else {
+                    #wire::WireEncodingKind::General
+                };
 
                 fn is_fixed_size() -> bool {
-                    true
+                    #declared::CROSSES_AS_MEMORY
+                        || (true #(&& <#field_types as #wire::WireEncode<_>>::is_fixed_size())*)
                 }
 
                 fn fixed_size() -> Option<usize> {
-                    Some(::core::mem::size_of::<Self>())
+                    if #declared::CROSSES_AS_MEMORY {
+                        return Some(::core::mem::size_of::<Self>());
+                    }
+                    <Self as #wire::WireEncode>::is_fixed_size().then(|| {
+                        0 #(+ <#field_types as #wire::WireEncode<_>>::fixed_size().unwrap_or(0))*
+                    })
                 }
 
                 fn wire_size(&self) -> usize {
-                    ::core::mem::size_of::<Self>()
+                    <Self as #wire::WireEncode>::fixed_size().unwrap_or_else(|| {
+                        0 #(+ #wire::WireEncode::<_>::wire_size(&self.#field_idents))*
+                    })
                 }
 
                 fn encode_to(&self, buffer: &mut [u8]) -> usize {
-                    <Self as ::boltffi::__private::wire::Blittable>::encode_value(self, buffer)
-                }
-            }
-
-            impl ::boltffi::__private::wire::WireDecode for #record {
-                fn decode_from(buffer: &[u8]) -> ::boltffi::__private::wire::DecodeResult<Self> {
-                    match <Self as ::boltffi::__private::wire::Blittable>::decode_value(buffer) {
-                        Some(value) => Ok((value, ::core::mem::size_of::<Self>())),
-                        None => Err(::boltffi::__private::wire::DecodeError::BufferTooSmall),
+                    if #declared::CROSSES_AS_MEMORY {
+                        return #declared::encode_memory(self, buffer);
                     }
-                }
-            }
-
-            impl ::boltffi::__private::VecTransport for #record {
-                #[inline]
-                fn pack_vec(values: Vec<#record>) -> ::boltffi::__private::FfiBuf {
-                    ::boltffi::__private::FfiBuf::from_vec(values)
-                }
-
-                #[inline]
-                unsafe fn unpack_vec(pointer: *const u8, byte_len: usize) -> Vec<#record> {
-                    if byte_len == 0 {
-                        return Vec::new();
-                    }
-                    let element_count = byte_len / ::core::mem::size_of::<#record>();
-                    unsafe {
-                        ::core::slice::from_raw_parts(pointer as *const #record, element_count)
-                    }
-                    .to_vec()
-                }
-            }
-        })
-    }
-}
-
-impl<'expansion, 'lowered> Direct<'expansion, 'lowered, Native> {
-    fn exports(self, rust_type: Type) -> Result<TokenStream, Error> {
-        associated_fn::AssociatedFunctions::new(
-            RecordOwner {
-                source: self.source,
-                record: quote! { #rust_type },
-                rust_type,
-                receiver: ReceiverKind::Direct,
-            },
-            self.binding.initializers(),
-            self.binding.methods(),
-            self.expansion,
-        )
-        .render()
-    }
-}
-
-impl<'expansion, 'lowered> Direct<'expansion, 'lowered, Wasm32> {
-    fn exports(self, rust_type: Type) -> Result<TokenStream, Error> {
-        associated_fn::AssociatedFunctions::new(
-            RecordOwner {
-                source: self.source,
-                record: quote! { #rust_type },
-                rust_type,
-                receiver: ReceiverKind::Direct,
-            },
-            self.binding.initializers(),
-            self.binding.methods(),
-            self.expansion,
-        )
-        .render()
-    }
-}
-
-impl<'expansion, 'lowered, S: boltffi_binding::SurfaceLower> Encoded<'expansion, 'lowered, S> {
-    fn runtime(self) -> Result<TokenStream, Error> {
-        let record = names::SourceSpelling::new(&self.source.name)
-            .ident("source record name is not a Rust identifier")?;
-        let fields = self.fields()?;
-        let wire_sizes = fields
-            .iter()
-            .map(|field| &field.wire_size)
-            .collect::<Vec<_>>();
-        let fixed_size_checks = fields
-            .iter()
-            .map(|field| &field.fixed_size_check)
-            .collect::<Vec<_>>();
-        let fixed_sizes = fields
-            .iter()
-            .map(|field| &field.fixed_size)
-            .collect::<Vec<_>>();
-        let encoders = fields
-            .iter()
-            .map(|field| &field.encode_to)
-            .collect::<Vec<_>>();
-        let decoders = fields
-            .iter()
-            .map(|field| &field.decode_from)
-            .collect::<Vec<_>>();
-        let initializers = fields
-            .iter()
-            .map(|field| &field.initializer)
-            .collect::<Vec<_>>();
-        Ok(quote! {
-            unsafe impl ::boltffi::__private::WirePassable for #record {}
-
-            impl ::boltffi::__private::wire::WireEncode for #record {
-                fn is_fixed_size() -> bool {
-                    true #(&& #fixed_size_checks)*
-                }
-
-                fn fixed_size() -> Option<usize> {
-                    <Self as ::boltffi::__private::wire::WireEncode>::is_fixed_size()
-                        .then(|| 0 #(+ #fixed_sizes)*)
-                }
-
-                fn wire_size(&self) -> usize {
-                    <Self as ::boltffi::__private::wire::WireEncode>::fixed_size()
-                        .unwrap_or_else(|| 0 #(+ #wire_sizes)*)
-                }
-
-                fn encode_to(&self, buffer: &mut [u8]) -> usize {
                     let mut __boltffi_offset = 0usize;
-                    #(#encoders)*
+                    #(
+                        __boltffi_offset += #wire::WireEncode::<_>::encode_to(
+                            &self.#field_idents,
+                            &mut buffer[__boltffi_offset..]
+                        );
+                    )*
                     __boltffi_offset
                 }
             }
 
-            impl ::boltffi::__private::wire::WireDecode for #record {
-                fn decode_from(buffer: &[u8]) -> ::boltffi::__private::wire::DecodeResult<Self> {
+            impl #wire::WireDecode for #record {
+                fn decode_from(buffer: &[u8]) -> #wire::DecodeResult<Self> {
+                    if #declared::CROSSES_AS_MEMORY {
+                        return #declared::decode_memory(buffer)
+                            .map(|record| (record, ::core::mem::size_of::<Self>()))
+                            .ok_or(#wire::DecodeError::BufferTooSmall);
+                    }
                     let mut __boltffi_offset = 0usize;
-                    #(#decoders)*
-                    Ok((Self { #(#initializers),* }, __boltffi_offset))
-                }
-            }
-
-            impl ::boltffi::__private::VecTransport for #record {
-                #[inline]
-                fn pack_vec(values: Vec<#record>) -> ::boltffi::__private::FfiBuf {
-                    ::boltffi::__private::FfiBuf::wire_encode(&values)
-                }
-
-                #[inline]
-                unsafe fn unpack_vec(pointer: *const u8, byte_len: usize) -> Vec<#record> {
-                    let bytes = if byte_len == 0 {
-                        &[]
-                    } else {
-                        unsafe { ::core::slice::from_raw_parts(pointer, byte_len) }
-                    };
-                    ::boltffi::__private::wire::decode::<Vec<#record>>(bytes)
-                        .expect("wire decode failed in VecTransport::unpack_vec")
+                    #(
+                        let (#field_idents, #decoded_lengths) =
+                            <#field_types as #wire::WireDecode<_>>::decode_from(
+                                &buffer[__boltffi_offset..]
+                            )?;
+                        __boltffi_offset += #decoded_lengths;
+                    )*
+                    Ok((Self { #(#field_idents),* }, __boltffi_offset))
                 }
             }
         })
     }
 
-    fn fields(&self) -> Result<Vec<EncodedFieldTokens>, Error> {
-        if self.source.fields.len() != self.binding.fields().len() {
+    fn require_supported_fields(&self) -> Result<(), Error> {
+        let source = self.pair.source();
+        match self.pair.binding() {
+            RecordDecl::Direct(_) => Ok(()),
+            RecordDecl::Encoded(binding) => {
+                if source.fields.len() != binding.fields().len() {
+                    return Err(Error::SourceSyntaxMismatch(
+                        "source and binding record field counts differ",
+                    ));
+                }
+                source
+                    .fields
+                    .iter()
+                    .zip(binding.fields())
+                    .enumerate()
+                    .try_for_each(|(position, (source, binding))| {
+                        EncodedField { source, binding }
+                            .require_supported()
+                            .map_err(|error| error.at(SourcePosition::Field(position)))
+                    })
+            }
+        }
+    }
+}
+
+impl<'expansion, 'lowered, S: ExportSurface> Record<'expansion, 'lowered, S> {
+    pub fn render_exports(self, rust_type: Type) -> Result<TokenStream, Error> {
+        Export::associated(
+            rust_api::CallableOwner::Record(self.pair.source()),
+            rust_type,
+            self.pair.binding().initializers(),
+            self.pair.binding().methods(),
+            self.expansion,
+        )
+    }
+}
+
+impl EncodedField<'_> {
+    fn require_supported(self) -> Result<(), Error> {
+        let expected = FieldKey::Named(CanonicalName::from(&self.source.name));
+        if self.binding.key() != &expected {
             return Err(Error::SourceSyntaxMismatch(
-                "source and binding record field counts differ",
+                "source and binding record field keys differ",
             ));
         }
-        self.source
-            .fields
-            .iter()
-            .zip(self.binding.fields())
-            .enumerate()
-            .map(|(position, (source, binding))| {
-                EncodedField {
-                    source,
-                    binding,
-                    expansion: self.expansion,
-                }
-                .tokens()
-                .map_err(|error| error.at(SourcePosition::Field(position)))
-            })
-            .collect()
-    }
-}
-
-impl<'expansion, 'lowered> Encoded<'expansion, 'lowered, Native> {
-    fn exports(self, rust_type: Type) -> Result<TokenStream, Error> {
-        associated_fn::AssociatedFunctions::new(
-            RecordOwner {
-                source: self.source,
-                record: quote! { #rust_type },
-                rust_type,
-                receiver: ReceiverKind::Encoded {
-                    codec: self.binding.write(),
-                },
-            },
-            self.binding.initializers(),
-            self.binding.methods(),
-            self.expansion,
-        )
-        .render()
-    }
-}
-
-impl<'expansion, 'lowered> Encoded<'expansion, 'lowered, Wasm32> {
-    fn exports(self, rust_type: Type) -> Result<TokenStream, Error> {
-        associated_fn::AssociatedFunctions::new(
-            RecordOwner {
-                source: self.source,
-                record: quote! { #rust_type },
-                rust_type,
-                receiver: ReceiverKind::Encoded {
-                    codec: self.binding.write(),
-                },
-            },
-            self.binding.initializers(),
-            self.binding.methods(),
-            self.expansion,
-        )
-        .render()
-    }
-}
-
-impl<'expansion, 'lowered, S: boltffi_binding::SurfaceLower> EncodedField<'expansion, 'lowered, S> {
-    fn tokens(self) -> Result<EncodedFieldTokens, Error> {
-        self.validate_key()?;
-        let field = names::SourceSpelling::new(&self.source.name)
-            .ident("source field name is not a Rust identifier")?;
-        let generated = names::RecordField::new(&field);
-        let decoded = generated.decoded();
-        let used = generated.used();
-        let wire = generated.wire();
-        let rust_type = rust_api::TypeTokens::new(&self.source.type_expr)?.into_type();
-        let codec = self.binding.codec().write().root();
-        encoded::require_runtime_wire(codec)?;
-        rust_api::IncomingEncodedType::new(&self.source.type_expr).require_supported()?;
-        let conversion = encoded::BorrowedOutgoing::new(codec, self.expansion);
-        let (fixed_size_check, fixed_size) = match conversion.has_custom_conversion() {
-            true => (quote! { false }, quote! { 0 }),
-            false => (
-                quote! {
-                    <#rust_type as ::boltffi::__private::wire::WireEncode>::is_fixed_size()
-                },
-                quote! {
-                    <#rust_type as ::boltffi::__private::wire::WireEncode>::fixed_size()
-                        .unwrap_or(0)
-                },
-            ),
-        };
-        let wire_size = self.wire_size(&field, &wire, codec)?;
-        let encode_to = self.encode_to(&field, &wire, codec)?;
-        let decode_from = self.decode_from(&field, &decoded, &used, &rust_type, codec)?;
-        Ok(EncodedFieldTokens {
-            fixed_size_check,
-            fixed_size,
-            wire_size,
-            encode_to,
-            decode_from,
-            initializer: field,
-        })
-    }
-
-    fn validate_key(&self) -> Result<(), Error> {
-        let expected = FieldKey::Named(CanonicalName::from(&self.source.name));
-        if self.binding.key() == &expected {
-            return Ok(());
-        }
-        Err(Error::SourceSyntaxMismatch(
-            "source and binding record field keys differ",
-        ))
-    }
-
-    fn wire_size(
-        &self,
-        field: &Ident,
-        wire: &Ident,
-        codec: &CodecNode,
-    ) -> Result<TokenStream, Error> {
-        let conversion = encoded::BorrowedOutgoing::new(codec, self.expansion);
-        if !conversion.has_custom_conversion() {
-            return Ok(quote! {
-                ::boltffi::__private::wire::WireEncode::wire_size(&self.#field)
-            });
-        }
-        let converted = conversion.convert(quote! { &self.#field })?;
-        Ok(quote! {
-            {
-                let #wire = #converted;
-                ::boltffi::__private::wire::WireEncode::wire_size(&#wire)
-            }
-        })
-    }
-
-    fn encode_to(
-        &self,
-        field: &Ident,
-        wire: &Ident,
-        codec: &CodecNode,
-    ) -> Result<TokenStream, Error> {
-        let conversion = encoded::BorrowedOutgoing::new(codec, self.expansion);
-        let value = match conversion.has_custom_conversion() {
-            true => {
-                let converted = conversion.convert(quote! { &self.#field })?;
-                quote! {
-                    let #wire = #converted;
-                    let __boltffi_written =
-                        ::boltffi::__private::wire::WireEncode::encode_to(
-                            &#wire,
-                            &mut buffer[__boltffi_offset..]
-                        );
-                }
-            }
-            false => quote! {
-                let __boltffi_written =
-                    ::boltffi::__private::wire::WireEncode::encode_to(
-                        &self.#field,
-                        &mut buffer[__boltffi_offset..]
-                    );
-            },
-        };
-        Ok(quote! {
-            {
-                #value
-                __boltffi_offset += __boltffi_written;
-            }
-        })
-    }
-
-    fn decode_from(
-        &self,
-        field: &Ident,
-        decoded: &Ident,
-        used: &Ident,
-        rust_type: &Type,
-        codec: &CodecNode,
-    ) -> Result<TokenStream, Error> {
-        let incoming = encoded::Incoming::new(codec, self.expansion);
-        let decoded_type = incoming
-            .decoded_type()?
-            .unwrap_or_else(|| quote! { #rust_type });
-        let converted = incoming.convert(quote! { #decoded })?;
-        let value = match converted.changed() {
-            true if converted.fallible() => {
-                let converted_value = converted.tokens();
-                quote! {
-                    match #converted_value {
-                        Ok(value) => value,
-                        Err(_) => {
-                            return Err(::boltffi::__private::wire::DecodeError::InvalidValue(
-                                ::boltffi::__private::wire::InvalidWireValue::CustomConversion
-                            ));
-                        }
-                    }
-                }
-            }
-            true => {
-                let converted_value = converted.tokens();
-                quote! { #converted_value }
-            }
-            false => quote! { #decoded },
-        };
-        let type_annotation = (!converted.changed()).then(|| quote! { : #rust_type });
-        Ok(quote! {
-            let (#decoded, #used) =
-                <#decoded_type as ::boltffi::__private::wire::WireDecode>::decode_from(
-                    &buffer[__boltffi_offset..]
-                )?;
-            __boltffi_offset += #used;
-            let #field #type_annotation = #value;
-        })
-    }
-}
-
-impl<'expansion, 'lowered> associated_fn::Owner<'expansion, 'lowered, Native>
-    for RecordOwner<'lowered>
-where
-    'lowered: 'expansion,
-{
-    fn declarations(&self) -> rust_api::MethodDeclarations<'lowered> {
-        rust_api::MethodDeclarations::record(self.source)
-    }
-
-    fn source_callable(&self, method: &'lowered MethodDef) -> rust_api::Callable<'lowered> {
-        rust_api::Callable::record_method(method, self.source)
-    }
-
-    fn receiver(
-        &self,
-        export: associated_fn::ReceiverExport<'expansion, 'lowered, Native>,
-    ) -> Result<(export::ReceiverTokens, export::RustCall), Error> {
-        self.receiver
-            .render_native(self.source, &self.record, &self.rust_type, export)
-    }
-}
-
-impl<'expansion, 'lowered> associated_fn::Owner<'expansion, 'lowered, Wasm32>
-    for RecordOwner<'lowered>
-where
-    'lowered: 'expansion,
-{
-    fn declarations(&self) -> rust_api::MethodDeclarations<'lowered> {
-        rust_api::MethodDeclarations::record(self.source)
-    }
-
-    fn source_callable(&self, method: &'lowered MethodDef) -> rust_api::Callable<'lowered> {
-        rust_api::Callable::record_method(method, self.source)
-    }
-
-    fn receiver(
-        &self,
-        export: associated_fn::ReceiverExport<'expansion, 'lowered, Wasm32>,
-    ) -> Result<(export::ReceiverTokens, export::RustCall), Error> {
-        self.receiver
-            .render_wasm32(self.source, &self.record, &self.rust_type, export)
-    }
-}
-
-impl<'receiver> ReceiverKind<'receiver> {
-    fn render_native<'expansion>(
-        self,
-        source: &'receiver RecordDef,
-        record: &TokenStream,
-        rust_type: &Type,
-        export: associated_fn::ReceiverExport<'expansion, 'receiver, Native>,
-    ) -> Result<(export::ReceiverTokens, export::RustCall), Error> {
-        let receive = export.callable().receiver();
-        let execution = export.callable().execution();
-        let method = export.method().clone();
-        let failure = export.failure();
-        let expansion = export.expansion();
-        match (self, receive) {
-            (Self::Direct, Some(receive)) => {
-                let receiver = names::Locals::new(method.span()).receiver();
-                let tokens = wrapper::param::direct::RecordInput::new(
-                    receive,
-                    rust_type.clone(),
-                    receiver.clone(),
-                    TokenStream::new(),
-                )
-                .native()?;
-                let tokens = if receive == Receive::ByMutRef {
-                    tokens.with_direct_writeback(rust_type, &receiver, &failure.render()?)
-                } else {
-                    tokens
-                };
-                Ok((
-                    export::ReceiverTokens::new(
-                        tokens.ffi_parameters().to_vec(),
-                        tokens.conversions().to_vec(),
-                        tokens.writebacks().to_vec(),
-                        receive == Receive::ByMutRef,
-                    ),
-                    export::RustCall::method(receiver, method),
-                ))
-            }
-            (Self::Direct, None) => Ok((
-                export::ReceiverTokens::none(),
-                export::RustCall::associated(quote! { #record }, method),
-            )),
-            (Self::Encoded { codec }, Some(receive)) => {
-                let source_type = TypeExpr::record(
-                    source.id.clone(),
-                    SourcePath::single(source.name.spelling()),
-                );
-                let receiver = names::Locals::new(method.span()).receiver();
-                let async_shared_receiver = receive == Receive::ByRef
-                    && matches!(execution, ExecutionDecl::Asynchronous(_));
-                let decode_target = match async_shared_receiver {
-                    true => rust_api::DecodeTarget::by_value(&source_type)?,
-                    false => rust_api::DecodeTarget::received(receive, &source_type)?,
-                };
-                let failure = failure.render()?;
-                let tokens = wrapper::param::encoded::Input::new(
-                    codec,
-                    <Native as boltffi_binding::SurfaceLower>::encoded_param_shape(),
-                    decode_target,
-                    receiver.clone(),
-                    failure.clone(),
-                    expansion,
-                )
-                .render()?;
-                let tokens = if receive == Receive::ByMutRef {
-                    tokens.with_encoded_writeback(codec, &receiver, &failure, expansion)?
-                } else {
-                    tokens
-                };
-                Ok((
-                    export::ReceiverTokens::new(
-                        tokens.ffi_parameters().to_vec(),
-                        tokens.conversions().to_vec(),
-                        tokens.writebacks().to_vec(),
-                        true,
-                    ),
-                    export::RustCall::method(receiver, method),
-                ))
-            }
-            (Self::Encoded { .. }, None) => Ok((
-                export::ReceiverTokens::none(),
-                export::RustCall::associated(quote! { #record }, method),
-            )),
-        }
-    }
-
-    fn render_wasm32<'expansion>(
-        self,
-        source: &'receiver RecordDef,
-        record: &TokenStream,
-        rust_type: &Type,
-        export: associated_fn::ReceiverExport<'expansion, 'receiver, Wasm32>,
-    ) -> Result<(export::ReceiverTokens, export::RustCall), Error> {
-        let receive = export.callable().receiver();
-        let execution = export.callable().execution();
-        let method = export.method().clone();
-        let failure = export.failure();
-        let expansion = export.expansion();
-        match (self, receive) {
-            (Self::Direct, Some(receive)) => {
-                let receiver = names::Locals::new(method.span()).receiver();
-                let failure = failure.render()?;
-                let tokens = wrapper::param::direct::RecordInput::new(
-                    receive,
-                    rust_type.clone(),
-                    receiver.clone(),
-                    failure.clone(),
-                )
-                .wasm32()?;
-                let tokens = if receive == Receive::ByMutRef {
-                    tokens.with_direct_writeback(rust_type, &receiver, &failure)
-                } else {
-                    tokens
-                };
-                Ok((
-                    export::ReceiverTokens::new(
-                        tokens.ffi_parameters().to_vec(),
-                        tokens.conversions().to_vec(),
-                        tokens.writebacks().to_vec(),
-                        true,
-                    ),
-                    export::RustCall::method(receiver, method),
-                ))
-            }
-            (Self::Direct, None) => Ok((
-                export::ReceiverTokens::none(),
-                export::RustCall::associated(quote! { #record }, method),
-            )),
-            (Self::Encoded { codec }, Some(receive)) => {
-                let source_type = TypeExpr::record(
-                    source.id.clone(),
-                    SourcePath::single(source.name.spelling()),
-                );
-                let receiver = names::Locals::new(method.span()).receiver();
-                let async_shared_receiver = receive == Receive::ByRef
-                    && matches!(execution, ExecutionDecl::Asynchronous(_));
-                let decode_target = match async_shared_receiver {
-                    true => rust_api::DecodeTarget::by_value(&source_type)?,
-                    false => rust_api::DecodeTarget::received(receive, &source_type)?,
-                };
-                let failure = failure.render()?;
-                let tokens = wrapper::param::encoded::Input::new(
-                    codec,
-                    <Wasm32 as boltffi_binding::SurfaceLower>::encoded_param_shape(),
-                    decode_target,
-                    receiver.clone(),
-                    failure.clone(),
-                    expansion,
-                )
-                .render()?;
-                let tokens = if receive == Receive::ByMutRef {
-                    tokens.with_encoded_writeback(codec, &receiver, &failure, expansion)?
-                } else {
-                    tokens
-                };
-                Ok((
-                    export::ReceiverTokens::new(
-                        tokens.ffi_parameters().to_vec(),
-                        tokens.conversions().to_vec(),
-                        tokens.writebacks().to_vec(),
-                        true,
-                    ),
-                    export::RustCall::method(receiver, method),
-                ))
-            }
-            (Self::Encoded { .. }, None) => Ok((
-                export::ReceiverTokens::none(),
-                export::RustCall::associated(quote! { #record }, method),
-            )),
-        }
-    }
-}
-
-struct LayoutCheck {
-    size: usize,
-    alignment: usize,
-}
-
-impl LayoutCheck {
-    fn new(size: u64, alignment: u64) -> Result<Self, Error> {
-        Ok(Self {
-            size: Self::bytes(size)?,
-            alignment: Self::bytes(alignment)?,
-        })
-    }
-
-    const fn size(&self) -> usize {
-        self.size
-    }
-
-    const fn alignment(&self) -> usize {
-        self.alignment
-    }
-
-    fn bytes(bytes: u64) -> Result<usize, Error> {
-        usize::try_from(bytes)
-            .map_err(|_| Error::SourceSyntaxMismatch("record layout is too large"))
+        encoded::require_runtime_wire(self.binding.codec().write().root())
     }
 }

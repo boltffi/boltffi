@@ -4,8 +4,19 @@ expression: "rendered_fixture(\"exports/encoded_closure_return_shapes\")"
 ---
 ===== jni/demo.h =====
 <c abi support declarations>
-FfiStatus boltffi_function_4demo14install_option(FfiBuf_u8 (*callback_call)(void *), void *callback_context, void (*callback_release)(void *));
-FfiStatus boltffi_function_4demo11install_vec(FfiBuf_u8 (*callback_call)(void *), void *callback_context, void (*callback_release)(void *));
+typedef struct { bool is_some; int32_t value; } FfiOption_int32_t;
+typedef struct {
+    FfiBuf_u8 (*call)(void *);
+    void *context;
+    void (*release)(void *);
+} FfiClosure_ToVecU32;
+typedef struct {
+    FfiOption_int32_t (*call)(void *);
+    void *context;
+    void (*release)(void *);
+} FfiClosure_ToOptI32;
+FfiStatus boltffi_function_4demo14install_option(FfiClosure_ToOptI32 callback);
+FfiStatus boltffi_function_4demo11install_vec(FfiClosure_ToVecU32 callback);
 
 ===== jni/jni_glue.c =====
 <jni source includes>
@@ -13,7 +24,30 @@ FfiStatus boltffi_function_4demo11install_vec(FfiBuf_u8 (*callback_call)(void *)
 <jni exception helpers>
 <jni status helper>
 <jni byte-array helpers>
-static FfiBuf_u8 boltffi_jni____closure__to_opt_i32_call(void *user_data);
+static FfiOption_int32_t boltffi_jni_FfiOption_int32_t_from_java(JNIEnv *env, jintArray array) {
+    FfiOption_int32_t option = {0};
+    if (array != NULL) {
+        jint value = 0;
+        (*env)->GetIntArrayRegion(env, array, 0, 1, &value);
+        option.is_some = true;
+        option.value = (int32_t)value;
+    }
+    return option;
+}
+
+static jintArray boltffi_jni_FfiOption_int32_t_to_java(JNIEnv *env, FfiOption_int32_t option) {
+    if (!option.is_some) {
+        return NULL;
+    }
+    jintArray array = (*env)->NewIntArray(env, 1);
+    if (array != NULL) {
+        jint value = (jint)option.value;
+        (*env)->SetIntArrayRegion(env, array, 0, 1, &value);
+    }
+    return array;
+}
+
+static FfiOption_int32_t boltffi_jni____closure__to_opt_i32_call(void *user_data);
 static void boltffi_jni____closure__to_opt_i32_release(void *user_data);
 static FfiBuf_u8 boltffi_jni____closure__to_vec_u32_call(void *user_data);
 static void boltffi_jni____closure__to_vec_u32_release(void *user_data);
@@ -21,24 +55,20 @@ static void boltffi_jni____closure__to_vec_u32_release(void *user_data);
 static jclass g____closure__to_opt_i32_class = NULL;
 static jmethodID g____closure__to_opt_i32_call_method = NULL;
 static jmethodID g____closure__to_opt_i32_free_method = NULL;
-static FfiBuf_u8 boltffi_jni____closure__to_opt_i32_call(void *user_data) {
+static FfiOption_int32_t boltffi_jni____closure__to_opt_i32_call(void *user_data) {
     JNIEnv *env = NULL;
     int attached = 0;
     if (!boltffi_jni_enter(&env, &attached)) {
-        return (FfiBuf_u8){0};
+        return (FfiOption_int32_t){0};
     }
     jlong handle = (jlong)(uintptr_t)user_data;
 
-    jbyteArray __boltffi_return_array = (jbyteArray)(*env)->CallStaticObjectMethod(env, g____closure__to_opt_i32_class, g____closure__to_opt_i32_call_method, handle);
+    jobject __boltffi_return_array = (*env)->CallStaticObjectMethod(env, g____closure__to_opt_i32_class, g____closure__to_opt_i32_call_method, handle);
     if ((*env)->ExceptionCheck(env)) {
         goto __boltffi_fail;
     }
-    FfiBuf_u8 result = boltffi_jni_byte_array_to_buffer(env, __boltffi_return_array);
+    FfiOption_int32_t result = boltffi_jni_FfiOption_int32_t_from_java(env, (jintArray)__boltffi_return_array);
     (*env)->DeleteLocalRef(env, __boltffi_return_array);
-    if ((*env)->ExceptionCheck(env)) {
-        boltffi_free_buf(result);
-        goto __boltffi_fail;
-    }
 
     boltffi_jni_exit(env, attached);
     return result;
@@ -47,7 +77,7 @@ __boltffi_fail:;
     boltffi_jni_clear_exception(env);
     boltffi_jni_exit(env, attached);
 
-        return (FfiBuf_u8){0};
+        return (FfiOption_int32_t){0};
 }
 
 static void boltffi_jni____closure__to_opt_i32_release(void *user_data) {
@@ -65,7 +95,7 @@ static bool boltffi_jni_load____closure__to_opt_i32(JNIEnv *env) {
     if (!boltffi_jni_lookup_global_class_with_diagnostic(env, "com/boltffi/demo/ClosureToOptI32Callbacks", "com/boltffi/demo/ClosureToOptI32Callbacks", &g____closure__to_opt_i32_class)) {
         return false;
     }
-    if (!boltffi_jni_lookup_static_method_with_diagnostic(env, g____closure__to_opt_i32_class, "com/boltffi/demo/ClosureToOptI32Callbacks", "call", "call", "(J)[B", "(J)[B", &g____closure__to_opt_i32_call_method)) {
+    if (!boltffi_jni_lookup_static_method_with_diagnostic(env, g____closure__to_opt_i32_class, "com/boltffi/demo/ClosureToOptI32Callbacks", "call", "call", "(J)[I", "(J)[I", &g____closure__to_opt_i32_call_method)) {
         goto fail;
     }
     if (!boltffi_jni_lookup_static_method_with_diagnostic(env, g____closure__to_opt_i32_class, "com/boltffi/demo/ClosureToOptI32Callbacks", "free", "free", "(J)V", "(J)V", &g____closure__to_opt_i32_free_method)) {
@@ -194,15 +224,19 @@ JNIEXPORT void JNICALL JNI_OnUnload(JavaVM *vm, void *reserved) {
         if (boltffi_jni_native_class != NULL) {
             (*env)->DeleteGlobalRef(env, boltffi_jni_native_class);
         }
+        if (boltffi_jni_error_buffer_class != NULL) {
+            (*env)->DeleteGlobalRef(env, boltffi_jni_error_buffer_class);
+        }
     }
     boltffi_jni_vm = NULL;
     boltffi_jni_native_class = NULL;
+    boltffi_jni_error_buffer_class = NULL;
 }
 
 JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14demo14install_1option(JNIEnv *env, jclass cls, jlong callback) {
     (void)cls;
 
-    FfiStatus __boltffi_status = boltffi_function_4demo14install_option(boltffi_jni____closure__to_opt_i32_call, (void *)callback, boltffi_jni____closure__to_opt_i32_release);
+    FfiStatus __boltffi_status = boltffi_function_4demo14install_option((FfiClosure_ToOptI32){ .call = boltffi_jni____closure__to_opt_i32_call, .context = (void *)callback, .release = boltffi_jni____closure__to_opt_i32_release });
 
     if (__boltffi_status.code != 0) {
         boltffi_jni_throw_status(env, __boltffi_status);
@@ -215,7 +249,7 @@ JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14demo14in
 JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14demo11install_1vec(JNIEnv *env, jclass cls, jlong callback) {
     (void)cls;
 
-    FfiStatus __boltffi_status = boltffi_function_4demo11install_vec(boltffi_jni____closure__to_vec_u32_call, (void *)callback, boltffi_jni____closure__to_vec_u32_release);
+    FfiStatus __boltffi_status = boltffi_function_4demo11install_vec((FfiClosure_ToVecU32){ .call = boltffi_jni____closure__to_vec_u32_call, .context = (void *)callback, .release = boltffi_jni____closure__to_vec_u32_release });
 
     if (__boltffi_status.code != 0) {
         boltffi_jni_throw_status(env, __boltffi_status);

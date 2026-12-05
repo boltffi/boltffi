@@ -16,11 +16,11 @@ impl ClosureArgument {
     pub fn c_parameters(&self) -> Vec<ClosureCParameter> {
         match &self.kind {
             ClosureArgumentKind::Scalar(argument) => argument.c_parameters(),
+            ClosureArgumentKind::Option(argument) => argument.c_parameters(),
             ClosureArgumentKind::Bytes(argument) => argument.c_parameters(),
             ClosureArgumentKind::DirectVector(argument) => argument.c_parameters(),
             ClosureArgumentKind::Record(argument) => argument.c_parameters(),
             ClosureArgumentKind::Closure(argument) => argument.c_parameters(),
-            ClosureArgumentKind::SuccessOut(argument) => argument.c_parameters(),
         }
     }
 
@@ -28,11 +28,11 @@ impl ClosureArgument {
     pub fn handle_parameters(&self) -> Vec<ClosureCParameter> {
         match &self.kind {
             ClosureArgumentKind::Scalar(argument) => argument.handle_parameters(),
+            ClosureArgumentKind::Option(argument) => argument.handle_parameters(),
             ClosureArgumentKind::Bytes(argument) => argument.handle_parameters(),
             ClosureArgumentKind::DirectVector(argument) => argument.handle_parameters(),
             ClosureArgumentKind::Record(argument) => argument.handle_parameters(),
             ClosureArgumentKind::Closure(argument) => argument.handle_parameters(),
-            ClosureArgumentKind::SuccessOut(argument) => argument.handle_parameters(),
         }
     }
 }

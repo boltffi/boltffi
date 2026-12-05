@@ -11,7 +11,7 @@ mod failure;
 
 use crate::bridge::{
     c::{Identifier, TypeFragment},
-    jni::JniType,
+    jni::{JniType, OptionArray},
 };
 
 /// Return contract for a static JVM method called from generated C.
@@ -40,6 +40,13 @@ pub enum JvmMethodReturn {
         /// C return type of the generated trampoline.
         c_type: TypeFragment,
     },
+    /// The JVM method returns a nullable array read into one C option.
+    Option {
+        /// C return type of the generated trampoline.
+        c_type: TypeFragment,
+        /// The nullable array the JVM method returns.
+        value: OptionArray,
+    },
     /// The JVM method returns a callback object handle.
     CallbackHandle {
         /// C return type of the generated trampoline.
@@ -62,6 +69,7 @@ impl JvmMethodReturn {
             | Self::Value { c_type, .. }
             | Self::Bytes { c_type }
             | Self::Record { c_type }
+            | Self::Option { c_type, .. }
             | Self::CallbackHandle { c_type, .. }
             | Self::Closure { c_type } => c_type,
         }
@@ -73,6 +81,7 @@ impl JvmMethodReturn {
             Self::Void { c_type } => c_type.clone(),
             Self::Value { jni_type, .. } => jni_type.as_type_fragment(),
             Self::Bytes { .. } | Self::Record { .. } => TypeFragment::new("jbyteArray"),
+            Self::Option { value, .. } => value.jni_type(),
             Self::CallbackHandle { .. } | Self::Closure { .. } => TypeFragment::new("jlong"),
         }
     }
@@ -83,6 +92,7 @@ impl JvmMethodReturn {
             Self::Void { .. } => "V",
             Self::Value { jni_type, .. } => jni_type.signature(),
             Self::Bytes { .. } | Self::Record { .. } => "[B",
+            Self::Option { value, .. } => value.signature(),
             Self::CallbackHandle { .. } | Self::Closure { .. } => "J",
         }
     }
@@ -107,6 +117,19 @@ impl JvmMethodReturn {
         matches!(self, Self::Record { .. })
     }
 
+    /// Returns the option carrier when the JVM method returns an optional scalar.
+    pub fn option(&self) -> Option<&OptionArray> {
+        match self {
+            Self::Option { value, .. } => Some(value),
+            Self::Void { .. }
+            | Self::Value { .. }
+            | Self::Bytes { .. }
+            | Self::Record { .. }
+            | Self::CallbackHandle { .. }
+            | Self::Closure { .. } => None,
+        }
+    }
+
     /// Returns whether the JVM method returns a callback handle token.
     pub fn returns_callback_handle(&self) -> bool {
         matches!(self, Self::CallbackHandle { .. })
@@ -125,6 +148,7 @@ impl JvmMethodReturn {
             | Self::Value { .. }
             | Self::Bytes { .. }
             | Self::Record { .. }
+            | Self::Option { .. }
             | Self::Closure { .. } => None,
         }
     }
@@ -134,7 +158,7 @@ impl JvmMethodReturn {
         match self {
             Self::Void { .. } => None,
             Self::Value { jni_type, .. } => Some(jni_type.call_method_suffix()),
-            Self::Bytes { .. } | Self::Record { .. } => Some("Object"),
+            Self::Bytes { .. } | Self::Record { .. } | Self::Option { .. } => Some("Object"),
             Self::CallbackHandle { .. } | Self::Closure { .. } => Some("Long"),
         }
     }

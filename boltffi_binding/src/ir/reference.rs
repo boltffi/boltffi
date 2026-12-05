@@ -8,13 +8,12 @@ use crate::{
     FieldKey, HandlePresence, HandleTarget, ImportedCallable, IncomingParam, InitializerDecl,
     IntoRust, IntrinsicOp, MapKind, Op, OpRender, OutOfRust, OutgoingParam, ParamPlan,
     ParamPlanRender, Primitive, ReadPlan, Receive, RecordDecl, RecordId, ReturnPlan,
-    ReturnPlanRender, ReturnTypeRef, ReturnValueSlot, StreamDecl, StreamId, StreamItemPlanRender,
-    Surface, TypeRef, TypeRefRender, ValueRef, WritePlan,
+    ReturnPlanRender, ReturnTypeRef, StreamDecl, StreamId, StreamItemPlanRender, Surface, TypeRef,
+    TypeRefRender, ValueRef, WritePlan,
 };
 
 /// The declaration form required by an IR reference.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-#[non_exhaustive]
 pub enum DeclarationShape {
     /// Any record representation.
     Record,
@@ -603,8 +602,18 @@ impl<'plan, S: Surface> ParamPlanRender<'plan, S, IntoRust> for DeclarationRefer
 
     fn scalar_option(&mut self, _: Primitive) {}
 
-    fn direct_vector(&mut self, element: &'plan DirectVectorElementType, _: Receive) {
+    fn direct_vector(
+        &mut self,
+        element: &'plan DirectVectorElementType,
+        _: S::BufferShape,
+        _: Receive,
+    ) {
         self.insert_direct_vector(element);
+    }
+
+    fn custom(&mut self, id: CustomTypeId, representation: &'plan ParamPlan<S, IntoRust>) {
+        self.insert_type(&TypeRef::Custom(id));
+        representation.render_with(self);
     }
 }
 
@@ -632,8 +641,13 @@ impl<'plan, S: Surface> ParamPlanRender<'plan, S, OutOfRust> for DeclarationRefe
 
     fn scalar_option(&mut self, _: Primitive) {}
 
-    fn direct_vector(&mut self, element: &'plan DirectVectorElementType, _: ()) {
+    fn direct_vector(&mut self, element: &'plan DirectVectorElementType, _: S::BufferShape, _: ()) {
         self.insert_direct_vector(element);
+    }
+
+    fn custom(&mut self, id: CustomTypeId, representation: &'plan ParamPlan<S, OutOfRust>) {
+        self.insert_type(&TypeRef::Custom(id));
+        representation.render_with(self);
     }
 }
 
@@ -642,28 +656,16 @@ impl<'plan, S: Surface> ReturnPlanRender<'plan, S, IntoRust> for DeclarationRefe
 
     fn void(&mut self) {}
 
-    fn direct(&mut self, _: ReturnValueSlot, ty: &'plan DirectValueType) {
+    fn direct(&mut self, ty: &'plan DirectValueType) {
         self.insert_direct_value(ty);
     }
 
-    fn encoded(
-        &mut self,
-        _: ReturnValueSlot,
-        ty: &'plan TypeRef,
-        codec: &'plan WritePlan,
-        _: S::BufferShape,
-    ) {
+    fn encoded(&mut self, ty: &'plan TypeRef, codec: &'plan WritePlan, _: S::BufferShape) {
         self.insert_type(ty);
         self.insert_write_plan(codec);
     }
 
-    fn handle(
-        &mut self,
-        _: ReturnValueSlot,
-        target: &'plan HandleTarget,
-        _: S::HandleCarrier,
-        _: HandlePresence,
-    ) {
+    fn handle(&mut self, target: &'plan HandleTarget, _: S::HandleCarrier, _: HandlePresence) {
         self.insert_handle(target);
     }
 
@@ -676,6 +678,11 @@ impl<'plan, S: Surface> ReturnPlanRender<'plan, S, IntoRust> for DeclarationRefe
     fn closure(&mut self, closure: &'plan ClosureReturn<S, IntoRust>) {
         self.insert_imported_callable(closure.invoke());
     }
+
+    fn custom(&mut self, id: CustomTypeId, representation: &'plan ReturnPlan<S, IntoRust>) {
+        self.insert_type(&TypeRef::Custom(id));
+        representation.render_with(self);
+    }
 }
 
 impl<'plan, S: Surface> ReturnPlanRender<'plan, S, OutOfRust> for DeclarationReferences {
@@ -683,28 +690,16 @@ impl<'plan, S: Surface> ReturnPlanRender<'plan, S, OutOfRust> for DeclarationRef
 
     fn void(&mut self) {}
 
-    fn direct(&mut self, _: ReturnValueSlot, ty: &'plan DirectValueType) {
+    fn direct(&mut self, ty: &'plan DirectValueType) {
         self.insert_direct_value(ty);
     }
 
-    fn encoded(
-        &mut self,
-        _: ReturnValueSlot,
-        ty: &'plan TypeRef,
-        codec: &'plan ReadPlan,
-        _: S::BufferShape,
-    ) {
+    fn encoded(&mut self, ty: &'plan TypeRef, codec: &'plan ReadPlan, _: S::BufferShape) {
         self.insert_type(ty);
         self.insert_read_plan(codec);
     }
 
-    fn handle(
-        &mut self,
-        _: ReturnValueSlot,
-        target: &'plan HandleTarget,
-        _: S::HandleCarrier,
-        _: HandlePresence,
-    ) {
+    fn handle(&mut self, target: &'plan HandleTarget, _: S::HandleCarrier, _: HandlePresence) {
         self.insert_handle(target);
     }
 
@@ -716,6 +711,11 @@ impl<'plan, S: Surface> ReturnPlanRender<'plan, S, OutOfRust> for DeclarationRef
 
     fn closure(&mut self, closure: &'plan ClosureReturn<S, OutOfRust>) {
         self.insert_exported_callable(closure.invoke());
+    }
+
+    fn custom(&mut self, id: CustomTypeId, representation: &'plan ReturnPlan<S, OutOfRust>) {
+        self.insert_type(&TypeRef::Custom(id));
+        representation.render_with(self);
     }
 }
 
@@ -901,7 +901,7 @@ mod tests {
         let file = syn::parse_str(source).expect("valid source fixture");
         let source = boltffi_test_source::scan_file(file, PackageInfo::new("demo", None))
             .expect("source fixture scans");
-        lower::<Native>(&source).expect("source fixture lowers")
+        lower::<Native>(&boltffi_testing::compiled(source.clone())).expect("source fixture lowers")
     }
 
     fn declaration_id(bindings: &Bindings<Native>, name: &str) -> DeclarationId {

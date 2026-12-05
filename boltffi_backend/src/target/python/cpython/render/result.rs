@@ -1,6 +1,7 @@
 use boltffi_binding::{
-    ClosureReturn, DirectValueType, DirectVectorElementType, HandlePresence, HandleTarget, Native,
-    OutOfRust, Primitive, ReadPlan, ReturnPlan, ReturnPlanRender, ReturnValueSlot, TypeRef, native,
+    ClosureReturn, CustomTypeId, DirectValueType, DirectVectorElementType, HandlePresence,
+    HandleTarget, Native, OutOfRust, Primitive, ReadPlan, ReturnPlan, ReturnPlanRender, TypeRef,
+    native,
 };
 
 use crate::{
@@ -47,7 +48,6 @@ impl Conversion {
                 OwnedBuffer::RawWire
                 | OwnedBuffer::Utf8Text
                 | OwnedBuffer::Bytes
-                | OwnedBuffer::OptionalPrimitive(_)
                 | OwnedBuffer::Native(_),
             )
             | None => None,
@@ -74,7 +74,7 @@ impl Conversion {
         Ok(Self {
             void: false,
             converter: Some(buffer.converter()?),
-            primitive: buffer.primitive(),
+            primitive: None,
             owned_buffer: Some(buffer),
         })
     }
@@ -87,7 +87,14 @@ struct Renderer<'render> {
 
 impl<'render> Renderer<'render> {
     fn direct_type(&self, ty: &DirectValueType) -> Result<Conversion> {
-        let direct = direct::NativeSlot::from_direct_value(ty, self.bridge, self.context)?;
+        Self::direct_slot(direct::NativeSlot::from_direct_value(
+            ty,
+            self.bridge,
+            self.context,
+        )?)
+    }
+
+    fn direct_slot(direct: direct::NativeSlot) -> Result<Conversion> {
         Ok(Conversion {
             void: false,
             converter: Some(direct.boxer().clone()),
@@ -98,7 +105,6 @@ impl<'render> Renderer<'render> {
 
     fn handle_type(
         &self,
-        slot: ReturnValueSlot,
         target: &HandleTarget,
         carrier: native::HandleCarrier,
         presence: HandlePresence,
@@ -121,15 +127,11 @@ impl<'render> Renderer<'render> {
             }),
             (HandleTarget::Class(_), HandlePresence::Nullable) => Err(Error::UnsupportedTarget {
                 target: "python",
-                shape: slot.unsupported_nullable_class_shape(),
+                shape: "nullable class handle return",
             }),
             (HandleTarget::Stream(_), _) => Err(Error::UnsupportedTarget {
                 target: "python",
                 shape: "stream handle return",
-            }),
-            _ => Err(Error::UnsupportedTarget {
-                target: "python",
-                shape: "unknown handle return",
             }),
         }
     }
@@ -147,13 +149,12 @@ impl<'plan, 'render> ReturnPlanRender<'plan, Native, OutOfRust> for Renderer<'re
         })
     }
 
-    fn direct(&mut self, _: ReturnValueSlot, ty: &DirectValueType) -> Self::Output {
+    fn direct(&mut self, ty: &DirectValueType) -> Self::Output {
         self.direct_type(ty)
     }
 
     fn encoded(
         &mut self,
-        slot: ReturnValueSlot,
         _: &TypeRef,
         codec: &ReadPlan,
         shape: native::BufferShape,
@@ -171,25 +172,22 @@ impl<'plan, 'render> ReturnPlanRender<'plan, Native, OutOfRust> for Renderer<'re
             ),
             _ => Err(Error::UnsupportedTarget {
                 target: "python",
-                shape: slot.unsupported_encoded_shape(),
+                shape: "non-primitive return",
             }),
         }
     }
 
     fn handle(
         &mut self,
-        slot: ReturnValueSlot,
         target: &HandleTarget,
         carrier: native::HandleCarrier,
         presence: HandlePresence,
     ) -> Self::Output {
-        self.handle_type(slot, target, carrier, presence)
+        self.handle_type(target, carrier, presence)
     }
 
     fn scalar_option(&mut self, primitive: Primitive) -> Self::Output {
-        Conversion::from_owned_buffer(OwnedBuffer::OptionalPrimitive(primitive::Runtime::new(
-            primitive,
-        )))
+        Self::direct_slot(direct::NativeSlot::from_option(primitive)?)
     }
 
     fn direct_vector(&mut self, element: &DirectVectorElementType) -> Self::Output {
@@ -204,36 +202,13 @@ impl<'plan, 'render> ReturnPlanRender<'plan, Native, OutOfRust> for Renderer<'re
             shape: "closure return",
         })
     }
-}
 
-trait ReturnValueSlotMessage {
-    fn unsupported_encoded_shape(self) -> &'static str
-    where
-        Self: Sized,
-    {
-        self.unsupported_return_shape()
-    }
-
-    fn unsupported_nullable_class_shape(self) -> &'static str;
-
-    fn unsupported_return_shape(self) -> &'static str;
-}
-
-impl ReturnValueSlotMessage for ReturnValueSlot {
-    fn unsupported_nullable_class_shape(self) -> &'static str {
-        match self {
-            Self::ReturnSlot => "nullable class handle return",
-            Self::OutPointer => "fallible nullable class handle success",
-            _ => "nullable class handle return",
-        }
-    }
-
-    fn unsupported_return_shape(self) -> &'static str {
-        match self {
-            Self::ReturnSlot => "non-primitive return",
-            Self::OutPointer => "fallible success return",
-            _ => "unknown return plan",
-        }
+    fn custom(
+        &mut self,
+        _: CustomTypeId,
+        representation: &'plan ReturnPlan<Native, OutOfRust>,
+    ) -> Self::Output {
+        representation.render_with(self)
     }
 }
 
@@ -243,7 +218,6 @@ pub enum OwnedBuffer {
     Utf8Text,
     Bytes,
     DirectVector(Box<direct_vector::Element>),
-    OptionalPrimitive(primitive::Runtime),
     Native(Box<native_codec::NativeCodec>),
 }
 
@@ -254,30 +228,14 @@ impl OwnedBuffer {
             Self::Utf8Text => Identifier::parse("boltffi_python_decode_owned_utf8"),
             Self::Bytes => Identifier::parse("boltffi_python_decode_owned_bytes"),
             Self::DirectVector(element) => Ok(element.vector_decoder().clone()),
-            Self::OptionalPrimitive(primitive) => primitive.optional_owned_wire_decoder(),
             Self::Native(codec) => Ok(codec.decoder().clone()),
-        }
-    }
-
-    pub fn primitive(&self) -> Option<primitive::Runtime> {
-        match self {
-            Self::OptionalPrimitive(primitive) => Some(*primitive),
-            Self::RawWire
-            | Self::Utf8Text
-            | Self::Bytes
-            | Self::DirectVector(_)
-            | Self::Native(_) => None,
         }
     }
 
     pub fn native_sequence(&self) -> Option<native_codec::NativeSequence> {
         match self {
             Self::Native(codec) => codec.sequence().cloned(),
-            Self::RawWire
-            | Self::Utf8Text
-            | Self::Bytes
-            | Self::DirectVector(_)
-            | Self::OptionalPrimitive(_) => None,
+            Self::RawWire | Self::Utf8Text | Self::Bytes | Self::DirectVector(_) => None,
         }
     }
 }

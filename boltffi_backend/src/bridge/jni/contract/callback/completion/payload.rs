@@ -12,12 +12,12 @@
 use crate::{
     bridge::{
         c::{self, Identifier, TypeFragment},
-        jni::JniType,
+        jni::{JniType, OptionArray},
     },
     core::{Error, Result},
 };
 
-const JNI_BRIDGE: &str = "jni";
+use crate::bridge::jni::JNI_BRIDGE;
 
 /// Successful async callback completion payload carried from the JVM to Rust.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -33,6 +33,7 @@ pub struct CallbackCompletionPayload {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 enum CallbackCompletionPayloadKind {
     Scalar(JniType),
+    Option(OptionArray),
     Bytes,
     Record,
     CallbackHandle { create_handle: Identifier },
@@ -48,6 +49,8 @@ enum CallbackCompletionPayloadKind {
 pub enum CallbackCompletionPayloadValue {
     /// A primitive JNI value.
     Scalar(JniType),
+    /// An optional primitive carried as a nullable one-element array of this element.
+    Option(JniType),
     /// An owned encoded byte buffer.
     Bytes,
     /// A direct record copied through a byte array.
@@ -57,6 +60,24 @@ pub enum CallbackCompletionPayloadValue {
 }
 
 impl CallbackCompletionPayload {
+    /// Splits a C completion payload into its `FfiFallible_T` wrapper, when the
+    /// method returns a `Result`, and the success value the JVM sees.
+    pub fn from_completion_type(
+        ty: &c::Type,
+        callbacks: &[c::Callback],
+    ) -> Result<(Option<TypeFragment>, Option<Self>)> {
+        match ty {
+            c::Type::Fallible(success) => Ok((
+                Some(TypeFragment::anonymous(ty)?),
+                match success.as_ref() {
+                    c::Type::Void => None,
+                    success => Some(Self::from_c_type(success, callbacks)?),
+                },
+            )),
+            ty => Self::from_c_type(ty, callbacks).map(|payload| (None, Some(payload))),
+        }
+    }
+
     /// Creates a completion payload from the C completion function pointer payload type.
     pub fn from_c_type(ty: &c::Type, callbacks: &[c::Callback]) -> Result<Self> {
         match ty {
@@ -67,6 +88,19 @@ impl CallbackCompletionPayload {
                 jni_signature: "[B".to_owned(),
                 kind: CallbackCompletionPayloadKind::Bytes,
             }),
+            c::Type::Option(_) => {
+                let value = OptionArray::from_c_type(ty)?.ok_or(Error::BrokenBridgeContract {
+                    bridge: JNI_BRIDGE,
+                    invariant: "C option type has no JNI option carrier",
+                })?;
+                Ok(Self {
+                    suffix: value.c_type().to_string(),
+                    c_type: value.c_type().clone(),
+                    jni_type: value.jni_type(),
+                    jni_signature: value.signature().to_owned(),
+                    kind: CallbackCompletionPayloadKind::Option(value),
+                })
+            }
             c::Type::DirectRecord(name) => Ok(Self {
                 suffix: format!("Record_{}", name.as_str()),
                 c_type: TypeFragment::anonymous(ty)?,
@@ -98,10 +132,14 @@ impl CallbackCompletionPayload {
             }
             c::Type::Void
             | c::Type::Status
+            | c::Type::Fallible(_)
             | c::Type::String
             | c::Type::Span
+            | c::Type::SpanMut
+            | c::Type::Writeback
             | c::Type::FutureHandle
             | c::Type::Named(_)
+            | c::Type::Closure { .. }
             | c::Type::ConstPointer(_)
             | c::Type::MutPointer(_)
             | c::Type::FunctionPointer { .. } => Err(Error::UnsupportedBridge {
@@ -179,6 +217,9 @@ impl CallbackCompletionPayload {
             CallbackCompletionPayloadKind::Scalar(jni_type) => {
                 CallbackCompletionPayloadValue::Scalar(jni_type)
             }
+            CallbackCompletionPayloadKind::Option(ref value) => {
+                CallbackCompletionPayloadValue::Option(value.element())
+            }
             CallbackCompletionPayloadKind::Bytes => CallbackCompletionPayloadValue::Bytes,
             CallbackCompletionPayloadKind::Record => CallbackCompletionPayloadValue::Record,
             CallbackCompletionPayloadKind::CallbackHandle { .. } => {
@@ -195,6 +236,17 @@ impl CallbackCompletionPayload {
     /// Returns whether the payload is a direct record value.
     pub fn is_record(&self) -> bool {
         matches!(self.kind, CallbackCompletionPayloadKind::Record)
+    }
+
+    /// Returns the option carrier when the payload is an optional scalar.
+    pub fn option(&self) -> Option<&OptionArray> {
+        match &self.kind {
+            CallbackCompletionPayloadKind::Option(value) => Some(value),
+            CallbackCompletionPayloadKind::Scalar(_)
+            | CallbackCompletionPayloadKind::Bytes
+            | CallbackCompletionPayloadKind::Record
+            | CallbackCompletionPayloadKind::CallbackHandle { .. } => None,
+        }
     }
 
     /// Returns the C callback constructor needed for callback-handle payloads.
@@ -226,9 +278,14 @@ impl CallbackCompletionPayload {
             | c::Type::Buffer
             | c::Type::String
             | c::Type::Span
+            | c::Type::SpanMut
+            | c::Type::Writeback
+            | c::Type::Option(_)
+            | c::Type::Fallible(_)
             | c::Type::FutureHandle
             | c::Type::CallbackHandle(_)
             | c::Type::Named(_)
+            | c::Type::Closure { .. }
             | c::Type::DirectRecord(_)
             | c::Type::ConstPointer(_)
             | c::Type::MutPointer(_)

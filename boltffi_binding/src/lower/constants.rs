@@ -392,7 +392,7 @@ mod tests {
     ) -> Result<Bindings<S>, LowerError> {
         let mut contract = package();
         contract.constants = constants;
-        lower::<S>(&contract)
+        lower::<S>(&boltffi_testing::compiled(contract.clone()))
     }
 
     fn lower_constants_ok<S: SurfaceLower>(constants: Vec<ConstantDef>) -> Bindings<S> {
@@ -649,7 +649,8 @@ mod tests {
         black.owner = Some(SourceConstantOwner::Record(record_id));
         contract.constants.push(black);
 
-        let bindings = lower::<Native>(&contract).expect("associated constant should lower");
+        let bindings = lower::<Native>(&boltffi_testing::compiled(contract.clone()))
+            .expect("associated constant should lower");
         let color = bindings
             .decls()
             .iter()
@@ -670,14 +671,7 @@ mod tests {
                     ReturnPlan::DirectViaReturnSlot {
                         ty: DirectValueType::Record(id)
                     }
-                        | ReturnPlan::DirectViaOutPointer {
-                            ty: DirectValueType::Record(id)
-                        }
                         | ReturnPlan::EncodedViaReturnSlot {
-                            ty: TypeRef::Record(id),
-                            ..
-                        }
-                        | ReturnPlan::EncodedViaOutPointer {
                             ty: TypeRef::Record(id),
                             ..
                         } if *id == color
@@ -721,7 +715,8 @@ mod tests {
         fallback.owner = Some(SourceConstantOwner::Enum(enum_id));
         contract.constants.push(fallback);
 
-        let bindings = lower::<Native>(&contract).expect("associated enum alias should lower");
+        let bindings = lower::<Native>(&boltffi_testing::compiled(contract.clone()))
+            .expect("associated enum alias should lower");
         let fallback = constant_decls(&bindings)
             .into_iter()
             .find(|constant| constant.name() == &CanonicalName::single("FALLBACK"))
@@ -793,7 +788,8 @@ mod tests {
             )),
         ));
 
-        let bindings = lower::<Native>(&contract).expect("enum constant should lower");
+        let bindings = lower::<Native>(&boltffi_testing::compiled(contract.clone()))
+            .expect("enum constant should lower");
         let decl = only_constant(&bindings);
 
         match decl.value() {
@@ -835,7 +831,8 @@ mod tests {
             )),
         ));
 
-        let bindings = lower::<Native>(&contract).expect("enum constant should lower");
+        let bindings = lower::<Native>(&boltffi_testing::compiled(contract.clone()))
+            .expect("enum constant should lower");
 
         match only_constant(&bindings).value() {
             ConstantValueDecl::Inline {
@@ -875,8 +872,8 @@ mod tests {
             )),
         ));
 
-        let bindings =
-            lower::<Native>(&contract).expect("qualified enum-path constant should lower");
+        let bindings = lower::<Native>(&boltffi_testing::compiled(contract.clone()))
+            .expect("qualified enum-path constant should lower");
 
         match only_constant(&bindings).value() {
             ConstantValueDecl::Inline {
@@ -916,7 +913,8 @@ mod tests {
             )),
         ));
 
-        let bindings = lower::<Native>(&contract).expect("enum alias path should lower");
+        let bindings = lower::<Native>(&boltffi_testing::compiled(contract.clone()))
+            .expect("enum alias path should lower");
 
         match only_constant(&bindings).value() {
             ConstantValueDecl::Accessor { symbol, callable } => {
@@ -945,7 +943,8 @@ mod tests {
             )),
         ));
 
-        let bindings = lower::<Native>(&contract).expect("enum alias path should lower");
+        let bindings = lower::<Native>(&boltffi_testing::compiled(contract.clone()))
+            .expect("enum alias path should lower");
 
         match only_constant(&bindings).value() {
             ConstantValueDecl::Accessor { symbol, callable } => {
@@ -974,7 +973,8 @@ mod tests {
             )),
         ));
 
-        let bindings = lower::<Native>(&contract).expect("non-variant enum path should lower");
+        let bindings = lower::<Native>(&boltffi_testing::compiled(contract.clone()))
+            .expect("non-variant enum path should lower");
 
         match only_constant(&bindings).value() {
             ConstantValueDecl::Accessor { symbol, callable } => {
@@ -1007,8 +1007,8 @@ mod tests {
         fallback.owner = Some(SourceConstantOwner::Enum(enum_id));
         contract.constants.push(fallback);
 
-        let bindings =
-            lower::<Native>(&contract).expect("enum-qualified associated alias should lower");
+        let bindings = lower::<Native>(&boltffi_testing::compiled(contract.clone()))
+            .expect("enum-qualified associated alias should lower");
 
         assert!(matches!(
             only_constant(&bindings).value(),
@@ -1056,7 +1056,8 @@ mod tests {
             )),
         ));
 
-        let bindings = lower::<Native>(&contract).expect("payload variant path should lower");
+        let bindings = lower::<Native>(&boltffi_testing::compiled(contract.clone()))
+            .expect("payload variant path should lower");
 
         assert!(matches!(
             only_constant(&bindings).value(),
@@ -1080,7 +1081,8 @@ mod tests {
             ConstExpr::Path(SourcePath::single("Fast")),
         ));
 
-        let bindings = lower::<Native>(&contract).expect("bare enum path should lower");
+        let bindings = lower::<Native>(&boltffi_testing::compiled(contract.clone()))
+            .expect("bare enum path should lower");
 
         match only_constant(&bindings).value() {
             ConstantValueDecl::Accessor { symbol, callable } => {
@@ -1144,7 +1146,7 @@ mod tests {
 
         match only_constant(&bindings).value() {
             ConstantValueDecl::Accessor { callable, .. } => match callable.returns().plan() {
-                ReturnPlan::ClosureViaOutPointer(closure) => assert_eq!(
+                ReturnPlan::ClosureViaReturnSlot(closure) => assert_eq!(
                     closure.registration().shape().call().name().as_str(),
                     "boltffi_closure_const_4demo7HANDLER_0_call"
                 ),

@@ -69,7 +69,6 @@ enum Decode {
 enum Scope {
     TypedBuffer,
     MutableTypedBuffer,
-    RawBytes,
 }
 
 impl DirectVector {
@@ -81,7 +80,6 @@ impl DirectVector {
         match element {
             DirectVectorElementType::Primitive(primitive) => Self::from_primitive(*primitive),
             DirectVectorElementType::Record(record) => Self::from_record(*record, bridge, context),
-            _ => Err(SwiftHost::unsupported("unknown direct-vector type")),
         }
     }
 
@@ -108,7 +106,6 @@ impl DirectVector {
             Receive::ByMutRef => Err(SwiftHost::unsupported(
                 "mutable direct-record vector parameter",
             )),
-            _ => Err(SwiftHost::unsupported("unknown direct-vector receive mode")),
         }
     }
 
@@ -146,51 +143,56 @@ impl DirectVector {
                     )],
                     collection: Expression::identifier(storage),
                     buffer,
-                    scope: Scope::RawBytes,
+                    scope: Scope::TypedBuffer,
                     arguments: Vec::new(),
                     copy_pointer: Expression::nil(),
                     copy_length: Expression::nil(),
                 }
-                .with_byte_arguments())
+                .with_typed_arguments(element))
             }
         }
     }
 
-    pub fn received(
-        &self,
-        source_name: &Name,
-        pointer: Identifier,
-        length: Identifier,
-    ) -> Result<ReceivedVector> {
+    pub fn received(&self, source_name: &Name, span: Identifier) -> Result<ReceivedVector> {
         self.received_with(
-            pointer,
-            length,
+            span,
             source_name.generated("count")?,
             source_name.generated("value")?,
             source_name.generated("raw")?,
         )
     }
 
+    /// Copies the elements a `FfiSpan` named `span` lends into a Swift array.
     pub fn received_with(
         &self,
-        pointer: Identifier,
-        length: Identifier,
+        span: Identifier,
         count: Identifier,
         value: Identifier,
         raw: Identifier,
     ) -> Result<ReceivedVector> {
+        let carried = match &self.storage {
+            Storage::Primitive { element } => element,
+            Storage::Record { storage, .. } => storage,
+        };
+        let elements = Expression::call(
+            Expression::member(
+                Expression::call(
+                    "UnsafeRawPointer",
+                    [Expression::forced(Expression::member(&span, "ptr"))]
+                        .into_iter()
+                        .collect::<ArgumentList>(),
+                ),
+                "assumingMemoryBound",
+            ),
+            [Expression::labeled("to", carried.clone().metatype())]
+                .into_iter()
+                .collect::<ArgumentList>(),
+        );
+        let counted = Statement::let_value(&count, Expression::new(format!("Int({span}.len)")));
         match &self.storage {
             Storage::Primitive { .. } => Ok(ReceivedVector {
                 setup: vec![
-                    Statement::let_value(
-                        &count,
-                        Expression::call(
-                            TypeName::int(),
-                            [Expression::identifier(length)]
-                                .into_iter()
-                                .collect::<ArgumentList>(),
-                        ),
-                    ),
+                    counted,
                     Statement::let_value(
                         &value,
                         Expression::conditional(
@@ -201,7 +203,7 @@ impl DirectVector {
                                 [Expression::call(
                                     "UnsafeBufferPointer",
                                     [
-                                        Expression::labeled("start", Expression::forced(pointer)),
+                                        Expression::labeled("start", elements),
                                         Expression::labeled(
                                             "count",
                                             Expression::identifier(count.clone()),
@@ -218,38 +220,17 @@ impl DirectVector {
                 ],
                 value: Expression::identifier(value),
             }),
-            Storage::Record { swift, storage } => {
+            Storage::Record { swift, .. } => {
                 let index = Identifier::parse("index")?;
                 Ok(ReceivedVector {
                     setup: vec![
-                        Statement::let_value(
-                            &count,
-                            Expression::new(format!(
-                                "Int({length}) / MemoryLayout<{storage}>.stride"
-                            )),
-                        ),
+                        counted,
                         Statement::new(
                             [
                                 format!("var {value}: {} = []", TypeName::array(swift.clone())),
                                 format!("{value}.reserveCapacity({count})"),
                                 format!("if {count} > 0 {{"),
-                                format!(
-                                    "    let {raw} = {}",
-                                    Expression::call(
-                                        Expression::member(
-                                            Expression::call(
-                                                "UnsafeRawPointer",
-                                                [Expression::forced(pointer)]
-                                                    .into_iter()
-                                                    .collect::<ArgumentList>(),
-                                            ),
-                                            "assumingMemoryBound",
-                                        ),
-                                        [Expression::labeled("to", storage.clone().metatype())]
-                                            .into_iter()
-                                            .collect::<ArgumentList>(),
-                                    )
-                                ),
+                                format!("    let {raw} = {elements}"),
                                 format!("for {index} in 0..<{count} {{"),
                                 format!(
                                     "        {value}.append({swift}(fromC: {}))",
@@ -264,13 +245,6 @@ impl DirectVector {
                     value: Expression::identifier(value),
                 })
             }
-        }
-    }
-
-    pub fn pointer_ty(&self) -> TypeName {
-        match &self.storage {
-            Storage::Primitive { element } => element.clone().pointer(),
-            Storage::Record { .. } => TypeName::uint8().pointer(),
         }
     }
 
@@ -407,6 +381,32 @@ impl BorrowedVector {
             .join("\n")
     }
 
+    pub fn spanned(mut self) -> Self {
+        let (span, pointer) = match self.scope {
+            Scope::MutableTypedBuffer => (
+                "FfiSpanMut",
+                Expression::new(format!(
+                    "UnsafeMutableRawPointer({}.baseAddress)?.assumingMemoryBound(to: UInt8.self)",
+                    self.buffer
+                )),
+            ),
+            _ => ("FfiSpan", self.copy_pointer.clone()),
+        };
+        self.arguments = vec![Expression::call(
+            span,
+            [
+                Expression::labeled("ptr", pointer),
+                Expression::labeled(
+                    "len",
+                    self.count_argument(Expression::member(&self.buffer, "count")),
+                ),
+            ]
+            .into_iter()
+            .collect::<ArgumentList>(),
+        )];
+        self
+    }
+
     pub fn copy(&self, copy: &Identifier) -> Expression {
         Expression::call(
             copy,
@@ -437,25 +437,6 @@ impl BorrowedVector {
         self
     }
 
-    fn with_byte_arguments(mut self) -> Self {
-        let pointer = Expression::call(
-            Expression::member(
-                Expression::optional_member(&self.buffer, "baseAddress"),
-                "assumingMemoryBound",
-            ),
-            [Expression::labeled("to", TypeName::uint8().metatype())]
-                .into_iter()
-                .collect::<ArgumentList>(),
-        );
-        self.arguments = vec![
-            pointer.clone(),
-            self.count_argument(Expression::member(&self.buffer, "count")),
-        ];
-        self.copy_pointer = pointer;
-        self.copy_length = self.count_argument(Expression::member(&self.buffer, "count"));
-        self
-    }
-
     fn scope_call(&self) -> Expression {
         Expression::member(&self.collection, self.scope.method())
     }
@@ -479,34 +460,17 @@ impl ReceivedVector {
 }
 
 impl CopiedVector {
-    pub fn statement(&self, call: Expression) -> Statement {
+    pub fn returning_statement(
+        &self,
+        call: Expression,
+        wrap: impl FnOnce(Expression) -> Expression,
+    ) -> Statement {
         let copy = self.borrowed.copy(&self.copy);
         Statement::new(
             [
                 Statement::let_value(&self.result, call).to_string(),
                 self.borrowed
-                    .wrap(Statement::returns(copy).indented("    "), "", true),
-            ]
-            .join("\n"),
-        )
-    }
-
-    pub fn success_statement(
-        &self,
-        call: Expression,
-        success_out: &Identifier,
-        empty_error: Expression,
-    ) -> Statement {
-        let copy = self.borrowed.copy(&self.copy);
-        let store = Statement::assign(
-            Expression::optional_chain_member(success_out, "pointee"),
-            copy,
-        );
-        Statement::new(
-            [
-                Statement::let_value(&self.result, call).to_string(),
-                self.borrowed.wrap(store.indented("    "), "", false),
-                Statement::returns(empty_error).to_string(),
+                    .wrap(Statement::returns(wrap(copy)).indented("    "), "", true),
             ]
             .join("\n"),
         )
@@ -533,7 +497,6 @@ impl Scope {
         match self {
             Self::TypedBuffer => "withUnsafeBufferPointer",
             Self::MutableTypedBuffer => "withUnsafeMutableBufferPointer",
-            Self::RawBytes => "withUnsafeBytes",
         }
     }
 }

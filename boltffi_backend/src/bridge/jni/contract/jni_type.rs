@@ -11,11 +11,11 @@
 //! another.
 
 use crate::{
-    bridge::c::{self, DirectVectorElementAbi, Literal, Type, TypeFragment},
+    bridge::c::{self, Literal, TypeFragment},
     core::{Error, Result},
 };
 
-const JNI_BRIDGE: &str = "jni";
+use crate::bridge::jni::JNI_BRIDGE;
 
 /// A JNI primitive type and its related source, descriptor, and array spellings.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -210,26 +210,23 @@ impl JniType {
             | c::Type::Buffer
             | c::Type::String
             | c::Type::Span
+            | c::Type::SpanMut
+            | c::Type::Writeback
+            | c::Type::Option(_)
+            | c::Type::Fallible(_)
             | c::Type::Named(_)
+            | c::Type::Closure { .. }
             | c::Type::DirectRecord(_) => Err(Error::UnsupportedBridge {
                 bridge: JNI_BRIDGE,
                 shape: "non-scalar C ABI function",
             }),
         }
     }
-
-    /// Creates the JNI scalar type used for a direct-vector element.
-    pub fn from_direct_vector_element(element: &DirectVectorElementAbi) -> Result<Self> {
-        match element {
-            DirectVectorElementAbi::Typed(element) => Self::from_c_type(element),
-            DirectVectorElementAbi::PackedBytes => Self::from_c_type(&Type::Uint8),
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::bridge::c::Identifier;
+    use crate::bridge::c::{Identifier, Type};
 
     use super::*;
 

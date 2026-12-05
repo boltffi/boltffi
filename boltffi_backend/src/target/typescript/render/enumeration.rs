@@ -4,7 +4,7 @@ use boltffi_binding::{
     EncodedFieldDecl, EnumDecl, IntegerRepr, Wasm32,
 };
 
-use crate::core::{Diagnostic, Emitted, Error, RenderContext, Result};
+use crate::core::{Diagnostic, Emitted, RenderContext, Result};
 
 use super::super::{
     codec::{Reader, Sizer, Writer},
@@ -81,7 +81,6 @@ impl Enumeration {
         match declaration {
             EnumDecl::CStyle(enumeration) => CStyle::new(enumeration, context).map(Self::CStyle),
             EnumDecl::Data(enumeration) => Data::new(enumeration, context).map(Self::Data),
-            _ => Err(Self::error("unknown enum declaration")),
         }
     }
 
@@ -89,13 +88,6 @@ impl Enumeration {
         match self {
             Self::CStyle(enumeration) => enumeration.render(),
             Self::Data(enumeration) => enumeration.render(),
-        }
-    }
-
-    fn error(shape: &'static str) -> Error {
-        Error::UnsupportedTarget {
-            target: "typescript",
-            shape,
         }
     }
 }
@@ -177,7 +169,6 @@ impl DataVariant {
         let fields = match variant.payload() {
             DataVariantPayload::Unit => &[][..],
             DataVariantPayload::Tuple(fields) | DataVariantPayload::Struct(fields) => fields,
-            _ => return Err(Enumeration::error("unknown data enum payload")),
         };
         let value = Expression::identifier(Identifier::known("value"));
         let writer = Identifier::known("writer");

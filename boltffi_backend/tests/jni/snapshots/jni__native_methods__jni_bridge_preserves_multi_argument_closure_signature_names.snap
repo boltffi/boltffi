@@ -4,7 +4,12 @@ expression: "rendered_fixture(\"exports/multi_argument_closure_parameter\")"
 ---
 ===== jni/demo.h =====
 <c abi support declarations>
-FfiStatus boltffi_function_4demo7install(uint32_t (*callback_call)(void *, uint32_t, uint32_t), void *callback_context, void (*callback_release)(void *));
+typedef struct {
+    uint32_t (*call)(void *, uint32_t, uint32_t);
+    void *context;
+    void (*release)(void *);
+} FfiClosure_U32_U32ToU32;
+FfiStatus boltffi_function_4demo7install(FfiClosure_U32_U32ToU32 callback);
 
 ===== jni/jni_glue.c =====
 <jni source includes>
@@ -106,15 +111,19 @@ JNIEXPORT void JNICALL JNI_OnUnload(JavaVM *vm, void *reserved) {
         if (boltffi_jni_native_class != NULL) {
             (*env)->DeleteGlobalRef(env, boltffi_jni_native_class);
         }
+        if (boltffi_jni_error_buffer_class != NULL) {
+            (*env)->DeleteGlobalRef(env, boltffi_jni_error_buffer_class);
+        }
     }
     boltffi_jni_vm = NULL;
     boltffi_jni_native_class = NULL;
+    boltffi_jni_error_buffer_class = NULL;
 }
 
 JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14demo7install(JNIEnv *env, jclass cls, jlong callback) {
     (void)cls;
 
-    FfiStatus __boltffi_status = boltffi_function_4demo7install(boltffi_jni____closure__u32__u32_to_u32_call, (void *)callback, boltffi_jni____closure__u32__u32_to_u32_release);
+    FfiStatus __boltffi_status = boltffi_function_4demo7install((FfiClosure_U32_U32ToU32){ .call = boltffi_jni____closure__u32__u32_to_u32_call, .context = (void *)callback, .release = boltffi_jni____closure__u32__u32_to_u32_release });
 
     if (__boltffi_status.code != 0) {
         boltffi_jni_throw_status(env, __boltffi_status);

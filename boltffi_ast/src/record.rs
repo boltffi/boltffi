@@ -34,12 +34,42 @@ pub struct RecordDef {
     /// Methods attached to the record.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub methods: Vec<crate::MethodDef>,
+    /// How the compiled record crosses, as rustc decided it. Absent until the
+    /// record has been compiled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compiled: Option<CompiledRecord>,
     /// Visibility and source location for diagnostics.
     #[serde(default, skip_serializing_if = "Source::is_exported")]
     pub source: Source,
     /// Proc-macro span available while scanning the user crate.
     #[serde(default, skip_serializing, skip_deserializing)]
     pub source_span: Option<SourceSpan>,
+}
+
+/// How rustc compiled a record to cross.
+///
+/// # Example
+///
+/// `struct Point { x: f64, y: f64 }` compiles to
+/// `CompiledRecord::Memory(RecordMemory { size: 16, alignment: 8, offsets: vec![0, 8] })`.
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+pub enum CompiledRecord {
+    /// As its own `#[repr(C)]` memory.
+    Memory(RecordMemory),
+    /// As its encoding.
+    Encoded,
+}
+
+/// The memory of a record that crosses as its own `#[repr(C)]` memory: the
+/// same under every supported native ABI.
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+pub struct RecordMemory {
+    /// Size in bytes, trailing padding included.
+    pub size: u64,
+    /// Alignment in bytes.
+    pub alignment: u64,
+    /// Byte offset of each field, in declaration order.
+    pub offsets: Vec<u64>,
 }
 
 impl RecordDef {
@@ -59,6 +89,7 @@ impl RecordDef {
             doc: None,
             deprecated: None,
             methods: Vec::new(),
+            compiled: None,
             source: Source::exported(),
             source_span: None,
         }

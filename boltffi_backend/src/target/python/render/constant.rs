@@ -1,7 +1,7 @@
 use boltffi_binding::{ConstantDecl, ConstantValueDecl, DefaultValue, Native, TypeRef};
 
 use crate::{
-    core::{Error, Result},
+    core::Result,
     target::python::{
         name_style::Name,
         syntax::{CallExpression, Expression, Identifier, TypeAnnotation},
@@ -62,10 +62,6 @@ impl ConstantStub {
                     uses_wire_helpers,
                 })
             }
-            _ => Err(Error::UnsupportedTarget {
-                target: "python",
-                shape: "unknown constant value package",
-            }),
         }
     }
 

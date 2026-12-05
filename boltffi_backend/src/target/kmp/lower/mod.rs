@@ -602,7 +602,6 @@ fn primitive_signature_key(primitive: Primitive) -> &'static str {
         Primitive::U16 => "UShort",
         Primitive::U32 => "UInt",
         Primitive::U64 | Primitive::USize => "ULong",
-        _ => "unsupported",
     }
 }
 
@@ -635,7 +634,7 @@ mod tests {
             PackageInfo::new(package_name, None),
         )
         .expect("source should scan");
-        lower_bindings::<Native>(&source).expect("source should lower")
+        lower_bindings::<Native>(&boltffi_testing::compiled(source)).expect("source should lower")
     }
 
     fn unsupported_report(error: KmpLowerError) -> super::super::plan::KmpSupportReport {

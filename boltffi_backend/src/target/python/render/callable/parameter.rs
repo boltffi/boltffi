@@ -1,7 +1,7 @@
 use boltffi_binding::{
-    CanonicalName, DefaultValue, DirectValueType, DirectVectorElementType, HandlePresence,
-    HandleTarget, IncomingParam, IntoRust, Native, ParamDecl, ParamPlan, ParamPlanRender,
-    Primitive, Receive, TypeRef, WritePlan, native,
+    CanonicalName, CustomTypeId, DefaultValue, DirectValueType, DirectVectorElementType,
+    HandlePresence, HandleTarget, IncomingParam, IntoRust, Native, ParamDecl, ParamPlan,
+    ParamPlanRender, Primitive, Receive, TypeRef, WritePlan, native,
 };
 
 use crate::{
@@ -341,8 +341,21 @@ impl<'plan, 'package> ParamPlanRender<'plan, Native, IntoRust> for StubArgument<
         Ok(Expression::identifier(self.name.clone()))
     }
 
-    fn direct_vector(&mut self, _: &DirectVectorElementType, _: Receive) -> Self::Output {
+    fn direct_vector(
+        &mut self,
+        _: &DirectVectorElementType,
+        _: native::BufferShape,
+        _: Receive,
+    ) -> Self::Output {
         Ok(Expression::identifier(self.name.clone()))
+    }
+
+    fn custom(
+        &mut self,
+        _: CustomTypeId,
+        representation: &'plan ParamPlan<Native, IntoRust>,
+    ) -> Self::Output {
+        representation.render_with(self)
     }
 }
 
@@ -371,15 +384,20 @@ impl<'plan, 'package> ParamPlanRender<'plan, Native, IntoRust> for WireHelperUse
             receive,
         ) {
             (
-                native::BufferShape::Slice,
+                native::BufferShape::Span,
                 false,
                 EncodedCrossing::Utf8Text | EncodedCrossing::Bytes,
                 Receive::ByValue | Receive::ByRef,
             )
-            | (native::BufferShape::Slice, true, _, Receive::ByValue | Receive::ByRef) => Ok(false),
-            (native::BufferShape::Slice, _, _, _) => {
-                CodecExpression::write_argument(codec, self.package).map(|_| true)
-            }
+            | (native::BufferShape::Span, true, _, Receive::ByValue | Receive::ByRef) => Ok(false),
+            (
+                native::BufferShape::Span
+                | native::BufferShape::SpanMut
+                | native::BufferShape::Writeback,
+                _,
+                _,
+                _,
+            ) => CodecExpression::write_argument(codec, self.package).map(|_| true),
             _ => Ok(false),
         }
     }
@@ -398,7 +416,20 @@ impl<'plan, 'package> ParamPlanRender<'plan, Native, IntoRust> for WireHelperUse
         Ok(false)
     }
 
-    fn direct_vector(&mut self, _: &DirectVectorElementType, _: Receive) -> Self::Output {
+    fn direct_vector(
+        &mut self,
+        _: &DirectVectorElementType,
+        _: native::BufferShape,
+        _: Receive,
+    ) -> Self::Output {
         Ok(false)
+    }
+
+    fn custom(
+        &mut self,
+        _: CustomTypeId,
+        representation: &'plan ParamPlan<Native, IntoRust>,
+    ) -> Self::Output {
+        representation.render_with(self)
     }
 }

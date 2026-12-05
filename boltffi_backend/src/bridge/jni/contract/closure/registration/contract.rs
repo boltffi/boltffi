@@ -18,9 +18,7 @@ use boltffi_binding::ClosureSignature;
 
 use crate::bridge::{
     c::{self, Identifier, TypeFragment},
-    jni::{
-        CallbackClosureHandle, ClosureArgument, JvmClassPath, JvmMethodReturn, SuccessOutArgument,
-    },
+    jni::{CallbackClosureHandle, ClosureArgument, JvmClassPath, JvmMethodReturn, OptionArray},
 };
 
 /// A JNI trampoline registration for one inline closure signature.
@@ -42,13 +40,18 @@ pub struct ClosureRegistration {
     release: Identifier,
     callback_handle: Option<CallbackClosureHandle>,
     returns: JvmMethodReturn,
-    return_channel: c::ReturnChannel,
+    fallible: Option<TypeFragment>,
     arguments: Vec<ClosureArgument>,
 }
 
 impl ClosureRegistration {
     pub(crate) fn returns_error(&self) -> bool {
-        self.return_channel == c::ReturnChannel::EncodedError
+        self.fallible.is_some()
+    }
+
+    /// Returns the C `FfiFallible_T` type when the closure returns a `Result`.
+    pub fn fallible(&self) -> Option<&TypeFragment> {
+        self.fallible.as_ref()
     }
 
     /// Returns the closure invocation signature.
@@ -103,6 +106,11 @@ impl ClosureRegistration {
 
     /// Returns the C return type for the closure invoke function.
     pub fn c_return_type(&self) -> &TypeFragment {
+        self.fallible.as_ref().unwrap_or(self.returns.c_type())
+    }
+
+    /// Returns the C type of the value the JVM closure method returns.
+    pub fn c_value_type(&self) -> &TypeFragment {
         self.returns.c_type()
     }
 
@@ -129,6 +137,11 @@ impl ClosureRegistration {
     /// Returns whether the JVM closure method returns a direct record byte array.
     pub fn returns_record(&self) -> bool {
         self.returns.returns_record()
+    }
+
+    /// Returns the option carrier when the JVM closure method returns an optional scalar.
+    pub fn option_return(&self) -> Option<&OptionArray> {
+        self.returns.option()
     }
 
     /// Returns whether the JVM closure method returns a callback handle token.
@@ -172,10 +185,5 @@ impl ClosureRegistration {
     /// Returns generated C closure arguments.
     pub fn arguments(&self) -> &[ClosureArgument] {
         &self.arguments
-    }
-
-    /// Returns the success out argument for fallible closure success values.
-    pub fn success_out(&self) -> Option<SuccessOutArgument> {
-        self.arguments.iter().find_map(ClosureArgument::success_out)
     }
 }

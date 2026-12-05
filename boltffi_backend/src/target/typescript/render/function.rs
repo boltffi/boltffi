@@ -1,10 +1,11 @@
 use askama::Template as AskamaTemplate;
 use boltffi_binding::{
-    CallbackId, CanonicalName, ClassId, DefaultValue, DirectValueType, DirectVectorElementType,
-    EnumDecl, EnumId, ErrorChannel, ErrorPlacement, ExecutionDecl, ExportedCallable,
+    CallbackId, CanonicalName, ClassId, CustomTypeId, DefaultValue, DirectValueType,
+    DirectVectorElementType, EnumDecl, EnumId, ErrorChannel, ExecutionDecl, ExportedCallable,
     ExportedMethodDecl, FunctionDecl, HandlePresence, HandleTarget, IncomingParam, InitializerDecl,
-    IntoRust, NativeSymbol, ParamDecl, ParamPlanRender, Primitive, Receive, RecordDecl, RecordId,
-    ReturnPlanRender, ReturnValueSlot, TypeRef, Wasm32, WasmIncomingClosure, wasm32,
+    IntoRust, NativeSymbol, OutOfRust, ParamDecl, ParamPlan, ParamPlanRender, Primitive, Receive,
+    RecordDecl, RecordId, ReturnPlan, ReturnPlanRender, TypeRef, Wasm32, WasmIncomingClosure,
+    wasm32,
 };
 
 use crate::core::{CoverageMode, Diagnostic, Emitted, Error, RenderContext, Result};
@@ -13,7 +14,12 @@ use super::super::{
     codec::{ReadKind, Reader, SizeKind, Sizer, WriteKind, Writer},
     name_style::Name,
     primitive::Scalar,
-    render::{Type, direct_vector::DirectVector, scalar_option::ScalarOption},
+    render::{
+        Type,
+        direct_vector::DirectVector,
+        returned::{FallibleLayout, Layout, ReturnArea, ReturnedRecord},
+        scalar_option::ScalarOption,
+    },
     syntax::{
         ArgumentList, Expression, Identifier, MemberName, MethodDeclaration, Statement, TypeName,
     },
@@ -77,52 +83,26 @@ struct OwnedCallTemplate<'call> {
     invocation: Expression,
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct Return {
     ty: TypeName,
     conversion: ReturnConversion,
-    setup: Vec<Statement>,
-    arguments: Vec<Expression>,
-    cleanup: Vec<Statement>,
-    success: Vec<Statement>,
 }
 
-// `pre_setup` must run before parameter setup, so an already-aborted call
-// bails out before transferring anything to Rust with no cleanup path.
 struct AsyncCall {
     pre_setup: Vec<Statement>,
     body: Vec<Statement>,
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 enum ReturnConversion {
     Void,
     Scalar(Scalar),
     ScalarEnum(Scalar),
-    String,
-    Utf8String,
-    Bytes,
-    RawBytes,
-    Encoded {
-        reader: Identifier,
-        decode: Expression,
-    },
-    PackedOptional {
-        take: Identifier,
-    },
-    DirectVector {
-        take: Expression,
-    },
     ScalarOption {
         unpack: Identifier,
     },
     ScalarOptionEnum {
         unpack: Identifier,
         enum_type: TypeName,
-    },
-    DirectRecord {
-        writer: Identifier,
-        codec: Identifier,
     },
     ClassHandle {
         class: TypeName,
@@ -132,7 +112,29 @@ enum ReturnConversion {
         wrap: Identifier,
         nullable: bool,
     },
-    Out,
+    Record(ReturnedRecord),
+    Buffer(ReturnedBuffer),
+}
+
+enum ReturnedBuffer {
+    WireString,
+    Utf8String,
+    WireBytes,
+    RawBytes,
+    Encoded {
+        reader: Identifier,
+        decode: Expression,
+    },
+    Optional {
+        take: Identifier,
+    },
+    Vector(DirectVector),
+}
+
+enum Carrier {
+    Nothing,
+    Value,
+    Memory(Layout),
 }
 
 enum Failure {
@@ -195,6 +197,34 @@ enum ReceiverMutation {
         reader: Identifier,
         decode: Expression,
     },
+}
+
+#[derive(Clone, Copy)]
+enum Lending {
+    Span,
+    Writeback,
+}
+
+impl Lending {
+    fn lend(self, pointer: Expression, byte_length: Expression) -> Expression {
+        let method = match self {
+            Self::Span => "lendSpan",
+            Self::Writeback => "lendWriteback",
+        };
+        Expression::call(
+            Expression::identifier(Identifier::known("_module")),
+            Identifier::known(method),
+            [pointer, byte_length].into_iter().collect::<ArgumentList>(),
+        )
+    }
+
+    fn release(lent: Expression) -> Expression {
+        Expression::call(
+            Expression::identifier(Identifier::known("_module")),
+            Identifier::known("releaseLent"),
+            [lent].into_iter().collect::<ArgumentList>(),
+        )
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -596,18 +626,17 @@ impl Function {
             .iter()
             .flat_map(|parameter| parameter.cleanup.iter().cloned())
             .collect::<Vec<_>>();
-        // A `__boltffi`-prefixed fallback avoids colliding with a real
-        // `options` parameter, or with a plain `boltffiOptions` fallback
-        // colliding with a declared `boltffi_options`.
         let options_name = match parameters.iter().any(|p| p.name.to_string() == "options") {
             true => Identifier::known("__boltffiOptions"),
             false => Identifier::known("options"),
         };
         let (pre_setup, call, asynchronous, async_options) = match callable.execution() {
             ExecutionDecl::Synchronous(_) => {
-                let arguments = arguments
-                    .into_iter()
-                    .chain(returns.arguments.iter().cloned())
+                let area = failure.return_area(&returns);
+                let arguments = area
+                    .iter()
+                    .map(ReturnArea::pointer)
+                    .chain(arguments)
                     .collect::<ArgumentList>();
                 let native_call = Self::native_call(symbol, arguments, &parameters)?;
                 let call = match receiver
@@ -615,17 +644,12 @@ impl Function {
                     .and_then(|receiver| receiver.mutation.as_ref())
                 {
                     Some(mutation) => mutation.render(native_call, &returns, &failure)?,
-                    None => failure.render(native_call, &returns)?,
+                    None => failure.render(native_call, area.as_ref(), &returns)?,
                 };
-                let call = returns
-                    .setup
-                    .iter()
-                    .cloned()
-                    .chain(match returns.cleanup.is_empty() {
-                        true => call,
-                        false => vec![Statement::try_finally(call, returns.cleanup.clone())],
-                    })
-                    .collect();
+                let call = match area {
+                    Some(area) => area.around(call),
+                    None => call,
+                };
                 (Vec::new(), call, false, None)
             }
             ExecutionDecl::Asynchronous(protocol) => {
@@ -650,7 +674,6 @@ impl Function {
                     )),
                 )
             }
-            _ => return Err(Self::unsupported("unknown execution protocol")),
         };
         let receiver_setup = receiver
             .as_ref()
@@ -741,9 +764,9 @@ impl ReceiverMutation {
     fn new(
         ty: TypeName,
         read: &boltffi_binding::ReadPlan,
+        descriptor: Identifier,
         context: &RenderContext<Wasm32>,
     ) -> Result<Self> {
-        let descriptor = Identifier::known("__boltffiReceiverOut");
         let reader = Identifier::known("__boltffiReceiverReader");
         Ok(Self::Encoded {
             ty,
@@ -769,23 +792,16 @@ impl ReceiverMutation {
         else {
             return;
         };
-        let descriptor = Expression::identifier(descriptor_name.clone());
-        parameter.setup.push(Statement::constant(
-            descriptor_name.clone(),
-            Expression::call(
+        parameter.cleanup.insert(
+            0,
+            Statement::expression(Expression::call(
                 Expression::identifier(Identifier::known("_module")),
-                Identifier::known("allocBufDescriptor"),
-                ArgumentList::default(),
-            ),
-        ));
-        parameter.arguments.push(descriptor.clone());
-        parameter
-            .cleanup
-            .push(Statement::expression(Expression::call(
-                Expression::identifier(Identifier::known("_module")),
-                Identifier::known("freeBuf"),
-                [descriptor].into_iter().collect::<ArgumentList>(),
-            )));
+                Identifier::known("freeWrittenBack"),
+                [Expression::identifier(descriptor_name.clone())]
+                    .into_iter()
+                    .collect::<ArgumentList>(),
+            )),
+        );
     }
 
     fn render(
@@ -820,7 +836,7 @@ impl ReceiverMutation {
                     reader.clone(),
                     Expression::call(
                         Expression::identifier(Identifier::known("_module")),
-                        Identifier::known("readerFromBuf"),
+                        Identifier::known("readWrittenBack"),
                         [Expression::identifier(descriptor.clone())]
                             .into_iter()
                             .collect::<ArgumentList>(),
@@ -841,10 +857,9 @@ impl Failure {
         match channel {
             ErrorChannel::None => Ok(Self::None),
             ErrorChannel::Encoded {
-                placement: ErrorPlacement::ReturnSlot,
                 ty,
                 codec,
-                shape: wasm32::BufferShape::Packed,
+                shape: wasm32::BufferShape::Buffer,
             } => {
                 let reader = Identifier::known("__boltffiErrorReader");
                 let decode = codec.render_with(&mut Reader::new(reader.clone(), context))?;
@@ -896,19 +911,24 @@ impl Failure {
                 };
                 Ok(Self::Encoded { value, action })
             }
-            ErrorChannel::Status => Err(Function::unsupported("status error channel")),
             ErrorChannel::Encoded { .. } => Err(Function::unsupported("encoded error placement")),
-            _ => Err(Function::unsupported("unknown error channel")),
         }
     }
 
-    fn render(&self, call: Expression, returns: &Return) -> Result<Vec<Statement>> {
+    fn render(
+        &self,
+        call: Expression,
+        area: Option<&ReturnArea>,
+        returns: &Return,
+    ) -> Result<Vec<Statement>> {
         match self {
-            Self::None => Ok(returns.render(call)),
+            Self::None => returns.render(call, area),
             Self::Encoded { value, action } => {
-                let error = Identifier::known("__boltffiError");
-                let error_value = Expression::identifier(error.clone());
-                let (mut failure, value) = value.render(error_value.clone());
+                let at = area
+                    .map(ReturnArea::pointer)
+                    .ok_or_else(|| Function::unsupported("fallible return without return area"))?;
+                let layout = FallibleLayout::new(returns.layout());
+                let (mut failure, value) = value.render(layout.error(at.clone()));
                 match action {
                     FailureAction::Throw(exception) => {
                         failure.push(Statement::throwing(Expression::construct(
@@ -924,16 +944,28 @@ impl Failure {
                         failure.push(Statement::return_value(Expression::null()));
                     }
                 }
-                Ok(
-                    std::iter::once(Statement::constant(error, call.cast(TypeName::bigint())))
-                        .chain(std::iter::once(Statement::when(
-                            error_value.strict_not_equal(Expression::bigint(0)),
-                            failure,
-                        )))
-                        .chain(returns.render_success()?)
-                        .collect(),
-                )
+                Ok(std::iter::once(Statement::expression(call))
+                    .chain(std::iter::once(Statement::when(
+                        Expression::call(
+                            Expression::identifier(Identifier::known("_module")),
+                            Identifier::known("failed"),
+                            [at.clone()].into_iter().collect::<ArgumentList>(),
+                        ),
+                        failure,
+                    )))
+                    .chain(returns.read(layout.success(at))?)
+                    .collect())
             }
+        }
+    }
+
+    fn return_area(&self, returns: &Return) -> Option<ReturnArea> {
+        match (self, returns.carrier()) {
+            (Self::Encoded { .. }, _) => Some(ReturnArea::new(
+                FallibleLayout::new(returns.layout()).size(),
+            )),
+            (Self::None, Carrier::Memory(layout)) => Some(ReturnArea::new(layout.size())),
+            (Self::None, Carrier::Nothing | Carrier::Value) => None,
         }
     }
 
@@ -949,22 +981,22 @@ impl Failure {
 }
 
 impl FailureValue {
-    fn render(&self, error: Expression) -> (Vec<Statement>, Expression) {
+    fn render(&self, at: Expression) -> (Vec<Statement>, Expression) {
         match self {
             Self::String => (
                 Vec::new(),
                 Expression::call(
                     Expression::identifier(Identifier::known("_module")),
-                    Identifier::known("takePackedWireString"),
-                    [error].into_iter().collect::<ArgumentList>(),
+                    Identifier::known("takeWireString"),
+                    [at].into_iter().collect::<ArgumentList>(),
                 ),
             ),
             Self::Utf8String => (
                 Vec::new(),
                 Expression::call(
                     Expression::identifier(Identifier::known("_module")),
-                    Identifier::known("takePackedUtf8String"),
-                    [error].into_iter().collect::<ArgumentList>(),
+                    Identifier::known("takeUtf8String"),
+                    [at].into_iter().collect::<ArgumentList>(),
                 ),
             ),
             Self::Encoded { reader, decode } => (
@@ -972,8 +1004,8 @@ impl FailureValue {
                     reader.clone(),
                     Expression::call(
                         Expression::identifier(Identifier::known("_module")),
-                        Identifier::known("takePackedBuffer"),
-                        [error].into_iter().collect::<ArgumentList>(),
+                        Identifier::known("takeBuffer"),
+                        [at].into_iter().collect::<ArgumentList>(),
                     ),
                 )],
                 decode.clone(),
@@ -1041,7 +1073,6 @@ impl Parameter {
             ty: match closure.presence() {
                 HandlePresence::Required => adapter.parameter_type(),
                 HandlePresence::Nullable => adapter.parameter_type().nullable(),
-                _ => return Err(Function::unsupported("closure parameter presence")),
             },
             setup: Vec::new(),
             arguments: vec![Expression::identifier(handle)],
@@ -1107,10 +1138,15 @@ impl Parameter {
         receive: Receive,
         context: &RenderContext<Wasm32>,
     ) -> Result<(Self, Option<ReceiverMutation>)> {
-        let mut parameter = Self::encoded_type(name, ty.clone(), write, context)?;
+        let lending = match receive {
+            Receive::ByMutRef => Lending::Writeback,
+            _ => Lending::Span,
+        };
+        let lent = Self::lent_name(&name)?;
+        let mut parameter = Self::encoded_type(name, ty.clone(), write, lending, context)?;
         let mutation = match receive {
             Receive::ByMutRef => {
-                let mutation = ReceiverMutation::new(ty, read, context)?;
+                let mutation = ReceiverMutation::new(ty, read, lent, context)?;
                 mutation.prepare(&mut parameter);
                 Some(mutation)
             }
@@ -1157,15 +1193,23 @@ impl Parameter {
         codec: &boltffi_binding::WritePlan,
         context: &RenderContext<Wasm32>,
     ) -> Result<Self> {
-        Self::encoded_type(name, Type::from_ref(ty, context)?, codec, context)
+        Self::encoded_type(
+            name,
+            Type::from_ref(ty, context)?,
+            codec,
+            Lending::Span,
+            context,
+        )
     }
 
     fn encoded_type(
         name: Identifier,
         ty: TypeName,
         codec: &boltffi_binding::WritePlan,
+        lending: Lending,
         context: &RenderContext<Wasm32>,
     ) -> Result<Self> {
+        let module = || Expression::identifier(Identifier::known("_module"));
         let value = Expression::identifier(name.clone());
         let size = codec.size_with(&mut Sizer::new(value.clone(), context))?;
         let writer = Identifier::parse(format!("__boltffi_{name}_writer"))?;
@@ -1173,104 +1217,105 @@ impl Parameter {
             .render_with(&mut Writer::new(writer.clone(), value.clone(), context))
             .into_iter()
             .collect::<Result<Vec<_>>>()?;
-        if matches!(size.kind(), Some(SizeKind::Utf8String)) && writes.is_empty() {
-            let allocation = Identifier::parse(format!("__boltffi_{name}_allocation"))?;
-            let allocation_value = Expression::identifier(allocation.clone());
-            return Ok(Self {
-                default: None,
-                owned: None,
-                ty,
-                setup: vec![Statement::constant(
-                    allocation,
-                    Expression::call(
-                        Expression::identifier(Identifier::known("_module")),
-                        Identifier::known("allocOwnedString"),
-                        [value].into_iter().collect::<ArgumentList>(),
-                    ),
-                )],
-                arguments: ["ptr", "len"]
-                    .into_iter()
-                    .map(|property| {
-                        Expression::property(allocation_value.clone(), Identifier::known(property))
-                    })
-                    .collect(),
-                cleanup: Vec::new(),
-                name,
-            });
-        }
-        let allocation_method = match (size.kind(), writes.as_slice()) {
-            (Some(SizeKind::String), [write])
-                if matches!(write.kind(), Some(WriteKind::String)) =>
-            {
-                Some(Identifier::known("allocWireString"))
-            }
-            (Some(SizeKind::Bytes), [write]) if matches!(write.kind(), Some(WriteKind::Bytes)) => {
-                Some(Identifier::known("allocWireBytes"))
-            }
-            _ => None,
-        };
-        let size = size.into_expression();
-        let writes = writes
-            .into_iter()
-            .map(|write| write.into_statement())
-            .collect::<Vec<_>>();
-        let Some(allocation_method) = allocation_method else {
-            let writer_value = Expression::identifier(writer.clone());
-            return Ok(Self {
-                default: None,
-                owned: None,
-                ty,
-                setup: std::iter::once(Statement::constant(
-                    writer.clone(),
-                    Expression::call(
-                        Expression::identifier(Identifier::known("_module")),
-                        Identifier::known("allocWriter"),
-                        [size].into_iter().collect::<ArgumentList>(),
-                    ),
-                ))
-                .chain(writes)
-                .collect(),
-                arguments: ["ptr", "len"]
-                    .into_iter()
-                    .map(|property| {
-                        Expression::property(writer_value.clone(), Identifier::known(property))
-                    })
-                    .collect(),
-                cleanup: vec![Statement::expression(Expression::call(
-                    Expression::identifier(Identifier::known("_module")),
-                    Identifier::known("freeWriter"),
-                    [writer_value].into_iter().collect::<ArgumentList>(),
-                ))],
-                name,
-            });
-        };
         let allocation = Identifier::parse(format!("__boltffi_{name}_allocation"))?;
         let allocation_value = Expression::identifier(allocation.clone());
+        let (setup, bytes, free) =
+            if matches!(size.kind(), Some(SizeKind::Utf8String)) && writes.is_empty() {
+                (
+                    vec![Statement::constant(
+                        allocation,
+                        Expression::call(
+                            module(),
+                            Identifier::known("allocOwnedString"),
+                            [value].into_iter().collect::<ArgumentList>(),
+                        ),
+                    )],
+                    allocation_value,
+                    None,
+                )
+            } else {
+                let allocation_method = match (size.kind(), writes.as_slice()) {
+                    (Some(SizeKind::String), [write])
+                        if matches!(write.kind(), Some(WriteKind::String)) =>
+                    {
+                        Some(Identifier::known("allocWireString"))
+                    }
+                    (Some(SizeKind::Bytes), [write])
+                        if matches!(write.kind(), Some(WriteKind::Bytes)) =>
+                    {
+                        Some(Identifier::known("allocWireBytes"))
+                    }
+                    _ => None,
+                };
+                match allocation_method {
+                    None => {
+                        let writer_value = Expression::identifier(writer.clone());
+                        (
+                            std::iter::once(Statement::constant(
+                                writer,
+                                Expression::call(
+                                    module(),
+                                    Identifier::known("allocWriter"),
+                                    [size.into_expression()]
+                                        .into_iter()
+                                        .collect::<ArgumentList>(),
+                                ),
+                            ))
+                            .chain(writes.into_iter().map(|write| write.into_statement()))
+                            .collect(),
+                            writer_value.clone(),
+                            Some(Expression::call(
+                                module(),
+                                Identifier::known("freeWriter"),
+                                [writer_value].into_iter().collect::<ArgumentList>(),
+                            )),
+                        )
+                    }
+                    Some(allocation_method) => (
+                        vec![Statement::constant(
+                            allocation,
+                            Expression::call(
+                                module(),
+                                allocation_method,
+                                [value].into_iter().collect::<ArgumentList>(),
+                            ),
+                        )],
+                        allocation_value.clone(),
+                        Some(Expression::call(
+                            module(),
+                            Identifier::known("freeAlloc"),
+                            [allocation_value].into_iter().collect::<ArgumentList>(),
+                        )),
+                    ),
+                }
+            };
+        let lent = Self::lent_name(&name)?;
+        let lent_value = Expression::identifier(lent.clone());
         Ok(Self {
             default: None,
             owned: None,
             ty,
-            setup: vec![Statement::constant(
-                allocation.clone(),
-                Expression::call(
-                    Expression::identifier(Identifier::known("_module")),
-                    allocation_method,
-                    [value].into_iter().collect::<ArgumentList>(),
-                ),
-            )],
-            arguments: ["ptr", "len"]
+            setup: setup
                 .into_iter()
-                .map(|property| {
-                    Expression::property(allocation_value.clone(), Identifier::known(property))
-                })
+                .chain([Statement::constant(
+                    lent,
+                    lending.lend(
+                        Expression::property(bytes.clone(), Identifier::known("ptr")),
+                        Expression::property(bytes, Identifier::known("len")),
+                    ),
+                )])
                 .collect(),
-            cleanup: vec![Statement::expression(Expression::call(
-                Expression::identifier(Identifier::known("_module")),
-                Identifier::known("freeAlloc"),
-                [allocation_value].into_iter().collect::<ArgumentList>(),
-            ))],
+            arguments: vec![lent_value.clone()],
+            cleanup: std::iter::once(Lending::release(lent_value))
+                .chain(free)
+                .map(Statement::expression)
+                .collect(),
             name,
         })
+    }
+
+    fn lent_name(name: &Identifier) -> Result<Identifier> {
+        Identifier::parse(format!("__boltffi_{name}_lent"))
     }
 
     fn direct_vector(
@@ -1290,9 +1335,6 @@ impl Parameter {
                 .into_iter()
                 .collect::<ArgumentList>(),
         ));
-        // The copy back can throw — a destination view detaches if the callee
-        // grew linear memory — and a throw there must not take the free with
-        // it, so the free gets a `finally` of its own.
         let cleanup = match vector.writeback() {
             true => vec![Statement::try_finally(
                 vec![Statement::expression(Expression::call(
@@ -1310,21 +1352,26 @@ impl Parameter {
             )],
             false => vec![free],
         };
+        let lent = Self::lent_name(&name)?;
+        let lent_value = Expression::identifier(lent.clone());
         Ok(Self {
             default: None,
             owned: None,
             ty: vector.parameter_type()?,
-            setup: vec![Statement::constant(
-                allocation.clone(),
-                vector.allocation(value),
-            )],
-            arguments: ["ptr", "len"]
-                .into_iter()
-                .map(|property| {
-                    Expression::property(allocation_value.clone(), Identifier::known(property))
-                })
+            setup: vec![
+                Statement::constant(allocation.clone(), vector.allocation(value.clone())),
+                Statement::constant(
+                    lent,
+                    Lending::Span.lend(
+                        Expression::property(allocation_value.clone(), Identifier::known("ptr")),
+                        Expression::property(value.clone(), Identifier::known("length")),
+                    ),
+                ),
+            ],
+            arguments: vec![lent_value.clone()],
+            cleanup: std::iter::once(Statement::expression(Lending::release(lent_value)))
+                .chain(cleanup)
                 .collect(),
-            cleanup,
             name,
         })
     }
@@ -1435,7 +1482,6 @@ impl Parameter {
         let ty = match presence {
             HandlePresence::Required => class.clone(),
             HandlePresence::Nullable => class.clone().nullable(),
-            _ => return Err(Function::unsupported("unknown class handle presence")),
         };
         let local = Identifier::parse(format!("__boltffi_{name}_owned_handle"))?;
         let owned = if receive == Receive::ByValue {
@@ -1503,7 +1549,6 @@ impl Parameter {
                     .strict_equal(Expression::null())
                     .conditional(Expression::integer(0), registered),
             ),
-            _ => return Err(Function::unsupported("unknown callback handle presence")),
         };
         Ok(Self {
             default: None,
@@ -1519,101 +1564,40 @@ impl Parameter {
 
 impl Return {
     fn new(ty: TypeName, conversion: ReturnConversion) -> Self {
-        Self {
-            ty,
-            conversion,
-            setup: Vec::new(),
-            arguments: Vec::new(),
-            cleanup: Vec::new(),
-            success: Vec::new(),
+        Self { ty, conversion }
+    }
+
+    fn carrier(&self) -> Carrier {
+        match &self.conversion {
+            ReturnConversion::Void => Carrier::Nothing,
+            ReturnConversion::Record(record) => match record.scalar() {
+                Some(_) => Carrier::Value,
+                None => Carrier::Memory(record.layout()),
+            },
+            ReturnConversion::Buffer(_) => Carrier::Memory(Layout::BUFFER),
+            ReturnConversion::Scalar(_)
+            | ReturnConversion::ScalarEnum(_)
+            | ReturnConversion::ScalarOption { .. }
+            | ReturnConversion::ScalarOptionEnum { .. }
+            | ReturnConversion::ClassHandle { .. }
+            | ReturnConversion::CallbackHandle { .. } => Carrier::Value,
         }
     }
 
-    fn direct_record(
-        id: boltffi_binding::RecordId,
-        context: &RenderContext<Wasm32>,
-    ) -> Result<Self> {
-        let record = context
-            .record(id)
-            .ok_or_else(|| Function::unsupported("record without declaration"))?;
-        let size = match record {
-            boltffi_binding::RecordDecl::Direct(record) => record.layout().size().get(),
-            _ => return Err(Function::unsupported("encoded record direct return")),
-        };
-        let codec = Name::new(record.name()).codec_identifier()?;
-        let writer = Identifier::known("__boltffiReturnWriter");
-        let writer_value = Expression::identifier(writer.clone());
-        let success = vec![Statement::return_value(Expression::call(
-            Expression::identifier(codec.clone()),
-            Identifier::known("decode"),
-            [Expression::call(
-                Expression::identifier(Identifier::known("_module")),
-                Identifier::known("readerFromWriter"),
-                [writer_value.clone()].into_iter().collect::<ArgumentList>(),
-            )]
-            .into_iter()
-            .collect::<ArgumentList>(),
-        ))];
-        Ok(Self {
-            ty: Name::new(record.name()).type_name(),
-            conversion: ReturnConversion::DirectRecord {
-                writer: writer.clone(),
-                codec: codec.clone(),
-            },
-            setup: vec![Statement::constant(
-                writer.clone(),
-                Expression::call(
-                    Expression::identifier(Identifier::known("_module")),
-                    Identifier::known("allocWriter"),
-                    [Expression::integer(size)]
-                        .into_iter()
-                        .collect::<ArgumentList>(),
-                ),
-            )],
-            arguments: vec![Expression::property(
-                writer_value.clone(),
-                Identifier::known("ptr"),
-            )],
-            cleanup: vec![Statement::expression(Expression::call(
-                Expression::identifier(Identifier::known("_module")),
-                Identifier::known("freeWriter"),
-                [writer_value].into_iter().collect::<ArgumentList>(),
-            ))],
-            success,
-        })
-    }
-
-    fn out(ty: TypeName, size: u64, value: impl FnOnce(Expression) -> Vec<Statement>) -> Self {
-        let writer = Identifier::known("__boltffiReturnWriter");
-        let writer_value = Expression::identifier(writer.clone());
-        let reader = Expression::call(
-            Expression::identifier(Identifier::known("_module")),
-            Identifier::known("readerFromWriter"),
-            [writer_value.clone()].into_iter().collect::<ArgumentList>(),
-        );
-        Self {
-            ty,
-            conversion: ReturnConversion::Out,
-            setup: vec![Statement::constant(
-                writer.clone(),
-                Expression::call(
-                    Expression::identifier(Identifier::known("_module")),
-                    Identifier::known("allocWriter"),
-                    [Expression::integer(size)]
-                        .into_iter()
-                        .collect::<ArgumentList>(),
-                ),
-            )],
-            arguments: vec![Expression::property(
-                writer_value.clone(),
-                Identifier::known("ptr"),
-            )],
-            cleanup: vec![Statement::expression(Expression::call(
-                Expression::identifier(Identifier::known("_module")),
-                Identifier::known("freeWriter"),
-                [writer_value].into_iter().collect::<ArgumentList>(),
-            ))],
-            success: value(reader),
+    fn layout(&self) -> Layout {
+        match &self.conversion {
+            ReturnConversion::Void => Layout::UNIT,
+            ReturnConversion::Scalar(scalar) | ReturnConversion::ScalarEnum(scalar) => {
+                Layout::primitive(scalar.primitive())
+            }
+            ReturnConversion::ScalarOption { .. } | ReturnConversion::ScalarOptionEnum { .. } => {
+                Layout::primitive(Primitive::F64)
+            }
+            ReturnConversion::ClassHandle { .. } | ReturnConversion::CallbackHandle { .. } => {
+                Layout::HANDLE
+            }
+            ReturnConversion::Record(record) => record.layout(),
+            ReturnConversion::Buffer(_) => Layout::BUFFER,
         }
     }
 
@@ -1642,29 +1626,35 @@ impl Return {
         let awaited = Identifier::known("__boltffiAwaitedFuture");
         let callback_handle = Identifier::known("__boltffiHandle");
         let callback_value = Expression::identifier(callback_handle.clone());
-        let lifecycle = [poll_sync, panic_message, free, cancel]
-            .into_iter()
-            .map(|symbol| {
-                Ok(Expression::parameter_lambda(
-                    callback_handle.clone(),
-                    Expression::native_call(
-                        Identifier::parse(symbol.name().as_str())?,
-                        [callback_value.clone()]
-                            .into_iter()
-                            .collect::<ArgumentList>(),
-                    ),
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let handled = |symbol: &boltffi_binding::NativeSymbol| {
+            Ok::<_, Error>(Expression::parameter_lambda(
+                callback_handle.clone(),
+                Expression::native_call(
+                    Identifier::parse(symbol.name().as_str())?,
+                    [callback_value.clone()]
+                        .into_iter()
+                        .collect::<ArgumentList>(),
+                ),
+            ))
+        };
+        let returned = Identifier::known("__boltffiReturned");
+        let panic_message = Expression::parameters_lambda(
+            [returned.clone(), callback_handle.clone()],
+            Expression::native_call(
+                Identifier::parse(panic_message.name().as_str())?,
+                [Expression::identifier(returned), callback_value.clone()]
+                    .into_iter()
+                    .collect::<ArgumentList>(),
+            ),
+        );
+        let lifecycle = [
+            handled(poll_sync)?,
+            panic_message,
+            handled(free)?,
+            handled(cancel)?,
+        ];
         let signal = Identifier::known("__boltffiSignal");
-        // Nested in `options` next to `signal` so every async export keeps a
-        // single optional bag -- no trailing public parameter. Callers that
-        // can only pass a bare int (dart-web / KMP) still allocate only when
-        // they actually request cancellation via `{ cancelId }`.
         let cancel_id = Identifier::known("__boltffiCancelId");
-        // Reading off a plain optional options parameter, rather than
-        // destructuring it in the signature, avoids allocating a fresh `{}`
-        // on every call that omits it.
         let signal_binding = Statement::constant(
             signal.clone(),
             Expression::optional_property(
@@ -1679,8 +1669,6 @@ impl Return {
                 Identifier::known("cancelId"),
             ),
         );
-        // Runs before parameter setup, matching `fetch()`: an already-
-        // aborted signal rejects immediately, before anything is allocated.
         let signal_check = Statement::throw_when(
             Expression::optional_property(
                 Expression::identifier(signal.clone()),
@@ -1732,11 +1720,12 @@ impl Return {
         failure: &Failure,
     ) -> Result<Vec<Statement>> {
         let status = Identifier::known("__boltffiStatus");
+        let area = failure.return_area(self);
         let complete_call = Expression::native_call(
             complete,
-            [awaited, Expression::identifier(status.clone())]
-                .into_iter()
-                .chain(self.arguments.iter().cloned())
+            area.iter()
+                .map(ReturnArea::pointer)
+                .chain([awaited, Expression::identifier(status.clone())])
                 .collect::<ArgumentList>(),
         );
         let complete_call = Expression::call(
@@ -1746,90 +1735,40 @@ impl Return {
                 .into_iter()
                 .collect::<ArgumentList>(),
         );
-        Ok(self
-            .setup
-            .iter()
-            .cloned()
-            .chain(match self.cleanup.is_empty() {
-                true => failure.render(complete_call, self)?,
-                false => vec![Statement::try_finally(
-                    failure.render(complete_call, self)?,
-                    self.cleanup.clone(),
-                )],
-            })
-            .collect())
+        let completion = failure.render(complete_call, area.as_ref(), self)?;
+        Ok(match area {
+            Some(area) => area.around(completion),
+            None => completion,
+        })
     }
 
-    fn render(&self, call: Expression) -> Vec<Statement> {
-        match &self.conversion {
-            ReturnConversion::Void => vec![Statement::expression(call)],
-            ReturnConversion::Scalar(scalar) => vec![Statement::return_value(scalar.lift(call))],
+    fn render(&self, call: Expression, area: Option<&ReturnArea>) -> Result<Vec<Statement>> {
+        match (self.carrier(), area) {
+            (Carrier::Nothing, _) => Ok(vec![Statement::expression(call)]),
+            (Carrier::Value, _) => self.lift(call),
+            (Carrier::Memory(_), Some(area)) => Ok(std::iter::once(Statement::expression(call))
+                .chain(self.read(area.pointer())?)
+                .collect()),
+            (Carrier::Memory(_), None) => {
+                Err(Function::unsupported("struct return without return area"))
+            }
+        }
+    }
+
+    fn lift(&self, value: Expression) -> Result<Vec<Statement>> {
+        Ok(match &self.conversion {
+            ReturnConversion::Void => vec![Statement::expression(value)],
+            ReturnConversion::Scalar(scalar) => vec![Statement::return_value(scalar.lift(value))],
             ReturnConversion::ScalarEnum(scalar) => {
                 vec![Statement::return_value(
-                    scalar.lift(call).cast(self.ty.clone()),
+                    scalar.lift(value).cast(self.ty.clone()),
                 )]
             }
-            ReturnConversion::String => vec![Statement::return_value(Expression::call(
-                Expression::identifier(Identifier::known("_module")),
-                Identifier::known("takePackedWireString"),
-                [call.cast(TypeName::bigint())]
-                    .into_iter()
-                    .collect::<ArgumentList>(),
-            ))],
-            ReturnConversion::Utf8String => vec![Statement::return_value(Expression::call(
-                Expression::identifier(Identifier::known("_module")),
-                Identifier::known("takePackedUtf8String"),
-                [call.cast(TypeName::bigint())]
-                    .into_iter()
-                    .collect::<ArgumentList>(),
-            ))],
-            ReturnConversion::RawBytes => vec![Statement::return_value(Expression::call(
-                Expression::identifier(Identifier::known("_module")),
-                Identifier::known("takePackedBytes"),
-                [call.cast(TypeName::bigint())]
-                    .into_iter()
-                    .collect::<ArgumentList>(),
-            ))],
-            ReturnConversion::Bytes => vec![Statement::return_value(Expression::call(
-                Expression::identifier(Identifier::known("_module")),
-                Identifier::known("takePackedWireBytes"),
-                [call.cast(TypeName::bigint())]
-                    .into_iter()
-                    .collect::<ArgumentList>(),
-            ))],
-            // Decoded in place rather than copied out: `readPackedBuffer` lends
-            // the reader wasm memory and frees the payload once the codec
-            // returns, which avoids an ArrayBuffer and a DataView per call.
-            ReturnConversion::Encoded { reader, decode } => {
-                vec![Statement::return_value(Expression::call(
-                    Expression::identifier(Identifier::known("_module")),
-                    Identifier::known("readPackedBuffer"),
-                    [
-                        call.cast(TypeName::bigint()),
-                        Expression::parameter_lambda(reader.clone(), decode.clone()),
-                    ]
-                    .into_iter()
-                    .collect::<ArgumentList>(),
-                ))]
-            }
-            ReturnConversion::PackedOptional { take } => {
-                vec![Statement::return_value(Expression::call(
-                    Expression::identifier(Identifier::known("_module")),
-                    take.clone(),
-                    [call.cast(TypeName::bigint())]
-                        .into_iter()
-                        .collect::<ArgumentList>(),
-                ))]
-            }
-            ReturnConversion::DirectVector { take } => vec![
-                Statement::expression(call),
-                Statement::return_value(take.clone()),
-            ],
             ReturnConversion::ScalarOption { unpack } => {
                 vec![Statement::return_value(Expression::call(
                     Expression::identifier(Identifier::known("_module")),
                     unpack.clone(),
-                    [call].into_iter().collect::<ArgumentList>(),
+                    [value].into_iter().collect::<ArgumentList>(),
                 ))]
             }
             ReturnConversion::ScalarOptionEnum { unpack, enum_type } => {
@@ -1837,92 +1776,116 @@ impl Return {
                     Expression::call(
                         Expression::identifier(Identifier::known("_module")),
                         unpack.clone(),
-                        [call].into_iter().collect::<ArgumentList>(),
+                        [value].into_iter().collect::<ArgumentList>(),
                     ),
                     enum_type.clone().nullable(),
                 ))]
             }
-            ReturnConversion::DirectRecord { writer, codec } => vec![
-                Statement::expression(call),
-                Statement::return_value(Expression::call(
-                    Expression::identifier(codec.clone()),
-                    Identifier::known("decode"),
-                    [Expression::call(
-                        Expression::identifier(Identifier::known("_module")),
-                        Identifier::known("readerFromWriter"),
-                        [Expression::identifier(writer.clone())]
-                            .into_iter()
-                            .collect::<ArgumentList>(),
-                    )]
-                    .into_iter()
-                    .collect::<ArgumentList>(),
-                )),
-            ],
-            ReturnConversion::ClassHandle { class, nullable } => match nullable {
-                false => vec![Statement::return_value(Expression::static_call(
-                    class,
-                    Identifier::known("_fromHandle"),
-                    [call].into_iter().collect::<ArgumentList>(),
-                ))],
-                true => {
-                    let handle = Identifier::known("__boltffiHandle");
-                    let value = Expression::identifier(handle.clone());
-                    vec![
-                        Statement::constant(handle, call),
-                        Statement::return_value(
-                            value
-                                .clone()
-                                .strict_equal(Expression::integer(0))
-                                .conditional(
-                                    Expression::null(),
-                                    Expression::static_call(
-                                        class,
-                                        Identifier::known("_fromHandle"),
-                                        [value].into_iter().collect::<ArgumentList>(),
-                                    ),
-                                ),
-                        ),
-                    ]
-                }
-            },
-            ReturnConversion::CallbackHandle { wrap, nullable } => match nullable {
-                false => vec![Statement::return_value(Expression::invoke(
-                    wrap.clone(),
-                    [call].into_iter().collect::<ArgumentList>(),
-                ))],
-                true => {
-                    let handle = Identifier::known("__boltffiHandle");
-                    let value = Expression::identifier(handle.clone());
-                    vec![
-                        Statement::constant(handle, call),
-                        Statement::return_value(
-                            value
-                                .clone()
-                                .strict_equal(Expression::integer(0))
-                                .conditional(
-                                    Expression::null(),
-                                    Expression::invoke(
-                                        wrap.clone(),
-                                        [value].into_iter().collect::<ArgumentList>(),
-                                    ),
-                                ),
-                        ),
-                    ]
-                }
-            },
-            ReturnConversion::Out => std::iter::once(Statement::expression(call))
-                .chain(self.success.iter().cloned())
-                .collect(),
+            ReturnConversion::ClassHandle { class, nullable } => {
+                Self::handle(value, *nullable, |handle| {
+                    Expression::static_call(
+                        class,
+                        Identifier::known("_fromHandle"),
+                        [handle].into_iter().collect::<ArgumentList>(),
+                    )
+                })
+            }
+            ReturnConversion::CallbackHandle { wrap, nullable } => {
+                Self::handle(value, *nullable, |handle| {
+                    Expression::invoke(wrap.clone(), [handle].into_iter().collect::<ArgumentList>())
+                })
+            }
+            ReturnConversion::Record(record) => {
+                vec![Statement::return_value(record.lift(value)?)]
+            }
+            ReturnConversion::Buffer(_) => {
+                return Err(Function::unsupported("buffer returned as a value"));
+            }
+        })
+    }
+
+    fn read(&self, at: Expression) -> Result<Vec<Statement>> {
+        let carried = |method: Identifier| {
+            Expression::call(
+                Expression::call(
+                    Expression::identifier(Identifier::known("_module")),
+                    Identifier::known("readerAt"),
+                    [at.clone()].into_iter().collect::<ArgumentList>(),
+                ),
+                method,
+                ArgumentList::default(),
+            )
+        };
+        match &self.conversion {
+            ReturnConversion::Void => Ok(Vec::new()),
+            ReturnConversion::Scalar(scalar) | ReturnConversion::ScalarEnum(scalar) => {
+                self.lift(carried(scalar.read_carrier_method()))
+            }
+            ReturnConversion::ScalarOption { .. } | ReturnConversion::ScalarOptionEnum { .. } => {
+                self.lift(carried(Identifier::known("readF64")))
+            }
+            ReturnConversion::ClassHandle { .. } | ReturnConversion::CallbackHandle { .. } => {
+                self.lift(carried(Identifier::known("readU32")))
+            }
+            ReturnConversion::Record(record) => Ok(vec![Statement::return_value(record.read(at))]),
+            ReturnConversion::Buffer(buffer) => Ok(vec![Statement::return_value(buffer.take(at))]),
         }
     }
 
-    fn render_success(&self) -> Result<Vec<Statement>> {
-        match self.conversion {
-            ReturnConversion::Void => Ok(Vec::new()),
-            ReturnConversion::DirectRecord { .. } | ReturnConversion::Out => {
-                Ok(self.success.clone())
+    fn handle(
+        value: Expression,
+        nullable: bool,
+        wrap: impl FnOnce(Expression) -> Expression,
+    ) -> Vec<Statement> {
+        match nullable {
+            false => vec![Statement::return_value(wrap(value))],
+            true => {
+                let handle = Identifier::known("__boltffiHandle");
+                let handle_value = Expression::identifier(handle.clone());
+                vec![
+                    Statement::constant(handle, value),
+                    Statement::return_value(
+                        handle_value
+                            .clone()
+                            .strict_equal(Expression::integer(0))
+                            .conditional(Expression::null(), wrap(handle_value)),
+                    ),
+                ]
             }
-            _ => Err(Function::unsupported("fallible success return placement")),
+        }
+    }
+}
+
+impl ReturnedBuffer {
+    fn take(&self, at: Expression) -> Expression {
+        let take = |method: &'static str| {
+            Expression::call(
+                Expression::identifier(Identifier::known("_module")),
+                Identifier::known(method),
+                [at.clone()].into_iter().collect::<ArgumentList>(),
+            )
+        };
+        match self {
+            Self::WireString => take("takeWireString"),
+            Self::Utf8String => take("takeUtf8String"),
+            Self::WireBytes => take("takeWireBytes"),
+            Self::RawBytes => take("takeBytes"),
+            Self::Encoded { reader, decode } => Expression::call(
+                Expression::identifier(Identifier::known("_module")),
+                Identifier::known("readBuffer"),
+                [
+                    at,
+                    Expression::parameter_lambda(reader.clone(), decode.clone()),
+                ]
+                .into_iter()
+                .collect::<ArgumentList>(),
+            ),
+            Self::Optional { take } => Expression::call(
+                Expression::identifier(Identifier::known("_module")),
+                take.clone(),
+                [at].into_iter().collect::<ArgumentList>(),
+            ),
+            Self::Vector(vector) => vector.take(at),
         }
     }
 }
@@ -1941,7 +1904,6 @@ impl<'plan> ParamPlanRender<'plan, Wasm32, IntoRust> for ParameterRenderer<'_> {
             DirectValueType::Record(id) => {
                 Parameter::direct_record(self.name.clone(), *id, receive, self.context)
             }
-            _ => Err(Function::unsupported("unknown direct parameter")),
         }
     }
 
@@ -1956,10 +1918,15 @@ impl<'plan> ParamPlanRender<'plan, Wasm32, IntoRust> for ParameterRenderer<'_> {
             return Err(Function::unsupported("mutable encoded parameter"));
         }
         match shape {
-            wasm32::BufferShape::Slice => {
+            wasm32::BufferShape::Span => {
                 Parameter::encoded(self.name.clone(), ty, codec, self.context)
             }
-            wasm32::BufferShape::Packed => Err(Function::unsupported("packed encoded parameter")),
+            wasm32::BufferShape::Writeback => {
+                Err(Function::unsupported("mutable encoded parameter"))
+            }
+            wasm32::BufferShape::Buffer => Err(Function::unsupported(
+                "returned buffer as an encoded parameter",
+            )),
             _ => Err(Function::unsupported("unknown encoded parameter shape")),
         }
     }
@@ -1992,9 +1959,22 @@ impl<'plan> ParamPlanRender<'plan, Wasm32, IntoRust> for ParameterRenderer<'_> {
     fn direct_vector(
         &mut self,
         element: &'plan DirectVectorElementType,
+        _: wasm32::BufferShape,
         receive: Receive,
     ) -> Self::Output {
         Parameter::direct_vector(self.name.clone(), element, receive, self.context)
+    }
+
+    fn custom(
+        &mut self,
+        id: CustomTypeId,
+        representation: &'plan ParamPlan<Wasm32, IntoRust>,
+    ) -> Self::Output {
+        let parameter = representation.render_with(self)?;
+        Ok(Parameter {
+            ty: Type::from_ref(&TypeRef::Custom(id), self.context)?,
+            ..parameter
+        })
     }
 }
 
@@ -2005,13 +1985,13 @@ impl<'plan> ReturnPlanRender<'plan, Wasm32, boltffi_binding::OutOfRust> for Retu
         Ok(Return::new(TypeName::void(), ReturnConversion::Void))
     }
 
-    fn direct(&mut self, slot: ReturnValueSlot, ty: &'plan DirectValueType) -> Self::Output {
-        match (slot, ty) {
-            (ReturnValueSlot::ReturnSlot, DirectValueType::Primitive(primitive)) => {
+    fn direct(&mut self, ty: &'plan DirectValueType) -> Self::Output {
+        match ty {
+            DirectValueType::Primitive(primitive) => {
                 let scalar = Scalar::new(*primitive)?;
                 Ok(Return::new(scalar.ty(), ReturnConversion::Scalar(scalar)))
             }
-            (ReturnValueSlot::ReturnSlot, DirectValueType::Enum(id)) => {
+            DirectValueType::Enum(id) => {
                 let enumeration = self
                     .context
                     .enumeration(*id)
@@ -2024,177 +2004,53 @@ impl<'plan> ReturnPlanRender<'plan, Wasm32, boltffi_binding::OutOfRust> for Retu
                     ReturnConversion::ScalarEnum(Scalar::new(enumeration.repr().primitive())?),
                 ))
             }
-            (ReturnValueSlot::OutPointer, DirectValueType::Primitive(primitive)) => {
-                let scalar = Scalar::new(*primitive)?;
-                let read = scalar.read_method();
-                Ok(Return::out(
-                    scalar.ty(),
-                    primitive.byte_size::<Wasm32>().get(),
-                    move |reader| {
-                        let value = Expression::call(reader, read, ArgumentList::default());
-                        vec![Statement::return_value(value)]
-                    },
+            DirectValueType::Record(id) => {
+                let record = ReturnedRecord::new(*id, self.context)?;
+                Ok(Return::new(
+                    record.ty().clone(),
+                    ReturnConversion::Record(record),
                 ))
             }
-            (ReturnValueSlot::OutPointer, DirectValueType::Enum(id)) => {
-                let enumeration = self
-                    .context
-                    .enumeration(*id)
-                    .ok_or_else(|| Function::unsupported("enum without declaration"))?;
-                let EnumDecl::CStyle(enumeration) = enumeration else {
-                    return Err(Function::unsupported("direct data enum return"));
-                };
-                let primitive = enumeration.repr().primitive();
-                let scalar = Scalar::new(primitive)?;
-                let read = scalar.read_method();
-                Ok(Return::out(
-                    Name::new(enumeration.name()).type_name(),
-                    primitive.byte_size::<Wasm32>().get(),
-                    |reader| {
-                        vec![Statement::return_value(
-                            scalar
-                                .lift(Expression::call(reader, read, ArgumentList::default()))
-                                .cast(Name::new(enumeration.name()).type_name()),
-                        )]
-                    },
-                ))
-            }
-            (ReturnValueSlot::OutPointer, DirectValueType::Record(id)) => {
-                Return::direct_record(*id, self.context)
-            }
-            (ReturnValueSlot::OutPointer, _) => {
-                Err(Function::unsupported("direct out-pointer return"))
-            }
-            (ReturnValueSlot::ReturnSlot, DirectValueType::Record(_)) => {
-                Err(Function::unsupported("direct record return slot"))
-            }
-            _ => Err(Function::unsupported("unknown direct return")),
         }
     }
 
     fn encoded(
         &mut self,
-        slot: ReturnValueSlot,
         ty: &'plan TypeRef,
         codec: &'plan boltffi_binding::ReadPlan,
         shape: wasm32::BufferShape,
     ) -> Self::Output {
-        if !matches!(shape, wasm32::BufferShape::Packed) {
+        if !matches!(shape, wasm32::BufferShape::Buffer) {
             return Err(Function::unsupported("encoded return placement"));
         }
         let reader = Identifier::known("__boltffiReader");
         let read = codec.render_with(&mut Reader::new(reader.clone(), self.context))?;
-        let kind = read.kind();
-        let decode = read.into_expression();
-        match (slot, kind) {
-            (ReturnValueSlot::ReturnSlot, Some(ReadKind::String)) => Ok(Return::new(
-                Type::from_ref(ty, self.context)?,
-                ReturnConversion::String,
-            )),
-            (ReturnValueSlot::ReturnSlot, Some(ReadKind::Utf8String)) => Ok(Return::new(
-                Type::from_ref(ty, self.context)?,
-                ReturnConversion::Utf8String,
-            )),
-            (ReturnValueSlot::ReturnSlot, Some(ReadKind::Bytes)) => Ok(Return::new(
-                Type::from_ref(ty, self.context)?,
-                ReturnConversion::Bytes,
-            )),
-            (ReturnValueSlot::ReturnSlot, Some(ReadKind::RawBytes)) => Ok(Return::new(
-                Type::from_ref(ty, self.context)?,
-                ReturnConversion::RawBytes,
-            )),
-            (ReturnValueSlot::ReturnSlot, Some(ReadKind::OptionalPrimitive(primitive))) => {
-                Ok(Return::new(
-                    Type::from_ref(ty, self.context)?,
-                    ReturnConversion::PackedOptional {
-                        take: Scalar::new(primitive)?.take_optional_method(),
-                    },
-                ))
+        let buffer = match read.kind() {
+            Some(ReadKind::String) => ReturnedBuffer::WireString,
+            Some(ReadKind::Utf8String) => ReturnedBuffer::Utf8String,
+            Some(ReadKind::Bytes) => ReturnedBuffer::WireBytes,
+            Some(ReadKind::RawBytes) => ReturnedBuffer::RawBytes,
+            Some(ReadKind::OptionalPrimitive(primitive)) => ReturnedBuffer::Optional {
+                take: Scalar::new(primitive)?.take_optional_method(),
+            },
+            Some(ReadKind::Primitive(_) | ReadKind::CustomPrimitive(_)) | None => {
+                ReturnedBuffer::Encoded {
+                    reader,
+                    decode: read.into_expression(),
+                }
             }
-            (
-                ReturnValueSlot::ReturnSlot,
-                Some(ReadKind::Primitive(_) | ReadKind::CustomPrimitive(_)) | None,
-            ) => Ok(Return::new(
-                Type::from_ref(ty, self.context)?,
-                ReturnConversion::Encoded { reader, decode },
-            )),
-            (ReturnValueSlot::OutPointer, Some(ReadKind::OptionalPrimitive(primitive))) => {
-                let ty = Type::from_ref(ty, self.context)?;
-                let take = Scalar::new(primitive)?.take_optional_method();
-                Ok(Return::out(ty, 8, move |output| {
-                    let packed = Expression::call(
-                        output,
-                        Identifier::known("readU64"),
-                        ArgumentList::default(),
-                    );
-                    vec![Statement::return_value(Expression::call(
-                        Expression::identifier(Identifier::known("_module")),
-                        take,
-                        [packed].into_iter().collect::<ArgumentList>(),
-                    ))]
-                }))
+            Some(ReadKind::ErrorRecord(_) | ReadKind::ErrorEnum(_)) => {
+                return Err(Function::unsupported("unknown encoded return placement"));
             }
-            (ReturnValueSlot::OutPointer, kind) => {
-                let ty = Type::from_ref(ty, self.context)?;
-                Ok(Return::out(ty, 8, move |output| {
-                    let packed = Expression::call(
-                        output,
-                        Identifier::known("readU64"),
-                        ArgumentList::default(),
-                    );
-                    match kind {
-                        Some(ReadKind::String) => vec![Statement::return_value(Expression::call(
-                            Expression::identifier(Identifier::known("_module")),
-                            Identifier::known("takePackedWireString"),
-                            [packed].into_iter().collect::<ArgumentList>(),
-                        ))],
-                        Some(ReadKind::Utf8String) => {
-                            vec![Statement::return_value(Expression::call(
-                                Expression::identifier(Identifier::known("_module")),
-                                Identifier::known("takePackedUtf8String"),
-                                [packed].into_iter().collect::<ArgumentList>(),
-                            ))]
-                        }
-                        Some(ReadKind::Bytes) => vec![Statement::return_value(Expression::call(
-                            Expression::identifier(Identifier::known("_module")),
-                            Identifier::known("takePackedWireBytes"),
-                            [packed].into_iter().collect::<ArgumentList>(),
-                        ))],
-                        Some(ReadKind::RawBytes) => {
-                            vec![Statement::return_value(Expression::call(
-                                Expression::identifier(Identifier::known("_module")),
-                                Identifier::known("takePackedBytes"),
-                                [packed].into_iter().collect::<ArgumentList>(),
-                            ))]
-                        }
-                        Some(
-                            ReadKind::Primitive(_)
-                            | ReadKind::CustomPrimitive(_)
-                            | ReadKind::OptionalPrimitive(_)
-                            | ReadKind::ErrorRecord(_)
-                            | ReadKind::ErrorEnum(_),
-                        )
-                        | None => vec![
-                            Statement::constant(
-                                reader,
-                                Expression::call(
-                                    Expression::identifier(Identifier::known("_module")),
-                                    Identifier::known("takePackedBuffer"),
-                                    [packed].into_iter().collect::<ArgumentList>(),
-                                ),
-                            ),
-                            Statement::return_value(decode),
-                        ],
-                    }
-                }))
-            }
-            _ => Err(Function::unsupported("unknown encoded return placement")),
-        }
+        };
+        Ok(Return::new(
+            Type::from_ref(ty, self.context)?,
+            ReturnConversion::Buffer(buffer),
+        ))
     }
 
     fn handle(
         &mut self,
-        slot: ReturnValueSlot,
         target: &'plan HandleTarget,
         carrier: wasm32::HandleCarrier,
         presence: HandlePresence,
@@ -2205,7 +2061,6 @@ impl<'plan> ReturnPlanRender<'plan, Wasm32, boltffi_binding::OutOfRust> for Retu
         let nullable = match presence {
             HandlePresence::Required => false,
             HandlePresence::Nullable => true,
-            _ => return Err(Function::unsupported("unknown handle presence")),
         };
         let (ty, conversion) = match target {
             HandleTarget::Class(id) => {
@@ -2240,48 +2095,7 @@ impl<'plan> ReturnPlanRender<'plan, Wasm32, boltffi_binding::OutOfRust> for Retu
             }
             _ => return Err(Function::unsupported("handle return")),
         };
-        match slot {
-            ReturnValueSlot::ReturnSlot => Ok(Return::new(ty, conversion)),
-            ReturnValueSlot::OutPointer if matches!(target, HandleTarget::Class(_)) => {
-                let HandleTarget::Class(id) = target else {
-                    unreachable!()
-                };
-                let class = self
-                    .context
-                    .class(*id)
-                    .map(|class| Name::new(class.name()).type_name())
-                    .ok_or_else(|| Function::unsupported("class without declaration"))?;
-                Ok(Return::out(ty, 4, move |reader| {
-                    let handle = Identifier::known("__boltffiReturnHandle");
-                    let handle_value = Expression::identifier(handle.clone());
-                    let wrapped = Expression::static_call(
-                        class,
-                        Identifier::known("_fromHandle"),
-                        [handle_value.clone()].into_iter().collect::<ArgumentList>(),
-                    );
-                    vec![
-                        Statement::constant(
-                            handle,
-                            Expression::call(
-                                reader,
-                                Identifier::known("readU32"),
-                                ArgumentList::default(),
-                            ),
-                        ),
-                        Statement::return_value(match nullable {
-                            true => handle_value
-                                .strict_equal(Expression::integer(0))
-                                .conditional(Expression::null(), wrapped),
-                            false => wrapped,
-                        }),
-                    ]
-                }))
-            }
-            ReturnValueSlot::OutPointer => {
-                Err(Function::unsupported("callback handle out-pointer return"))
-            }
-            _ => Err(Function::unsupported("unknown handle return placement")),
-        }
+        Ok(Return::new(ty, conversion))
     }
 
     fn scalar_option(&mut self, primitive: Primitive) -> Self::Output {
@@ -2319,9 +2133,7 @@ impl<'plan> ReturnPlanRender<'plan, Wasm32, boltffi_binding::OutOfRust> for Retu
         let vector = DirectVector::new(element, Receive::ByValue, self.context)?;
         Ok(Return::new(
             vector.return_type(),
-            ReturnConversion::DirectVector {
-                take: vector.take(),
-            },
+            ReturnConversion::Buffer(ReturnedBuffer::Vector(vector)),
         ))
     }
 
@@ -2330,5 +2142,17 @@ impl<'plan> ReturnPlanRender<'plan, Wasm32, boltffi_binding::OutOfRust> for Retu
         _closure: &'plan boltffi_binding::ClosureReturn<Wasm32, boltffi_binding::OutOfRust>,
     ) -> Self::Output {
         Err(Function::unsupported("closure return"))
+    }
+
+    fn custom(
+        &mut self,
+        id: CustomTypeId,
+        representation: &'plan ReturnPlan<Wasm32, OutOfRust>,
+    ) -> Self::Output {
+        let returned = representation.render_with(self)?;
+        Ok(Return {
+            ty: Type::from_ref(&TypeRef::Custom(id), self.context)?,
+            ..returned
+        })
     }
 }

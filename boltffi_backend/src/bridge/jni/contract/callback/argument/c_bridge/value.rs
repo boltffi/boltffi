@@ -12,7 +12,7 @@
 use crate::{
     bridge::{
         c::{self, Identifier},
-        jni::{CallbackCParameter, JniType},
+        jni::{CallbackCParameter, JniType, OptionArray},
     },
     core::Result,
 };
@@ -20,6 +20,9 @@ use crate::{
 use super::super::{CallbackArgument, CallbackArgumentKind};
 
 pub fn from_parameter(parameter: &c::Parameter) -> Result<CallbackArgument> {
+    if matches!(parameter.ty(), c::Type::Span) {
+        return super::bytes::from_span(parameter);
+    }
     if matches!(parameter.ty(), c::Type::CallbackHandle(_)) {
         return Ok(CallbackArgument {
             kind: CallbackArgumentKind::CallbackHandle {
@@ -33,6 +36,15 @@ pub fn from_parameter(parameter: &c::Parameter) -> Result<CallbackArgument> {
             kind: CallbackArgumentKind::Record {
                 array: Identifier::parse(format!("__boltffi_{}_array", parameter.name()))?,
                 parameter: CallbackCParameter::from_parameter(parameter)?,
+            },
+        });
+    }
+    if let Some(value) = OptionArray::from_c_type(parameter.ty())? {
+        return Ok(CallbackArgument {
+            kind: CallbackArgumentKind::Option {
+                array: Identifier::parse(format!("__boltffi_{}_array", parameter.name()))?,
+                parameter: CallbackCParameter::from_parameter(parameter)?,
+                value,
             },
         });
     }

@@ -380,6 +380,16 @@ pub enum GenericArgument {
         /// The type written on the right side of the equality.
         type_expr: TypeExpr,
     },
+    /// An argument kept exactly as the source wrote it.
+    ///
+    /// The path it belongs to resolves as a whole, so the argument is
+    /// reproduced without being read as a type BoltFFI knows.
+    ///
+    /// # Example
+    ///
+    /// A parameter written `chrono::DateTime<Utc>` that names a custom type
+    /// keeps `Utc` as `Verbatim("Utc")`.
+    Verbatim(String),
 }
 
 #[cfg(test)]

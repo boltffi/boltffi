@@ -98,9 +98,6 @@ impl<'context, 'bindings> Writer<'context, 'bindings> {
             Some(EnumDecl::Data(_)) => Err(SwiftHost::unsupported(
                 "data enum where C-style enum was expected",
             )),
-            Some(_) => Err(SwiftHost::unsupported(
-                "unknown enum where C-style enum was expected",
-            )),
             None => Err(Error::BrokenBridgeContract {
                 bridge: SwiftHost::TARGET,
                 invariant: "missing enum type in Swift codec writer",

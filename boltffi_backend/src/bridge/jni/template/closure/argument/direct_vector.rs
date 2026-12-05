@@ -10,7 +10,7 @@
 
 use crate::{
     bridge::{
-        c::{Identifier, TypeFragment},
+        c::{Expression, Identifier, TypeFragment},
         jni::ClosureDirectVectorArgument,
     },
     core::Result,
@@ -19,8 +19,8 @@ use crate::{
 /// Template input for one closure direct-vector argument.
 pub struct ClosureDirectVectorArgumentView {
     pub name: Identifier,
-    pub pointer: Identifier,
-    pub length: Identifier,
+    pub pointer: Expression,
+    pub length: Expression,
     pub pointer_local: Identifier,
     pub length_local: Identifier,
     pub array_type: TypeFragment,
@@ -47,8 +47,8 @@ impl ClosureDirectVectorArgumentView {
     pub fn from_argument(argument: &ClosureDirectVectorArgument) -> Result<Self> {
         Ok(Self {
             name: argument.name().clone(),
-            pointer: argument.pointer().clone(),
-            length: argument.length().clone(),
+            pointer: argument.pointer(),
+            length: argument.length(),
             pointer_local: argument.pointer_local().clone(),
             length_local: argument.length_local().clone(),
             array_type: argument.array_type(),
@@ -61,9 +61,9 @@ impl ClosureDirectVectorArgumentView {
                 .stack_copy()
                 .map(|stack_copy| -> Result<ClosureDirectVectorStackCopyView> {
                     Ok(ClosureDirectVectorStackCopyView {
-                        storage: Identifier::parse(format!("__boltffi_{}_stack", argument.name()))?,
+                        storage: Identifier::parse(format!("{}_stack", argument.name()))?,
                         needs_release: Identifier::parse(format!(
-                            "__boltffi_{}_needs_release",
+                            "{}_needs_release",
                             argument.name()
                         ))?,
                         max_len: stack_copy.max_len(),

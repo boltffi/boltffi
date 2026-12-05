@@ -75,9 +75,6 @@ impl CodecSize for Sizer<'_, '_> {
     }
 
     fn string(&mut self, value: &ValueRef) -> Self::Expr {
-        // Upper bound on UTF-8 byte length instead of an exact `utf8.encode(...).length`,
-        // so sizing doesn't force a throwaway encode pass before the real one in `writeString`.
-        // Matches the bound already used by `_m$wireEncodedSize()` for `BoltException`.
         Ok(SizeExpression::string(format!(
             "4 + (({}).length * 3)",
             self.value(value)?
@@ -148,11 +145,6 @@ impl CodecSize for Sizer<'_, '_> {
         let value = self.value(value)?;
         let binder = binder_name(binder);
         let inner = inner?.source;
-        // Constant inner sizes never read the binder, so skip the unwrap
-        // local entirely. When it does, bind once into a fresh local —
-        // locals are always promotable, unlike non-final fields.
-        // Wrap the value expression: `a ?? b == null` would parse as
-        // `a ?? (b == null)`, so composite operands need parens.
         let source = if inner.contains(&binder) {
             format!(
                 "1 + (() {{ final {binder} = {value}; return {binder} == null ? 0 : {inner}; }})()"
@@ -173,8 +165,6 @@ impl CodecSize for Sizer<'_, '_> {
         let value = self.value(value)?;
         let binder = binder_name(binder);
         let element = element?.source;
-        // Wrap both operands: `v.length * 4 + 4` would mis-apply an
-        // additive element size, and `a ?? b.length` mis-parses too.
         let source = if element.contains(&binder) {
             format!("4 + ({value}).fold<int>(0, (_l$size, {binder}) => _l$size + {element})")
         } else {

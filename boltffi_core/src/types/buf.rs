@@ -35,28 +35,16 @@ impl FfiBuf {
         }
     }
 
-    pub fn wire_encode<V: WireEncode>(value: &V) -> Self {
+    pub fn wire_encode<V: WireEncode<Home>, Home>(value: &V) -> Self {
         Self::from_vec(WireBuffer::new(value).into_bytes())
     }
 
     pub fn wire_encode_owned_string(value: impl Into<String>) -> Self {
-        Self::wire_encode_owned_bytes(value.into().into_bytes())
+        Self::from_vec(value.into().into_wire_bytes())
     }
 
     pub fn wire_encode_owned_bytes(value: impl Into<Vec<u8>>) -> Self {
-        let mut value = value.into();
-        let byte_count = value.len();
-        value.reserve_exact(core::mem::size_of::<u32>());
-        unsafe {
-            value.set_len(byte_count + core::mem::size_of::<u32>());
-            core::ptr::copy(
-                value.as_ptr(),
-                value.as_mut_ptr().add(core::mem::size_of::<u32>()),
-                byte_count,
-            );
-        }
-        value[..core::mem::size_of::<u32>()].copy_from_slice(&(byte_count as u32).to_le_bytes());
-        Self::from_vec(value)
+        Self::from_vec(value.into().into_wire_bytes())
     }
 
     pub fn len(&self) -> usize {
@@ -168,64 +156,8 @@ pub extern "C" fn boltffi_buf_with_len(len: usize) -> FfiBuf {
     FfiBuf::from_vec(vec![0u8; len])
 }
 
-#[cfg(target_arch = "wasm32")]
-impl FfiBuf {
-    /// Packed form of an empty buffer.
-    ///
-    /// `into_packed` returns `0` whenever `len == 0`, and `FfiBuf::empty()` has
-    /// `len == 0`, so `FfiBuf::default().into_packed()` is always this value.
-    /// Error paths return the constant instead: `into_packed` is a real call in
-    /// the wasm module, so spelling it out made every argument-decode failure
-    /// site build an `FfiBuf` on the stack and call into it.
-    pub const EMPTY_PACKED: u64 = 0;
-
-    pub fn into_packed(self) -> u64 {
-        let len = self.len;
-        if len == 0 {
-            return Self::EMPTY_PACKED;
-        }
-        if self.cap == len && self.align == 1 {
-            let ptr = self.ptr;
-            mem::forget(self);
-            return ((len as u64) << 32) | (ptr as u64);
-        }
-
-        if self.align == 1 {
-            // The host frees this with `Vec::from_raw_parts(ptr, len, len)`, so
-            // a capacity above the length has to go before the pointer can
-            // cross. `shrink_to_fit` asks the allocator to split the block in
-            // place; dlmalloc does that without touching the payload, which is
-            // the whole point of trying it before falling back to a copy.
-            let mut bytes = unsafe { self.into_vec::<u8>() };
-            bytes.shrink_to_fit();
-            if bytes.capacity() == len {
-                let mut bytes = ManuallyDrop::new(bytes);
-                return ((len as u64) << 32) | (bytes.as_mut_ptr() as u64);
-            }
-            let boxed = bytes.into_boxed_slice();
-            let ptr = Box::into_raw(boxed) as *mut u8;
-            return ((len as u64) << 32) | (ptr as u64);
-        }
-
-        let bytes = unsafe { self.as_byte_slice() }.to_vec().into_boxed_slice();
-        drop(self);
-        let ptr = Box::into_raw(bytes) as *mut u8;
-        ((len as u64) << 32) | (ptr as u64)
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn an_empty_buffer_has_no_length() {
-        // `EMPTY_PACKED` is only correct because `into_packed` returns 0 for a
-        // zero length and an empty buffer has one. That second half is what
-        // this pins; the first is two visible lines in `into_packed`, and is
-        // `wasm32`-gated so it cannot be asserted from a host test.
-        assert_eq!(FfiBuf::empty().len, 0);
-        assert_eq!(FfiBuf::default().len, 0);
-    }
-
     use super::*;
 
     #[test]

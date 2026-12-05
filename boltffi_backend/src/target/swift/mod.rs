@@ -248,11 +248,11 @@ impl host::HostBackend for SwiftHost {
     fn assemble<'decl>(
         &self,
         _bindings: &Bindings<Self::Surface>,
-        _bridge: &Self::Bridge,
+        bridge: &Self::Bridge,
         _context: &RenderContext<Self::Surface>,
         declarations: Vec<RenderedDeclaration<'decl, Self::Surface>>,
     ) -> Result<GeneratedOutput> {
-        render::Module::new(self, declarations).render()
+        render::Module::new(self, bridge, declarations).render()
     }
 }
 

@@ -70,7 +70,6 @@ impl DefaultExpression {
                 _ => Err(Self::unsupported("default enum type")),
             },
             DefaultValue::Null => Ok(Expression::null()),
-            _ => Err(Self::unsupported("default value")),
         }
     }
 

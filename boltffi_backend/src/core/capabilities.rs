@@ -512,7 +512,7 @@ mod tests {
             PackageInfo::new("demo", None),
         )
         .expect("source scans");
-        let bindings = lower::<Native>(&source).expect("source lowers");
+        let bindings = lower::<Native>(&boltffi_testing::compiled(source)).expect("source lowers");
         let declaration = bindings.decls().first().expect("one declaration").id();
 
         let requirements =
@@ -564,7 +564,7 @@ mod tests {
             PackageInfo::new("demo", None),
         )
         .expect("source scans");
-        let bindings = lower::<Native>(&source).expect("source lowers");
+        let bindings = lower::<Native>(&boltffi_testing::compiled(source)).expect("source lowers");
         let function = bindings
             .decls()
             .iter()

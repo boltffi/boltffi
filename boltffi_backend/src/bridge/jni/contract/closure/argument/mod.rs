@@ -14,19 +14,19 @@ mod c_bridge;
 mod direct_vector;
 mod handle;
 mod jvm;
+mod option;
 mod parameters;
 mod record;
 mod scalar;
 mod setup;
-mod success_out;
 
 pub use bytes::ClosureBytesArgument;
 pub use c_abi::ClosureCParameter;
 pub use direct_vector::ClosureDirectVectorArgument;
 pub use handle::ClosureHandleArgument;
+pub use option::ClosureOptionArgument;
 pub(crate) use record::ClosureRecordArgument;
 pub use scalar::ClosureScalarArgument;
-pub use success_out::ClosureSuccessOutArgument;
 
 /// One inline-closure argument crossing the JNI bridge.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -38,9 +38,9 @@ pub struct ClosureArgument {
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum ClosureArgumentKind {
     Scalar(ClosureScalarArgument),
+    Option(ClosureOptionArgument),
     Bytes(ClosureBytesArgument),
     DirectVector(ClosureDirectVectorArgument),
     Record(ClosureRecordArgument),
     Closure(ClosureHandleArgument),
-    SuccessOut(ClosureSuccessOutArgument),
 }

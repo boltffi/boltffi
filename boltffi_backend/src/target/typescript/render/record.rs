@@ -52,7 +52,6 @@ impl Record {
         match declaration {
             RecordDecl::Direct(record) => Self::direct(record, context),
             RecordDecl::Encoded(record) => Self::encoded(record, context),
-            _ => Err(Self::error("unknown record declaration")),
         }
     }
 

@@ -27,33 +27,11 @@
 
 extern crate self as boltffi;
 
-/// Re-exported so generated user-crate stubs and Dart `@Native` bindings
-/// can reach the dual-path runtime without a second crate dependency.
-#[cfg(feature = "dart")]
+/// The Dart callback runtime, reached by the code `#[export]` and callback
+/// traits generate for `pack dart` builds.
+#[cfg(boltffi_dart)]
 #[doc(hidden)]
 pub use boltffi_dart_runtime as __dart_runtime;
-
-/// Sync-export enter/leave used by generated `no_mangle` wrappers.
-///
-/// Real tracking lives in `boltffi_dart_runtime` when the `dart` feature is
-/// on; otherwise this is a no-op so non-Dart crates never need
-/// `cfg(boltffi_dart)` (which would trip `unexpected_cfgs`).
-#[doc(hidden)]
-pub mod __dart_sync_ffi {
-    #[cfg(feature = "dart")]
-    pub use boltffi_dart_runtime::SyncFfiScope;
-
-    #[cfg(not(feature = "dart"))]
-    pub struct SyncFfiScope;
-
-    #[cfg(not(feature = "dart"))]
-    impl SyncFfiScope {
-        #[inline(always)]
-        pub fn enter() -> Self {
-            Self
-        }
-    }
-}
 
 pub use boltffi_core::{
     ArcFromCallbackHandle, BoxFromCallbackHandle, CallbackForeignType, CallbackHandle,
@@ -106,27 +84,30 @@ macro_rules! __source_record {
 #[doc(hidden)]
 pub mod __private {
     pub use crate::__source_record as source_record;
+    pub use boltffi_core::CfgEval;
     pub use boltffi_core::capture;
+    pub use boltffi_core::crossing;
     pub use boltffi_core::{
         ArcFromCallbackHandle, AsyncCallback, AsyncCallbackString, AsyncCallbackVoid,
-        BoxFromCallbackHandle, CallbackForeignType, CallbackHandle, CallbackLocalHandle,
-        CallbackMarker, ClassHandle, CustomReprTag, CustomType, EventSubscription, FfiBuf, FfiSpan,
-        FfiStatus, ForeignCall, InternedString, InternedStringPool, InternedStringRepr,
-        NativeCallbackOwner, Passable, ReprArg, ReprArgOf, RustFutureContinuationCallback,
-        RustFutureHandle, StreamContinuationCallback, StreamPollResult, SubscriptionHandle,
-        UnexpectedFfiCallbackError, UnexpectedFfiCallbackPayload, VecTransport, WaitResult,
-        WirePassable, callback_arc, callback_box, rustfuture, set_last_error, set_last_error_debug,
-        set_last_error_display, set_last_error_len, take_last_error, wire,
+        BoxFromCallbackHandle, CallbackErrorOf, CallbackForeignType, CallbackHandle,
+        CallbackLocalHandle, CallbackMarker, ClassifiedCallbackError, ClassifyCallbackError,
+        CustomType, DeclaredCallbackError, DeclaredData, EventSubscription, FfiBuf, FfiClosure,
+        FfiFallible, FfiOption, FfiRelease, FfiSpan, FfiSpanMut, FfiStatus, FfiWriteback,
+        ForeignCall, Instance, InternedString, InternedStringPool, InternedStringRepr,
+        NativeCallbackOwner, RustFutureContinuationCallback, RustFutureHandle, SingleThreadedClass,
+        StreamContinuationCallback, StreamPollResult, SubscriptionHandle,
+        UnexpectedFfiCallbackError, UnexpectedFfiCallbackPayload, WaitResult, callback_arc,
+        callback_box, rustfuture, set_last_error, set_last_error_debug, set_last_error_display,
+        set_last_error_len, take_last_error, wire,
     };
     #[cfg(target_arch = "wasm32")]
     pub use boltffi_core::{
         AsyncCallbackCompletion, AsyncCallbackCompletionCode, AsyncCallbackCompletionResult,
         AsyncCallbackRegistry, AsyncCallbackRequestGuard, AsyncCallbackRequestId,
-        AsyncCallbackWait, WasmCallbackOutBuf, WasmCallbackOwner, rust_future_panic_message,
-        rust_future_poll_sync, take_packed_bytes, take_packed_utf8_string, take_return_slot_vec,
-        write_option_f64_presence, write_return_slot,
+        AsyncCallbackWait, WasmCallbackOwner, rust_future_panic_message, rust_future_poll_sync,
+        take_packed_bytes, take_packed_utf8_string, write_option_f64_presence,
     };
-    pub use boltffi_core::{CfgEval, lane_resume};
+    pub use boltffi_core::{callback_error, if_url, if_uuid};
 }
 
 #[cfg(test)]

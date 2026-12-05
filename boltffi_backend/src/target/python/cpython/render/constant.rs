@@ -46,12 +46,6 @@ impl Constant {
                     context,
                 )?)
             }
-            _ => {
-                return Err(Error::UnsupportedTarget {
-                    target: "python",
-                    shape: "unknown constant value",
-                });
-            }
         };
         Ok(Self { function })
     }
@@ -75,13 +69,6 @@ impl Constant {
             .as_ref()
             .map(function::Function::primitives)
             .unwrap_or_default()
-    }
-
-    pub fn wire_primitives(&self) -> impl Iterator<Item = primitive::Runtime> + '_ {
-        self.function
-            .as_ref()
-            .into_iter()
-            .flat_map(function::Function::wire_primitives)
     }
 
     pub fn direct_vector_elements(&self) -> impl Iterator<Item = direct_vector::Element> + '_ {

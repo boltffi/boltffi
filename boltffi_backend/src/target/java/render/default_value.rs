@@ -136,7 +136,6 @@ impl DefaultExpression {
                 _ => Err(JavaHost::unsupported("enum default type")),
             },
             DefaultValue::Null => Ok(Expression::null()),
-            _ => Err(JavaHost::unsupported("unknown default value")),
         }
     }
 
@@ -214,7 +213,6 @@ impl DefaultExpression {
             BindingPrimitive::Bool | BindingPrimitive::F32 | BindingPrimitive::F64 => {
                 return Err(JavaHost::unsupported("integer default type"));
             }
-            _ => return Err(JavaHost::unsupported("integer default type")),
         }
         .map_err(|_| JavaHost::unsupported("integer default range"))
     }

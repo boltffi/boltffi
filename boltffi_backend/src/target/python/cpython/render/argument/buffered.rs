@@ -3,13 +3,12 @@ use crate::{
     core::{Error, Result},
     target::python::cpython::{
         codec,
-        render::{direct_vector, primitive, result},
+        render::{direct_vector, result},
     },
 };
 
 #[derive(Clone)]
 pub enum BufferedArgument {
-    OptionalPrimitive(primitive::Runtime),
     RegisteredObject(RegisteredObject),
     RawWire,
     Utf8Text,
@@ -21,57 +20,30 @@ pub enum BufferedArgument {
 impl BufferedArgument {
     pub fn parser(&self) -> Result<Identifier> {
         match self {
-            Self::OptionalPrimitive(primitive) => primitive.optional_wire_encoder(),
             Self::RegisteredObject(registered) => Ok(registered.parser.clone()),
             Self::RawWire => Identifier::parse("boltffi_python_wire_raw"),
             Self::Utf8Text => Identifier::parse("boltffi_python_wire_string"),
             Self::Bytes => Identifier::parse("boltffi_python_wire_bytes"),
-            Self::DirectVector(element) => Ok(element.argument_parser().clone()),
+            Self::DirectVector(element) => Ok(element.vector_parser().clone()),
             Self::Native(codec) => Ok(codec.encoder().clone()),
         }
     }
 
-    pub fn call_args(
-        &self,
-        pointer: &Identifier,
-        length: &Identifier,
-        mutation: Option<&MutationOutput>,
-    ) -> Result<Vec<Expression>> {
-        match self {
-            Self::DirectVector(element) if mutation.is_some() => {
-                debug_assert!(
-                    element.runtime_primitive().is_some(),
-                    "mutable packed-record vectors are rejected during argument construction"
-                );
-                Ok(vec![
-                    Expression::cast(
-                        TypeFragment::new(format!("{} *", element.c_type())),
-                        Expression::identifier(pointer.clone()),
-                    ),
-                    Expression::identifier(length.clone()),
-                ])
-            }
-            Self::DirectVector(element) => {
-                Ok(element.argument_expressions(pointer.clone(), length.clone()))
-            }
-            Self::OptionalPrimitive(_)
-            | Self::RegisteredObject(_)
-            | Self::RawWire
-            | Self::Utf8Text
-            | Self::Bytes
-            | Self::Native(_) => Ok([pointer, length]
-                .into_iter()
-                .cloned()
-                .map(Expression::identifier)
-                .chain(
-                    mutation
-                        .and_then(MutationOutput::buffer)
-                        .cloned()
-                        .map(Expression::identifier)
-                        .map(Expression::address_of),
-                )
-                .collect()),
-        }
+    pub fn span_arg(&self, pointer: &Identifier, length: &Identifier) -> Expression {
+        Expression::span(
+            Expression::identifier(pointer.clone()),
+            Expression::identifier(length.clone()),
+        )
+    }
+
+    pub fn span_mut_arg(&self, pointer: &Identifier, length: &Identifier) -> Expression {
+        Expression::span_mut(
+            Expression::cast(
+                TypeFragment::new("uint8_t *"),
+                Expression::identifier(pointer.clone()),
+            ),
+            Expression::identifier(length.clone()),
+        )
     }
 
     pub fn mutation_output(
@@ -81,47 +53,32 @@ impl BufferedArgument {
         length: &Identifier,
     ) -> Result<Option<MutationOutput>> {
         match self {
-            Self::RegisteredObject(registered) => Ok(Some(MutationOutput::new(
-                Identifier::parse(format!("{name}_out"))?,
+            Self::RegisteredObject(registered) => Ok(Some(MutationOutput::replaced(
+                Identifier::parse(format!("{name}_writeback"))?,
                 registered.owned_decoder.clone(),
                 None,
             ))),
-            Self::RawWire => Ok(Some(MutationOutput::new(
-                Identifier::parse(format!("{name}_out"))?,
+            Self::RawWire => Ok(Some(MutationOutput::replaced(
+                Identifier::parse(format!("{name}_writeback"))?,
                 result::OwnedBuffer::RawWire.converter()?,
                 Some(result::OwnedBuffer::RawWire),
             ))),
             Self::DirectVector(element) if element.runtime_primitive().is_some() => Ok(Some(
                 MutationOutput::direct_vector(pointer.clone(), length.clone(), element),
             )),
-            Self::OptionalPrimitive(_)
-            | Self::Utf8Text
-            | Self::Bytes
-            | Self::DirectVector(_)
-            | Self::Native(_) => Err(Error::UnsupportedTarget {
-                target: "python",
-                shape: "mutable encoded parameter",
-            }),
-        }
-    }
-
-    pub fn primitive(&self) -> Option<primitive::Runtime> {
-        match self {
-            Self::OptionalPrimitive(primitive) => Some(*primitive),
-            Self::RegisteredObject(_)
-            | Self::RawWire
-            | Self::Utf8Text
-            | Self::Bytes
-            | Self::DirectVector(_)
-            | Self::Native(_) => None,
+            Self::Utf8Text | Self::Bytes | Self::DirectVector(_) | Self::Native(_) => {
+                Err(Error::UnsupportedTarget {
+                    target: "python",
+                    shape: "mutable encoded parameter",
+                })
+            }
         }
     }
 
     pub fn direct_vector_element(&self) -> Option<direct_vector::Element> {
         match self {
             Self::DirectVector(element) => Some(element.clone()),
-            Self::OptionalPrimitive(_)
-            | Self::RegisteredObject(_)
+            Self::RegisteredObject(_)
             | Self::RawWire
             | Self::Utf8Text
             | Self::Bytes
@@ -132,8 +89,7 @@ impl BufferedArgument {
     pub fn native_sequence(&self) -> Option<codec::NativeSequence> {
         match self {
             Self::Native(codec) => codec.sequence().cloned(),
-            Self::OptionalPrimitive(_)
-            | Self::RegisteredObject(_)
+            Self::RegisteredObject(_)
             | Self::RawWire
             | Self::Utf8Text
             | Self::Bytes
@@ -169,31 +125,44 @@ impl RegisteredObject {
     }
 }
 
+/// The value a mutating call hands back to Python: either decoded from
+/// the bytes Rust wrote into an `FfiWriteback`, or boxed from a value Rust
+/// wrote in place.
 #[derive(Clone)]
 pub struct MutationOutput {
-    buffer: Option<Identifier>,
+    writeback: Option<Identifier>,
     conversion: Expression,
     owned_buffer: Option<result::OwnedBuffer>,
 }
 
 impl MutationOutput {
-    fn new(
-        buffer: Identifier,
+    fn replaced(
+        writeback: Identifier,
         decoder: Identifier,
         owned_buffer: Option<result::OwnedBuffer>,
     ) -> Self {
         Self {
             conversion: Expression::call(
                 decoder,
-                ArgumentList::from_iter([Expression::identifier(buffer.clone())]),
+                ArgumentList::from_iter([Expression::member(
+                    Expression::identifier(writeback.clone()),
+                    "output",
+                )]),
             ),
-            buffer: Some(buffer),
+            writeback: Some(writeback),
             owned_buffer,
         }
     }
 
-    pub(super) fn from_boxer(buffer: Identifier, boxer: Identifier) -> Self {
-        Self::new(buffer, boxer, None)
+    pub(super) fn in_place(value: Identifier, boxer: Identifier) -> Self {
+        Self {
+            writeback: None,
+            conversion: Expression::call(
+                boxer,
+                ArgumentList::from_iter([Expression::identifier(value)]),
+            ),
+            owned_buffer: None,
+        }
     }
 
     fn direct_vector(
@@ -202,7 +171,7 @@ impl MutationOutput {
         element: &direct_vector::Element,
     ) -> Self {
         Self {
-            buffer: None,
+            writeback: None,
             conversion: Expression::call(
                 element.vector_boxer().clone(),
                 ArgumentList::from_iter([
@@ -217,8 +186,8 @@ impl MutationOutput {
         }
     }
 
-    pub fn buffer(&self) -> Option<&Identifier> {
-        self.buffer.as_ref()
+    pub fn writeback(&self) -> Option<&Identifier> {
+        self.writeback.as_ref()
     }
 
     pub fn conversion(&self) -> &Expression {

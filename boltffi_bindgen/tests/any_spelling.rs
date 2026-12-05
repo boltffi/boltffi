@@ -4,7 +4,6 @@ use std::process::{Command, Output};
 
 use boltffi_bindgen::generate::Generation;
 use boltffi_bindgen::target::Target;
-use boltffi_binding::RecordStore;
 
 const UNITS: &str = r#"
 boltffi::scaffolding!();
@@ -36,6 +35,20 @@ boltffi::custom_type!(
     repr = f64,
     into_ffi = |seconds: &Tagged<f64>| seconds.0,
     try_from_ffi = |seconds: f64| Ok::<_, boltffi::CustomTypeConversionError>(Tagged(seconds)),
+);
+
+#[derive(Clone, Copy, Debug)]
+pub struct Utc;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Stamp<Zone>(pub i64, pub core::marker::PhantomData<Zone>);
+
+boltffi::custom_type!(
+    pub UtcStamp,
+    remote = Stamp<Utc>,
+    repr = i64,
+    into_ffi = |stamp: &Stamp<Utc>| stamp.0,
+    try_from_ffi = |millis: i64| Ok::<_, boltffi::CustomTypeConversionError>(Stamp(millis, core::marker::PhantomData)),
 );
 "#;
 
@@ -139,6 +152,11 @@ pub mod route {{
     pub fn hold(seconds: units::Tagged<f64>) -> units::Tagged<f64> {{
         seconds
     }}
+
+    #[boltffi::export]
+    pub fn later(at: units::Stamp<units::Utc>, by: i64) -> units::Stamp<units::Utc> {{
+        units::Stamp(at.0 + by, core::marker::PhantomData)
+    }}
 }}
 "#
             ),
@@ -233,17 +251,20 @@ fn exports(library: &[u8], symbol: &str) -> bool {
 }
 
 #[test]
-fn an_alias_reaches_no_lane_before_bindings_are_generated() {
+fn every_spelling_crosses_before_bindings_are_generated() {
     let workspace = Workspace::write("before", "Length", "pub x: f64, pub y: f64");
 
     let build = workspace.build();
 
-    assert!(!build.status.success(), "lanes cannot follow an alias");
     assert!(
-        String::from_utf8_lossy(&build.stderr).contains("Distance"),
-        "{}",
+        build.status.success(),
+        "an alias crosses through its type's own crossing: {}",
         String::from_utf8_lossy(&build.stderr)
     );
+    assert!(exports(
+        &workspace.library(),
+        "boltffi_function_3app6stride"
+    ));
 }
 
 #[test]
@@ -253,21 +274,6 @@ fn generated_bindings_let_every_spelling_cross() {
     let header = workspace.generate();
     let build = workspace.build();
 
-    let stores = workspace.target().join(RecordStore::DIRECTORY);
-    assert!(
-        stores
-            .join(RecordStore::file_name(
-                &fs::canonicalize(&workspace.root).expect("workspace root")
-            ))
-            .is_file(),
-        "generation keeps the workspace's records in Cargo's build directory, found {:?}",
-        fs::read_dir(&stores)
-            .map(|entries| entries
-                .flatten()
-                .map(|entry| entry.path())
-                .collect::<Vec<_>>())
-            .unwrap_or_default()
-    );
     assert_eq!(
         workspace.project_files(),
         [
@@ -291,6 +297,7 @@ fn generated_bindings_let_every_spelling_cross() {
         "boltffi_function_3app5total",
         "boltffi_function_3app4walk",
         "boltffi_function_3app4hold",
+        "boltffi_function_3app5later",
     ]
     .into_iter()
     .for_each(|symbol| {
@@ -300,47 +307,39 @@ fn generated_bindings_let_every_spelling_cross() {
 }
 
 #[test]
-fn an_alias_retargeted_to_a_custom_from_another_crate_fails_until_bindings_are_generated_again() {
+fn an_alias_retargeted_to_a_custom_from_another_crate_builds_without_generating_again() {
     let workspace = Workspace::write("retargeted", "Length", "pub x: f64, pub y: f64");
     workspace.generate();
 
     workspace.rewrite("units::si::f64::Feet", "pub x: f64, pub y: f64");
-    let stale = workspace.build();
-    workspace.generate();
-    let regenerated = workspace.build();
+    let retargeted = workspace.build();
 
     assert!(
-        !stale.status.success(),
-        "the stored plan names the old type"
+        retargeted.status.success(),
+        "the wrapper crosses the alias's new target: {}",
+        String::from_utf8_lossy(&retargeted.stderr)
     );
-    assert!(
-        String::from_utf8_lossy(&stale.stderr).contains("names a different or changed declaration"),
-        "{}",
-        String::from_utf8_lossy(&stale.stderr)
-    );
-    assert!(
-        regenerated.status.success(),
-        "{}",
-        String::from_utf8_lossy(&regenerated.stderr)
-    );
+    assert!(exports(
+        &workspace.library(),
+        "boltffi_function_3app6stride"
+    ));
 }
 
 #[test]
-fn a_changed_record_fails_the_functions_expanded_from_its_old_shape() {
+fn a_changed_record_rebuilds_the_functions_that_name_it() {
     let workspace = Workspace::write("changed-record", "Length", "pub x: f64, pub y: f64");
     workspace.generate();
 
-    workspace.rewrite("Length", "pub x: f64, pub y: f64, pub label: String");
-    let stale = workspace.build();
+    workspace.rewrite("Length", "pub x: f64, pub y: f64, pub z: f64");
+    let changed = workspace.build();
 
     assert!(
-        !stale.status.success(),
-        "the stored plan read the old record"
+        changed.status.success(),
+        "the wrapper crosses the record's new shape: {}",
+        String::from_utf8_lossy(&changed.stderr)
     );
-    assert!(
-        String::from_utf8_lossy(&stale.stderr)
-            .contains("`Coordinate` names a different or changed declaration"),
-        "{}",
-        String::from_utf8_lossy(&stale.stderr)
-    );
+    assert!(exports(
+        &workspace.library(),
+        "boltffi_function_3app6stride"
+    ));
 }

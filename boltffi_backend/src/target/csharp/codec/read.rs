@@ -4,8 +4,9 @@ use boltffi_binding::{
 };
 
 use crate::{
-    core::{CustomTypeConversion, Error, RenderContext, Result},
+    core::{Error, RenderContext, Result},
     target::csharp::{
+        CSharpHost,
         name_style::Namespace,
         render::primitive_type,
         syntax::{Expression, Identifier, TypeFragment},
@@ -146,18 +147,10 @@ impl CodecRead for Reader<'_, '_> {
     fn custom(&mut self, id: CustomTypeId, representation: Self::Expr) -> Self::Expr {
         let representation = representation?;
         match self.context.custom_type_mapping(id) {
-            Some(mapping) => {
-                let target = TypeFragment::new(mapping.target_type().as_str());
-                let expression = match mapping.conversion() {
-                    CustomTypeConversion::UuidString => {
-                        Expression::new(format!("new {target}({})", representation.expression))
-                    }
-                    CustomTypeConversion::UrlString => {
-                        Expression::new(format!("new {target}({})", representation.expression))
-                    }
-                };
-                Ok(ReadExpression::new(expression, target))
-            }
+            Some(mapping) => Ok(ReadExpression::new(
+                CSharpHost::custom_type_decode(mapping, &representation.expression),
+                TypeFragment::new(mapping.target_type().as_str()),
+            )),
             None => Ok(representation),
         }
     }
@@ -262,6 +255,5 @@ pub(in crate::target::csharp) fn primitive_read_method(primitive: Primitive) -> 
         Primitive::USize => "ReadNUInt",
         Primitive::F32 => "ReadF32",
         Primitive::F64 => "ReadF64",
-        _ => unreachable!("Primitive is exhaustively matched"),
     }
 }

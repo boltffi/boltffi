@@ -14,7 +14,7 @@ use crate::{
     core::{Error, Result},
 };
 
-const JNI_BRIDGE: &str = "jni";
+use crate::bridge::jni::JNI_BRIDGE;
 
 /// JNI callback handle parameter mapped through a C callback constructor.
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -189,7 +189,7 @@ private enum BoltFFIStreamPollResult: Int8 {
 private func boltffiReadDirectStreamBatch<Element, Item>(
     subscription: UInt64,
     batchSize: UInt,
-    popBatch: (UInt64, UnsafeMutablePointer<Element>?, UInt) -> UInt,
+    popBatch: (UInt64, FfiSpanMut) -> UInt,
     mapItems: (UnsafeBufferPointer<Element>) -> [Item]
 ) -> [Item] {
     if batchSize == 0 {
@@ -197,7 +197,11 @@ private func boltffiReadDirectStreamBatch<Element, Item>(
     }
     let items = UnsafeMutablePointer<Element>.allocate(capacity: Int(batchSize))
     defer { items.deallocate() }
-    let count = popBatch(subscription, items, batchSize)
+    let output = FfiSpanMut(
+        ptr: UnsafeMutableRawPointer(items).assumingMemoryBound(to: UInt8.self),
+        len: batchSize
+    )
+    let count = popBatch(subscription, output)
     if count == 0 {
         return []
     }

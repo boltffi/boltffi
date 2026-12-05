@@ -144,10 +144,10 @@ private var boltffiSiblingVtable: ___SiblingVTable = {
             _ = wrapper.retain()
             return handle
         },
-        on_name: { handle, name_ptr, name_len in
+        on_name: { handle, name in
             guard handle != 0 else { fatalError("invalid callback handle") }
             let wrapper = Unmanaged<SiblingWrapper>.fromOpaque(UnsafeRawPointer(bitPattern: UInt(handle))!).takeUnretainedValue()
-            var boltffiNameReader: WireReader = WireReader(ptr: name_ptr!, len: Int(name_len))
+            var boltffiNameReader: WireReader = WireReader(ptr: name.ptr!, len: Int(name.len))
             wrapper.impl.onName(name: boltffiNameReader.readString())
         }
     )

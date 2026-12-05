@@ -4,16 +4,16 @@ use std::{
 };
 
 use boltffi_binding::{
-    Bindings, CallableDecl, ClosureReturn, Decl, DeclarationRef, DirectValueType,
+    Bindings, CallableDecl, ClosureReturn, CustomTypeId, Decl, DeclarationRef, DirectValueType,
     DirectVectorElementType, ErrorChannel, ErrorDecl, ExportedCallable, ForeignBody,
     HandlePresence, HandleTarget, ImportedCallable, IncomingParam, IntoRust, Native, OutOfRust,
-    OutgoingParam, ParamPlanRender, Primitive, ReadPlan, Receive, ReturnPlan, ReturnPlanRender,
-    ReturnValueSlot, RustBody, TypeRef, ValueRoot, WritePlan, native,
+    OutgoingParam, ParamPlan, ParamPlanRender, Primitive, ReadPlan, Receive, ReturnPlan,
+    ReturnPlanRender, RustBody, TypeRef, ValueRoot, WritePlan, native,
 };
 
 use crate::{
     bridge::c::{Identifier as CIdentifier, Literal as CLiteral},
-    core::{Error, Result},
+    core::Result,
     target::python::{
         codec::Expression,
         name_style::Name,
@@ -228,10 +228,6 @@ impl WriteFunction {
             ValueRoot::Binder(binder) => {
                 PythonIdentifier::parse(format!("__boltffi_value_{}", binder.raw()))
             }
-            _ => Err(Error::UnsupportedTarget {
-                target: "python",
-                shape: "unknown codec adapter value root",
-            }),
         }
     }
 }
@@ -373,7 +369,21 @@ impl<'collector, 'binding> ParamPlanRender<'binding, Native, IntoRust>
 
     fn scalar_option(&mut self, _: Primitive) {}
 
-    fn direct_vector(&mut self, _: &'binding DirectVectorElementType, _: Receive) {}
+    fn direct_vector(
+        &mut self,
+        _: &'binding DirectVectorElementType,
+        _: native::BufferShape,
+        _: Receive,
+    ) {
+    }
+
+    fn custom(
+        &mut self,
+        _: CustomTypeId,
+        representation: &'binding ParamPlan<Native, IntoRust>,
+    ) -> Self::Output {
+        representation.render_with(self)
+    }
 }
 
 struct OutgoingParamAdapters<'collector, 'binding> {
@@ -408,7 +418,21 @@ impl<'collector, 'binding> ParamPlanRender<'binding, Native, OutOfRust>
 
     fn scalar_option(&mut self, _: Primitive) {}
 
-    fn direct_vector(&mut self, _: &'binding DirectVectorElementType, _: ()) {}
+    fn direct_vector(
+        &mut self,
+        _: &'binding DirectVectorElementType,
+        _: native::BufferShape,
+        _: (),
+    ) {
+    }
+
+    fn custom(
+        &mut self,
+        _: CustomTypeId,
+        representation: &'binding ParamPlan<Native, OutOfRust>,
+    ) -> Self::Output {
+        representation.render_with(self)
+    }
 }
 
 struct OutOfRustReturnAdapters<'collector, 'binding> {
@@ -422,26 +446,13 @@ impl<'collector, 'binding> ReturnPlanRender<'binding, Native, OutOfRust>
 
     fn void(&mut self) {}
 
-    fn direct(&mut self, _: ReturnValueSlot, _: &'binding DirectValueType) {}
+    fn direct(&mut self, _: &'binding DirectValueType) {}
 
-    fn encoded(
-        &mut self,
-        _: ReturnValueSlot,
-        _: &'binding TypeRef,
-        codec: &'binding ReadPlan,
-        _: native::BufferShape,
-    ) {
+    fn encoded(&mut self, _: &'binding TypeRef, codec: &'binding ReadPlan, _: native::BufferShape) {
         self.adapters.insert_decoder(codec);
     }
 
-    fn handle(
-        &mut self,
-        _: ReturnValueSlot,
-        _: &'binding HandleTarget,
-        _: native::HandleCarrier,
-        _: HandlePresence,
-    ) {
-    }
+    fn handle(&mut self, _: &'binding HandleTarget, _: native::HandleCarrier, _: HandlePresence) {}
 
     fn scalar_option(&mut self, _: Primitive) {}
 
@@ -449,6 +460,14 @@ impl<'collector, 'binding> ReturnPlanRender<'binding, Native, OutOfRust>
 
     fn closure(&mut self, closure: &'binding ClosureReturn<Native, OutOfRust>) {
         self.adapters.collect_rust_callable(closure.invoke());
+    }
+
+    fn custom(
+        &mut self,
+        _: CustomTypeId,
+        representation: &'binding ReturnPlan<Native, OutOfRust>,
+    ) -> Self::Output {
+        representation.render_with(self)
     }
 }
 
@@ -463,11 +482,10 @@ impl<'collector, 'binding> ReturnPlanRender<'binding, Native, IntoRust>
 
     fn void(&mut self) {}
 
-    fn direct(&mut self, _: ReturnValueSlot, _: &'binding DirectValueType) {}
+    fn direct(&mut self, _: &'binding DirectValueType) {}
 
     fn encoded(
         &mut self,
-        _: ReturnValueSlot,
         _: &'binding TypeRef,
         codec: &'binding WritePlan,
         _: native::BufferShape,
@@ -475,14 +493,7 @@ impl<'collector, 'binding> ReturnPlanRender<'binding, Native, IntoRust>
         self.adapters.insert_encoder(codec);
     }
 
-    fn handle(
-        &mut self,
-        _: ReturnValueSlot,
-        _: &'binding HandleTarget,
-        _: native::HandleCarrier,
-        _: HandlePresence,
-    ) {
-    }
+    fn handle(&mut self, _: &'binding HandleTarget, _: native::HandleCarrier, _: HandlePresence) {}
 
     fn scalar_option(&mut self, _: Primitive) {}
 
@@ -490,6 +501,14 @@ impl<'collector, 'binding> ReturnPlanRender<'binding, Native, IntoRust>
 
     fn closure(&mut self, closure: &'binding ClosureReturn<Native, IntoRust>) {
         self.adapters.collect_foreign_callable(closure.invoke());
+    }
+
+    fn custom(
+        &mut self,
+        _: CustomTypeId,
+        representation: &'binding ReturnPlan<Native, IntoRust>,
+    ) -> Self::Output {
+        representation.render_with(self)
     }
 }
 

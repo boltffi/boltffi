@@ -1,9 +1,9 @@
 use askama::Template as AskamaTemplate;
 use boltffi_binding::{
-    ClosureReturn, DirectValueType, DirectVectorElementType, ErrorChannel, ErrorPlacement,
-    ExecutionDecl, ExportedCallable, FunctionDecl, HandlePresence, HandleTarget, IncomingParam,
-    IntoRust, Native, NativeSymbol, OutOfRust, ParamPlanRender, Primitive, ReadPlan, Receive,
-    ReturnPlan, ReturnPlanRender, ReturnValueSlot, TypeRef, WritePlan, native,
+    CustomTypeId, DirectValueType, DirectVectorElementType, ErrorChannel, ExecutionDecl,
+    ExportedCallable, FunctionDecl, HandlePresence, HandleTarget, IncomingParam, IntoRust, Native,
+    NativeSymbol, ParamPlan, ParamPlanRender, Primitive, Receive, ReturnPlan, TypeRef, WritePlan,
+    native,
 };
 
 use crate::{
@@ -57,7 +57,6 @@ struct AsyncTemplate {
     free_storage: Identifier,
     params: Vec<argument::Conversion>,
     call_args: Vec<c::Expression>,
-    complete_call_args: Vec<c::Expression>,
     returns: result::Conversion,
     fallible: Option<FallibleResult>,
 }
@@ -94,7 +93,6 @@ struct AsyncFunction {
     free_storage: Identifier,
     params: Vec<argument::Conversion>,
     call_args: Vec<c::Expression>,
-    complete_call_args: Vec<c::Expression>,
     returns: result::Conversion,
     fallible: Option<FallibleResult>,
     methods: Vec<ExtensionMethod>,
@@ -263,15 +261,6 @@ impl Function {
             Body::Async(function) => function.primitives(),
             Body::Skipped(_) => Vec::new(),
         }
-    }
-
-    pub fn wire_primitives(&self) -> impl Iterator<Item = primitive::Runtime> {
-        match &self.body {
-            Body::Sync(function) => function.wire_primitives().collect::<Vec<_>>(),
-            Body::Async(function) => function.wire_primitives().collect::<Vec<_>>(),
-            Body::Skipped(_) => Vec::new(),
-        }
-        .into_iter()
     }
 
     pub fn direct_vector_elements(&self) -> impl Iterator<Item = direct_vector::Element> {
@@ -476,8 +465,21 @@ impl<'plan> ParamPlanRender<'plan, Native, IntoRust> for MutableEncodedParameter
         false
     }
 
-    fn direct_vector(&mut self, _: &DirectVectorElementType, _: Receive) -> Self::Output {
+    fn direct_vector(
+        &mut self,
+        _: &DirectVectorElementType,
+        _: native::BufferShape,
+        _: Receive,
+    ) -> Self::Output {
         false
+    }
+
+    fn custom(
+        &mut self,
+        _: CustomTypeId,
+        representation: &'plan ParamPlan<Native, IntoRust>,
+    ) -> Self::Output {
+        representation.render_with(self)
     }
 }
 
@@ -506,40 +508,24 @@ impl SyncFunction {
             .params()
             .iter()
             .enumerate()
-            .try_fold(
-                (
-                    receiver_args
-                        .iter()
-                        .map(argument::Conversion::c_arity)
-                        .sum::<usize>(),
-                    Vec::new(),
-                ),
-                |(c_offset, mut conversions), (offset, parameter)| {
-                    let index = receiver_args.len() + offset;
-                    let conversion = argument::Conversion::from_parameter(
-                        symbol.name().as_str(),
-                        index,
-                        parameter,
-                        &loaded.function().params()[c_offset..],
-                        bridge,
-                        context,
-                    )?;
-                    let c_offset = c_offset + conversion.c_arity();
-                    conversions.push(conversion);
-                    Ok::<_, Error>((c_offset, conversions))
-                },
-            )?
-            .1;
+            .map(|(offset, parameter)| {
+                let index = receiver_args.len() + offset;
+                argument::Conversion::from_parameter(
+                    symbol.name().as_str(),
+                    index,
+                    parameter,
+                    &loaded.function().params()[index..],
+                    bridge,
+                    context,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
         let params = receiver_args
             .into_iter()
             .chain(value_args)
             .collect::<Vec<_>>();
-        let base_call_args = Self::call_args(&params)?;
-        let fallible = FallibleResult::new(callable, loaded, base_call_args.len())?;
-        let call_args = base_call_args
-            .into_iter()
-            .chain(fallible.iter().filter_map(FallibleResult::success_argument))
-            .collect();
+        let call_args = Self::call_args(&params)?;
+        let fallible = FallibleResult::new(callable, loaded)?;
         let returns = result::Conversion::from_plan(callable.returns().plan(), bridge, context)?;
         let mutation = Self::mutation(&params, &returns, fallible.is_some())?;
         Ok(Self {
@@ -617,17 +603,6 @@ impl SyncFunction {
             .chain(self.returns.primitive())
             .chain(self.fallible.iter().filter_map(FallibleResult::primitive))
             .collect()
-    }
-
-    fn wire_primitives(&self) -> impl Iterator<Item = primitive::Runtime> + '_ {
-        self.params
-            .iter()
-            .filter_map(argument::Conversion::wire_primitive)
-            .chain(
-                self.params
-                    .iter()
-                    .flat_map(argument::Conversion::closure_wire_primitives),
-            )
     }
 
     fn direct_vector_elements(&self) -> impl Iterator<Item = direct_vector::Element> + '_ {
@@ -727,40 +702,24 @@ impl AsyncFunction {
             .params()
             .iter()
             .enumerate()
-            .try_fold(
-                (
-                    receiver_args
-                        .iter()
-                        .map(argument::Conversion::c_arity)
-                        .sum::<usize>(),
-                    Vec::new(),
-                ),
-                |(c_offset, mut conversions), (offset, parameter)| {
-                    let index = receiver_args.len() + offset;
-                    let conversion = argument::Conversion::from_parameter(
-                        symbols.start.name().as_str(),
-                        index,
-                        parameter,
-                        &start.function().params()[c_offset..],
-                        bridge,
-                        context,
-                    )?;
-                    let c_offset = c_offset + conversion.c_arity();
-                    conversions.push(conversion);
-                    Ok::<_, Error>((c_offset, conversions))
-                },
-            )?
-            .1;
+            .map(|(offset, parameter)| {
+                let index = receiver_args.len() + offset;
+                argument::Conversion::from_parameter(
+                    symbols.start.name().as_str(),
+                    index,
+                    parameter,
+                    &start.function().params()[index..],
+                    bridge,
+                    context,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
         let params = receiver_args
             .into_iter()
             .chain(value_args)
             .collect::<Vec<_>>();
         let call_args = SyncFunction::call_args(&params)?;
-        let fallible = FallibleResult::new(callable, complete, 2)?;
-        let complete_call_args = fallible
-            .iter()
-            .filter_map(FallibleResult::success_argument)
-            .collect::<Vec<_>>();
+        let fallible = FallibleResult::new(callable, complete)?;
         let returns = result::Conversion::from_plan(callable.returns().plan(), bridge, context)?;
         let methods = FutureExtensionMethods::new(
             start_wrapper.clone(),
@@ -787,7 +746,6 @@ impl AsyncFunction {
             free_storage: free.storage_name().clone(),
             params,
             call_args,
-            complete_call_args,
             returns,
             fallible,
             methods,
@@ -812,7 +770,6 @@ impl AsyncFunction {
             free_storage: self.free_storage,
             params: self.params,
             call_args: self.call_args,
-            complete_call_args: self.complete_call_args,
             returns: self.returns,
             fallible: self.fallible,
         }
@@ -832,17 +789,6 @@ impl AsyncFunction {
             .chain(self.returns.primitive())
             .chain(self.fallible.iter().filter_map(FallibleResult::primitive))
             .collect()
-    }
-
-    fn wire_primitives(&self) -> impl Iterator<Item = primitive::Runtime> + '_ {
-        self.params
-            .iter()
-            .filter_map(argument::Conversion::wire_primitive)
-            .chain(
-                self.params
-                    .iter()
-                    .flat_map(argument::Conversion::closure_wire_primitives),
-            )
     }
 
     fn direct_vector_elements(&self) -> impl Iterator<Item = direct_vector::Element> + '_ {
@@ -921,47 +867,32 @@ impl AsyncFunction {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct FallibleResult {
-    success_declaration: Option<c::Statement>,
-    success_argument: Option<c::Expression>,
-    success_value: Option<c::Expression>,
-    error_type: c::TypeFragment,
-    error_value: c::Identifier,
+    outcome_type: c::TypeFragment,
+    outcome: c::Identifier,
     error: result::Conversion,
 }
 
 impl FallibleResult {
-    fn new(
-        callable: &ExportedCallable<Native>,
-        loaded: &LoadedFunction,
-        argument_count: usize,
-    ) -> Result<Option<Self>> {
+    fn new(callable: &ExportedCallable<Native>, loaded: &LoadedFunction) -> Result<Option<Self>> {
         match callable.error().channel() {
             ErrorChannel::None => Ok(None),
             ErrorChannel::Encoded {
-                placement: ErrorPlacement::ReturnSlot,
                 shape: native::BufferShape::Buffer,
                 ..
-            } => Self::encoded(callable.returns().plan(), loaded, argument_count).map(Some),
-            ErrorChannel::Encoded {
-                placement: ErrorPlacement::ReturnSlot,
-                ..
-            } => Err(Error::UnsupportedTarget {
+            } => Self::encoded(loaded).map(Some),
+            ErrorChannel::Encoded { .. } => Err(Error::UnsupportedTarget {
                 target: "python",
                 shape: "fallible error buffer shape",
-            }),
-            _ => Err(Error::UnsupportedTarget {
-                target: "python",
-                shape: "fallible function",
             }),
         }
     }
 
-    fn success_argument(&self) -> Option<c::Expression> {
-        self.success_argument.clone()
+    fn success_value(&self) -> c::Expression {
+        c::Expression::member(c::Expression::identifier(self.outcome.clone()), "success")
     }
 
-    fn success_value(&self) -> &c::Expression {
-        self.success_value.as_ref().expect("fallible success value")
+    fn error_value(&self) -> c::Expression {
+        c::Expression::member(c::Expression::identifier(self.outcome.clone()), "error")
     }
 
     fn primitive(&self) -> Option<primitive::Runtime> {
@@ -976,148 +907,17 @@ impl FallibleResult {
         self.error.owned_buffer()
     }
 
-    fn encoded(
-        success: &ReturnPlan<Native, OutOfRust>,
-        loaded: &LoadedFunction,
-        argument_count: usize,
-    ) -> Result<Self> {
-        if !matches!(loaded.function().returns(), c::Type::Buffer) {
+    fn encoded(loaded: &LoadedFunction) -> Result<Self> {
+        if !matches!(loaded.function().returns(), c::Type::Fallible(_)) {
             return Err(Error::UnsupportedTarget {
                 target: "python",
                 shape: "fallible error return",
             });
         }
-        let error = result::Conversion::from_owned_buffer(result::OwnedBuffer::RawWire)?;
-        let success = FallibleSuccess::new(loaded.function(), argument_count).render(success)?;
         Ok(Self {
-            success_declaration: success.declaration,
-            success_argument: success.argument,
-            success_value: success.value,
-            error_type: TypeFragment::anonymous(loaded.function().returns())?,
-            error_value: c::Identifier::parse("return_error")?,
-            error,
-        })
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct FallibleSuccessBinding {
-    declaration: Option<c::Statement>,
-    argument: Option<c::Expression>,
-    value: Option<c::Expression>,
-}
-
-impl FallibleSuccessBinding {
-    fn empty() -> Self {
-        Self {
-            declaration: None,
-            argument: None,
-            value: None,
-        }
-    }
-
-    fn out_pointer(ty: &c::Type) -> Result<Self> {
-        let value = c::Identifier::parse("return_success")?;
-        Ok(Self {
-            declaration: Some(TypeFragment::declaration(ty, value.as_str())?),
-            argument: Some(c::Expression::address_of(c::Expression::identifier(
-                value.clone(),
-            ))),
-            value: Some(c::Expression::identifier(value)),
-        })
-    }
-}
-
-struct FallibleSuccess {
-    out_parameter: Option<c::Type>,
-}
-
-impl FallibleSuccess {
-    fn new(function: &c::Function, argument_count: usize) -> Self {
-        Self {
-            out_parameter: function
-                .params()
-                .get(argument_count)
-                .map(|parameter| parameter.ty().clone()),
-        }
-    }
-
-    fn render(mut self, plan: &ReturnPlan<Native, OutOfRust>) -> Result<FallibleSuccessBinding> {
-        plan.render_with(&mut self)
-    }
-
-    fn out_pointer(&self, slot: ReturnValueSlot) -> Result<FallibleSuccessBinding> {
-        match slot {
-            ReturnValueSlot::OutPointer => {
-                let Some(c::Type::MutPointer(success_type)) = &self.out_parameter else {
-                    return Err(Error::UnsupportedTarget {
-                        target: "python",
-                        shape: "fallible success parameter",
-                    });
-                };
-                FallibleSuccessBinding::out_pointer(success_type.as_ref())
-            }
-            ReturnValueSlot::ReturnSlot => Err(Error::UnsupportedTarget {
-                target: "python",
-                shape: "fallible success return",
-            }),
-            _ => Err(Error::UnsupportedTarget {
-                target: "python",
-                shape: "unknown fallible success return",
-            }),
-        }
-    }
-}
-
-impl<'plan> ReturnPlanRender<'plan, Native, OutOfRust> for FallibleSuccess {
-    type Output = Result<FallibleSuccessBinding>;
-
-    fn void(&mut self) -> Self::Output {
-        Ok(FallibleSuccessBinding::empty())
-    }
-
-    fn direct(&mut self, slot: ReturnValueSlot, _: &DirectValueType) -> Self::Output {
-        self.out_pointer(slot)
-    }
-
-    fn encoded(
-        &mut self,
-        slot: ReturnValueSlot,
-        _: &TypeRef,
-        _: &ReadPlan,
-        _: native::BufferShape,
-    ) -> Self::Output {
-        self.out_pointer(slot)
-    }
-
-    fn handle(
-        &mut self,
-        slot: ReturnValueSlot,
-        _: &HandleTarget,
-        _: native::HandleCarrier,
-        _: HandlePresence,
-    ) -> Self::Output {
-        self.out_pointer(slot)
-    }
-
-    fn scalar_option(&mut self, _: Primitive) -> Self::Output {
-        Err(Error::UnsupportedTarget {
-            target: "python",
-            shape: "fallible success return",
-        })
-    }
-
-    fn direct_vector(&mut self, _: &DirectVectorElementType) -> Self::Output {
-        Err(Error::UnsupportedTarget {
-            target: "python",
-            shape: "fallible success return",
-        })
-    }
-
-    fn closure(&mut self, _: &ClosureReturn<Native, OutOfRust>) -> Self::Output {
-        Err(Error::UnsupportedTarget {
-            target: "python",
-            shape: "fallible success return",
+            outcome_type: TypeFragment::anonymous(loaded.function().returns())?,
+            outcome: c::Identifier::parse("return_fallible")?,
+            error: result::Conversion::from_owned_buffer(result::OwnedBuffer::RawWire)?,
         })
     }
 }

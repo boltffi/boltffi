@@ -86,7 +86,6 @@ impl Record {
         let mut record = match declaration {
             RecordDecl::Direct(record) => Self::from_direct(record, host, bridge, context),
             RecordDecl::Encoded(record) => Self::from_encoded(record, host, bridge, context),
-            _ => Err(KotlinHost::unsupported("unknown record declaration")),
         }?;
         if record.error {
             record.error_message = validate_exception_fields(
@@ -219,7 +218,6 @@ impl Record {
                 RecordDecl::Encoded(_) => Err(KotlinHost::broken_bridge_contract(
                     "direct-vector record was not lowered as a direct record",
                 )),
-                _ => Err(KotlinHost::unsupported("unknown record declaration")),
             })
     }
 
@@ -519,8 +517,6 @@ impl Field {
             .default()
             .map(|value| DefaultExpression::render(&TypeRef::Primitive(primitive), value, context))
             .transpose()?;
-        // The Rust runtime blits the C layout, padding included, so the wire
-        // codecs step over the gap before each field.
         let padded = |cursor: &Identifier, method: &str| -> Result<Expression> {
             let cursor = Expression::identifier(cursor.clone());
             Ok(match padding {
@@ -598,7 +594,6 @@ impl Field {
         match key {
             FieldKey::Named(name) => Name::new(name).parameter(),
             FieldKey::Position(position) => Identifier::parse(format!("field{position}")),
-            _ => Err(KotlinHost::unsupported("unknown direct record field key")),
         }
     }
 }

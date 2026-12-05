@@ -257,7 +257,7 @@ static void ___ListenerVTable_name(uint64_t handle, void (*complete)(void *, Ffi
     }
 
     (*env)->CallStaticVoidMethod(env, g____ListenerVTable_class, g____ListenerVTable_name_method, (jlong)handle, (jlong)complete, (jlong)complete_context);
-    if (boltffi_jni_clear_exception(env)) {
+    if ((*env)->ExceptionCheck(env)) {
         goto __boltffi_fail;
     }
 
@@ -283,7 +283,7 @@ static void ___ListenerVTable_point(uint64_t handle, void (*complete)(void *, Ff
     }
 
     (*env)->CallStaticVoidMethod(env, g____ListenerVTable_class, g____ListenerVTable_point_method, (jlong)handle, (jlong)complete, (jlong)complete_context);
-    if (boltffi_jni_clear_exception(env)) {
+    if ((*env)->ExceptionCheck(env)) {
         goto __boltffi_fail;
     }
 
@@ -309,7 +309,7 @@ static void ___ListenerVTable_child(uint64_t handle, void (*complete)(void *, Ff
     }
 
     (*env)->CallStaticVoidMethod(env, g____ListenerVTable_class, g____ListenerVTable_child_method, (jlong)handle, (jlong)complete, (jlong)complete_context);
-    if (boltffi_jni_clear_exception(env)) {
+    if ((*env)->ExceptionCheck(env)) {
         goto __boltffi_fail;
     }
 
@@ -329,7 +329,9 @@ static void ___ListenerVTable_name_handle_completion(void *context, FfiStatus st
     JNIEnv *env = NULL;
     int attached = 0;
     if (!boltffi_jni_enter(&env, &attached)) {
-        boltffi_free_buf(result);
+        if (status.code == 0) {
+            boltffi_free_buf(result);
+        }
         return;
     }
     if (status.code != 0) {
@@ -416,7 +418,9 @@ static void ___ListenerVTable_child_handle_completion(void *context, FfiStatus s
     JNIEnv *env = NULL;
     int attached = 0;
     if (!boltffi_jni_enter(&env, &attached)) {
-        boltffi_jni_release_callback_value(result);
+        if (status.code == 0) {
+            boltffi_jni_release_callback_value(result);
+        }
         return;
     }
     if (status.code != 0) {
@@ -527,13 +531,16 @@ static void boltffi_jni_unload____ListenerVTable_callbacks(JNIEnv *env) {
 JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1callback_1complete_1Bytes(JNIEnv *env, jclass cls, jlong callback, jlong context, jbyteArray result) {
     (void)cls;
     void (*complete)(void *, FfiStatus, FfiBuf_u8) = (void (*)(void *, FfiStatus, FfiBuf_u8))callback;
+
     FfiBuf_u8 payload = boltffi_jni_byte_array_to_buffer(env, result);
     if ((*env)->ExceptionCheck(env)) {
         boltffi_free_buf(payload);
-        complete((void *)context, (FfiStatus){.code = 1}, boltffi_jni_callback_error(env));
-        return;
+        goto __boltffi_payload_failed;
     }
     complete((void *)context, (FfiStatus){.code = 0}, payload);
+    return;
+__boltffi_payload_failed:
+    complete((void *)context, (FfiStatus){.code = 1}, boltffi_jni_callback_error(env));
 }
 
 JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1callback_1complete_1Bytes_1failure(JNIEnv *env, jclass cls, jlong callback, jlong context, jthrowable exception) {
@@ -542,21 +549,10 @@ JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1callback_1co
     complete((void *)context, (FfiStatus){.code = 1}, boltffi_jni_encode_callback_error(env, exception));
 }
 
-JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1callback_1complete_1Bytes_1error(JNIEnv *env, jclass cls, jlong callback, jlong context, jbyteArray result) {
-    (void)cls;
-    void (*complete)(void *, FfiStatus, FfiBuf_u8) = (void (*)(void *, FfiStatus, FfiBuf_u8))callback;
-    FfiBuf_u8 payload = boltffi_jni_byte_array_to_buffer(env, result);
-    if ((*env)->ExceptionCheck(env)) {
-        boltffi_free_buf(payload);
-        complete((void *)context, (FfiStatus){.code = 1}, boltffi_jni_callback_error(env));
-        return;
-    }
-    complete((void *)context, (FfiStatus){.code = 1}, payload);
-}
-
 JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1callback_1complete_1Callback_14demo5Child(JNIEnv *env, jclass cls, jlong callback, jlong context, jlong result) {
     (void)cls;
     void (*complete)(void *, FfiStatus, BoltFFICallbackHandle) = (void (*)(void *, FfiStatus, BoltFFICallbackHandle))callback;
+
     BoltFFICallbackHandle payload = boltffi_create_callback_4demo5Child((uint64_t)result);
     complete((void *)context, (FfiStatus){.code = 0}, payload);
 }
@@ -569,23 +565,19 @@ JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1callback_1co
     complete((void *)context, (FfiStatus){.code = 1}, (BoltFFICallbackHandle){0});
 }
 
-JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1callback_1complete_1Callback_14demo5Child_1error(JNIEnv *env, jclass cls, jlong callback, jlong context, jlong result) {
-    (void)cls;
-    void (*complete)(void *, FfiStatus, BoltFFICallbackHandle) = (void (*)(void *, FfiStatus, BoltFFICallbackHandle))callback;
-    BoltFFICallbackHandle payload = boltffi_create_callback_4demo5Child((uint64_t)result);
-    complete((void *)context, (FfiStatus){.code = 1}, payload);
-}
-
 JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1callback_1complete_1Record_1_1_1_1Point(JNIEnv *env, jclass cls, jlong callback, jlong context, jbyteArray result) {
     (void)cls;
     void (*complete)(void *, FfiStatus, ___Point) = (void (*)(void *, FfiStatus, ___Point))callback;
+
     ___Point payload = {0};
     if (!boltffi_jni_read_record(env, result, (uintptr_t)sizeof(payload), &payload)) {
-        boltffi_jni_clear_exception(env);
-        complete((void *)context, (FfiStatus){.code = 1}, (___Point){0});
-        return;
+        goto __boltffi_payload_failed;
     }
     complete((void *)context, (FfiStatus){.code = 0}, payload);
+    return;
+__boltffi_payload_failed:
+    boltffi_jni_clear_exception(env);
+    complete((void *)context, (FfiStatus){.code = 1}, (___Point){0});
 }
 
 JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1callback_1complete_1Record_1_1_1_1Point_1failure(JNIEnv *env, jclass cls, jlong callback, jlong context, jthrowable exception) {
@@ -594,18 +586,6 @@ JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1callback_1co
     (void)env;
     (void)exception;
     complete((void *)context, (FfiStatus){.code = 1}, (___Point){0});
-}
-
-JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1callback_1complete_1Record_1_1_1_1Point_1error(JNIEnv *env, jclass cls, jlong callback, jlong context, jbyteArray result) {
-    (void)cls;
-    void (*complete)(void *, FfiStatus, ___Point) = (void (*)(void *, FfiStatus, ___Point))callback;
-    ___Point payload = {0};
-    if (!boltffi_jni_read_record(env, result, (uintptr_t)sizeof(payload), &payload)) {
-        boltffi_jni_clear_exception(env);
-        complete((void *)context, (FfiStatus){.code = 1}, (___Point){0});
-        return;
-    }
-    complete((void *)context, (FfiStatus){.code = 1}, payload);
 }
 
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
@@ -646,9 +626,13 @@ JNIEXPORT void JNICALL JNI_OnUnload(JavaVM *vm, void *reserved) {
         if (boltffi_jni_native_class != NULL) {
             (*env)->DeleteGlobalRef(env, boltffi_jni_native_class);
         }
+        if (boltffi_jni_error_buffer_class != NULL) {
+            (*env)->DeleteGlobalRef(env, boltffi_jni_error_buffer_class);
+        }
     }
     boltffi_jni_vm = NULL;
     boltffi_jni_native_class = NULL;
+    boltffi_jni_error_buffer_class = NULL;
 }
 
 JNIEXPORT jlong JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14demo13make_1listener(JNIEnv *env, jclass cls) {

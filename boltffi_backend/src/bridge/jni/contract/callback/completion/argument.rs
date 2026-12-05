@@ -10,7 +10,7 @@
 //! forget either side of the protocol.
 
 use crate::bridge::{
-    c::{ArgumentList, Identifier},
+    c::{ArgumentList, Identifier, TypeFragment},
     jni::CallbackCompletionPayload,
 };
 
@@ -21,6 +21,7 @@ pub struct CallbackCompletionArgument<'argument> {
     callback: &'argument Identifier,
     failure_arguments: ArgumentList,
     payload: Option<CallbackCompletionPayload>,
+    fallible: Option<TypeFragment>,
 }
 
 impl<'argument> CallbackCompletionArgument<'argument> {
@@ -28,11 +29,13 @@ impl<'argument> CallbackCompletionArgument<'argument> {
         callback: &'argument Identifier,
         failure_arguments: ArgumentList,
         payload: Option<CallbackCompletionPayload>,
+        fallible: Option<TypeFragment>,
     ) -> Self {
         Self {
             callback,
             failure_arguments,
             payload,
+            fallible,
         }
     }
 
@@ -49,5 +52,10 @@ impl<'argument> CallbackCompletionArgument<'argument> {
     /// Returns the payload carried by successful callback completion.
     pub fn payload(&self) -> Option<&CallbackCompletionPayload> {
         self.payload.as_ref()
+    }
+
+    /// Returns the C `FfiFallible_T` payload when the method returns a `Result`.
+    pub fn fallible(&self) -> Option<&TypeFragment> {
+        self.fallible.as_ref()
     }
 }

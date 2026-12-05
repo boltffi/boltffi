@@ -1,51 +1,31 @@
 //! Inline closures returned from JVM callback methods.
 //!
-//! Some callback methods return a closure to Rust. The C callback slot receives
-//! that closure through out-parameters, while the JVM method returns a handle
-//! token. The bridge must translate that handle back into the native call,
-//! context, and release values expected by Rust.
+//! Some callback methods return a closure to Rust. The JVM method returns a
+//! handle token, and the C callback slot returns one `FfiClosure` value built
+//! from that handle and the registered call and release trampolines.
 //!
-//! This module owns that closure-return contract for callback slots. It checks
-//! the C out-parameter shape and connects the returned JVM handle to the
-//! registered closure signature.
+//! This module owns that closure-return contract for callback slots and
+//! connects the returned JVM handle to the registered closure signature.
 
 use crate::{
     bridge::{
-        c::{self, Identifier, Statement, TypeFragment},
-        jni::{CallbackCParameter, ClosureRegistration},
+        c::{self, Identifier},
+        jni::ClosureRegistration,
     },
     core::{Error, Result},
 };
 
-const JNI_BRIDGE: &str = "jni";
+use crate::bridge::jni::JNI_BRIDGE;
 
-/// Closure returned from a JVM callback method through a C out-pointer.
+/// Closure returned from a JVM callback method as an `FfiClosure` value.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct CallbackClosureReturn {
-    output: CallbackCParameter,
-    storage: Identifier,
-    invoke_field: Statement,
     invoke: Identifier,
     release: Identifier,
 }
 
 impl CallbackClosureReturn {
-    /// Returns the C out-pointer parameter.
-    pub fn output(&self) -> &CallbackCParameter {
-        &self.output
-    }
-
-    /// Returns the C storage type written through the out-pointer.
-    pub fn storage(&self) -> &Identifier {
-        &self.storage
-    }
-
-    /// Returns the closure invoke field declaration.
-    pub fn invoke_field(&self) -> &Statement {
-        &self.invoke_field
-    }
-
     /// Returns the C closure invoke function.
     pub fn invoke(&self) -> &Identifier {
         &self.invoke
@@ -56,10 +36,9 @@ impl CallbackClosureReturn {
         &self.release
     }
 
-    /// Builds a closure return contract from a C callback method return slot.
-    pub fn from_return(
-        slot: &c::CallbackSlot,
-        returned: &c::ClosureReturnParameter,
+    /// Builds a closure return contract from the closure a callback slot returns.
+    pub fn from_call(
+        returned: &c::ClosureCall,
         registrations: &[ClosureRegistration],
     ) -> Result<Self> {
         let registration = registrations
@@ -70,12 +49,6 @@ impl CallbackClosureReturn {
                 invariant: "callback closure return has no JNI closure registration",
             })?;
         Ok(Self {
-            output: CallbackCParameter::from_parameter(slot.parameter(returned.output()))?,
-            storage: Identifier::parse(format!(
-                "BoltFFIJniClosureReturn{}",
-                returned.signature().as_str()
-            ))?,
-            invoke_field: TypeFragment::declaration(returned.call_type(), "invoke")?,
             invoke: registration.call().clone(),
             release: registration.release().clone(),
         })

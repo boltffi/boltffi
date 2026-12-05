@@ -1,8 +1,8 @@
 use boltffi_binding::{CStyleEnumDecl, DataEnumDecl, EnumDecl, Native};
 
-use crate::core::{Error, Result};
+use crate::core::Result;
 
-use super::{C_BRIDGE_LAYER, Identifier, Type, name, names::Names};
+use super::{Identifier, Type, name, names::Names};
 
 /// A C enum typedef with integer-valued variants.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -44,10 +44,6 @@ impl Enum {
         match enumeration {
             EnumDecl::CStyle(enumeration) => Self::c_style(enumeration, names),
             EnumDecl::Data(enumeration) => Self::data(enumeration, names),
-            _ => Err(Error::UnexpectedBindingShape {
-                layer: C_BRIDGE_LAYER,
-                shape: "unknown enum declaration",
-            }),
         }
     }
 

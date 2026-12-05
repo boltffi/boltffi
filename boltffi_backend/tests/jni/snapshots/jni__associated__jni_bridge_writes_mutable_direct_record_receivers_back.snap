@@ -8,7 +8,7 @@ typedef struct {
     double x;
     double y;
 } ___Point;
-FfiStatus boltffi_method_record_4demo5Point7move_by(___Point receiver, ___Point *receiver_out, double dx);
+FfiStatus boltffi_method_data_4demo5Point7move_by(___Point *receiver, double dx);
 
 ===== jni/jni_glue.c =====
 <jni source includes>
@@ -40,26 +40,25 @@ static bool boltffi_jni_direct_buffer_address(JNIEnv *env, jobject buffer, jlong
     return true;
 }
 
-JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1method_1record_14demo5Point7move_1by(JNIEnv *env, jclass cls, jobject receiver, jdouble dx) {
+JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1method_1data_14demo5Point7move_1by(JNIEnv *env, jclass cls, jobject receiver, jdouble dx) {
     (void)cls;
 
     void *__boltffi_receiver_ptr = NULL;
     ___Point __boltffi_receiver_value;
-    ___Point __boltffi_receiver_out;
 
     if (!boltffi_jni_direct_buffer_address(env, receiver, (jlong)sizeof(___Point), &__boltffi_receiver_ptr)) {
         goto __boltffi_error;
     }
     memcpy(&__boltffi_receiver_value, __boltffi_receiver_ptr, sizeof(___Point));
 
-    FfiStatus __boltffi_status = boltffi_method_record_4demo5Point7move_by(__boltffi_receiver_value, &__boltffi_receiver_out, dx);
+    FfiStatus __boltffi_status = boltffi_method_data_4demo5Point7move_by(&__boltffi_receiver_value, dx);
 
     if (__boltffi_status.code != 0) {
         boltffi_jni_throw_status(env, __boltffi_status);
         return;
     }
 
-    memcpy(__boltffi_receiver_ptr, &__boltffi_receiver_out, sizeof(___Point));
+    memcpy(__boltffi_receiver_ptr, &__boltffi_receiver_value, sizeof(___Point));
     return;
 __boltffi_error:
     return;

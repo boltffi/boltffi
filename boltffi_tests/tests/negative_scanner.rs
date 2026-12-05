@@ -25,7 +25,8 @@ impl Fixture {
         match self.expected {
             ExpectedError::LowerUnsupportedType(expected) => {
                 let contract = scanned.expect("fixture should scan before lowering rejects");
-                let error = lower::<Native>(&contract).expect_err("fixture should reject in lower");
+                let error = lower::<Native>(&boltffi_testing::compiled(contract))
+                    .expect_err("fixture should reject in lower");
                 assert!(
                     matches!(error.kind(), LowerErrorKind::UnsupportedType(actual) if actual == &expected),
                     "{} expected lower unsupported type {:?}, got {:?}",

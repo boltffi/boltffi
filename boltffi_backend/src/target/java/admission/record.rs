@@ -8,7 +8,6 @@ use super::{FunctionShape, ReceiverSupport};
 pub enum RecordShape {
     Supported,
     Associated(FunctionShape),
-    Unknown,
 }
 
 impl RecordShape {
@@ -16,7 +15,6 @@ impl RecordShape {
         match declaration {
             RecordDecl::Direct(_) => Self::classify_calls(declaration, ReceiverSupport::Direct),
             RecordDecl::Encoded(_) => Self::classify_calls(declaration, ReceiverSupport::Encoded),
-            _ => Self::Unknown,
         }
     }
 
@@ -33,7 +31,6 @@ impl RecordShape {
         match self {
             Self::Supported => None,
             Self::Associated(shape) => shape.unsupported_reason(),
-            Self::Unknown => Some("unknown record declaration"),
         }
     }
 

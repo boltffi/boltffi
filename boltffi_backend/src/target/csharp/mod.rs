@@ -118,6 +118,31 @@ impl CSharpHost {
     }
 }
 
+impl CSharpHost {
+    fn custom_type_encode(
+        mapping: &CSharpCustomMapping,
+        value: impl std::fmt::Display,
+    ) -> Expression {
+        match mapping.conversion() {
+            CSharpCustomConversion::UuidString | CSharpCustomConversion::UrlString => {
+                Expression::new(format!("{value}.ToString()"))
+            }
+        }
+    }
+
+    fn custom_type_decode(
+        mapping: &CSharpCustomMapping,
+        representation: impl std::fmt::Display,
+    ) -> Expression {
+        let target = mapping.target_type().as_str();
+        match mapping.conversion() {
+            CSharpCustomConversion::UuidString | CSharpCustomConversion::UrlString => {
+                Expression::new(format!("new {target}({representation})"))
+            }
+        }
+    }
+}
+
 impl host::HostBackend for CSharpHost {
     type Surface = Native;
     type Bridge = CBridgeContract;
@@ -280,6 +305,7 @@ impl host::HostBackend for CSharpHost {
             self.module_class_for(bindings)?,
             Literal::string(&self.library_for(bindings)),
             Literal::string(bridge.support().buffer_from_bytes()?.name()),
+            bridge,
         )
         .render(declarations)
     }
@@ -301,7 +327,7 @@ mod tests {
     use boltffi_ast::PackageInfo;
     use boltffi_binding::{Bindings, Native, lower};
 
-    use crate::{GeneratedOutput, Target, bridge::c::CBridge};
+    use crate::{Error, GeneratedOutput, Target, bridge::c::CBridge};
 
     use super::{CSharpCustomMapping, CSharpHost};
 
@@ -311,7 +337,7 @@ mod tests {
             PackageInfo::new("demo", None),
         )
         .expect("source should scan");
-        lower::<Native>(&source).expect("source should lower")
+        lower::<Native>(&boltffi_testing::compiled(source)).expect("source should lower")
     }
 
     fn target(host: CSharpHost) -> Target<CSharpHost, CBridge> {
@@ -531,7 +557,10 @@ mod tests {
         assert!(listener.contains("int[] Process(int[] values);"));
         assert!(listener.contains("void OnChild(Child child);"));
         assert!(listener.contains("Child Child();"));
-        assert!(listener.contains("WriteU32(value.Value);"));
+        assert!(
+            listener
+                .contains("internal delegate void UpdateFn(ulong handle, FfiOption<uint> value);")
+        );
         assert!(listener.contains("ReadRawArray<int>()"));
         assert!(listener.contains("ChildBridge.Wrap(child)"));
         assert!(listener.contains("ChildBridge.Create(boltffiValue)"));
@@ -564,11 +593,20 @@ mod tests {
         assert!(callback.contains("string Label(int value);"));
         assert!(callback.contains("catch (MathErrorException boltffiError)"));
         assert!(callback.contains("catch (global::System.Exception boltffiError)"));
-        assert!(callback.contains("return_out = implementation.Compute(value);"));
+        assert!(
+            callback
+                .contains("internal delegate FfiFallible<int> ComputeFn(ulong handle, int value);")
+        );
+        assert!(callback.contains("internal delegate FfiFallible<byte> EnabledFn(ulong handle);"));
+        assert!(
+            callback.contains(
+                "return new FfiFallible<int> { success = implementation.Compute(value) };"
+            )
+        );
         assert!(callback.contains(
-            "[global::System.Runtime.InteropServices.MarshalAs(global::System.Runtime.InteropServices.UnmanagedType.I1)] out bool return_out"
+            "return new FfiFallible<byte> { success = (byte)(implementation.Enabled() ? 1 : 0) };"
         ));
-        assert!(callback.contains("out var return_out"));
+        assert!(callback.contains("return boltffiFallible.success != 0;"));
         assert!(callback.contains("throw new MathErrorException("));
         assert!(callback.contains("throw new BoltException("));
         assert!(!callback.contains("This callback method shape has not migrated"));
@@ -615,15 +653,23 @@ mod tests {
         ));
         assert!(callback.contains("TaskCompletionSource<int>"));
         assert!(callback.contains("GCHandle.Alloc(boltffiCompletion)"));
-        assert!(callback.contains("boltffiComplete(1, FfiBuf.FromBytes"));
-        assert!(callback.contains("boltffiStatus.code == 1"));
-        assert!(callback.contains("catch (global::System.Exception boltffiError)"));
-        assert!(callback.contains("boltffiValue.Encode(boltffiSuccessWriter);"));
+        assert!(callback.contains(
+            "internal delegate void TransformCompletion(nint arg0, FfiStatus arg1, FfiFallible<Point> arg2);"
+        ));
         assert!(
-            callback.contains(
-                "boltffiCompletionSource.TrySetResult(Point.Decode(boltffiSuccessReader));"
-            )
+            callback
+                .contains("boltffiComplete(0, new FfiFallible<Point> { success = boltffiValue });")
         );
+        assert!(callback.contains(
+            "boltffiComplete(0, new FfiFallible<FfiBuf> { outcome = 1, error = FfiBuf.FromBytes(boltffiErrorWriter.ToArray()) });"
+        ));
+        assert!(callback.contains("if (boltffiPayload.outcome == 0)"));
+        assert!(callback.contains("boltffiCompletionSource.TrySetResult(boltffiPayload.success);"));
+        assert!(
+            callback
+                .contains("WireReader boltffiErrorReader = new WireReader(boltffiPayload.error);")
+        );
+        assert!(callback.contains("catch (global::System.Exception boltffiError)"));
         assert!(!callback.contains("This callback method shape has not migrated"));
 
         let module = file(&output, "Demo.cs");
@@ -666,15 +712,19 @@ mod tests {
         assert!(source.contains("public static string[] EchoAll(string[] values)"));
         assert!(source.contains("foreach (var boltffiValue0 in values)"));
         assert!(source.contains("public static int? EchoCount(int? value)"));
-        assert!(source.contains("valueWriter.WriteI32(value.Value);"));
-        assert!(
-            source.contains("resultReader.ReadU8() == 0 ? default(int?) : resultReader.ReadI32()")
-        );
+        assert!(source.contains("internal static extern FfiOption<int> "));
+        assert!(source.contains("(FfiOption<int> value);"));
+        assert!(source.contains("internal struct FfiOption<T> where T : unmanaged"));
         assert!(source.contains("internal sealed class WireReader"));
         assert!(source.contains("internal sealed class WireWriter"));
         assert!(source.contains("internal static extern void FreeBuf(FfiBuf buffer);"));
         assert!(source.contains("internal static extern FfiBuf BufFromBytes"));
-        assert!(source.contains("[In] byte[] nameBytes, nuint nameLength"));
+        assert!(
+            source
+                .contains("using PinnedArray<byte> namePinned = new PinnedArray<byte>(nameBytes);")
+        );
+        assert!(source.contains("FfiSpan nameSpan"));
+        assert!(source.contains("namePinned.Span"));
         assert!(output.diagnostics().is_empty());
     }
 
@@ -705,25 +755,32 @@ mod tests {
 
         let source = file(&output, "Demo.cs");
         assert!(source.contains("public static int[] EchoNumbers(int[] values)"));
-        assert!(source.contains("NativeEchoNumbers(values, (nuint)values.Length)"));
+        assert!(
+            source.contains("using PinnedArray<int> valuesPinned = new PinnedArray<int>(values);")
+        );
+        assert!(source.contains("NativeEchoNumbers(valuesPinned.Span)"));
         assert!(source.contains("return resultReader.ReadRawArray<int>();"));
         assert!(source.contains("public static bool[] EchoFlags(bool[] values)"));
-        assert!(source.contains(
-            "[MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.U1)] [In] bool[] values"
-        ));
+        assert!(
+            source
+                .contains("using PinnedArray<bool> valuesPinned = new PinnedArray<bool>(values);")
+        );
+        assert!(!source.contains("[In] bool[] values"));
         assert!(source.contains("return resultReader.ReadRawBoolArray();"));
         assert!(source.contains(
             "public static global::Demo.Point[] EchoPoints(global::Demo.Point[] values)"
         ));
         assert!(source.contains(
-            "NativeEchoPoints(values, (nuint)(values.Length * global::System.Runtime.InteropServices.Marshal.SizeOf<global::Demo.Point>()))"
+            "using PinnedArray<global::Demo.Point> valuesPinned = new PinnedArray<global::Demo.Point>(values);"
         ));
+        assert!(source.contains("NativeEchoPoints(valuesPinned.Span)"));
+        assert!(source.contains("FfiSpan valuesSpan"));
         assert!(source.contains("return resultReader.ReadRawArray<global::Demo.Point>();"));
         assert!(output.diagnostics().is_empty());
     }
 
     #[test]
-    fn csharp_target_passes_mutable_direct_vectors_inout() {
+    fn csharp_target_pins_mutable_direct_vectors_in_place() {
         let bindings = bindings(
             r#"
             #[export]
@@ -743,12 +800,19 @@ mod tests {
 
         let source = file(&output, "Demo.cs");
         assert!(source.contains("public static void Increment(ulong[] values)"));
-        assert!(source.contains("[In, Out] ulong[] values"));
-        assert!(source.contains("NativeIncrement(values, (nuint)values.Length)"));
+        assert!(
+            source.contains(
+                "using PinnedArray<ulong> valuesPinned = new PinnedArray<ulong>(values);"
+            )
+        );
+        assert!(source.contains("FfiSpan valuesSpan"));
+        assert!(source.contains("NativeIncrement(valuesPinned.Span)"));
         assert!(source.contains("public static void Invert(bool[] values)"));
-        assert!(source.contains(
-            "[MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.U1)] [In, Out] bool[] values"
-        ));
+        assert!(
+            source
+                .contains("using PinnedArray<bool> valuesPinned = new PinnedArray<bool>(values);")
+        );
+        assert!(!source.contains("[In, Out]"));
         assert!(!source.contains("valuesOut"));
         assert!(output.diagnostics().is_empty());
     }
@@ -809,7 +873,10 @@ mod tests {
         assert!(source.contains("global::System.Func<bool[], bool> f"));
         assert!(source.contains("ReadRawArray<int>()"));
         assert!(source.contains("ReadRawBoolArray()"));
-        assert!(source.contains("Unsafe.SizeOf<int>()"));
+        assert!(source.contains("FfiSpan arg0"));
+        assert!(source.contains(
+            "new WireReader(arg0.ptr, checked(arg0.len * (nuint)global::System.Runtime.CompilerServices.Unsafe.SizeOf<int>()))"
+        ));
         assert!(output.diagnostics().is_empty());
     }
 
@@ -879,13 +946,17 @@ mod tests {
 
         let source = file(&output, "Demo.cs");
         assert!(source.contains("global::System.Func<int, int> f"));
-        assert!(source.contains("out int return_out"));
         assert!(source.contains(
-            "[global::System.Runtime.InteropServices.MarshalAs(global::System.Runtime.InteropServices.UnmanagedType.I1)] out bool return_out"
+            "internal delegate FfiFallible<byte> NativeApplyBoolFClosureCall(nint context);"
+        ));
+        assert!(source.contains(
+            "return new FfiFallible<byte> { success = (byte)(implementation() ? 1 : 0) };"
         ));
         assert!(source.contains("catch (MathErrorException boltffiError)"));
         assert!(source.contains("catch (global::System.Exception boltffiError)"));
-        assert!(source.contains("return FfiBuf.FromBytes(boltffiErrorWriter.ToArray());"));
+        assert!(source.contains(
+            "return new FfiFallible<int> { outcome = 1, error = FfiBuf.FromBytes(boltffiErrorWriter.ToArray()) };"
+        ));
         assert!(output.diagnostics().is_empty());
     }
 
@@ -924,7 +995,18 @@ mod tests {
         assert!(source.contains("EngineMessagesSubscription Messages(this Engine self)"));
         assert!(source.contains("EngineTicksCancellable Ticks(this Engine self"));
         assert!(source.contains("EnumeratorCancellation"));
-        assert!(source.contains("NativeEngineValuesPopBatch"));
+        assert!(source.contains(
+            "internal static extern nuint NativeEngineValuesPopBatch(ulong subscription, FfiSpan output);"
+        ));
+        assert!(
+            source.contains("using PinnedArray<int> itemsPinned = new PinnedArray<int>(items);")
+        );
+        assert!(source.contains(
+            "nuint count = NativeMethods.NativeEngineValuesPopBatch(subscription, itemsPinned.Span);"
+        ));
+        assert!(source.contains(
+            "internal static extern FfiBuf NativeEngineMessagesPopBatch(ulong subscription, nuint maxCount);"
+        ));
         assert!(source.contains("NativeMethods.FreeBuf(buffer);"));
         assert!(source.contains("internal static extern FfiBuf BufFromBytes"));
         assert!(source.contains(
@@ -1198,18 +1280,25 @@ mod tests {
 
         let source = file(&output, "Demo.cs");
         assert!(source.contains("public static int SafeDivide(int a, int b)"));
-        assert!(source.contains("out int boltffiResult"));
-        assert!(source.contains("FfiBuf boltffiErrorBuffer = NativeMethods.NativeSafeDivide"));
+        assert!(
+            source.contains(
+                "internal static extern FfiFallible<int> NativeSafeDivide(int a, int b);"
+            )
+        );
+        assert!(source.contains("var boltffiFallible = NativeMethods.NativeSafeDivide(a, b);"));
+        assert!(source.contains("throw new global::System.InvalidOperationException(\"BoltFFI rejected the call arguments\");"));
         assert!(source.contains("throw new BoltException(boltffiErrorReader.ReadString());"));
-        assert!(source.contains("return boltffiResult;"));
+        assert!(source.contains("return boltffiFallible.success;"));
         assert!(source.contains("public static string LoadName(bool valid)"));
-        assert!(source.contains("out FfiBuf boltffiResultBuffer"));
+        assert!(source.contains("FfiBuf boltffiResultBuffer = boltffiFallible.success;"));
         assert!(source.contains(
             "throw new global::Demo.AppErrorException(global::Demo.AppError.Decode(boltffiErrorReader));"
         ));
         assert!(source.contains("return resultReader.ReadString();"));
         assert!(source.contains("public static void Validate(bool valid)"));
-        assert!(source.contains("[MarshalAs(UnmanagedType.I1)] out bool boltffiResult"));
+        assert!(source.contains("internal static extern FfiFallibleVoid NativeValidate("));
+        assert!(source.contains("internal static extern FfiFallible<byte> NativeIsEnabled();"));
+        assert!(source.contains("return boltffiFallible.success != 0;"));
 
         let math_error = file(&output, "MathError.cs");
         assert!(math_error.contains("public sealed class MathErrorException"));
@@ -1348,7 +1437,10 @@ mod tests {
         assert!(profile.contains("public nuint AliasCount()"));
         assert!(profile.contains("this.Encode(boltffiReceiverWriter);"));
         assert!(profile.contains("public global::Demo.Profile ClearAliases()"));
-        assert!(profile.contains("out FfiBuf boltffiReceiverOut"));
+        assert!(profile.contains(
+            "FfiWriteback boltffiReceiverWriteback = new FfiWriteback { input = boltffiReceiverPinned.Span };"
+        ));
+        assert!(profile.contains("ref boltffiReceiverWriteback"));
         assert!(profile.contains("return global::Demo.Profile.Decode(boltffiReceiverReader);"));
 
         let point = file(&output, "Point.cs");
@@ -1558,6 +1650,34 @@ mod tests {
     }
 
     #[test]
+    fn a_custom_mapping_over_a_number_is_rejected() {
+        let bindings = bindings(
+            r#"
+            custom_type!(
+                pub Millis,
+                remote = MillisRust,
+                repr = i64,
+                into_ffi = millis_into_ffi,
+                try_from_ffi = millis_from_ffi
+            );
+
+            #[export]
+            pub fn keep_millis(value: MillisRust) -> MillisRust { value }
+            "#,
+        );
+        let rejected = target(CSharpHost::new().custom_mapping(
+            "Millis",
+            CSharpCustomMapping::url_string("global::System.Uri"),
+        ))
+        .render(&bindings);
+
+        assert!(matches!(
+            rejected,
+            Err(Error::NonStringCustomTypeMapping { custom_type, .. }) if custom_type == "Millis"
+        ));
+    }
+
+    #[test]
     fn csharp_target_renders_builtins_and_custom_mappings() {
         let bindings = bindings(
             r#"
@@ -1748,8 +1868,9 @@ mod tests {
         assert!(point.contains("public static global::Demo.Point Origin()"));
         assert!(point.contains("public double Distance()"));
         assert!(point.contains("public global::Demo.Point Scale(double factor)"));
-        assert!(point.contains("out Point receiverOut"));
-        assert!(point.contains("return receiverOut;"));
+        assert!(point.contains("NativeMethods.NativePointScale(ref boltffiReceiver, factor)"));
+        assert!(point.contains("Point boltffiReceiver = this;"));
+        assert!(point.contains("return boltffiReceiver;"));
         assert!(point.contains("public global::Demo.Point Add(global::Demo.Point other)"));
         assert!(point.contains("public global::Demo.Point CopyFrom(global::Demo.Point other)"));
         assert!(point.contains("public static uint Dimensions()"));
@@ -1763,10 +1884,7 @@ mod tests {
 
         let module = file(&output, "Demo.cs");
         assert!(module.contains("NativePointDistance(Point receiver)"));
-        assert!(
-            module
-                .contains("NativePointScale(Point receiver, out Point receiverOut, double factor)")
-        );
+        assert!(module.contains("NativePointScale(ref Point receiver, double factor)"));
         assert!(
             module.contains("NativePointCopyFrom(Point receiver, in global::Demo.Point other)")
         );

@@ -58,7 +58,6 @@ impl Constant {
                 declaration.meta().doc(),
             )?
             .source(),
-            _ => return super::super::unsupported("unknown constant declaration"),
         };
         Ok(Self { source })
     }

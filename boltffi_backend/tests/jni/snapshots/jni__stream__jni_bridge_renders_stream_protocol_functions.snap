@@ -16,13 +16,13 @@ void boltffi_stream_4demo6Engine5names_poll(uint64_t subscription, uint64_t call
 void boltffi_stream_4demo6Engine5names_unsubscribe(uint64_t subscription);
 void boltffi_stream_4demo6Engine5names_free(uint64_t subscription);
 uint64_t boltffi_stream_4demo6Engine6points_subscribe(uint64_t receiver);
-uintptr_t boltffi_stream_4demo6Engine6points_pop_batch(uint64_t subscription, ___Point *output_ptr, uintptr_t output_capacity);
+uintptr_t boltffi_stream_4demo6Engine6points_pop_batch(uint64_t subscription, FfiSpanMut output);
 WaitResult boltffi_stream_4demo6Engine6points_wait(uint64_t subscription, uint32_t timeout_milliseconds);
 void boltffi_stream_4demo6Engine6points_poll(uint64_t subscription, uint64_t callback_data, void (*callback)(uint64_t, StreamPollResult));
 void boltffi_stream_4demo6Engine6points_unsubscribe(uint64_t subscription);
 void boltffi_stream_4demo6Engine6points_free(uint64_t subscription);
 uint64_t boltffi_stream_4demo6Engine5ticks_subscribe(uint64_t receiver);
-uintptr_t boltffi_stream_4demo6Engine5ticks_pop_batch(uint64_t subscription, int32_t *output_ptr, uintptr_t output_capacity);
+uintptr_t boltffi_stream_4demo6Engine5ticks_pop_batch(uint64_t subscription, FfiSpanMut output);
 WaitResult boltffi_stream_4demo6Engine5ticks_wait(uint64_t subscription, uint32_t timeout_milliseconds);
 void boltffi_stream_4demo6Engine5ticks_poll(uint64_t subscription, uint64_t callback_data, void (*callback)(uint64_t, StreamPollResult));
 void boltffi_stream_4demo6Engine5ticks_unsubscribe(uint64_t subscription);
@@ -62,9 +62,13 @@ JNIEXPORT void JNICALL JNI_OnUnload(JavaVM *vm, void *reserved) {
         if (boltffi_jni_native_class != NULL) {
             (*env)->DeleteGlobalRef(env, boltffi_jni_native_class);
         }
+        if (boltffi_jni_error_buffer_class != NULL) {
+            (*env)->DeleteGlobalRef(env, boltffi_jni_error_buffer_class);
+        }
     }
     boltffi_jni_vm = NULL;
     boltffi_jni_native_class = NULL;
+    boltffi_jni_error_buffer_class = NULL;
 }
 
 JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1release_1class_14demo6Engine(JNIEnv *env, jclass cls, jlong handle) {
@@ -240,7 +244,7 @@ JNIEXPORT jbyteArray JNICALL Java_com_boltffi_demo_Native_boltffi_1stream_14demo
             return NULL;
         }
     }
-    uintptr_t __boltffi_count = boltffi_stream_4demo6Engine6points_pop_batch((uint64_t)subscription, (___Point *)__boltffi_items, __boltffi_capacity);
+    uintptr_t __boltffi_count = boltffi_stream_4demo6Engine6points_pop_batch((uint64_t)subscription, boltffi_span_mut(__boltffi_items, __boltffi_capacity));
     if (__boltffi_count > __boltffi_capacity) {
         free(__boltffi_items);
         boltffi_jni_throw_runtime(env, "BoltFFI stream returned more items than requested");
@@ -272,7 +276,7 @@ JNIEXPORT jbyteArray JNICALL Java_com_boltffi_demo_Native_boltffi_1stream_14demo
             return NULL;
         }
     }
-    uintptr_t __boltffi_count = boltffi_stream_4demo6Engine5ticks_pop_batch((uint64_t)subscription, (int32_t *)__boltffi_items, __boltffi_capacity);
+    uintptr_t __boltffi_count = boltffi_stream_4demo6Engine5ticks_pop_batch((uint64_t)subscription, boltffi_span_mut(__boltffi_items, __boltffi_capacity));
     if (__boltffi_count > __boltffi_capacity) {
         free(__boltffi_items);
         boltffi_jni_throw_runtime(env, "BoltFFI stream returned more items than requested");

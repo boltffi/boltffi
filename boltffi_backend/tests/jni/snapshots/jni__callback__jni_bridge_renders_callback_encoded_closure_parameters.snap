@@ -1,13 +1,19 @@
 ---
 source: boltffi_backend/tests/jni/callback.rs
+assertion_line: 93
 expression: "rendered_fixture(\"callback/callback_encoded_closure_parameter\")"
 ---
 ===== jni/demo.h =====
 <c abi support declarations>
 typedef struct {
+    FfiBuf_u8 (*call)(void *, FfiSpan);
+    void *context;
+    void (*release)(void *);
+} FfiClosure_StringToString;
+typedef struct {
     void (*free)(uint64_t);
     uint64_t (*clone)(uint64_t);
-    void (*install)(uint64_t, FfiBuf_u8 (*)(void *, const uint8_t *, uintptr_t), void *, void (*)(void *));
+    void (*install)(uint64_t, FfiClosure_StringToString);
 } ___ListenerVTable;
 void boltffi_register_callback_4demo8Listener(const ___ListenerVTable *vtable);
 BoltFFICallbackHandle boltffi_create_callback_4demo8Listener(uint64_t handle);
@@ -17,20 +23,15 @@ BoltFFICallbackHandle boltffi_create_callback_4demo8Listener(uint64_t handle);
 <jni thread runtime>
 <jni exception helpers>
 <jni byte-array helpers>
-static FfiBuf_u8 boltffi_jni____closure__string_to_string_call(void *user_data, const uint8_t *arg0_ptr, uintptr_t arg0_len);
+static FfiBuf_u8 boltffi_jni____closure__string_to_string_call(void *user_data, FfiSpan arg0);
 static void boltffi_jni____closure__string_to_string_release(void *user_data);
 
-typedef struct {
-    FfiBuf_u8 (*call)(void *, const uint8_t *, uintptr_t);
-    void *context;
-    void (*release)(void *);
-} BoltFFIJniClosure___closure__string_to_string;
-static BoltFFIJniClosure___closure__string_to_string *boltffi_jni____closure__string_to_string_handle_ref(jlong value) {
-    return value == 0 ? NULL : (BoltFFIJniClosure___closure__string_to_string *)(uintptr_t)value;
+static FfiClosure_StringToString *boltffi_jni____closure__string_to_string_handle_ref(jlong value) {
+    return value == 0 ? NULL : (FfiClosure_StringToString *)(uintptr_t)value;
 }
 
 static void boltffi_jni____closure__string_to_string_handle_release(jlong value) {
-    BoltFFIJniClosure___closure__string_to_string *closure = boltffi_jni____closure__string_to_string_handle_ref(value);
+    FfiClosure_StringToString *closure = boltffi_jni____closure__string_to_string_handle_ref(value);
     if (closure == NULL) {
         return;
     }
@@ -40,18 +41,16 @@ static void boltffi_jni____closure__string_to_string_handle_release(jlong value)
     free(closure);
 }
 
-static jlong boltffi_jni____closure__string_to_string_handle_new(JNIEnv *env, FfiBuf_u8 (*call)(void *, const uint8_t *, uintptr_t), void *context, void (*release)(void *)) {
-    BoltFFIJniClosure___closure__string_to_string *closure = (BoltFFIJniClosure___closure__string_to_string *)malloc(sizeof(BoltFFIJniClosure___closure__string_to_string));
+static jlong boltffi_jni____closure__string_to_string_handle_new(JNIEnv *env, FfiClosure_StringToString value) {
+    FfiClosure_StringToString *closure = (FfiClosure_StringToString *)malloc(sizeof(FfiClosure_StringToString));
     if (closure == NULL) {
-        if (release != NULL) {
-            release(context);
+        if (value.release != NULL) {
+            value.release(value.context);
         }
         boltffi_jni_throw_runtime(env, "failed to allocate BoltFFI closure handle");
         return 0;
     }
-    closure->call = call;
-    closure->context = context;
-    closure->release = release;
+    *closure = value;
     return (jlong)(uintptr_t)closure;
 }
 
@@ -61,34 +60,34 @@ JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1callback_1closure_1
     boltffi_jni____closure__string_to_string_handle_release(value);
 }
 
-JNIEXPORT jbyteArray JNICALL Java_com_boltffi_demo_Native_boltffi_1callback_1closure_1_1_1_1closure_1_1string_1to_1string_1call(JNIEnv *env, jclass cls, jlong value, jbyteArray arg0) {
+JNIEXPORT jbyteArray JNICALL Java_com_boltffi_demo_Native_boltffi_1callback_1closure_1_1_1_1closure_1_1string_1to_1string_1call(JNIEnv *env, jclass cls, jlong value, jbyteArray __boltffi_arg0_bytes) {
     (void)env;
     (void)cls;
-    BoltFFIJniClosure___closure__string_to_string *closure = boltffi_jni____closure__string_to_string_handle_ref(value);
+    FfiClosure_StringToString *closure = boltffi_jni____closure__string_to_string_handle_ref(value);
     if (closure == NULL || closure->call == NULL) {
         return NULL;
     }
 
-    FfiBuf_u8 arg0_buffer = {0};
+    FfiBuf_u8 __boltffi_arg0_buffer = {0};
 
-    arg0_buffer = boltffi_jni_byte_array_to_buffer(env, arg0);
+    __boltffi_arg0_buffer = boltffi_jni_byte_array_to_buffer(env, __boltffi_arg0_bytes);
     if ((*env)->ExceptionCheck(env)) {
 
-    boltffi_free_buf(arg0_buffer);
+    boltffi_free_buf(__boltffi_arg0_buffer);
 
         return NULL;
     }
 
-    FfiBuf_u8 result = closure->call(closure->context, arg0_buffer.ptr, arg0_buffer.len);
+    FfiBuf_u8 result = closure->call(closure->context, boltffi_span(__boltffi_arg0_buffer.ptr, __boltffi_arg0_buffer.len));
 
-    boltffi_free_buf(arg0_buffer);
+    boltffi_free_buf(__boltffi_arg0_buffer);
     return boltffi_jni_buffer_to_byte_array(env, result);
 }
 
 static jclass g____closure__string_to_string_class = NULL;
 static jmethodID g____closure__string_to_string_call_method = NULL;
 static jmethodID g____closure__string_to_string_free_method = NULL;
-static FfiBuf_u8 boltffi_jni____closure__string_to_string_call(void *user_data, const uint8_t *arg0_ptr, uintptr_t arg0_len) {
+static FfiBuf_u8 boltffi_jni____closure__string_to_string_call(void *user_data, FfiSpan arg0) {
     JNIEnv *env = NULL;
     int attached = 0;
     if (!boltffi_jni_enter(&env, &attached)) {
@@ -96,14 +95,14 @@ static FfiBuf_u8 boltffi_jni____closure__string_to_string_call(void *user_data, 
     }
     jlong handle = (jlong)(uintptr_t)user_data;
 
-    jbyteArray arg0 = NULL;
+    jbyteArray __boltffi_arg0_bytes = NULL;
 
-    arg0 = boltffi_jni_bytes_to_byte_array(env, arg0_ptr, arg0_len);
-    if (arg0 == NULL) {
+    __boltffi_arg0_bytes = boltffi_jni_bytes_to_byte_array(env, arg0.ptr, arg0.len);
+    if (__boltffi_arg0_bytes == NULL) {
         goto __boltffi_fail;
     }
 
-    jbyteArray __boltffi_return_array = (jbyteArray)(*env)->CallStaticObjectMethod(env, g____closure__string_to_string_class, g____closure__string_to_string_call_method, handle, arg0);
+    jbyteArray __boltffi_return_array = (jbyteArray)(*env)->CallStaticObjectMethod(env, g____closure__string_to_string_class, g____closure__string_to_string_call_method, handle, __boltffi_arg0_bytes);
     if ((*env)->ExceptionCheck(env)) {
         goto __boltffi_fail;
     }
@@ -114,15 +113,15 @@ static FfiBuf_u8 boltffi_jni____closure__string_to_string_call(void *user_data, 
         goto __boltffi_fail;
     }
 
-    if (arg0 != NULL) {
-        (*env)->DeleteLocalRef(env, arg0);
+    if (__boltffi_arg0_bytes != NULL) {
+        (*env)->DeleteLocalRef(env, __boltffi_arg0_bytes);
     }
     boltffi_jni_exit(env, attached);
     return result;
 __boltffi_fail:;
 
-    if (arg0 != NULL) {
-        (*env)->DeleteLocalRef(env, arg0);
+    if (__boltffi_arg0_bytes != NULL) {
+        (*env)->DeleteLocalRef(env, __boltffi_arg0_bytes);
     }
     boltffi_jni_clear_exception(env);
     boltffi_jni_exit(env, attached);
@@ -198,7 +197,7 @@ static uint64_t ___ListenerVTable_clone(uint64_t handle) {
     return (uint64_t)result;
 }
 
-static void ___ListenerVTable_install(uint64_t handle, FfiBuf_u8 (*callback_call)(void *, const uint8_t *, uintptr_t), void *callback_context, void (*callback_release)(void *)) {
+static void ___ListenerVTable_install(uint64_t handle, FfiClosure_StringToString callback) {
     JNIEnv *env = NULL;
     int attached = 0;
 
@@ -207,13 +206,13 @@ static void ___ListenerVTable_install(uint64_t handle, FfiBuf_u8 (*callback_call
         return;
     }
 
-    __boltffi_callback_handle = boltffi_jni____closure__string_to_string_handle_new(env, callback_call, (void *)callback_context, callback_release);
+    __boltffi_callback_handle = boltffi_jni____closure__string_to_string_handle_new(env, callback);
     if ((*env)->ExceptionCheck(env)) {
         goto __boltffi_fail;
     }
 
     (*env)->CallStaticVoidMethod(env, g____ListenerVTable_class, g____ListenerVTable_install_method, (jlong)handle, __boltffi_callback_handle);
-    if (boltffi_jni_clear_exception(env)) {
+    if ((*env)->ExceptionCheck(env)) {
         goto __boltffi_fail;
     }
 
@@ -312,7 +311,11 @@ JNIEXPORT void JNICALL JNI_OnUnload(JavaVM *vm, void *reserved) {
         if (boltffi_jni_native_class != NULL) {
             (*env)->DeleteGlobalRef(env, boltffi_jni_native_class);
         }
+        if (boltffi_jni_error_buffer_class != NULL) {
+            (*env)->DeleteGlobalRef(env, boltffi_jni_error_buffer_class);
+        }
     }
     boltffi_jni_vm = NULL;
     boltffi_jni_native_class = NULL;
+    boltffi_jni_error_buffer_class = NULL;
 }

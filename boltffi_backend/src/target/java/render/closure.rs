@@ -12,7 +12,7 @@ use crate::{
     target::java::{
         JavaFile, JavaHost, JavaPackage, JavaVersion,
         codec::Runtime,
-        render::{callback::Method, native::Method as NativeMethod},
+        render::callback::Method,
         syntax::{ArgumentList, Expression, Identifier, TypeIdentifier, TypeName},
     },
 };
@@ -29,7 +29,6 @@ pub struct Closure {
     map_name: TypeIdentifier,
     callbacks_name: TypeIdentifier,
     method: Method,
-    native_methods: Vec<NativeMethod>,
 }
 
 pub struct ClosureHandle {
@@ -45,30 +44,14 @@ impl Closure {
     pub fn from_parameter(
         closure: &ClosureParameter<Native, IntoRust>,
         registration: &ClosureRegistration,
-        bridge: &JniBridgeContract,
         version: JavaVersion,
         context: &RenderContext<Native>,
     ) -> Result<Self> {
         let name = Self::type_identifier(closure, version)?;
-        let native_methods = registration
-            .success_out()
-            .map(|success_out| {
-                bridge
-                    .success_out_writers()
-                    .iter()
-                    .find(|writer| writer.method() == success_out.writer())
-                    .ok_or(JavaHost::broken_bridge_contract(
-                        "closure success out argument has a JNI writer",
-                    ))
-                    .and_then(|writer| NativeMethod::from_success_out_writer(writer, version))
-            })
-            .into_iter()
-            .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             map_name: TypeIdentifier::parse(format!("{name}Map"), version)?,
             callbacks_name: TypeIdentifier::parse(registration.class().class_name(), version)?,
             method: Method::from_closure(closure, registration, version, context)?,
-            native_methods,
             name,
         })
     }
@@ -89,11 +72,7 @@ impl Closure {
             true => emitted.with_aux(Runtime::direct_vector_helper()?),
             false => emitted,
         };
-        self.native_methods
-            .iter()
-            .try_fold(emitted, |emitted, method| {
-                Ok(emitted.with_aux(crate::core::AuxChunk::ForwardDecl(method.render()?.into())))
-            })
+        Ok(emitted)
     }
 
     pub fn file(&self, version: JavaVersion) -> Result<JavaFile> {
@@ -171,7 +150,6 @@ impl ClosureHandle {
                 .clone()
                 .equal(Expression::null())
                 .conditional(Expression::long(0), insert(value))),
-            _ => Err(JavaHost::unsupported("closure parameter presence")),
         }
     }
 }
@@ -202,7 +180,6 @@ impl Closures {
                         entry.insert(Closure::from_parameter(
                             closure,
                             registration,
-                            bridge,
                             version,
                             context,
                         )?);

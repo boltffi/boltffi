@@ -13,13 +13,13 @@
 
 use crate::{
     bridge::{
-        c::{self, Expression, Identifier, ReturnChannel, TypeFragment},
-        jni::{BytesWriteback, CallbackReturn, RecordValue, ScalarReturn},
+        c::{self, Expression, TypeFragment},
+        jni::{BytesWriteback, CallbackReturn, OptionArray, RecordValue, ScalarReturn},
     },
     core::{Error, Result},
 };
 
-const JNI_BRIDGE: &str = "jni";
+use crate::bridge::jni::JNI_BRIDGE;
 
 /// JNI return behavior for one native method.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -29,6 +29,8 @@ pub enum NativeReturn {
     Void,
     /// The C function returns a scalar value directly.
     Value(ScalarReturn),
+    /// The C function returns an optional scalar, handed to the JVM as a nullable array.
+    Option(OptionArray),
     /// The C function returns an owned BoltFFI byte buffer.
     Bytes,
     /// The C function returns a direct record by value.
@@ -39,25 +41,30 @@ pub enum NativeReturn {
     Status,
     /// The C function returns `FfiStatus` and writes an encoded mutation buffer.
     StatusWriteback(BytesWriteback),
-    /// The C function returns `FfiStatus` and writes the success value to `return_out`.
-    StatusValue(SuccessOutReturn),
-    /// The C function returns an encoded error buffer and has no success value.
-    EncodedError,
-    /// The C function returns an encoded error buffer and writes success to `return_out`.
-    EncodedErrorValue(EncodedErrorReturn),
+    /// The C function returns `FfiFallible_T`, and the JNI method throws unless the call
+    /// succeeded.
+    Fallible(FallibleReturn),
+}
+
+/// A native-method return carried in one `FfiFallible_T`.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[non_exhaustive]
+pub struct FallibleReturn {
+    c_type: TypeFragment,
+    success: Box<NativeReturn>,
 }
 
 impl NativeReturn {
     /// Returns the JNI method return type as C syntax.
     pub fn jni_type(&self) -> TypeFragment {
         match self {
-            Self::Void | Self::Status | Self::EncodedError => TypeFragment::new("void"),
+            Self::Void | Self::Status => TypeFragment::new("void"),
             Self::StatusWriteback(_) => TypeFragment::new("jbyteArray"),
             Self::Value(scalar) => scalar.jni_type().as_type_fragment(),
+            Self::Option(option) => option.jni_type(),
             Self::Callback(callback) => callback.jni_type(),
             Self::Bytes | Self::Record(_) => TypeFragment::new("jbyteArray"),
-            Self::StatusValue(value) => value.jni_type(),
-            Self::EncodedErrorValue(value) => value.jni_type(),
+            Self::Fallible(fallible) => fallible.success.jni_type(),
         }
     }
 
@@ -67,11 +74,11 @@ impl NativeReturn {
             Self::Void => Ok(TypeFragment::new("void")),
             Self::Status | Self::StatusWriteback(_) => TypeFragment::anonymous(&c::Type::Status),
             Self::Value(scalar) => scalar.c_result_type(),
-            Self::Bytes | Self::EncodedError => TypeFragment::anonymous(&c::Type::Buffer),
+            Self::Option(option) => Ok(option.c_type().clone()),
+            Self::Bytes => TypeFragment::anonymous(&c::Type::Buffer),
             Self::Record(record) => Ok(record.c_type_fragment()),
             Self::Callback(callback) => callback.c_result_type(),
-            Self::StatusValue(_) => TypeFragment::anonymous(&c::Type::Status),
-            Self::EncodedErrorValue(_) => TypeFragment::anonymous(&c::Type::Buffer),
+            Self::Fallible(fallible) => fallible.success.c_result_type(),
         }
     }
 
@@ -79,15 +86,11 @@ impl NativeReturn {
     pub fn return_expression(&self, value: Expression) -> Result<Expression> {
         match self {
             Self::Value(scalar) => Ok(scalar.return_expression(value)),
+            Self::Option(option) => Ok(option.sent(value)),
             Self::Callback(callback) => callback.return_expression(value),
-            Self::StatusWriteback(writeback) => {
-                Ok(Expression::identifier(writeback.local().clone()))
-            }
-            Self::Void | Self::Bytes | Self::Record(_) | Self::Status | Self::EncodedError => {
-                Ok(value)
-            }
-            Self::StatusValue(value) => value.return_expression(),
-            Self::EncodedErrorValue(value) => value.return_expression(),
+            Self::StatusWriteback(writeback) => Ok(writeback.output()),
+            Self::Void | Self::Bytes | Self::Record(_) | Self::Status => Ok(value),
+            Self::Fallible(fallible) => fallible.success.return_expression(value),
         }
     }
 
@@ -96,14 +99,13 @@ impl NativeReturn {
         match self {
             Self::Void
             | Self::Value(_)
+            | Self::Option(_)
             | Self::Bytes
             | Self::Callback(_)
             | Self::Status
-            | Self::StatusWriteback(_)
-            | Self::EncodedError => None,
+            | Self::StatusWriteback(_) => None,
             Self::Record(record) => Some(record),
-            Self::StatusValue(value) => value.record(),
-            Self::EncodedErrorValue(value) => value.record(),
+            Self::Fallible(fallible) => fallible.success.record(),
         }
     }
 
@@ -111,14 +113,13 @@ impl NativeReturn {
     pub fn is_bytes(&self) -> bool {
         match self {
             Self::Bytes | Self::StatusWriteback(_) => true,
-            Self::StatusValue(value) => value.is_bytes(),
-            Self::EncodedErrorValue(value) => value.is_bytes(),
+            Self::Fallible(fallible) => fallible.success.is_bytes(),
             Self::Void
             | Self::Value(_)
+            | Self::Option(_)
             | Self::Record(_)
             | Self::Callback(_)
-            | Self::Status
-            | Self::EncodedError => false,
+            | Self::Status => false,
         }
     }
 
@@ -131,14 +132,13 @@ impl NativeReturn {
     pub fn is_boolean(&self) -> bool {
         match self {
             Self::Value(scalar) => scalar.jni_type().is_boolean(),
-            Self::StatusValue(value) => value.is_boolean(),
-            Self::EncodedErrorValue(value) => value.is_boolean(),
+            Self::Fallible(fallible) => fallible.success.is_boolean(),
             Self::Void
+            | Self::Option(_)
             | Self::Bytes
             | Self::Record(_)
             | Self::Callback(_)
             | Self::Status
-            | Self::EncodedError
             | Self::StatusWriteback(_) => false,
         }
     }
@@ -147,37 +147,38 @@ impl NativeReturn {
     pub fn is_callback(&self) -> bool {
         match self {
             Self::Callback(_) => true,
-            Self::StatusValue(value) => value.is_callback(),
-            Self::EncodedErrorValue(value) => value.is_callback(),
+            Self::Fallible(fallible) => fallible.success.is_callback(),
             Self::Void
             | Self::Value(_)
+            | Self::Option(_)
             | Self::Bytes
             | Self::Record(_)
             | Self::Status
-            | Self::EncodedError
             | Self::StatusWriteback(_) => false,
         }
     }
 
-    /// Returns the success value written through `return_out`.
-    pub fn success_out(&self) -> Option<&SuccessOutReturn> {
+    /// Returns whether the JNI method returns no value.
+    pub fn is_void(&self) -> bool {
         match self {
-            Self::Void
-            | Self::Value(_)
+            Self::Void => true,
+            Self::Fallible(fallible) => fallible.success.is_void(),
+            Self::Value(_)
+            | Self::Option(_)
             | Self::Bytes
             | Self::Record(_)
             | Self::Callback(_)
             | Self::Status
-            | Self::StatusWriteback(_)
-            | Self::EncodedError => None,
-            Self::StatusValue(value) => Some(value),
-            Self::EncodedErrorValue(value) => Some(value.success()),
+            | Self::StatusWriteback(_) => false,
         }
     }
 
-    /// Returns whether the C return slot carries an encoded error buffer.
-    pub fn checks_error_buffer(&self) -> bool {
-        matches!(self, Self::EncodedError | Self::EncodedErrorValue(_))
+    /// Returns the outcome check when the C function returns `FfiFallible_T`.
+    pub fn fallible(&self) -> Option<&FallibleReturn> {
+        match self {
+            Self::Fallible(fallible) => Some(fallible),
+            _ => None,
+        }
     }
 
     /// Creates the JNI return behavior for a C ABI return type.
@@ -187,6 +188,9 @@ impl NativeReturn {
         }
         if let Some(callback) = CallbackReturn::from_c_type(ty) {
             return Ok(Self::Callback(callback));
+        }
+        if let Some(option) = OptionArray::from_c_type(ty)? {
+            return Ok(Self::Option(option));
         }
         match ty {
             c::Type::Void => Ok(Self::Void),
@@ -212,11 +216,23 @@ impl NativeReturn {
             | c::Type::MutPointer(_)
             | c::Type::FunctionPointer { .. }
             | c::Type::CStyleEnum { .. }) => ScalarReturn::from_c_type(ty).map(Self::Value),
-            c::Type::String | c::Type::Span | c::Type::Named(_) => Err(Error::UnsupportedBridge {
+            c::Type::String
+            | c::Type::Span
+            | c::Type::SpanMut
+            | c::Type::Writeback
+            | c::Type::Named(_) => Err(Error::UnsupportedBridge {
                 bridge: JNI_BRIDGE,
                 shape: "native method return",
             }),
-            c::Type::CallbackHandle(_) | c::Type::DirectRecord(_) => {
+            c::Type::Closure { .. } => Err(Error::UnsupportedBridge {
+                bridge: JNI_BRIDGE,
+                shape: "closure return on a native method",
+            }),
+            c::Type::Fallible(success) => Ok(Self::Fallible(FallibleReturn {
+                c_type: TypeFragment::anonymous(ty)?,
+                success: Box::new(Self::from_c_type(success)?),
+            })),
+            c::Type::CallbackHandle(_) | c::Type::DirectRecord(_) | c::Type::Option(_) => {
                 Err(Error::BrokenBridgeContract {
                     bridge: JNI_BRIDGE,
                     invariant: "native return should have been handled before scalar mapping",
@@ -232,28 +248,14 @@ impl NativeReturn {
             .parameter_groups()
             .iter()
             .filter_map(|group| match group {
-                c::ParameterGroup::EncodedWriteback(writeback) => Some(writeback),
+                c::ParameterGroup::Value(index) => Some(function.parameter(*index)),
                 _ => None,
+            })
+            .filter(|parameter| {
+                matches!(parameter.ty(), c::Type::MutPointer(target) if target.as_ref() == &c::Type::Writeback)
             })
             .map(BytesWriteback::from_c_writeback)
             .collect::<Result<Vec<_>>>()?;
-        let return_out = function
-            .parameter_groups()
-            .iter()
-            .filter_map(|group| match group {
-                c::ParameterGroup::SuccessOut(index) => Some(function.parameter(*index)),
-                _ => None,
-            })
-            .map(SuccessOutReturn::from_parameter)
-            .collect::<Result<Vec<_>>>()?;
-
-        if !writeback.is_empty() && !return_out.is_empty() {
-            return Err(Error::BrokenBridgeContract {
-                bridge: JNI_BRIDGE,
-                invariant: "encoded writeback cannot share the JNI return slot",
-            });
-        }
-
         if !writeback.is_empty() {
             if writeback.len() != 1 {
                 return Err(Error::BrokenBridgeContract {
@@ -277,158 +279,18 @@ impl NativeReturn {
             };
         }
 
-        if return_out.is_empty() {
-            return match (function.return_channel(), status) {
-                (ReturnChannel::EncodedError, Self::Bytes) => Ok(Self::EncodedError),
-                (ReturnChannel::EncodedError, _) => Err(Error::BrokenBridgeContract {
-                    bridge: JNI_BRIDGE,
-                    invariant: "encoded error return must use FfiBuf",
-                }),
-                (ReturnChannel::Value, status) => Ok(status),
-            };
-        }
-
-        if return_out.len() != 1 {
-            return Err(Error::BrokenBridgeContract {
-                bridge: JNI_BRIDGE,
-                invariant: "success out-pointer must be the only hidden return parameter",
-            });
-        }
-
-        let [success]: [SuccessOutReturn; 1] =
-            return_out
-                .try_into()
-                .map_err(|_| Error::BrokenBridgeContract {
-                    bridge: JNI_BRIDGE,
-                    invariant: "success out-pointer must be the only hidden return parameter",
-                })?;
-
-        match (function.return_channel(), status) {
-            (ReturnChannel::Value, Self::Status) => Ok(Self::StatusValue(success)),
-            (ReturnChannel::EncodedError, Self::Bytes) => {
-                Ok(Self::EncodedErrorValue(EncodedErrorReturn::new(success)))
-            }
-            (ReturnChannel::Value, _) => Err(Error::BrokenBridgeContract {
-                bridge: JNI_BRIDGE,
-                invariant: "success out-pointer must pair with FfiStatus",
-            }),
-            (ReturnChannel::EncodedError, _) => Err(Error::BrokenBridgeContract {
-                bridge: JNI_BRIDGE,
-                invariant: "encoded error return with success out-pointer must use FfiBuf",
-            }),
-        }
+        Ok(status)
     }
 }
 
-/// JNI return behavior for an encoded-error fallible method.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-#[non_exhaustive]
-pub struct EncodedErrorReturn {
-    success: SuccessOutReturn,
-}
-
-impl EncodedErrorReturn {
-    /// Creates an encoded-error return from its success storage.
-    pub fn new(success: SuccessOutReturn) -> Self {
-        Self { success }
-    }
-
-    /// Returns the success value written by the lower bridge.
-    pub fn success(&self) -> &SuccessOutReturn {
-        &self.success
-    }
-
-    fn jni_type(&self) -> TypeFragment {
-        self.success.jni_type()
-    }
-
-    fn return_expression(&self) -> Result<Expression> {
-        self.success.return_expression()
-    }
-
-    fn record(&self) -> Option<&RecordValue> {
-        self.success.record()
-    }
-
-    fn is_bytes(&self) -> bool {
-        self.success.is_bytes()
-    }
-
-    fn is_boolean(&self) -> bool {
-        self.success.is_boolean()
-    }
-
-    fn is_callback(&self) -> bool {
-        self.success.is_callback()
-    }
-}
-
-/// Success value storage for a fallible JNI method.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-#[non_exhaustive]
-pub struct SuccessOutReturn {
-    local: Identifier,
-    c_type: TypeFragment,
-    value: Box<NativeReturn>,
-}
-
-impl SuccessOutReturn {
-    /// Returns the local variable that receives the C success value.
-    pub fn local(&self) -> &Identifier {
-        &self.local
-    }
-
-    /// Returns the C type stored in the local success value.
+impl FallibleReturn {
+    /// Returns the C `FfiFallible_T` type the lower bridge returns.
     pub fn c_type(&self) -> &TypeFragment {
         &self.c_type
     }
 
-    /// Returns the C argument passed to the lower bridge.
-    pub fn argument(&self) -> Expression {
-        Expression::address_of(Expression::identifier(self.local.clone()))
-    }
-
-    /// Returns the Java-visible success return behavior.
-    pub fn value(&self) -> &NativeReturn {
-        &self.value
-    }
-
-    fn jni_type(&self) -> TypeFragment {
-        self.value.jni_type()
-    }
-
-    fn return_expression(&self) -> Result<Expression> {
-        self.value
-            .return_expression(Expression::identifier(self.local.clone()))
-    }
-
-    fn record(&self) -> Option<&RecordValue> {
-        self.value.record()
-    }
-
-    fn is_bytes(&self) -> bool {
-        self.value.is_bytes()
-    }
-
-    fn is_boolean(&self) -> bool {
-        self.value.is_boolean()
-    }
-
-    fn is_callback(&self) -> bool {
-        self.value.is_callback()
-    }
-
-    fn from_parameter(parameter: &c::Parameter) -> Result<Self> {
-        let c::Type::MutPointer(ty) = parameter.ty() else {
-            return Err(Error::BrokenBridgeContract {
-                bridge: JNI_BRIDGE,
-                invariant: "success out-pointer is not a mutable pointer",
-            });
-        };
-        Ok(Self {
-            local: Identifier::parse("__boltffi_return")?,
-            c_type: TypeFragment::anonymous(ty)?,
-            value: Box::new(NativeReturn::from_c_type(ty)?),
-        })
+    /// Returns the Java-visible return behavior of the success value.
+    pub fn success(&self) -> &NativeReturn {
+        &self.success
     }
 }

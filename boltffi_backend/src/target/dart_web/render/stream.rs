@@ -13,7 +13,6 @@ impl Stream {
         let item_ty = match decl.item() {
             StreamItemPlan::Direct { ty, .. } => direct_primitive(ty)?,
             StreamItemPlan::Encoded { ty, .. } => ty.clone(),
-            _ => return Err(unsupported("stream item plan")),
         };
         let dart_item_type = interop::dart_type(&item_ty, context)?;
         let decode_item = interop::from_js("__boltffiItem", &item_ty, context)?;

@@ -70,10 +70,6 @@ impl Record {
         match declaration {
             RecordDecl::Direct(record) => Self::from_direct(record, bridge, context),
             RecordDecl::Encoded(record) => Self::from_encoded(record, bridge, context),
-            _ => Err(Error::UnexpectedBindingShape {
-                layer: "dart record",
-                shape: "unknown record declaration",
-            }),
         }
     }
 

@@ -22,12 +22,13 @@ use crate::{
         c::{HeaderInclude, Identifier},
         jni::{JniHeaderStyle, JvmClassPath},
     },
-    core::{BridgeCapabilities, BridgeContract, FilePath, contract::sealed},
+    core::{BridgeCapabilities, BridgeContract, Error, FilePath, Result, contract::sealed},
 };
 
 use super::{
-    CallbackCompletionInvoker, CallbackHandleLifecycle, CallbackRegistration, ClosureRegistration,
-    DirectStreamBatchMethod, NativeMethod, StreamProtocolMethods, SuccessOutWriter,
+    CallbackCompletionArgument, CallbackCompletionInvoker, CallbackHandleLifecycle,
+    CallbackRegistration, ClosureRegistration, DirectStreamBatchMethod, NativeMethod, OptionArray,
+    StreamProtocolMethods,
 };
 use index::SourceIndex;
 
@@ -51,10 +52,10 @@ pub struct JniBridgeContract {
     callback_handle_lifecycle: Option<CallbackHandleLifecycle>,
     callbacks: Vec<CallbackRegistration>,
     callback_completions: Vec<CallbackCompletionInvoker>,
-    success_out_writers: Vec<SuccessOutWriter>,
     closures: Vec<ClosureRegistration>,
     methods: Vec<NativeMethod>,
     streams: Vec<StreamProtocolMethods>,
+    options: Vec<OptionArray>,
     source_index: SourceIndex,
 }
 
@@ -112,9 +113,21 @@ impl JniBridgeContract {
         &self.callback_completions
     }
 
-    /// Returns helper methods that write fallible success values.
-    pub fn success_out_writers(&self) -> &[SuccessOutWriter] {
-        &self.success_out_writers
+    /// Returns the shared invoker that completes `completion`.
+    pub fn callback_completion(
+        &self,
+        completion: &CallbackCompletionArgument<'_>,
+    ) -> Result<&CallbackCompletionInvoker> {
+        self.callback_completions
+            .iter()
+            .find(|invoker| {
+                invoker.payload() == completion.payload()
+                    && invoker.fallible() == completion.fallible()
+            })
+            .ok_or(Error::BrokenBridgeContract {
+                bridge: "jni",
+                invariant: "async callback completion has a shared JNI invoker",
+            })
     }
 
     /// Returns generated closure trampoline registrations.
@@ -141,6 +154,11 @@ impl JniBridgeContract {
     /// Returns generated stream protocol methods.
     pub fn streams(&self) -> &[StreamProtocolMethods] {
         &self.streams
+    }
+
+    /// Returns the optional scalars the source file converts between C and the JVM.
+    pub fn options(&self) -> &[OptionArray] {
+        &self.options
     }
 }
 

@@ -165,7 +165,6 @@ impl FloatValue {
 /// would require running Rust at binding time (a `Vec::new()` call, a
 /// computed expression) is not stored here.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[non_exhaustive]
 pub enum DefaultValue {
     /// Boolean literal.
     Bool(bool),

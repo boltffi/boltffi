@@ -418,7 +418,7 @@ mod tests {
         let mut contract = package();
         contract.records = records;
         contract.enums = enums;
-        lower::<S>(&contract)
+        lower::<S>(&boltffi_testing::compiled(contract.clone()))
     }
 
     fn enum_decl_at<S: SurfaceLower>(bindings: &Bindings<S>, index: usize) -> &EnumDecl<S> {
@@ -698,7 +698,7 @@ mod tests {
 
         assert_eq!(
             method.target().name().as_str(),
-            "boltffi_method_enum_4demo9Direction6rotate"
+            "boltffi_method_data_4demo9Direction6rotate"
         );
         assert_eq!(method.callable().receiver(), Some(Receive::ByMutRef));
         assert!(matches!(enum_decl_at(&bindings, 0), EnumDecl::CStyle(_)));
@@ -714,7 +714,7 @@ mod tests {
 
         assert_eq!(
             method.target().name().as_str(),
-            "boltffi_method_enum_4demo5Event8describe"
+            "boltffi_method_data_4demo5Event8describe"
         );
         assert_eq!(method.callable().receiver(), Some(Receive::ByRef));
         assert!(matches!(enum_decl_at(&bindings, 0), EnumDecl::Data(_)));
@@ -781,7 +781,7 @@ mod tests {
         assert_eq!(initializer.callable().receiver(), None);
         assert_eq!(
             initializer.symbol().name().as_str(),
-            "boltffi_init_enum_4demo9Direction17default_direction"
+            "boltffi_init_data_4demo9Direction17default_direction"
         );
         assert_eq!(
             initializer.callable().returns().plan(),
@@ -792,7 +792,7 @@ mod tests {
     }
 
     #[test]
-    fn enum_result_self_initializer_uses_success_out_and_encoded_error() {
+    fn enum_result_self_initializer_carries_success_beside_the_encoded_error() {
         let bindings = lower_enum::<Native>(enum_with_methods(
             direction_enum(),
             vec![method_with(
@@ -810,7 +810,7 @@ mod tests {
         assert!(enum_methods_at(&bindings, 0).is_empty());
         assert_eq!(
             initializer.callable().returns().plan(),
-            &ReturnPlan::DirectViaOutPointer {
+            &ReturnPlan::DirectViaReturnSlot {
                 ty: DirectValueType::Enum(EnumId::from_raw(0)),
             }
         );
@@ -818,7 +818,7 @@ mod tests {
     }
 
     #[test]
-    fn data_enum_result_self_initializer_uses_encoded_success_out_and_encoded_error() {
+    fn data_enum_result_self_initializer_carries_encoded_success_beside_the_encoded_error() {
         let bindings = lower_enum::<Native>(enum_with_methods(
             event_enum(),
             vec![method_with(
@@ -836,7 +836,7 @@ mod tests {
         assert!(enum_methods_at(&bindings, 0).is_empty());
         assert_eq!(
             initializer.callable().returns().plan(),
-            &ReturnPlan::EncodedViaOutPointer {
+            &ReturnPlan::EncodedViaReturnSlot {
                 ty: TypeRef::Enum(EnumId::from_raw(0)),
                 codec: ReadPlan::new(CodecNode::DataEnum(EnumId::from_raw(0))),
                 shape: native::BufferShape::Buffer,
@@ -914,7 +914,7 @@ mod tests {
 
         assert_eq!(
             method.target().name().as_str(),
-            "boltffi_method_enum_4demo9Direction7compute"
+            "boltffi_method_data_4demo9Direction7compute"
         );
         match method.callable().execution() {
             ExecutionDecl::Asynchronous(native::AsyncProtocol::PollHandle {
@@ -928,23 +928,23 @@ mod tests {
                 assert_eq!(handle, &native::HandleCarrier::U64);
                 assert_eq!(
                     poll.name().as_str(),
-                    "boltffi_async_method_enum_4demo9Direction7compute_poll"
+                    "boltffi_async_method_data_4demo9Direction7compute_poll"
                 );
                 assert_eq!(
                     complete.name().as_str(),
-                    "boltffi_async_method_enum_4demo9Direction7compute_complete"
+                    "boltffi_async_method_data_4demo9Direction7compute_complete"
                 );
                 assert_eq!(
                     cancel.name().as_str(),
-                    "boltffi_async_method_enum_4demo9Direction7compute_cancel"
+                    "boltffi_async_method_data_4demo9Direction7compute_cancel"
                 );
                 assert_eq!(
                     free.name().as_str(),
-                    "boltffi_async_method_enum_4demo9Direction7compute_free"
+                    "boltffi_async_method_data_4demo9Direction7compute_free"
                 );
                 assert_eq!(
                     panic_message.name().as_str(),
-                    "boltffi_async_method_enum_4demo9Direction7compute_panic_message"
+                    "boltffi_async_method_data_4demo9Direction7compute_panic_message"
                 );
             }
             other => panic!("expected native PollHandle protocol, got {other:?}"),
@@ -971,23 +971,23 @@ mod tests {
                 assert_eq!(handle, &wasm32::HandleCarrier::U32);
                 assert_eq!(
                     poll_sync.name().as_str(),
-                    "boltffi_async_method_enum_4demo9Direction7compute_poll_sync"
+                    "boltffi_async_method_data_4demo9Direction7compute_poll_sync"
                 );
                 assert_eq!(
                     complete.name().as_str(),
-                    "boltffi_async_method_enum_4demo9Direction7compute_complete"
+                    "boltffi_async_method_data_4demo9Direction7compute_complete"
                 );
                 assert_eq!(
                     cancel.name().as_str(),
-                    "boltffi_async_method_enum_4demo9Direction7compute_cancel"
+                    "boltffi_async_method_data_4demo9Direction7compute_cancel"
                 );
                 assert_eq!(
                     free.name().as_str(),
-                    "boltffi_async_method_enum_4demo9Direction7compute_free"
+                    "boltffi_async_method_data_4demo9Direction7compute_free"
                 );
                 assert_eq!(
                     panic_message.name().as_str(),
-                    "boltffi_async_method_enum_4demo9Direction7compute_panic_message"
+                    "boltffi_async_method_data_4demo9Direction7compute_panic_message"
                 );
             }
             other => panic!("expected wasm32 PollHandle protocol, got {other:?}"),
@@ -1004,7 +1004,7 @@ mod tests {
 
         assert_eq!(
             initializer.symbol().name().as_str(),
-            "boltffi_init_enum_4demo9Direction5parse"
+            "boltffi_init_data_4demo9Direction5parse"
         );
         match initializer.callable().execution() {
             ExecutionDecl::Asynchronous(native::AsyncProtocol::PollHandle {
@@ -1017,23 +1017,23 @@ mod tests {
             }) => {
                 assert_eq!(
                     poll.name().as_str(),
-                    "boltffi_async_init_enum_4demo9Direction5parse_poll"
+                    "boltffi_async_init_data_4demo9Direction5parse_poll"
                 );
                 assert_eq!(
                     complete.name().as_str(),
-                    "boltffi_async_init_enum_4demo9Direction5parse_complete"
+                    "boltffi_async_init_data_4demo9Direction5parse_complete"
                 );
                 assert_eq!(
                     cancel.name().as_str(),
-                    "boltffi_async_init_enum_4demo9Direction5parse_cancel"
+                    "boltffi_async_init_data_4demo9Direction5parse_cancel"
                 );
                 assert_eq!(
                     free.name().as_str(),
-                    "boltffi_async_init_enum_4demo9Direction5parse_free"
+                    "boltffi_async_init_data_4demo9Direction5parse_free"
                 );
                 assert_eq!(
                     panic_message.name().as_str(),
-                    "boltffi_async_init_enum_4demo9Direction5parse_panic_message"
+                    "boltffi_async_init_data_4demo9Direction5parse_panic_message"
                 );
             }
             other => panic!("expected native PollHandle protocol, got {other:?}"),
@@ -1041,7 +1041,7 @@ mod tests {
     }
 
     #[test]
-    fn enum_method_returning_result_uses_success_out_and_encoded_error() {
+    fn enum_method_returning_result_carries_success_beside_the_encoded_error() {
         let bindings = lower_enum::<Native>(enum_with_methods(
             direction_enum(),
             vec![method_with(
@@ -1058,7 +1058,7 @@ mod tests {
 
         assert_eq!(
             method.callable().returns().plan(),
-            &ReturnPlan::DirectViaOutPointer {
+            &ReturnPlan::DirectViaReturnSlot {
                 ty: DirectValueType::Primitive(BindingPrimitive::I32),
             }
         );
@@ -1066,7 +1066,7 @@ mod tests {
     }
 
     #[test]
-    fn enum_method_string_param_lowers_encoded_with_native_slice_shape() {
+    fn enum_method_string_param_lowers_encoded_with_native_span_shape() {
         let bindings = lower_enum::<Native>(enum_with_methods(
             direction_enum(),
             vec![method_with(
@@ -1082,7 +1082,7 @@ mod tests {
             ParamPlan::Encoded {
                 ty,
                 codec,
-                shape: native::BufferShape::Slice,
+                shape: native::BufferShape::Span,
                 receive: Receive::ByValue,
             } => {
                 assert_eq!(ty, &TypeRef::String);
@@ -1148,7 +1148,7 @@ mod tests {
     }
 
     #[test]
-    fn wasm32_enum_method_encoded_param_uses_slice_shape() {
+    fn wasm32_enum_method_encoded_param_crosses_in_one_span_slot() {
         let bindings = lower_enum::<Wasm32>(enum_with_methods(
             direction_enum(),
             vec![method_with(
@@ -1164,7 +1164,7 @@ mod tests {
             ParamPlan::Encoded {
                 ty,
                 codec,
-                shape: wasm32::BufferShape::Slice,
+                shape: wasm32::BufferShape::Span,
                 receive: Receive::ByValue,
             } => {
                 assert_eq!(ty, &TypeRef::String);
@@ -1193,7 +1193,7 @@ mod tests {
             &ReturnPlan::EncodedViaReturnSlot {
                 ty: TypeRef::String,
                 codec: ReadPlan::new(CodecNode::Utf8String),
-                shape: wasm32::BufferShape::Packed,
+                shape: wasm32::BufferShape::Buffer,
             }
         );
     }
@@ -1348,8 +1348,8 @@ mod tests {
         assert_eq!(
             names,
             vec![
-                "boltffi_method_enum_4demo9Direction6rotate",
-                "boltffi_method_enum_4demo9Direction8opposite"
+                "boltffi_method_data_4demo9Direction6rotate",
+                "boltffi_method_data_4demo9Direction8opposite"
             ]
         );
     }
@@ -1368,7 +1368,7 @@ mod tests {
 
         assert_eq!(
             method.target().name().as_str(),
-            "boltffi_method_enum_4demo10HTTPStatus8describe"
+            "boltffi_method_data_4demo10HTTPStatus8describe"
         );
     }
 
@@ -1386,7 +1386,7 @@ mod tests {
         match error.kind() {
             LowerErrorKind::InvalidBindings(error) => match error.kind() {
                 BindingErrorKind::DuplicateSymbolName(name) => {
-                    assert_eq!(name, "boltffi_method_enum_4demo9Direction6rotate");
+                    assert_eq!(name, "boltffi_method_data_4demo9Direction6rotate");
                 }
                 other => panic!("expected DuplicateSymbolName, got {other:?}"),
             },

@@ -18,6 +18,41 @@ public struct FfiError: Error {
     }
 }
 
+protocol BoltFFIFallible {
+    init()
+    var outcome: UInt8 { get set }
+    var error: FfiBuf_u8 { get set }
+}
+
+extension BoltFFIFallible {
+    static var succeeded: Self {
+        Self()
+    }
+
+    static func failed(_ error: FfiBuf_u8) -> Self {
+        var fallible = Self()
+        fallible.outcome = 1
+        fallible.error = error
+        return fallible
+    }
+}
+
+protocol BoltFFIFallibleValue: BoltFFIFallible {
+    associatedtype Success
+    var success: Success { get set }
+}
+
+extension BoltFFIFallibleValue {
+    static func succeeded(_ success: Success) -> Self {
+        var fallible = Self()
+        fallible.success = success
+        return fallible
+    }
+}
+
+extension FfiFallible_void: BoltFFIFallible {}
+extension FfiFallible_int32_t: BoltFFIFallibleValue {}
+
 public struct Person: Hashable, Equatable, Sendable {
     public var name: String
     public var `repeat`: String
@@ -126,9 +161,13 @@ public func save() async throws {
         cancel: boltffi_async_function_4demo4save_cancel,
         free: boltffi_async_function_4demo4save_free
     ) { boltffiFuture, boltffiStatus in
-        let boltffiError = boltffi_async_function_4demo4save_complete(boltffiFuture, boltffiStatus)
-        if boltffiError.ptr != nil || Int(boltffiError.len) != 0 {
+        let boltffiFallible = boltffi_async_function_4demo4save_complete(boltffiFuture, boltffiStatus)
+        if boltffiFallible.outcome != 0 {
+            let boltffiError = boltffiFallible.error
             defer { boltffi_free_buf(boltffiError) }
+            guard boltffiFallible.outcome == 1 else {
+                throw FfiError(message: "BoltFFI rejected the call arguments")
+            }
             throw boltffiDecodeOwnedBuf(boltffiError.ptr, Int(boltffiError.len)) { boltffiErrorReader in SaveError(rawValue: boltffiErrorReader.readI32())! }
         }
         let boltffiStatusCode = boltffiStatus!.pointee.code
@@ -146,16 +185,19 @@ public func saveChecked(value: Int32) async throws -> Int32 {
         cancel: boltffi_async_function_4demo12save_checked_cancel,
         free: boltffi_async_function_4demo12save_checked_free
     ) { boltffiFuture, boltffiStatus in
-        var boltffiResult: Int32 = Int32()
-        let boltffiError = boltffi_async_function_4demo12save_checked_complete(boltffiFuture, boltffiStatus, &boltffiResult)
-        if boltffiError.ptr != nil || Int(boltffiError.len) != 0 {
+        let boltffiFallible = boltffi_async_function_4demo12save_checked_complete(boltffiFuture, boltffiStatus)
+        if boltffiFallible.outcome != 0 {
+            let boltffiError = boltffiFallible.error
             defer { boltffi_free_buf(boltffiError) }
+            guard boltffiFallible.outcome == 1 else {
+                throw FfiError(message: "BoltFFI rejected the call arguments")
+            }
             throw boltffiDecodeOwnedBuf(boltffiError.ptr, Int(boltffiError.len)) { boltffiErrorReader in SaveError(rawValue: boltffiErrorReader.readI32())! }
         }
         let boltffiStatusCode = boltffiStatus!.pointee.code
         guard boltffiStatusCode == 0 else {
             throw FfiError(message: "FFI failed in async completion with code \(boltffiStatusCode)")
         }
-        return boltffiResult
+        return boltffiFallible.success
     }
 }

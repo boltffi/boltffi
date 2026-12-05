@@ -6,48 +6,60 @@ expression: "rendered_fixture(\"exports/closure_result_return\")"
 <c abi support declarations>
 typedef int32_t ___MathError;
 #define MATH_ERROR_INVALID_INPUT ((___MathError)0)
-FfiBuf_u8 boltffi_function_4demo5apply(FfiBuf_u8 (*callback_call)(void *, int32_t, int32_t *), void *callback_context, void (*callback_release)(void *), int32_t value, int32_t *return_out);
+typedef struct {
+    uint8_t outcome;
+    int32_t success;
+    FfiBuf_u8 error;
+} FfiFallible_int32_t;
+typedef struct {
+    FfiFallible_int32_t (*call)(void *, int32_t);
+    void *context;
+    void (*release)(void *);
+} FfiClosure_I32ToResultI32ErrDemoMathError;
+FfiFallible_int32_t boltffi_function_4demo5apply(FfiClosure_I32ToResultI32ErrDemoMathError callback, int32_t value);
 
 ===== jni/jni_glue.c =====
 <jni source includes>
 <jni thread runtime>
 <jni exception helpers>
 <jni error-buffer helper>
-<jni byte-array helpers>
-static FfiBuf_u8 boltffi_jni____closure__i32_to_result_i32_err_demo_math_error_call(void *user_data, int32_t arg0, int32_t *return_out);
+static void boltffi_jni_throw_outcome(JNIEnv *env, uint8_t outcome, FfiBuf_u8 error) {
+    if (outcome == 1) {
+        boltffi_jni_throw_error_buffer(env, error);
+        return;
+    }
+    boltffi_free_buf(error);
+    boltffi_jni_throw_runtime(env, "BoltFFI rejected the call arguments");
+}
+
+static FfiFallible_int32_t boltffi_jni____closure__i32_to_result_i32_err_demo_math_error_call(void *user_data, int32_t arg0);
 static void boltffi_jni____closure__i32_to_result_i32_err_demo_math_error_release(void *user_data);
 
 static jclass g____closure__i32_to_result_i32_err_demo_math_error_class = NULL;
 static jmethodID g____closure__i32_to_result_i32_err_demo_math_error_call_method = NULL;
 static jmethodID g____closure__i32_to_result_i32_err_demo_math_error_free_method = NULL;
-static FfiBuf_u8 boltffi_jni____closure__i32_to_result_i32_err_demo_math_error_call(void *user_data, int32_t arg0, int32_t *return_out) {
+static FfiFallible_int32_t boltffi_jni____closure__i32_to_result_i32_err_demo_math_error_call(void *user_data, int32_t arg0) {
     JNIEnv *env = NULL;
     int attached = 0;
     if (!boltffi_jni_enter(&env, &attached)) {
-        return boltffi_callback_error(NULL, 0);
+        return (FfiFallible_int32_t){ .outcome = 1, .error = boltffi_callback_error(NULL, 0) };
     }
     jlong handle = (jlong)(uintptr_t)user_data;
 
-    jbyteArray __boltffi_return_array = (jbyteArray)(*env)->CallStaticObjectMethod(env, g____closure__i32_to_result_i32_err_demo_math_error_class, g____closure__i32_to_result_i32_err_demo_math_error_call_method, handle, (jint)arg0, (jlong)return_out);
+    int32_t result = (int32_t)(*env)->CallStaticIntMethod(env, g____closure__i32_to_result_i32_err_demo_math_error_class, g____closure__i32_to_result_i32_err_demo_math_error_call_method, handle, (jint)arg0);
     if ((*env)->ExceptionCheck(env)) {
-        goto __boltffi_fail;
-    }
-    FfiBuf_u8 result = boltffi_jni_byte_array_to_buffer(env, __boltffi_return_array);
-    (*env)->DeleteLocalRef(env, __boltffi_return_array);
-    if ((*env)->ExceptionCheck(env)) {
-        boltffi_free_buf(result);
         goto __boltffi_fail;
     }
 
     boltffi_jni_exit(env, attached);
-    return result;
+    return (FfiFallible_int32_t){ .outcome = 0, .success = result };
 __boltffi_fail:;
     FfiBuf_u8 callback_error = boltffi_jni_callback_error(env);
 
     boltffi_jni_clear_exception(env);
     boltffi_jni_exit(env, attached);
 
-        return callback_error;
+        return (FfiFallible_int32_t){ .outcome = 1, .error = callback_error };
 }
 
 static void boltffi_jni____closure__i32_to_result_i32_err_demo_math_error_release(void *user_data) {
@@ -65,7 +77,7 @@ static bool boltffi_jni_load____closure__i32_to_result_i32_err_demo_math_error(J
     if (!boltffi_jni_lookup_global_class_with_diagnostic(env, "com/boltffi/demo/ClosureI32ToResultI32ErrDemoMathErrorCallbacks", "com/boltffi/demo/ClosureI32ToResultI32ErrDemoMathErrorCallbacks", &g____closure__i32_to_result_i32_err_demo_math_error_class)) {
         return false;
     }
-    if (!boltffi_jni_lookup_static_method_with_diagnostic(env, g____closure__i32_to_result_i32_err_demo_math_error_class, "com/boltffi/demo/ClosureI32ToResultI32ErrDemoMathErrorCallbacks", "call", "call", "(JIJ)[B", "(JIJ)[B", &g____closure__i32_to_result_i32_err_demo_math_error_call_method)) {
+    if (!boltffi_jni_lookup_static_method_with_diagnostic(env, g____closure__i32_to_result_i32_err_demo_math_error_class, "com/boltffi/demo/ClosureI32ToResultI32ErrDemoMathErrorCallbacks", "call", "call", "(JI)I", "(JI)I", &g____closure__i32_to_result_i32_err_demo_math_error_call_method)) {
         goto fail;
     }
     if (!boltffi_jni_lookup_static_method_with_diagnostic(env, g____closure__i32_to_result_i32_err_demo_math_error_class, "com/boltffi/demo/ClosureI32ToResultI32ErrDemoMathErrorCallbacks", "free", "free", "(J)V", "(J)V", &g____closure__i32_to_result_i32_err_demo_math_error_free_method)) {
@@ -87,15 +99,6 @@ static void boltffi_jni_unload____closure__i32_to_result_i32_err_demo_math_error
     g____closure__i32_to_result_i32_err_demo_math_error_free_method = NULL;
 }
 
-JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1success_1i32(JNIEnv *env, jclass cls, jlong return_out, jint value) {
-    (void)cls;
-    if (return_out == 0) {
-        boltffi_jni_throw_runtime(env, "BoltFFI success out pointer was null");
-        return;
-    }
-    *((int32_t *)(uintptr_t)return_out) = (int32_t)value;
-}
-
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
     (void)reserved;
     JNIEnv *env = NULL;
@@ -105,6 +108,11 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
         return JNI_ERR;
     }
     if (!boltffi_jni_lookup_global_class_with_diagnostic(env, "com/boltffi/demo/Native", "com/boltffi/demo/Native", &boltffi_jni_native_class)) {
+        return JNI_ERR;
+    }
+    if (!boltffi_jni_lookup_global_class_with_diagnostic(env, "com/boltffi/demo/BoltFfiErrorBufferException", "com/boltffi/demo/BoltFfiErrorBufferException", &boltffi_jni_error_buffer_class)) {
+        (*env)->DeleteGlobalRef(env, boltffi_jni_native_class);
+        boltffi_jni_native_class = NULL;
         return JNI_ERR;
     }
     if (!boltffi_jni_load____closure__i32_to_result_i32_err_demo_math_error(env)) {
@@ -125,22 +133,25 @@ JNIEXPORT void JNICALL JNI_OnUnload(JavaVM *vm, void *reserved) {
         if (boltffi_jni_native_class != NULL) {
             (*env)->DeleteGlobalRef(env, boltffi_jni_native_class);
         }
+        if (boltffi_jni_error_buffer_class != NULL) {
+            (*env)->DeleteGlobalRef(env, boltffi_jni_error_buffer_class);
+        }
     }
     boltffi_jni_vm = NULL;
     boltffi_jni_native_class = NULL;
+    boltffi_jni_error_buffer_class = NULL;
 }
 
 JNIEXPORT jint JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14demo5apply(JNIEnv *env, jclass cls, jlong callback, jint value) {
     (void)cls;
 
-    int32_t __boltffi_return = (int32_t){0};
+    FfiFallible_int32_t __boltffi_fallible = boltffi_function_4demo5apply((FfiClosure_I32ToResultI32ErrDemoMathError){ .call = boltffi_jni____closure__i32_to_result_i32_err_demo_math_error_call, .context = (void *)callback, .release = boltffi_jni____closure__i32_to_result_i32_err_demo_math_error_release }, value);
 
-    FfiBuf_u8 error = boltffi_function_4demo5apply(boltffi_jni____closure__i32_to_result_i32_err_demo_math_error_call, (void *)callback, boltffi_jni____closure__i32_to_result_i32_err_demo_math_error_release, value, &__boltffi_return);
-
-    if (error.ptr != NULL || error.len != 0) {
-        boltffi_jni_throw_error_buffer(env, error);
+    if (__boltffi_fallible.outcome != 0) {
+        boltffi_jni_throw_outcome(env, __boltffi_fallible.outcome, __boltffi_fallible.error);
         return 0;
     }
+    int32_t __boltffi_result = __boltffi_fallible.success;
 
-    return (jint)__boltffi_return;
+    return (jint)__boltffi_result;
 }

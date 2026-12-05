@@ -11,7 +11,7 @@
 //! [`Surface::HandleCarrier`]: crate::Surface::HandleCarrier
 //! [`TypeRef`]: crate::TypeRef
 
-use boltffi_ast::{StreamDef as SourceStream, TypeExpr};
+use boltffi_ast::{SourceContract, StreamDef as SourceStream, TypeExpr};
 
 use crate::{
     ByteSize, CanonicalName, DirectValueType, Primitive as BindingPrimitive, ReadPlan, StreamDecl,
@@ -23,7 +23,7 @@ use super::{
     error::UnsupportedType,
     ids::DeclarationIds,
     index::Index,
-    layout, metadata, records,
+    metadata,
     surface::SurfaceLower,
     symbol::{StreamLifecycle, SymbolAllocator},
     types,
@@ -75,6 +75,17 @@ fn lower_one<S: SurfaceLower>(
     }))
 }
 
+/// Lowers how a stream hands foreign code `type_expr` items against the
+/// declarations `source` holds.
+pub fn lower_stream_item<S: SurfaceLower>(
+    source: &SourceContract,
+    type_expr: &TypeExpr,
+) -> Result<StreamItemPlan<S>, LowerError> {
+    super::callable::against(source, &[], |index, ids| {
+        lower_item::<S>(index, ids, type_expr)
+    })
+}
+
 fn lower_item<S: SurfaceLower>(
     index: &Index,
     ids: &DeclarationIds,
@@ -95,10 +106,12 @@ fn lower_item<S: SurfaceLower>(
             _ => encoded_item::<S>(index, ids, type_expr),
         },
         TypeExpr::Record { id, .. } => match index.record(id) {
-            Some(record) if records::is_direct(record) => {
-                direct_item(ids, type_expr, layout::compute(record)?.size())
-            }
-            _ => encoded_item::<S>(index, ids, type_expr),
+            Some(record) if index.crosses_as_memory(record)? => direct_item(
+                ids,
+                type_expr,
+                ByteSize::new(index.record_memory(record)?.size),
+            ),
+            Some(_) | None => encoded_item::<S>(index, ids, type_expr),
         },
         _ => encoded_item::<S>(index, ids, type_expr),
     }
@@ -270,7 +283,7 @@ mod tests {
     fn lower_streams<S: SurfaceLower>(streams: Vec<StreamDef>) -> Result<Bindings<S>, LowerError> {
         let mut contract = package();
         contract.streams = streams;
-        lower::<S>(&contract)
+        lower::<S>(&boltffi_testing::compiled(contract.clone()))
     }
 
     fn lower_streams_ok<S: SurfaceLower>(streams: Vec<StreamDef>) -> Bindings<S> {
@@ -322,7 +335,8 @@ mod tests {
             },
         ));
 
-        let bindings = lower::<Native>(&contract).expect("stream should lower");
+        let bindings = lower::<Native>(&boltffi_testing::compiled(contract.clone()))
+            .expect("stream should lower");
         let enumeration = bindings
             .decls()
             .iter()
@@ -415,7 +429,8 @@ mod tests {
         emissions.owner = Some(SourceClassId::new("demo::Engine"));
         contract.streams.push(emissions);
 
-        let bindings = lower::<Native>(&contract).expect("class-owned stream should lower");
+        let bindings = lower::<Native>(&boltffi_testing::compiled(contract.clone()))
+            .expect("class-owned stream should lower");
         let decl = stream_decls(&bindings)[0];
 
         assert_eq!(decl.owner(), Some(crate::ClassId::from_raw(0)));
@@ -536,7 +551,8 @@ mod tests {
             ),
         ));
 
-        let bindings = lower::<Native>(&contract).expect("direct record stream should lower");
+        let bindings = lower::<Native>(&boltffi_testing::compiled(contract.clone()))
+            .expect("direct record stream should lower");
 
         assert_eq!(
             only_stream(&bindings).item(),
@@ -562,7 +578,8 @@ mod tests {
             ),
         ));
 
-        let error = lower::<Native>(&contract).expect_err("handle item must reject");
+        let error = lower::<Native>(&boltffi_testing::compiled(contract.clone()))
+            .expect_err("handle item must reject");
 
         assert!(matches!(
             error.kind(),
@@ -586,7 +603,8 @@ mod tests {
             ))),
         ));
 
-        let error = lower::<Native>(&contract).expect_err("nested callback item must reject");
+        let error = lower::<Native>(&boltffi_testing::compiled(contract.clone()))
+            .expect_err("nested callback item must reject");
 
         assert!(matches!(
             error.kind(),

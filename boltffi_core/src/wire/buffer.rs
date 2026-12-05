@@ -46,7 +46,7 @@ impl WireBuffer {
     /// This allocates exactly [`WireEncode::wire_size`] bytes, asks `value` to write
     /// its wire representation into that allocation, and stores the resulting bytes
     /// as one complete wire value.
-    pub fn new<T: WireEncode>(value: &T) -> Self {
+    pub fn new<T: WireEncode<Home> + ?Sized, Home>(value: &T) -> Self {
         let size = value.wire_size();
         let mut data = vec![0u8; size];
         value.encode_to(&mut data);
@@ -68,7 +68,7 @@ impl WireBuffer {
     /// Decoding starts at the beginning of the buffer and uses [`WireDecode`] for `T`
     /// to reconstruct a value. Malformed input returns [`DecodeError`]. If the buffer
     /// contains trailing bytes after the decoded value, they are currently ignored.
-    pub fn decode<T: WireDecode>(&self) -> Result<T, DecodeError> {
+    pub fn decode<T: WireDecode<Home>, Home>(&self) -> Result<T, DecodeError> {
         let (value, _) = T::decode_from(&self.data)?;
         Ok(value)
     }
@@ -119,7 +119,7 @@ impl From<WireBuffer> for Vec<u8> {
 ///
 /// This is a convenience wrapper around [`WireBuffer::new`] followed by
 /// [`WireBuffer::into_bytes`] when the intermediate `WireBuffer` object is not needed.
-pub fn encode<T: WireEncode>(value: &T) -> Vec<u8> {
+pub fn encode<T: WireEncode<Home> + ?Sized, Home>(value: &T) -> Vec<u8> {
     WireBuffer::new(value).into_bytes()
 }
 
@@ -127,7 +127,7 @@ pub fn encode<T: WireEncode>(value: &T) -> Vec<u8> {
 ///
 /// This is a convenience wrapper around [`WireDecode::decode_from`] that returns only
 /// the decoded value. Trailing bytes, if present, are ignored.
-pub fn decode<T: WireDecode>(data: &[u8]) -> Result<T, DecodeError> {
+pub fn decode<T: WireDecode<Home>, Home>(data: &[u8]) -> Result<T, DecodeError> {
     let (value, _) = T::decode_from(data)?;
     Ok(value)
 }

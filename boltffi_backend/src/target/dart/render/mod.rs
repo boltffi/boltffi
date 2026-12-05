@@ -25,7 +25,7 @@ pub use stream::Stream;
 
 use boltffi_binding::{CanonicalName, FieldKey, Primitive};
 
-use crate::core::{Error, Result};
+use crate::core::Result;
 
 use super::{name_style::Name, native::NativeType, syntax::Identifier};
 
@@ -35,10 +35,6 @@ pub fn field_name(key: &FieldKey) -> Result<Identifier> {
     match key {
         FieldKey::Named(name) => Name::new(name).lower_camel(),
         FieldKey::Position(position) => Identifier::parse(format!("value{position}")),
-        _ => Err(Error::UnexpectedBindingShape {
-            layer: "dart declaration",
-            shape: "unknown field key",
-        }),
     }
 }
 
@@ -49,7 +45,10 @@ pub fn primitive_annotation(primitive: Primitive) -> Result<String> {
 pub fn indent(text: &str, spaces: usize) -> String {
     let prefix = " ".repeat(spaces);
     text.lines()
-        .map(|line| format!("{prefix}{line}"))
+        .map(|line| match line.is_empty() {
+            true => String::new(),
+            false => format!("{prefix}{line}"),
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }

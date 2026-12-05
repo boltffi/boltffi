@@ -4,7 +4,7 @@ expression: "rendered_fixture(\"direct_vector/primitive_vector_parameter\")"
 ---
 ===== jni/demo.h =====
 <c abi support declarations>
-int32_t boltffi_function_4demo3sum(const int32_t *values_ptr, uintptr_t values_len);
+int32_t boltffi_function_4demo3sum(FfiSpan values);
 
 ===== jni/jni_glue.c =====
 <jni source includes>
@@ -37,7 +37,7 @@ JNIEXPORT jint JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14demo3sum
     }
 
     (void)env;
-    int32_t __boltffi_result = boltffi_function_4demo3sum((const int32_t *)__boltffi_values_ptr, (uintptr_t)__boltffi_values_len);
+    int32_t __boltffi_result = boltffi_function_4demo3sum(boltffi_span((const uint8_t *)__boltffi_values_ptr, (uintptr_t)__boltffi_values_len));
 
     if (__boltffi_values_ptr != NULL) {
         if (__boltffi_values_needs_release) {

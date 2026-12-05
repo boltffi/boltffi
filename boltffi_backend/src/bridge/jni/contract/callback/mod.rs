@@ -23,6 +23,7 @@ mod handle;
 mod handle_method;
 mod lifecycle;
 mod method;
+mod option;
 mod parameter;
 mod record;
 mod registration;
@@ -43,6 +44,7 @@ pub use handle_method::{
 };
 pub use lifecycle::CallbackHandleLifecycle;
 pub use method::{CallbackClosureReturn, CallbackMethod};
+pub use option::CallbackOptionArgument;
 pub use parameter::CallbackParameter;
 pub use record::CallbackRecordArgument;
 pub use registration::CallbackRegistration;

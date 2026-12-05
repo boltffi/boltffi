@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use boltffi_binding::{CustomTypeDecl, CustomTypeId, Decl, DeclarationId, DeclarationMap, Surface};
+use boltffi_binding::{Decl, DeclarationId, DeclarationMap, Surface};
 
 use super::pair::{PairedDeclaration, SourceDeclaration};
 use crate::expansion::error::Error;
@@ -39,22 +39,5 @@ impl ExpansionIndex {
             .get(binding_index)
             .ok_or(Error::MissingDeclaration(binding_id))?;
         source.pair(binding)
-    }
-
-    pub fn custom_type<'lowered, S: Surface>(
-        &self,
-        decls: &'lowered [Decl<S>],
-        id: CustomTypeId,
-    ) -> Result<&'lowered CustomTypeDecl, Error> {
-        let declaration_id = DeclarationId::CustomType(id);
-        let index = self
-            .binding_by_id
-            .get(&declaration_id)
-            .copied()
-            .ok_or(Error::MissingDeclaration(declaration_id))?;
-        match decls.get(index) {
-            Some(Decl::CustomType(custom)) => Ok(custom),
-            _ => Err(Error::WrongDeclaration),
-        }
     }
 }

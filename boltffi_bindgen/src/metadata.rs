@@ -5,7 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 
-use boltffi_binding::{RawSourceRecord, RecordStore};
+use boltffi_binding::RawSourceRecord;
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -116,9 +116,6 @@ impl BindingMetadataBuild {
             artifacts,
             libraries,
             local_packages,
-            build_directory: metadata.build_directory().map(Path::to_path_buf),
-            workspace_root: canonical(&metadata.workspace_root),
-            crate_directories: metadata.crate_directories(),
         })
     }
 }
@@ -136,48 +133,6 @@ pub struct SourceMetadata {
     pub libraries: Vec<PathBuf>,
     /// The root and every path package its normal dependencies reach.
     pub local_packages: Vec<boltffi_ast::PackageInfo>,
-    /// Cargo's build directory for ordinary builds of the package, where the record store
-    /// lives. `None` when cargo reported neither a build nor a target directory.
-    pub build_directory: Option<PathBuf>,
-    /// Root of the workspace, canonical, which names its store among those sharing the
-    /// build directory.
-    pub workspace_root: PathBuf,
-    /// Canonical manifest directories of every crate the build compiled, which the store
-    /// covers.
-    pub crate_directories: Vec<PathBuf>,
-}
-
-impl SourceMetadata {
-    /// The record store of these records, for the crates the build compiled.
-    pub fn record_store(&self) -> RecordStore {
-        RecordStore::new(&self.source_records, self.crate_directories.clone())
-    }
-
-    /// Writes the records to the [`RecordStore`] in the package's build directory, unless it
-    /// already holds them.
-    ///
-    /// Later builds of the package read the store, so a signature naming a type through an
-    /// alias or a remote path expands from the declaration rustc resolved it to.
-    pub fn write_record_store(&self) -> std::io::Result<()> {
-        let Some(path) = self.build_directory.as_ref().map(|directory| {
-            directory
-                .join(RecordStore::DIRECTORY)
-                .join(RecordStore::file_name(&self.workspace_root))
-        }) else {
-            return Ok(());
-        };
-        let json = self
-            .record_store()
-            .to_json()
-            .map_err(std::io::Error::other)?;
-        if std::fs::read_to_string(&path).is_ok_and(|kept| kept == json) {
-            return Ok(());
-        }
-        if let Some(directory) = path.parent() {
-            std::fs::create_dir_all(directory)?;
-        }
-        std::fs::write(&path, json)
-    }
 }
 
 /// Failure while building a crate for embedded binding metadata.
@@ -336,19 +291,13 @@ struct CargoMetadata {
     /// any config override are already applied.
     #[serde(default)]
     target_directory: PathBuf,
-    /// Cargo's resolved build directory, which cargo versions before `build-dir` do not
-    /// report because they build in the target directory.
-    #[serde(default)]
-    build_directory: Option<PathBuf>,
-    #[serde(default)]
-    workspace_root: PathBuf,
     #[serde(default)]
     resolve: Option<MetadataResolve>,
 }
 
 impl CargoMetadata {
     /// Loads the metadata as a build with the same `target_directory` argument resolves
-    /// it, since that argument moves the build directory cargo derives from it.
+    /// it, since that argument moves the target directory.
     fn load(
         manifest: &CargoManifest,
         toolchain_selector: Option<&str>,
@@ -392,20 +341,6 @@ impl CargoMetadata {
             true => None,
             false => Some(&self.target_directory),
         }
-    }
-
-    fn build_directory(&self) -> Option<&Path> {
-        self.build_directory
-            .as_deref()
-            .or_else(|| self.target_directory())
-    }
-
-    fn crate_directories(&self) -> Vec<PathBuf> {
-        self.packages
-            .iter()
-            .filter_map(|package| package.manifest_path.parent())
-            .map(canonical)
-            .collect()
     }
 
     fn package(
@@ -703,12 +638,6 @@ impl MetadataCargoArgs {
             })
             .collect()
     }
-}
-
-/// The path with symlinks resolved, so a crate reached through a symlinked directory names
-/// the same store as the build compiling it.
-fn canonical(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn is_rustup_toolchain_selector(argument: &str) -> bool {
@@ -1027,14 +956,15 @@ mod tests {
 
         let fixture = FixtureCrate::with_source_record_dependency();
 
-        let source = BindingMetadataBuild::new(fixture.manifest())
+        let source = fixture
+            .metadata_build()
             .read_source()
             .expect("cargo source metadata read");
 
         assert_eq!(
             source.source_records.len(),
-            2,
-            "root and dependency records both surface"
+            3,
+            "the root function and the dependency record with its crossing all surface"
         );
         assert_eq!(
             source.package,
@@ -1091,7 +1021,8 @@ mod tests {
             Dependency::SourceRecordWithBuildCopy,
         );
 
-        let source = BindingMetadataBuild::new(fixture.manifest())
+        let source = fixture
+            .metadata_build()
             .read_source()
             .expect("cargo source metadata read");
         let contract =
@@ -1113,7 +1044,8 @@ mod tests {
 
         let fixture = FixtureCrate::with_shadowed_builtin();
 
-        let error = BindingMetadataBuild::new(fixture.manifest())
+        let error = fixture
+            .metadata_build()
             .read_source()
             .expect_err("a declared Duration shadows the builtin spelling");
         assert!(
@@ -1147,12 +1079,14 @@ impl Engine {
             },
             Dependency::Boltffi,
         );
-        let source = BindingMetadataBuild::new(fixture.manifest())
+        let source = fixture
+            .metadata_build()
             .read_source()
             .expect("valid Rust must compile with capture");
         boltffi_binding::aggregate_records(&source.source_records, source.package)
             .expect("configuration is evaluated before capture");
-        let generated = crate::generate::Generation::new(fixture.manifest())
+        let generated = fixture
+            .generation()
             .render(crate::target::Target::Swift)
             .expect("the active surface generates");
         assert!(
@@ -1217,7 +1151,8 @@ include!("included.rs");
             "#[boltffi::export]\npub fn included_mul(a: i32, b: i32) -> i32 { a * b }\n",
         )
         .expect("write included source");
-        let source = BindingMetadataBuild::new(fixture.manifest())
+        let source = fixture
+            .metadata_build()
             .read_source()
             .expect("valid Rust must compile with capture");
         let unsupported = source
@@ -1234,7 +1169,8 @@ include!("included.rs");
             unsupported, 0,
             "every invocation is captured where it expands"
         );
-        let swift = crate::generate::Generation::new(fixture.manifest())
+        let swift = fixture
+            .generation()
             .render(crate::target::Target::Swift)
             .expect("generated and included exports generate")
             .files()
@@ -1259,7 +1195,7 @@ include!("included.rs");
             ),
             (
                 "doubled",
-                "boltffi_method_record_16metadata_fixture5Point7doubled",
+                "boltffi_method_data_16metadata_fixture5Point7doubled",
             ),
         ] {
             assert!(swift.contains(name), "`{name}` is declared");
@@ -1282,8 +1218,8 @@ include!("included.rs");
             .iter()
             .map(|arg| (*arg).to_owned())
             .collect::<Vec<_>>();
-        let swift = crate::generate::Generation::new(fixture.manifest())
-            .cargo_args(cargo_args.clone())
+        let swift = fixture
+            .generation_with(&cargo_args)
             .render(crate::target::Target::Swift)
             .expect("fixture generates")
             .files()
@@ -1299,6 +1235,7 @@ include!("included.rs");
         };
         for (name, symbol) in present {
             assert!(swift.contains(name), "`{name}` is declared");
+            assert!(swift.contains(symbol), "`{symbol}` is called");
             assert!(exported(symbol), "`{symbol}` is exported");
         }
         for (name, symbol) in absent {
@@ -1308,7 +1245,7 @@ include!("included.rs");
     }
 
     #[test]
-    fn lanes_resolve_every_way_a_type_is_named() {
+    fn every_way_a_type_is_named_crosses() {
         if cfg!(miri) {
             return;
         }
@@ -1417,7 +1354,7 @@ pub fn type_id(value: r#type) -> u32 { value.id }
 pub fn stamp_value(stamp: clock::Stamp) -> i64 { stamp.0 }
 
 #[boltffi::export]
-pub fn positive_value(value: clock::Positive) -> u32 { value.get() }
+pub fn positive_value(value: std::num::NonZeroU32) -> u32 { value.get() }
 
 pub fn local_types() -> u32 {
     #[boltffi::data]
@@ -1450,11 +1387,11 @@ pub fn local_types() -> u32 {
                 ),
                 (
                     "func norm(",
-                    "boltffi_method_record_16metadata_fixture5Point4norm",
+                    "boltffi_method_data_16metadata_fixture10Coordinate4norm",
                 ),
                 (
                     "func locatedX(",
-                    "boltffi_method_record_16metadata_fixture5Point9located_x",
+                    "boltffi_method_data_16metadata_fixture7Located9located_x",
                 ),
                 (
                     "offsetX",
@@ -1650,7 +1587,8 @@ pub fn captured_value() -> u32 { 42 }
             },
             Dependency::Boltffi,
         );
-        let generated = crate::generate::Generation::new(fixture.manifest())
+        let generated = fixture
+            .generation()
             .render(crate::target::Target::Swift)
             .expect("a crate with one export generates");
         assert!(
@@ -1699,7 +1637,8 @@ pub fn captured_value() -> u32 { 42 }
         }
 
         let fixture = FixtureCrate::with_boltffi_macros();
-        let source = BindingMetadataBuild::new(fixture.manifest())
+        let source = fixture
+            .metadata_build()
             .read_source()
             .expect("fixture compiles");
         let artifacts = source
@@ -1737,7 +1676,8 @@ pub fn captured_value() -> u32 { 42 }
 
         let fixture = FixtureCrate::with_boltffi_macros();
 
-        let source = BindingMetadataBuild::new(fixture.manifest())
+        let source = fixture
+            .metadata_build()
             .read_source()
             .expect("cargo source metadata read");
 
@@ -1988,7 +1928,8 @@ pub fn captured_value() -> u32 { 42 }
 
         let fixture = FixtureCrate::with_boltffi_macros();
 
-        let source = BindingMetadataBuild::new(fixture.manifest())
+        let source = fixture
+            .metadata_build()
             .read_source()
             .expect("cargo source metadata read");
         let contract =
@@ -2002,8 +1943,10 @@ pub fn captured_value() -> u32 { 42 }
             .parent()
             .expect("fixture manifest has a directory")
             .join("src/lib.rs");
-        let scanned = boltffi_test_source::scan_source(&lib_rs, source.package.clone())
-            .expect("the test source harness reads the fixture source");
+        let scanned = boltffi_testing::compiled(
+            boltffi_test_source::scan_source(&lib_rs, source.package.clone())
+                .expect("the test source harness reads the fixture source"),
+        );
         let expected = boltffi_binding::lower::<Native>(&scanned).expect("scanned contract lowers");
 
         assert_eq!(
@@ -2031,7 +1974,8 @@ pub fn captured_value() -> u32 { 42 }
 
         let fixture = FixtureCrate::with_class_methods_block();
 
-        let source = BindingMetadataBuild::new(fixture.manifest())
+        let source = fixture
+            .metadata_build()
             .read_source()
             .expect("cargo source metadata read");
         let contract =
@@ -2054,11 +1998,11 @@ pub fn captured_value() -> u32 { 42 }
                 "metadata_fixture::Session::label",
                 "metadata_fixture::Session::new",
                 "metadata_fixture::Session::shift",
-                "metadata_fixture::Session::width",
+                "metadata_fixture::Desk::width",
                 "metadata_fixture::Session::restored",
                 "metadata_fixture::Session::reset",
             ],
-            "blocks merge by module, then by member names, whichever side of the struct they sit"
+            "blocks merge by module, then by member names, whichever side of the struct they sit, and a block naming the class through an alias names its members that way"
         );
         assert_eq!(
             contract.classes[0].thread_safety,
@@ -2110,7 +2054,8 @@ pub fn captured_value() -> u32 { 42 }
 
         let fixture = FixtureCrate::with_boltffi_macros();
 
-        let source = BindingMetadataBuild::new(fixture.manifest())
+        let source = fixture
+            .metadata_build()
             .target("wasm32-unknown-unknown")
             .read_source()
             .expect("wasm32 source metadata read");
@@ -2151,7 +2096,7 @@ pub fn captured_value() -> u32 { 42 }
 
         let fixture = FixtureCrate::with_boltffi_macros();
 
-        let bindings = source_bindings(BindingMetadataBuild::new(fixture.manifest()));
+        let bindings = source_bindings(fixture.metadata_build());
         assert_eq!(
             bindings.package().name().as_path_string(),
             "metadata_fixture"
@@ -2182,7 +2127,8 @@ pub fn captured_value() -> u32 { 42 }
         }
 
         let fixture = NestedWorkspaceFixture::with_inherited_dependency();
-        let source = BindingMetadataBuild::new(fixture.manifest())
+        let source = fixture
+            .metadata_build()
             .read_source()
             .expect("nested workspace source records read");
 
@@ -2199,7 +2145,8 @@ pub fn captured_value() -> u32 { 42 }
         let fixture = FixtureCrate::with_feature_gated_boltffi_macros();
 
         let bindings = source_bindings(
-            BindingMetadataBuild::new(fixture.manifest())
+            fixture
+                .metadata_build()
                 .cargo_args(["--features".to_owned(), "native-ffi".to_owned()]),
         );
         assert_eq!(
@@ -2228,7 +2175,8 @@ pub fn captured_value() -> u32 { 42 }
 
         let fixture = FixtureCrate::without_metadata();
 
-        let error = crate::generate::Generation::new(fixture.manifest())
+        let error = fixture
+            .generation()
             .render(crate::target::Target::Swift)
             .expect_err("source records are required");
 
@@ -2351,6 +2299,30 @@ pub fn view() -> CoreFfi {
             self.manifest.clone()
         }
 
+        fn metadata_build(&self) -> BindingMetadataBuild {
+            BindingMetadataBuild::new(self.manifest()).cargo_args(self.cargo_args(&[]))
+        }
+
+        fn generation(&self) -> crate::generate::Generation {
+            self.generation_with(&[])
+        }
+
+        fn generation_with(&self, cargo_args: &[String]) -> crate::generate::Generation {
+            crate::generate::Generation::new(self.manifest())
+                .cargo_args(self.cargo_args(cargo_args))
+        }
+
+        fn cargo_args(&self, cargo_args: &[String]) -> Vec<String> {
+            let records_target = self.root.join("records-target");
+            [
+                "--target-dir".to_owned(),
+                records_target.display().to_string(),
+            ]
+            .into_iter()
+            .chain(cargo_args.iter().cloned())
+            .collect()
+        }
+
         fn ordinary_library(&self, cargo_args: &[String]) -> PathBuf {
             let target_dir = self.root.join("ordinary-target");
             let host = host_target(None, &[]).expect("cargo names its host");
@@ -2411,7 +2383,7 @@ pub fn view() -> CoreFfi {
                 Source::with_source_record_static(
                     "metadata_nested_fixture",
                     &[],
-                    b"{}",
+                    &[b"{}"],
                     "pub fn exported() -> u32 { nested_dependency::value() }\n",
                 )
                 .into_string(),
@@ -2589,7 +2561,7 @@ pub mod clock {
     );
 
     #[boltffi::export]
-    pub fn range_width(span: ByteSpan) -> u32 {
+    pub fn range_width(span: Range<u32>) -> u32 {
         span.end - span.start
     }
 
@@ -2844,7 +2816,7 @@ pub mod aliased {
             Self::with_source_record_static(
                 "metadata_fixture",
                 &[r#"{"id":"metadata_dependency::Point"}"#],
-                &json,
+                &[&json],
                 "pub fn exported() -> u32 { metadata_dependency::value() }\n",
             )
         }
@@ -2853,7 +2825,7 @@ pub mod aliased {
             Self::with_source_record_static(
                 "metadata_dependency",
                 &[],
-                &point_record(&["x"]),
+                &[&point_record(&["x"]), &point_crossing()],
                 "pub fn value() -> u32 { 7 }\n",
             )
         }
@@ -2863,7 +2835,7 @@ pub mod aliased {
                 let record = Self::with_source_record_static(
                     "metadata_dependency",
                     &[],
-                    &point_record(fields),
+                    &[&point_record(fields)],
                     "",
                 );
                 format!("#[cfg({cfg})]\n{}", record.into_string())
@@ -2880,20 +2852,27 @@ pub mod aliased {
         fn with_source_record_static(
             module: &str,
             slots: &[&str],
-            json: &[u8],
+            fragments: &[&[u8]],
             body: &str,
         ) -> Self {
-            let record_bytes = source_record_bytes(module, "0.0.0", module, slots, json);
-            let length = record_bytes.len();
-            let bytes = record_bytes
+            let statics = fragments
                 .iter()
-                .map(u8::to_string)
-                .collect::<Vec<_>>()
-                .join(", ");
+                .enumerate()
+                .map(|(index, json)| {
+                    let record_bytes = source_record_bytes(module, "0.0.0", module, slots, json);
+                    let length = record_bytes.len();
+                    let bytes = record_bytes
+                        .iter()
+                        .map(u8::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(
+                        "#[cfg_attr(target_vendor = \"apple\", unsafe(link_section = \"__DATA,__boltffisrc\"))]\n#[cfg_attr(not(target_vendor = \"apple\"), unsafe(link_section = \".boltffisrc\"))]\n#[used]\nstatic BOLTFFI_SOURCE_{index}: [u8; {length}] = [{bytes}];\n"
+                    )
+                })
+                .collect::<String>();
             Self {
-                code: format!(
-                    "#[cfg_attr(target_vendor = \"apple\", unsafe(link_section = \"__DATA,__boltffisrc\"))]\n#[cfg_attr(not(target_vendor = \"apple\"), unsafe(link_section = \".boltffisrc\"))]\n#[used]\nstatic BOLTFFI_SOURCE: [u8; {length}] = [{bytes}];\n{body}"
-                ),
+                code: format!("{statics}{body}"),
             }
         }
 
@@ -2918,6 +2897,18 @@ pub mod aliased {
             .collect();
         serde_json::to_vec(&boltffi_binding::SourceFragment::Record(record))
             .expect("record fragment serializes")
+    }
+
+    fn point_crossing() -> Vec<u8> {
+        serde_json::to_vec(&boltffi_binding::SourceFragment::RecordCrossing {
+            record: boltffi_ast::RecordId::new("$self::Point"),
+            compiled: boltffi_ast::CompiledRecord::Memory(boltffi_ast::RecordMemory {
+                size: 8,
+                alignment: 8,
+                offsets: vec![0],
+            }),
+        })
+        .expect("record crossing fragment serializes")
     }
 
     fn source_name(spelling: &str) -> boltffi_ast::SourceName {

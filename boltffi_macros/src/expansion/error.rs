@@ -20,6 +20,8 @@ pub enum Error {
 
     UnsupportedExpansion(&'static str),
 
+    UnmatchedCrossing(String),
+
     Unsupported(&'static str),
 
     Located(Box<Error>, SourceLocation),
@@ -75,6 +77,7 @@ impl fmt::Display for Error {
             }
             Self::SourceSyntaxMismatch(message) => formatter.write_str(message),
             Self::UnsupportedExpansion(kind) => write!(formatter, "unsupported expansion: {kind}"),
+            Self::UnmatchedCrossing(message) => formatter.write_str(message),
             Self::Unsupported(message) => formatter.write_str(message),
             Self::Located(error, _) => error.fmt(formatter),
         }

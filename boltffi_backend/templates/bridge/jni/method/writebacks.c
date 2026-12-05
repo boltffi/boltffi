@@ -1,5 +1,5 @@
 {%- for parameter in method.record_buffers %}
-{%- if let Some(writeback) = parameter.writeback %}
-    memcpy({{ parameter.pointer }}, &{{ writeback.local }}, sizeof({{ writeback.c_type }}));
+{%- if parameter.mutated %}
+    memcpy({{ parameter.pointer }}, &{{ parameter.local }}, sizeof({{ parameter.c_type }}));
 {%- endif %}
 {%- endfor %}

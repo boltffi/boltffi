@@ -130,5 +130,5 @@ public func install(callback: @escaping () -> Listener) {
         guard let context = context else { return }
         Unmanaged<BoltFFIClosureBox<() -> Listener>>.fromOpaque(context).release()
     }
-    boltffi_function_4demo7install(boltffiCallbackCall, boltffiCallbackContext, boltffiCallbackRelease)
+    boltffi_function_4demo7install(FfiClosure_ToBoxDemoListener(call: boltffiCallbackCall, context: boltffiCallbackContext, release: boltffiCallbackRelease))
 }

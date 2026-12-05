@@ -32,6 +32,10 @@
 {% include "bridge/jni/source/direct_buffers.c" %}
 {%- endif %}
 
+{%- if options.len() > 0 %}
+{% include "bridge/jni/source/options.c" %}
+{%- endif %}
+
 {%- if uses_callback_handles %}
 {% include "bridge/jni/callback.c" %}
 {%- endif %}
@@ -53,11 +57,11 @@
 {%- endif %}
 
 {%- for invoker in callback_completions %}
+{%- if let Some(fallible) = invoker.fallible %}
+{% include "bridge/jni/callback_completion_fallible.c" %}
+{%- else %}
 {% include "bridge/jni/callback_completion.c" %}
-{%- endfor %}
-
-{%- for writer in success_out_writers %}
-{% include "bridge/jni/success_out.c" %}
+{%- endif %}
 {%- endfor %}
 
 {%- if uses_lifecycle %}
