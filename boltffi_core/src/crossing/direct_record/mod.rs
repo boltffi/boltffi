@@ -1,5 +1,7 @@
 use core::marker::PhantomData;
 
+use super::{Crossing, LendingRef};
+
 #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
 mod native;
 #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
@@ -16,6 +18,21 @@ pub use layout::{FieldLayout, MemoryLayout, Repr};
 /// its bytes through a pointer into linear memory, which carries no
 /// alignment promise, so the bytes are read and written unaligned.
 pub struct DirectRecord<Record>(PhantomData<Record>);
+
+unsafe impl<Record: DeclaredRecord + Copy> LendingRef for DirectRecord<Record> {
+    type Lent = <Self as Crossing>::Lent;
+    type OutOfRustParam = <Self as Crossing>::OutOfRustParam;
+
+    #[inline(always)]
+    fn lend(value: &Record) -> Self::Lent {
+        <Self as Crossing>::lend(*value)
+    }
+
+    #[inline(always)]
+    fn lent_param(lent: &Self::Lent) -> Self::OutOfRustParam {
+        <Self as Crossing>::lent_param(lent)
+    }
+}
 
 /// A record `#[data]` declares, and whether it crosses as its own memory.
 ///

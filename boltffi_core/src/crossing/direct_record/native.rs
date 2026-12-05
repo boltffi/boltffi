@@ -1,6 +1,6 @@
 use core::ptr::NonNull;
 
-use super::super::{Crossing, CrossingMut, CrossingRef, LendingRef, Rejected, present};
+use super::super::{Crossing, CrossingMut, CrossingRef, Rejected, present};
 use super::{DeclaredRecord, DirectRecord};
 
 unsafe impl<Record: DeclaredRecord + Copy> Crossing for DirectRecord<Record> {
@@ -56,21 +56,6 @@ unsafe impl<Record: DeclaredRecord + Copy> CrossingRef for DirectRecord<Record> 
     #[inline(always)]
     fn borrow(held: &NonNull<Record>) -> &Record {
         unsafe { held.as_ref() }
-    }
-}
-
-unsafe impl<Record: DeclaredRecord + Copy> LendingRef for DirectRecord<Record> {
-    type Lent = <Self as Crossing>::Lent;
-    type OutOfRustParam = <Self as Crossing>::OutOfRustParam;
-
-    #[inline(always)]
-    fn lend(value: &Record) -> Self::Lent {
-        <Self as Crossing>::lend(*value)
-    }
-
-    #[inline(always)]
-    fn lent_param(lent: &Self::Lent) -> Self::OutOfRustParam {
-        <Self as Crossing>::lent_param(lent)
     }
 }
 

@@ -1,4 +1,4 @@
-use super::super::{Crossing, CrossingMut, CrossingRef, LendingRef, Rejected};
+use super::super::{Crossing, CrossingMut, CrossingRef, Rejected};
 use super::{DeclaredRecord, DirectRecord};
 
 unsafe impl<Record: DeclaredRecord + Copy> Crossing for DirectRecord<Record> {
@@ -57,21 +57,6 @@ unsafe impl<Record: DeclaredRecord + Copy> CrossingRef for DirectRecord<Record> 
     #[inline(always)]
     fn borrow(held: &Record) -> &Record {
         held
-    }
-}
-
-unsafe impl<Record: DeclaredRecord + Copy> LendingRef for DirectRecord<Record> {
-    type Lent = <Self as Crossing>::Lent;
-    type OutOfRustParam = <Self as Crossing>::OutOfRustParam;
-
-    #[inline(always)]
-    fn lend(value: &Record) -> Self::Lent {
-        <Self as Crossing>::lend(*value)
-    }
-
-    #[inline(always)]
-    fn lent_param(lent: &Self::Lent) -> Self::OutOfRustParam {
-        <Self as Crossing>::lent_param(lent)
     }
 }
 
