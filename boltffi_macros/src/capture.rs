@@ -236,6 +236,7 @@ pub(crate) fn scaffolding_tokens() -> TokenStream {
     });
     quote! {
         #[doc(hidden)]
+        #[allow(clippy::empty_enums)]
         pub enum BoltffiScaffolding {}
         #linkage
         #store
