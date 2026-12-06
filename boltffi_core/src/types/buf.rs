@@ -1,4 +1,4 @@
-use crate::wire::{WireBuffer, WireEncode};
+use crate::wire::{self, WireEncode};
 use core::mem::{self, ManuallyDrop};
 
 #[repr(C)]
@@ -36,7 +36,7 @@ impl FfiBuf {
     }
 
     pub fn wire_encode<V: WireEncode<Home>, Home>(value: &V) -> Self {
-        Self::from_vec(WireBuffer::new(value).into_bytes())
+        Self::from_vec(wire::encode(value))
     }
 
     pub fn wire_encode_owned_string(value: impl Into<String>) -> Self {
@@ -49,10 +49,6 @@ impl FfiBuf {
 
     pub fn len(&self) -> usize {
         self.len
-    }
-
-    pub fn cap(&self) -> usize {
-        self.cap
     }
 
     pub fn align(&self) -> usize {

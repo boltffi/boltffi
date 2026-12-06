@@ -2,7 +2,6 @@ mod buffer;
 mod constants;
 mod decode;
 mod encode;
-mod shape;
 #[cfg(any(feature = "duration", feature = "system-time"))]
 mod temporal;
 
