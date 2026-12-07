@@ -92,6 +92,10 @@ impl LowerError {
         Self::new(LowerErrorKind::InvalidConstantValue(id.to_string()))
     }
 
+    pub(crate) fn mismatched_default(expected: String) -> Self {
+        Self::new(LowerErrorKind::MismatchedDefault(expected))
+    }
+
     pub(crate) fn unknown_stream(id: impl fmt::Display) -> Self {
         Self::new(LowerErrorKind::UnknownStream(id.to_string()))
     }
@@ -197,6 +201,12 @@ impl fmt::Display for LowerError {
                 "a `&mut self` method needs `#[export(single_threaded)]` on its class's struct or \
                  enum, since a thread-safe class can be borrowed from many threads at once",
             ),
+            LowerErrorKind::UnsupportedType(
+                UnsupportedType::MutableClassParameterRequiresUnsafeSingleThreaded,
+            ) => formatter.write_str(
+                "a `&mut` class parameter needs `#[export(single_threaded)]` on the class's struct \
+                 or enum, since a thread-safe class can be borrowed from many threads at once",
+            ),
             LowerErrorKind::UnsupportedType(UnsupportedType::InvalidCallbackReceiver) => formatter
                 .write_str(
                     "a callback trait method must take `&self`, the only receiver a foreign \
@@ -283,6 +293,10 @@ impl fmt::Display for LowerError {
                     "constant `{constant}` value does not match its declared type"
                 )
             }
+            LowerErrorKind::MismatchedDefault(expected) => write!(
+                formatter,
+                "this default doesn't fit its type, which takes {expected}"
+            ),
             LowerErrorKind::UnknownStream(stream) => {
                 write!(formatter, "unknown stream id `{stream}`")
             }
@@ -355,6 +369,8 @@ pub enum LowerErrorKind {
     UnknownConstant(String),
     /// A constant literal cannot inhabit its declared type.
     InvalidConstantValue(String),
+    /// A literal default does not fit its type, which takes the literal named.
+    MismatchedDefault(String),
     /// A stream reference could not be resolved inside the source contract.
     UnknownStream(String),
     /// A free function reference could not be resolved inside the source contract.
@@ -454,6 +470,9 @@ pub enum UnsupportedType {
     /// single-threaded because `Send + Sync` does not make concurrent mutable
     /// borrows sound.
     MutableClassReceiverRequiresUnsafeSingleThreaded,
+    /// A `&mut` class parameter needs the class to be exported as unsafe
+    /// single-threaded for the same reason as a mutable receiver.
+    MutableClassParameterRequiresUnsafeSingleThreaded,
     /// An inline closure appeared inside a value-shaped position
     /// (record field, vec element, tuple element, map key or value,
     /// `Option` inner, ...). Closures cross at callable parameter
@@ -490,6 +509,9 @@ impl fmt::Display for UnsupportedType {
             Self::OwnedClassReceiver => "owned class receiver",
             Self::MutableClassReceiverRequiresUnsafeSingleThreaded => {
                 "mutable class receiver without unsafe single-threaded export"
+            }
+            Self::MutableClassParameterRequiresUnsafeSingleThreaded => {
+                "mutable class parameter without unsafe single-threaded export"
             }
             Self::ClosureInValuePosition => "closure in a value-shaped position",
             Self::OpaqueRustContainer => "opaque Rust pointer container",

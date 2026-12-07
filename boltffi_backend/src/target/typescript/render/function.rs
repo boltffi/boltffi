@@ -2051,11 +2051,11 @@ impl<'plan> ReturnPlanRender<'plan, Wasm32, boltffi_binding::OutOfRust> for Retu
                     Name::new(enumeration.name()).type_name(),
                     primitive.byte_size::<Wasm32>().get(),
                     |reader| {
-                        vec![Statement::return_value(Expression::call(
-                            reader,
-                            read,
-                            ArgumentList::default(),
-                        ))]
+                        vec![Statement::return_value(
+                            scalar
+                                .lift(Expression::call(reader, read, ArgumentList::default()))
+                                .cast(Name::new(enumeration.name()).type_name()),
+                        )]
                     },
                 ))
             }
