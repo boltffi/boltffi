@@ -1,7 +1,7 @@
 use askama::Template;
 use boltffi_binding::{
     CStyleEnumDecl, CStyleVariantDecl, DataEnumDecl, DataVariantDecl, DataVariantPayload,
-    EncodedFieldDecl, EnumDecl, ExportedMethodDecl, FieldKey, Native, NativeSymbol,
+    EncodedFieldDecl, EnumDecl, FieldKey, MethodDecl, Native, NativeSymbol,
 };
 
 use crate::{
@@ -302,7 +302,7 @@ impl Enumeration {
     }
 
     fn methods(
-        methods: &[ExportedMethodDecl<Native, NativeSymbol>],
+        methods: &[MethodDecl<Native, NativeSymbol>],
         receiver: Option<Receiver>,
         bridge: &CBridgeContract,
         context: &RenderContext<Native>,

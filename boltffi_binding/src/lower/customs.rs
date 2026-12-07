@@ -110,9 +110,9 @@ mod tests {
 
     use crate::lower::{LowerError, LowerErrorKind, UnsupportedType, lower};
     use crate::{
-        Bindings, CanonicalName, CodecNode, CustomTypeDecl, CustomTypeId, Decl, DefaultValue,
-        DirectValueType, Native, ParamPlan, Primitive as BindingPrimitive, Receive, RecordDecl,
-        RecordId, ReturnPlan, SurfaceLower, TypeRef, Wasm32,
+        Bindings, CanonicalName, CodecNode, Crossing, CustomTypeDecl, CustomTypeId, Decl,
+        DefaultValue, DirectValueType, Native, Primitive as BindingPrimitive, Receive, RecordDecl,
+        RecordId, SurfaceLower, TypeRef, Wasm32,
     };
 
     fn package() -> SourceContract {
@@ -165,7 +165,7 @@ mod tests {
             .expect("contract should lower")
     }
 
-    fn open_callable(bindings: &Bindings<Native>) -> &crate::ExportedCallable<Native> {
+    fn open_callable(bindings: &Bindings<Native>) -> &crate::Signature<Native> {
         bindings
             .decls()
             .iter()
@@ -356,23 +356,23 @@ mod tests {
         let callable = open_callable(&bindings);
 
         assert_eq!(
-            callable.params()[0].as_value().unwrap(),
-            &ParamPlan::Custom {
+            callable.params()[0].crossing(),
+            &Crossing::Custom {
                 id: CustomTypeId::from_raw(0),
-                representation: Box::new(ParamPlan::Direct {
-                    ty: DirectValueType::primitive(BindingPrimitive::U64),
-                    receive: Receive::ByValue,
-                }),
+                representation: Box::new(Crossing::Direct(DirectValueType::primitive(
+                    BindingPrimitive::U64
+                ))),
             }
         );
+        assert_eq!(callable.params()[0].receive(), Receive::ByValue);
         assert_eq!(
-            callable.returns().plan(),
-            &ReturnPlan::Custom {
+            callable.returns(),
+            Some(&Crossing::Custom {
                 id: CustomTypeId::from_raw(0),
-                representation: Box::new(ReturnPlan::DirectViaReturnSlot {
-                    ty: DirectValueType::primitive(BindingPrimitive::U64),
-                }),
-            }
+                representation: Box::new(Crossing::Direct(DirectValueType::primitive(
+                    BindingPrimitive::U64
+                ))),
+            })
         );
     }
 
@@ -381,10 +381,11 @@ mod tests {
         let bindings = open_function(TypeExpr::Primitive(Primitive::U64), ParameterPassing::Ref);
         let callable = open_callable(&bindings);
 
-        match callable.params()[0].as_value().unwrap() {
-            ParamPlan::Encoded { codec, receive, .. } => {
-                assert_eq!(*receive, Receive::ByRef);
-                assert!(matches!(codec.root(), CodecNode::Custom { .. }));
+        let param = &callable.params()[0];
+        assert_eq!(param.receive(), Receive::ByRef);
+        match param.crossing().resolved() {
+            Crossing::Encoded(encoded) => {
+                assert!(matches!(encoded.write().root(), CodecNode::Custom { .. }));
             }
             other => panic!("expected an encoded custom parameter, got {other:?}"),
         }
@@ -398,10 +399,11 @@ mod tests {
         );
         let callable = open_callable(&bindings);
 
-        match callable.params()[0].as_value().unwrap() {
-            ParamPlan::Encoded { codec, receive, .. } => {
-                assert_eq!(*receive, Receive::ByMutRef);
-                assert!(matches!(codec.root(), CodecNode::Custom { .. }));
+        let param = &callable.params()[0];
+        assert_eq!(param.receive(), Receive::ByMutRef);
+        match param.crossing().resolved() {
+            Crossing::Encoded(encoded) => {
+                assert!(matches!(encoded.write().root(), CodecNode::Custom { .. }));
             }
             other => panic!("expected an encoded custom parameter, got {other:?}"),
         }
@@ -412,9 +414,9 @@ mod tests {
         let bindings = open_function(TypeExpr::String, ParameterPassing::Value);
         let callable = open_callable(&bindings);
 
-        match callable.params()[0].as_value().unwrap() {
-            ParamPlan::Encoded { codec, .. } => assert_eq!(
-                codec.root(),
+        match callable.params()[0].crossing() {
+            Crossing::Encoded(encoded) => assert_eq!(
+                encoded.write().root(),
                 &CodecNode::Custom {
                     id: CustomTypeId::from_raw(0),
                     representation: Box::new(CodecNode::String),
@@ -423,11 +425,8 @@ mod tests {
             other => panic!("expected an encoded custom parameter, got {other:?}"),
         }
         assert!(matches!(
-            callable.returns().plan(),
-            ReturnPlan::EncodedViaReturnSlot {
-                ty: TypeRef::Custom(_),
-                ..
-            }
+            callable.returns(),
+            Some(Crossing::Encoded(encoded)) if matches!(encoded.ty(), TypeRef::Custom(_))
         ));
     }
 

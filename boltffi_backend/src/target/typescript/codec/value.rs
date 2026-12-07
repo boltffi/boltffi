@@ -53,9 +53,7 @@ impl ValueExpression {
         let defaulted_root = matches!(self.value.root(), ValueRoot::SelfValue);
         let root = match self.value.root() {
             ValueRoot::SelfValue => self.current,
-            ValueRoot::Named(name) | ValueRoot::Local(name) => {
-                Expression::identifier(Name::new(name).identifier()?)
-            }
+            ValueRoot::Named(name) => Expression::identifier(Name::new(name).identifier()?),
             ValueRoot::Binder(binder) => Expression::identifier(Self::binder(*binder)?),
         };
         self.value

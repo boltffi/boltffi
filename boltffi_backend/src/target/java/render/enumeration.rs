@@ -309,7 +309,7 @@ impl CStyle {
             calls: ValueCalls::from_declarations(
                 enumeration.initializers(),
                 enumeration.methods(),
-                ValueReceiver::DirectEnum(name),
+                ValueReceiver::DirectEnum,
                 AssociatedCallContext::nested(bridge, native_owner, package, version, context),
             )?,
             doc: enumeration.meta().doc().map(Javadoc::new),

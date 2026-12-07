@@ -1,9 +1,10 @@
-{%- if method.returns_void %}
+{%- match method.returns().success() %}
+{%- when NativeReturn::Void %}
     return;
-{%- else if method.returns_bytes %}
+{%- when NativeReturn::Bytes %}
     return boltffi_jni_buffer_to_byte_array(env, __boltffi_result);
-{%- else if method.returns_record %}
+{%- when NativeReturn::Record(_) %}
     return boltffi_jni_record_to_byte_array(env, &__boltffi_result, (uintptr_t)sizeof(__boltffi_result));
 {%- else %}
-    return {{ method.return_value }};
-{%- endif %}
+    return {{ method.returned()? }};
+{%- endmatch %}

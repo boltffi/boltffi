@@ -15,7 +15,7 @@ use boltffi_ast::{SourceContract, StreamDef as SourceStream, TypeExpr};
 
 use crate::{
     ByteSize, CanonicalName, DirectValueType, Primitive as BindingPrimitive, ReadPlan, StreamDecl,
-    StreamDeclParts, StreamItemPlan, StreamMode, StreamProtocol, ValueRef,
+    StreamDeclParts, StreamItemPlan, StreamMode, StreamProtocol,
 };
 
 use super::{
@@ -148,7 +148,7 @@ fn encoded_item<S: SurfaceLower>(
     type_expr: &TypeExpr,
 ) -> Result<StreamItemPlan<S>, LowerError> {
     let ty = types::lower(ids, type_expr)?;
-    let root = codecs::node(index, ids, type_expr, ValueRef::self_value())?;
+    let root = codecs::node(index, ids, type_expr)?;
     Ok(StreamItemPlan::Encoded {
         ty,
         read: ReadPlan::new(root),

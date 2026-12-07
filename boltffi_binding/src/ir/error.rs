@@ -1,11 +1,11 @@
 use std::{error::Error, fmt};
 
-use crate::{ContractVersion, DeclarationId, DeclarationShape, SymbolId};
+use crate::{DeclarationId, DeclarationShape, SymbolId};
 
 /// A reason a binding contract could not be exposed.
 ///
-/// Returned only at construction boundaries: deserialization, symbol-table
-/// building, validation. Once a [`Bindings`](crate::Bindings) value is
+/// Returned only at construction boundaries: symbol-table building and
+/// validation. Once a [`Bindings`](crate::Bindings) value is
 /// held, the failures listed in [`BindingErrorKind`] cannot occur.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct BindingError {
@@ -27,14 +27,6 @@ impl BindingError {
 impl fmt::Display for BindingError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.kind {
-            BindingErrorKind::UnsupportedVersion { actual, current } => write!(
-                formatter,
-                "binding contract version {}.{} cannot be read by {}.{}",
-                actual.major(),
-                actual.minor(),
-                current.major(),
-                current.minor()
-            ),
             BindingErrorKind::DuplicateDeclarationId(id) => {
                 write!(formatter, "duplicate declaration id {id:?}")
             }
@@ -100,13 +92,6 @@ impl Error for BindingError {}
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum BindingErrorKind {
-    /// The contract was written with a schema this crate cannot read.
-    UnsupportedVersion {
-        /// Version found in the serialized contract.
-        actual: ContractVersion,
-        /// Highest version this crate understands.
-        current: ContractVersion,
-    },
     /// Two top-level declarations share the same id.
     DuplicateDeclarationId(DeclarationId),
     /// A requested declaration id is not present in the contract.

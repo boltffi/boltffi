@@ -4,8 +4,8 @@ use boltffi_ast::{
 
 use crate::{
     CStyleEnumDecl, CStyleVariantDecl, CanonicalName, DataEnumDecl, DataVariantDecl,
-    DataVariantPayload, EncodedFieldDecl, EnumDecl, ExportedMethodDecl, FieldKey, InitializerDecl,
-    IntegerRepr, IntegerValue, NativeSymbol, ValueRef, VariantTag,
+    DataVariantPayload, EncodedFieldDecl, EnumDecl, FieldKey, InitializerDecl, IntegerRepr,
+    IntegerValue, MethodDecl, NativeSymbol, ValueRef, VariantTag,
 };
 
 use super::{
@@ -81,7 +81,7 @@ fn lower_c_style<S: SurfaceLower>(
     ids: &DeclarationIds,
     enumeration: &SourceEnum,
     initializers: Vec<InitializerDecl<S>>,
-    enum_methods: Vec<ExportedMethodDecl<S, NativeSymbol>>,
+    enum_methods: Vec<MethodDecl<S, NativeSymbol>>,
 ) -> Result<CStyleEnumDecl<S>, LowerError> {
     Ok(CStyleEnumDecl::new(
         ids.enumeration(&enumeration.id)?,
@@ -109,7 +109,7 @@ fn lower_data<S: SurfaceLower>(
     ids: &DeclarationIds,
     enumeration: &SourceEnum,
     initializers: Vec<InitializerDecl<S>>,
-    enum_methods: Vec<ExportedMethodDecl<S, NativeSymbol>>,
+    enum_methods: Vec<MethodDecl<S, NativeSymbol>>,
 ) -> Result<DataEnumDecl<S>, LowerError> {
     let variants = if index.is_shallow(enumeration.id.as_str()) {
         Vec::new()
@@ -240,12 +240,12 @@ mod tests {
 
     use crate::lower::lower;
     use crate::{
-        BindingErrorKind, Bindings, CStyleEnumDecl, CanonicalName, CodecNode, DataEnumDecl,
-        DataVariantPayload, Decl, DefaultValue, DirectValueType, EncodedFieldDecl, EnumDecl,
-        EnumId, ErrorDecl, ExecutionDecl, ExportedMethodDecl, FieldKey, InitializerDecl,
-        IntegerRepr, IntegerValue, LowerError, LowerErrorKind, Native, NativeSymbol, OutOfRust,
-        ParamPlan, Primitive as BindingPrimitive, ReadPlan, Receive, RecordId, ReturnPlan,
-        SurfaceLower, TypeRef, ValueRef, Wasm32, native, wasm32,
+        BindingErrorKind, Bindings, CStyleEnumDecl, CanonicalName, CodecNode, Crossing,
+        DataEnumDecl, DataVariantPayload, Decl, DefaultValue, DirectValueType, Encoded,
+        EncodedFieldDecl, EnumDecl, EnumId, FieldKey, InitializerDecl, IntegerRepr, IntegerValue,
+        LowerError, LowerErrorKind, MethodDecl, Native, NativeSymbol,
+        Primitive as BindingPrimitive, ReadPlan, Receive, RecordId, SurfaceLower, TypeRef,
+        ValueRef, Wasm32, native, wasm32,
     };
 
     fn package() -> SourceContract {
@@ -450,7 +450,7 @@ mod tests {
     fn enum_methods_at<S: SurfaceLower>(
         bindings: &Bindings<S>,
         index: usize,
-    ) -> &[ExportedMethodDecl<S, NativeSymbol>] {
+    ) -> &[MethodDecl<S, NativeSymbol>] {
         enum_decl_at(bindings, index).methods()
     }
 
@@ -461,9 +461,7 @@ mod tests {
         enum_decl_at(bindings, index).initializers()
     }
 
-    fn only_method<S: SurfaceLower>(
-        bindings: &Bindings<S>,
-    ) -> &ExportedMethodDecl<S, NativeSymbol> {
+    fn only_method<S: SurfaceLower>(bindings: &Bindings<S>) -> &MethodDecl<S, NativeSymbol> {
         let methods = enum_methods_at(bindings, 0);
         assert_eq!(methods.len(), 1);
         &methods[0]
@@ -475,15 +473,11 @@ mod tests {
         &initializers[0]
     }
 
-    fn assert_encoded_string_error(error: &ErrorDecl<Native, OutOfRust>) {
+    fn assert_encoded_string_error(error: Option<&Encoded<Native>>) {
         match error {
-            ErrorDecl::EncodedViaReturnSlot {
-                ty,
-                codec,
-                shape: native::BufferShape::Buffer,
-            } => {
-                assert_eq!(ty, &TypeRef::String);
-                assert_eq!(codec.root(), &CodecNode::String);
+            Some(encoded) if encoded.shape() == native::BufferShape::Buffer => {
+                assert_eq!(encoded.ty(), &TypeRef::String);
+                assert_eq!(encoded.read().root(), &CodecNode::String);
             }
             other => panic!("expected encoded string error, got {other:?}"),
         }
@@ -734,10 +728,10 @@ mod tests {
         let method = only_method(&bindings);
 
         assert_eq!(
-            method.callable().returns().plan(),
-            &ReturnPlan::DirectViaReturnSlot {
-                ty: DirectValueType::Enum(EnumId::from_raw(0)),
-            }
+            method.callable().returns(),
+            Some(&Crossing::Direct(DirectValueType::Enum(EnumId::from_raw(
+                0
+            ))))
         );
     }
 
@@ -754,14 +748,17 @@ mod tests {
         ));
         let method = only_method(&bindings);
 
-        assert_eq!(
-            method.callable().returns().plan(),
-            &ReturnPlan::EncodedViaReturnSlot {
-                ty: TypeRef::Enum(EnumId::from_raw(0)),
-                codec: ReadPlan::new(CodecNode::DataEnum(EnumId::from_raw(0))),
-                shape: native::BufferShape::Buffer,
+        match method.callable().returns() {
+            Some(Crossing::Encoded(encoded)) => {
+                assert_eq!(encoded.ty(), &TypeRef::Enum(EnumId::from_raw(0)));
+                assert_eq!(
+                    encoded.read(),
+                    &ReadPlan::new(CodecNode::DataEnum(EnumId::from_raw(0)))
+                );
+                assert_eq!(encoded.shape(), native::BufferShape::Buffer);
             }
-        );
+            other => panic!("expected an encoded return, got {other:?}"),
+        }
     }
 
     #[test]
@@ -784,10 +781,10 @@ mod tests {
             "boltffi_init_data_4demo9Direction17default_direction"
         );
         assert_eq!(
-            initializer.callable().returns().plan(),
-            &ReturnPlan::DirectViaReturnSlot {
-                ty: DirectValueType::Enum(EnumId::from_raw(0)),
-            }
+            initializer.callable().returns(),
+            Some(&Crossing::Direct(DirectValueType::Enum(EnumId::from_raw(
+                0
+            ))))
         );
     }
 
@@ -809,10 +806,10 @@ mod tests {
 
         assert!(enum_methods_at(&bindings, 0).is_empty());
         assert_eq!(
-            initializer.callable().returns().plan(),
-            &ReturnPlan::DirectViaReturnSlot {
-                ty: DirectValueType::Enum(EnumId::from_raw(0)),
-            }
+            initializer.callable().returns(),
+            Some(&Crossing::Direct(DirectValueType::Enum(EnumId::from_raw(
+                0
+            ))))
         );
         assert_encoded_string_error(initializer.callable().error());
     }
@@ -834,14 +831,17 @@ mod tests {
         let initializer = only_initializer(&bindings);
 
         assert!(enum_methods_at(&bindings, 0).is_empty());
-        assert_eq!(
-            initializer.callable().returns().plan(),
-            &ReturnPlan::EncodedViaReturnSlot {
-                ty: TypeRef::Enum(EnumId::from_raw(0)),
-                codec: ReadPlan::new(CodecNode::DataEnum(EnumId::from_raw(0))),
-                shape: native::BufferShape::Buffer,
+        match initializer.callable().returns() {
+            Some(Crossing::Encoded(encoded)) => {
+                assert_eq!(encoded.ty(), &TypeRef::Enum(EnumId::from_raw(0)));
+                assert_eq!(
+                    encoded.read(),
+                    &ReadPlan::new(CodecNode::DataEnum(EnumId::from_raw(0)))
+                );
+                assert_eq!(encoded.shape(), native::BufferShape::Buffer);
             }
-        );
+            other => panic!("expected an encoded return, got {other:?}"),
+        }
         assert_encoded_string_error(initializer.callable().error());
     }
 
@@ -859,12 +859,10 @@ mod tests {
         let method = only_method(&bindings);
 
         assert_eq!(
-            method.callable().params()[0].as_value().unwrap(),
-            &ParamPlan::Direct {
-                ty: DirectValueType::Enum(EnumId::from_raw(0)),
-                receive: Receive::ByValue,
-            }
+            method.callable().params()[0].crossing(),
+            &Crossing::Direct(DirectValueType::Enum(EnumId::from_raw(0)))
         );
+        assert_eq!(method.callable().params()[0].receive(), Receive::ByValue);
     }
 
     #[test]
@@ -880,17 +878,13 @@ mod tests {
         ));
         let method = only_method(&bindings);
 
-        match method.callable().returns().plan() {
-            ReturnPlan::EncodedViaReturnSlot {
-                ty,
-                codec,
-                shape: native::BufferShape::Buffer,
-            } => {
+        match method.callable().returns() {
+            Some(Crossing::Encoded(encoded)) if encoded.shape() == native::BufferShape::Buffer => {
                 assert_eq!(
-                    ty,
+                    encoded.ty(),
                     &TypeRef::Sequence(Box::new(TypeRef::Enum(EnumId::from_raw(0))))
                 );
-                match codec.root() {
+                match encoded.read().root() {
                     CodecNode::Sequence { element, .. } => {
                         assert_eq!(
                             element.as_ref(),
@@ -917,7 +911,7 @@ mod tests {
             "boltffi_method_data_4demo9Direction7compute"
         );
         match method.callable().execution() {
-            ExecutionDecl::Asynchronous(native::AsyncProtocol::PollHandle {
+            Some(native::AsyncProtocol::PollHandle {
                 handle,
                 poll,
                 complete,
@@ -960,7 +954,7 @@ mod tests {
         let methods = enum_methods_at(&bindings, 0);
 
         match methods[0].callable().execution() {
-            ExecutionDecl::Asynchronous(wasm32::AsyncProtocol::PollHandle {
+            Some(wasm32::AsyncProtocol::PollHandle {
                 handle,
                 poll_sync,
                 complete,
@@ -1007,7 +1001,7 @@ mod tests {
             "boltffi_init_data_4demo9Direction5parse"
         );
         match initializer.callable().execution() {
-            ExecutionDecl::Asynchronous(native::AsyncProtocol::PollHandle {
+            Some(native::AsyncProtocol::PollHandle {
                 poll,
                 complete,
                 cancel,
@@ -1057,10 +1051,10 @@ mod tests {
         let method = only_method(&bindings);
 
         assert_eq!(
-            method.callable().returns().plan(),
-            &ReturnPlan::DirectViaReturnSlot {
-                ty: DirectValueType::Primitive(BindingPrimitive::I32),
-            }
+            method.callable().returns(),
+            Some(&Crossing::Direct(DirectValueType::Primitive(
+                BindingPrimitive::I32
+            )))
         );
         assert_encoded_string_error(method.callable().error());
     }
@@ -1078,16 +1072,16 @@ mod tests {
         ));
         let method = only_method(&bindings);
 
-        match method.callable().params()[0].as_value().unwrap() {
-            ParamPlan::Encoded {
-                ty,
-                codec,
-                shape: native::BufferShape::Span,
-                receive: Receive::ByValue,
-            } => {
-                assert_eq!(ty, &TypeRef::String);
-                assert_eq!(codec.root(), &CodecNode::String);
-                assert_eq!(codec.value(), &ValueRef::named(binding_name("label")));
+        let param = &method.callable().params()[0];
+        assert_eq!(param.receive(), Receive::ByValue);
+        match param.crossing() {
+            Crossing::Encoded(encoded) if encoded.shape() == native::BufferShape::Span => {
+                assert_eq!(encoded.ty(), &TypeRef::String);
+                assert_eq!(encoded.write().root(), &CodecNode::String);
+                assert_eq!(
+                    encoded.write().value(),
+                    &ValueRef::named(binding_name("label"))
+                );
             }
             other => panic!("expected encoded String param with native slice, got {other:?}"),
         }
@@ -1107,12 +1101,10 @@ mod tests {
         let method = only_method(&bindings);
 
         assert_eq!(
-            method.callable().params()[0].as_value().unwrap(),
-            &ParamPlan::Direct {
-                ty: DirectValueType::Primitive(BindingPrimitive::I32),
-                receive: Receive::ByRef,
-            }
+            method.callable().params()[0].crossing(),
+            &Crossing::Direct(DirectValueType::Primitive(BindingPrimitive::I32))
         );
+        assert_eq!(method.callable().params()[0].receive(), Receive::ByRef);
     }
 
     #[test]
@@ -1132,19 +1124,17 @@ mod tests {
         let method = only_method(&bindings);
 
         let callable = method.callable().params()[0]
+            .crossing()
             .as_closure()
-            .expect("expected ParamPlan::Closure on enum method")
+            .expect("expected a closure param on enum method")
             .invoke();
         let params = callable.params();
         assert_eq!(params.len(), 1);
         assert!(matches!(
-            params[0].as_value().unwrap(),
-            ParamPlan::Direct {
-                ty: DirectValueType::Primitive(BindingPrimitive::I32),
-                ..
-            }
+            params[0].crossing(),
+            Crossing::Direct(DirectValueType::Primitive(BindingPrimitive::I32))
         ));
-        assert!(matches!(callable.returns().plan(), ReturnPlan::Void));
+        assert_eq!(callable.returns(), None);
     }
 
     #[test]
@@ -1160,16 +1150,16 @@ mod tests {
         ));
         let method = only_method(&bindings);
 
-        match method.callable().params()[0].as_value().unwrap() {
-            ParamPlan::Encoded {
-                ty,
-                codec,
-                shape: wasm32::BufferShape::Span,
-                receive: Receive::ByValue,
-            } => {
-                assert_eq!(ty, &TypeRef::String);
-                assert_eq!(codec.root(), &CodecNode::Utf8String);
-                assert_eq!(codec.value(), &ValueRef::named(binding_name("label")));
+        let param = &method.callable().params()[0];
+        assert_eq!(param.receive(), Receive::ByValue);
+        match param.crossing() {
+            Crossing::Encoded(encoded) if encoded.shape() == wasm32::BufferShape::Span => {
+                assert_eq!(encoded.ty(), &TypeRef::String);
+                assert_eq!(encoded.write().root(), &CodecNode::Utf8String);
+                assert_eq!(
+                    encoded.write().value(),
+                    &ValueRef::named(binding_name("label"))
+                );
             }
             other => panic!("expected wasm32 slice param shape, got {other:?}"),
         }
@@ -1188,14 +1178,14 @@ mod tests {
         ));
         let method = only_method(&bindings);
 
-        assert_eq!(
-            method.callable().returns().plan(),
-            &ReturnPlan::EncodedViaReturnSlot {
-                ty: TypeRef::String,
-                codec: ReadPlan::new(CodecNode::Utf8String),
-                shape: wasm32::BufferShape::Buffer,
+        match method.callable().returns() {
+            Some(Crossing::Encoded(encoded)) => {
+                assert_eq!(encoded.ty(), &TypeRef::String);
+                assert_eq!(encoded.read(), &ReadPlan::new(CodecNode::Utf8String));
+                assert_eq!(encoded.shape(), wasm32::BufferShape::Buffer);
             }
-        );
+            other => panic!("expected an encoded return, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1215,19 +1205,17 @@ mod tests {
         let method = only_method(&bindings);
 
         let callable = method.callable().params()[0]
+            .crossing()
             .as_closure()
-            .expect("expected ParamPlan::Closure on wasm32 enum method")
+            .expect("expected a closure param on wasm32 enum method")
             .invoke();
         let params = callable.params();
         assert_eq!(params.len(), 1);
         assert!(matches!(
-            params[0].as_value().unwrap(),
-            ParamPlan::Direct {
-                ty: DirectValueType::Primitive(BindingPrimitive::I32),
-                ..
-            }
+            params[0].crossing(),
+            Crossing::Direct(DirectValueType::Primitive(BindingPrimitive::I32))
         ));
-        assert!(matches!(callable.returns().plan(), ReturnPlan::Void));
+        assert_eq!(callable.returns(), None);
     }
 
     #[test]
@@ -1299,10 +1287,10 @@ mod tests {
         let method = &enum_methods_at(&bindings, 0)[0];
 
         assert_eq!(
-            method.callable().returns().plan(),
-            &ReturnPlan::DirectViaReturnSlot {
-                ty: DirectValueType::Record(RecordId::from_raw(0)),
-            }
+            method.callable().returns(),
+            Some(&Crossing::Direct(DirectValueType::Record(
+                RecordId::from_raw(0)
+            )))
         );
     }
 
@@ -1322,10 +1310,10 @@ mod tests {
         let method = &enum_methods_at(&bindings, 1)[0];
 
         assert_eq!(
-            method.callable().returns().plan(),
-            &ReturnPlan::DirectViaReturnSlot {
-                ty: DirectValueType::Enum(EnumId::from_raw(0)),
-            }
+            method.callable().returns(),
+            Some(&Crossing::Direct(DirectValueType::Enum(EnumId::from_raw(
+                0
+            ))))
         );
     }
 
@@ -1403,10 +1391,7 @@ mod tests {
         let method = only_method(&bindings);
         let callable = method.callable();
 
-        assert!(matches!(
-            callable.execution(),
-            ExecutionDecl::Synchronous(_)
-        ));
-        assert!(matches!(callable.error(), ErrorDecl::None(_)));
+        assert!(!callable.is_async());
+        assert_eq!(callable.error(), None);
     }
 }

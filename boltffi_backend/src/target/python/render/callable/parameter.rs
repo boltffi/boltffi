@@ -1,8 +1,4 @@
-use boltffi_binding::{
-    CanonicalName, CustomTypeId, DefaultValue, DirectValueType, DirectVectorElementType,
-    HandlePresence, HandleTarget, IncomingParam, IntoRust, Native, ParamDecl, ParamPlan,
-    ParamPlanRender, Primitive, Receive, TypeRef, WritePlan, native,
-};
+use boltffi_binding::{Crossing, DefaultValue, HandlePresence, Native, Param, Receive, native};
 
 use crate::{
     core::{Error, Result},
@@ -23,10 +19,7 @@ pub struct Parameters {
 }
 
 impl Parameters {
-    pub fn from_declarations(
-        parameters: &[ParamDecl<Native, IntoRust>],
-        package: &Package,
-    ) -> Result<Self> {
+    pub fn from_declarations(parameters: &[Param<Native>], package: &Package) -> Result<Self> {
         let entries = parameters
             .iter()
             .map(|parameter| ParameterStub::from_declaration(parameter, package))
@@ -193,18 +186,10 @@ pub struct ParameterStub {
 }
 
 impl ParameterStub {
-    pub fn from_declaration(
-        parameter: &ParamDecl<Native, IntoRust>,
-        package: &Package,
-    ) -> Result<Self> {
+    pub fn from_declaration(parameter: &Param<Native>, package: &Package) -> Result<Self> {
         let name = Name::new(parameter.name()).function()?;
-        let IncomingParam::Value(plan) = parameter.payload() else {
-            let IncomingParam::Closure(closure) = parameter.payload() else {
-                return Err(Error::UnsupportedTarget {
-                    target: "python",
-                    shape: "unknown incoming parameter",
-                });
-            };
+        let crossing = parameter.crossing();
+        if let Some(closure) = crossing.as_closure() {
             let annotation = TypeAnnotation::callable_any_object();
             let annotation = match closure.presence() {
                 HandlePresence::Nullable => TypeAnnotation::optional(annotation),
@@ -232,15 +217,15 @@ impl ParameterStub {
                 uses_callable_annotation: true,
                 uses_wire_helpers: false,
             });
-        };
-        let argument = Self::argument(plan, parameter.name(), package)?;
-        let uses_wire_helpers = Self::uses_wire(plan, package)?;
-        let annotation = TypeHint::from_parameter(plan, package)?;
+        }
+        let argument = Self::argument(crossing, parameter.receive(), name.clone(), package)?;
+        let uses_wire_helpers = Self::uses_wire(crossing, parameter.receive(), package)?;
+        let annotation = TypeHint::from_parameter(crossing, package)?;
         let default = parameter
             .meta()
             .default()
             .map(|value| {
-                let ty = plan.value_type().ok_or(Error::UnsupportedTarget {
+                let ty = crossing.value_type().ok_or(Error::UnsupportedTarget {
                     target: "python",
                     shape: "default value for this parameter type",
                 })?;
@@ -277,159 +262,70 @@ impl ParameterStub {
     }
 
     fn argument(
-        plan: &ParamPlan<Native, IntoRust>,
-        name: &CanonicalName,
+        crossing: &Crossing<Native>,
+        receive: Receive,
+        name: Identifier,
         package: &Package,
     ) -> Result<Expression> {
-        plan.render_with(&mut StubArgument {
-            name: Name::new(name).function()?,
-            package,
-        })
-    }
-
-    fn uses_wire(plan: &ParamPlan<Native, IntoRust>, package: &Package) -> Result<bool> {
-        plan.render_with(&mut WireHelperUse { package })
-    }
-}
-
-struct StubArgument<'package> {
-    name: Identifier,
-    package: &'package Package<'package>,
-}
-
-impl<'plan, 'package> ParamPlanRender<'plan, Native, IntoRust> for StubArgument<'package> {
-    type Output = Result<Expression>;
-
-    fn direct(&mut self, _: &DirectValueType, _: Receive) -> Self::Output {
-        Ok(Expression::identifier(self.name.clone()))
-    }
-
-    fn encoded(
-        &mut self,
-        _: &TypeRef,
-        codec: &WritePlan,
-        _: native::BufferShape,
-        receive: Receive,
-    ) -> Self::Output {
-        match (
-            self.package.has_native_encoded_crossing(codec.root())?,
-            EncodedCrossing::of(codec.root()),
-            receive,
-        ) {
-            (true, _, Receive::ByValue | Receive::ByRef)
-            | (
-                false,
-                EncodedCrossing::Utf8Text | EncodedCrossing::Bytes,
-                Receive::ByValue | Receive::ByRef,
-            ) => Ok(Expression::identifier(self.name.clone())),
-            _ => CodecExpression::write_argument(codec, self.package)
-                .map(CodecExpression::into_expression),
+        match crossing {
+            Crossing::Encoded(encoded) => {
+                let codec = encoded.write();
+                match (
+                    package.has_native_encoded_crossing(codec.root())?,
+                    EncodedCrossing::of(codec.root()),
+                    receive,
+                ) {
+                    (true, _, Receive::ByValue | Receive::ByRef)
+                    | (
+                        false,
+                        EncodedCrossing::Utf8Text | EncodedCrossing::Bytes,
+                        Receive::ByValue | Receive::ByRef,
+                    ) => Ok(Expression::identifier(name)),
+                    _ => CodecExpression::write_argument(codec, package)
+                        .map(CodecExpression::into_expression),
+                }
+            }
+            Crossing::Custom { representation, .. } => {
+                Self::argument(representation, receive, name, package)
+            }
+            _ => Ok(Expression::identifier(name)),
         }
     }
 
-    fn handle(
-        &mut self,
-        _: &HandleTarget,
-        _: native::HandleCarrier,
-        _: HandlePresence,
-        _: Receive,
-    ) -> Self::Output {
-        Ok(Expression::identifier(self.name.clone()))
-    }
-
-    fn scalar_option(&mut self, _: Primitive) -> Self::Output {
-        Ok(Expression::identifier(self.name.clone()))
-    }
-
-    fn direct_vector(
-        &mut self,
-        _: &DirectVectorElementType,
-        _: native::BufferShape,
-        _: Receive,
-    ) -> Self::Output {
-        Ok(Expression::identifier(self.name.clone()))
-    }
-
-    fn custom(
-        &mut self,
-        _: CustomTypeId,
-        representation: &'plan ParamPlan<Native, IntoRust>,
-    ) -> Self::Output {
-        representation.render_with(self)
-    }
-}
-
-struct WireHelperUse<'package> {
-    package: &'package Package<'package>,
-}
-
-impl<'plan, 'package> ParamPlanRender<'plan, Native, IntoRust> for WireHelperUse<'package> {
-    type Output = Result<bool>;
-
-    fn direct(&mut self, _: &DirectValueType, _: Receive) -> Self::Output {
-        Ok(false)
-    }
-
-    fn encoded(
-        &mut self,
-        _: &TypeRef,
-        codec: &WritePlan,
-        shape: native::BufferShape,
-        receive: Receive,
-    ) -> Self::Output {
-        match (
-            shape,
-            self.package.has_native_encoded_crossing(codec.root())?,
-            EncodedCrossing::of(codec.root()),
-            receive,
-        ) {
-            (
-                native::BufferShape::Span,
-                false,
-                EncodedCrossing::Utf8Text | EncodedCrossing::Bytes,
-                Receive::ByValue | Receive::ByRef,
-            )
-            | (native::BufferShape::Span, true, _, Receive::ByValue | Receive::ByRef) => Ok(false),
-            (
-                native::BufferShape::Span
-                | native::BufferShape::SpanMut
-                | native::BufferShape::Writeback,
-                _,
-                _,
-                _,
-            ) => CodecExpression::write_argument(codec, self.package).map(|_| true),
+    fn uses_wire(crossing: &Crossing<Native>, receive: Receive, package: &Package) -> Result<bool> {
+        match crossing {
+            Crossing::Encoded(encoded) => {
+                let codec = encoded.write();
+                match (
+                    encoded.shape(),
+                    package.has_native_encoded_crossing(codec.root())?,
+                    EncodedCrossing::of(codec.root()),
+                    receive,
+                ) {
+                    (
+                        native::BufferShape::Span,
+                        false,
+                        EncodedCrossing::Utf8Text | EncodedCrossing::Bytes,
+                        Receive::ByValue | Receive::ByRef,
+                    )
+                    | (native::BufferShape::Span, true, _, Receive::ByValue | Receive::ByRef) => {
+                        Ok(false)
+                    }
+                    (
+                        native::BufferShape::Span
+                        | native::BufferShape::SpanMut
+                        | native::BufferShape::Writeback,
+                        _,
+                        _,
+                        _,
+                    ) => CodecExpression::write_argument(codec, package).map(|_| true),
+                    _ => Ok(false),
+                }
+            }
+            Crossing::Custom { representation, .. } => {
+                Self::uses_wire(representation, receive, package)
+            }
             _ => Ok(false),
         }
-    }
-
-    fn handle(
-        &mut self,
-        _: &HandleTarget,
-        _: native::HandleCarrier,
-        _: HandlePresence,
-        _: Receive,
-    ) -> Self::Output {
-        Ok(false)
-    }
-
-    fn scalar_option(&mut self, _: Primitive) -> Self::Output {
-        Ok(false)
-    }
-
-    fn direct_vector(
-        &mut self,
-        _: &DirectVectorElementType,
-        _: native::BufferShape,
-        _: Receive,
-    ) -> Self::Output {
-        Ok(false)
-    }
-
-    fn custom(
-        &mut self,
-        _: CustomTypeId,
-        representation: &'plan ParamPlan<Native, IntoRust>,
-    ) -> Self::Output {
-        representation.render_with(self)
     }
 }

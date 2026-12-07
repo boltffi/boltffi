@@ -1,7 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
-use serde::{Deserialize, Serialize};
-
 use super::error_payloads::ErrorPayloadTypes;
 use super::reference::DeclarationReferences;
 
@@ -9,67 +7,6 @@ use crate::{
     BindingError, BindingErrorKind, CanonicalName, ClassId, Decl, DeclarationId, DeclarationRef,
     NativeSymbol, NativeSymbolTable, Surface,
 };
-
-/// Schema marker carried in every serialized binding contract.
-///
-/// The major component changes when the schema becomes incompatible:
-/// code compiled against an older major cannot make sense of the new
-/// bytes. The minor component grows additively for fields older readers
-/// can safely ignore. [`readable`](Self::readable) is the rule both
-/// halves enforce together.
-///
-/// # Example
-///
-/// `ContractVersion::new(1, 3)` is readable by code built against
-/// `CURRENT = (1, 5)`. `ContractVersion::new(2, 0)` is not, because the
-/// major component disagrees.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-pub struct ContractVersion {
-    major: u16,
-    minor: u16,
-}
-
-impl ContractVersion {
-    /// Version written by this crate.
-    pub const CURRENT: Self = Self { major: 0, minor: 1 };
-
-    /// Returns [`Self::CURRENT`].
-    pub const fn current() -> Self {
-        Self::CURRENT
-    }
-
-    /// Builds a version from its components.
-    pub const fn new(major: u16, minor: u16) -> Self {
-        Self { major, minor }
-    }
-
-    /// Returns the major component.
-    pub const fn major(self) -> u16 {
-        self.major
-    }
-
-    /// Returns the minor component.
-    pub const fn minor(self) -> u16 {
-        self.minor
-    }
-
-    /// Returns `true` when the major matches [`Self::CURRENT`] and the
-    /// minor is no greater than [`Self::CURRENT`].
-    pub const fn readable(self) -> bool {
-        self.major == Self::CURRENT.major && self.minor <= Self::CURRENT.minor
-    }
-
-    fn validate(self) -> Result<(), BindingError> {
-        if self.readable() {
-            Ok(())
-        } else {
-            Err(BindingError::new(BindingErrorKind::UnsupportedVersion {
-                actual: self,
-                current: Self::current(),
-            }))
-        }
-    }
-}
 
 /// The Rust package whose API a [`Bindings`] describes.
 ///
@@ -83,7 +20,7 @@ impl ContractVersion {
 /// A `Cargo.toml` with `name = "demo"` and `version = "0.2.1"` produces
 /// a `PackageInfo` whose name canonicalizes to `["demo"]` and whose
 /// version is `Some("0.2.1")`.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct PackageInfo {
     name: CanonicalName,
     version: Option<String>,
@@ -113,41 +50,19 @@ impl PackageInfo {
 /// linker names referenced by that set.
 ///
 /// A `Bindings<S>` is always valid by construction. Pattern matching
-/// cannot witness duplicate ids, an unreadable schema version, or a
+/// cannot witness duplicate ids or a
 /// symbol table with inconsistent entries; the crate exposes no
 /// fallible accessor that would hand back a partially constructed
 /// value. A backend typed against `Bindings<S>` cannot accidentally
 /// receive a `Bindings<S2>` for a different surface.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[serde(try_from = "UncheckedBindings<S>")]
-#[serde(bound(
-    serialize = "S::BufferShape: Serialize, S::HandleCarrier: Serialize, S::AsyncProtocol: Serialize, S::CallbackProtocol: Serialize",
-    deserialize = "S::BufferShape: serde::de::DeserializeOwned, S::HandleCarrier: serde::de::DeserializeOwned, S::AsyncProtocol: serde::de::DeserializeOwned, S::CallbackProtocol: serde::de::DeserializeOwned"
-))]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Bindings<S: Surface> {
-    version: ContractVersion,
-    package: PackageInfo,
-    decls: Vec<Decl<S>>,
-    symbols: NativeSymbolTable,
-}
-
-#[derive(Deserialize)]
-#[serde(bound(
-    deserialize = "S::BufferShape: serde::de::DeserializeOwned, S::HandleCarrier: serde::de::DeserializeOwned, S::AsyncProtocol: serde::de::DeserializeOwned, S::CallbackProtocol: serde::de::DeserializeOwned"
-))]
-struct UncheckedBindings<S: Surface> {
-    version: ContractVersion,
     package: PackageInfo,
     decls: Vec<Decl<S>>,
     symbols: NativeSymbolTable,
 }
 
 impl<S: Surface> Bindings<S> {
-    /// Returns the schema version.
-    pub const fn version(&self) -> ContractVersion {
-        self.version
-    }
-
     /// Returns the producing package.
     pub fn package(&self) -> &PackageInfo {
         &self.package
@@ -164,7 +79,7 @@ impl<S: Surface> Bindings<S> {
             .iter()
             .flat_map(Decl::imported_callables)
             .flat_map(|callable| callable.params())
-            .any(|parameter| parameter.payload().class_handle() == Some(class))
+            .any(|parameter| parameter.crossing().class_handle() == Some(class))
     }
 
     /// Returns the native symbol table.
@@ -172,14 +87,8 @@ impl<S: Surface> Bindings<S> {
         &self.symbols
     }
 
-    /// Returns `true` when [`Self::version`] is readable by this crate.
-    pub const fn readable(&self) -> bool {
-        self.version.readable()
-    }
-
     /// Returns `Ok` when:
     ///
-    /// - the contract version is readable by this crate;
     /// - every native symbol has a callable spelling and a unique id and
     ///   name;
     /// - every declaration id is unique within its family;
@@ -196,7 +105,6 @@ impl<S: Surface> Bindings<S> {
     }
 
     fn validate_with(&self, references: References) -> Result<(), BindingError> {
-        self.version.validate()?;
         self.symbols.validate()?;
         self.validate_unique_decl_ids()?;
         self.validate_references(references)?;
@@ -219,7 +127,7 @@ impl<S: Surface> Bindings<S> {
         package: PackageInfo,
         decls: Vec<Decl<S>>,
     ) -> Result<Self, BindingError> {
-        Self::from_decls_with_version(ContractVersion::current(), package, decls)
+        Self::assemble(package, decls, References::Complete)
     }
 
     /// Returns the greatest dependency-closed subset of the requested declarations.
@@ -275,15 +183,7 @@ impl<S: Surface> Bindings<S> {
             .filter(|declaration| retained.contains(&declaration.id()))
             .cloned()
             .collect();
-        Self::from_decls_with_version(self.version, self.package.clone(), decls)
-    }
-
-    fn from_decls_with_version(
-        version: ContractVersion,
-        package: PackageInfo,
-        decls: Vec<Decl<S>>,
-    ) -> Result<Self, BindingError> {
-        Self::assemble(version, package, decls, References::Complete)
+        Self::from_decls(self.package.clone(), decls)
     }
 
     /// Checks the declarations one macro invocation owns and hands them back. They may
@@ -292,17 +192,10 @@ impl<S: Surface> Bindings<S> {
         package: PackageInfo,
         decls: Vec<Decl<S>>,
     ) -> Result<Vec<Decl<S>>, BindingError> {
-        Self::assemble(
-            ContractVersion::current(),
-            package,
-            decls,
-            References::Present,
-        )
-        .map(|bindings| bindings.decls)
+        Self::assemble(package, decls, References::Present).map(|bindings| bindings.decls)
     }
 
     fn assemble(
-        version: ContractVersion,
         package: PackageInfo,
         mut decls: Vec<Decl<S>>,
         references: References,
@@ -310,7 +203,6 @@ impl<S: Surface> Bindings<S> {
         ErrorPayloadTypes::from_decls(&decls).apply_decls(&mut decls);
         let symbols = NativeSymbolTable::from_decls(&decls)?;
         let bindings = Self {
-            version,
             package,
             decls,
             symbols,
@@ -419,23 +311,6 @@ impl<S: Surface> Bindings<S> {
     }
 }
 
-impl<S: Surface> TryFrom<UncheckedBindings<S>> for Bindings<S> {
-    type Error = BindingError;
-
-    fn try_from(unchecked: UncheckedBindings<S>) -> Result<Self, Self::Error> {
-        let mut decls = unchecked.decls;
-        ErrorPayloadTypes::from_decls(&decls).apply_decls(&mut decls);
-        let bindings = Self {
-            version: unchecked.version,
-            package: unchecked.package,
-            decls,
-            symbols: unchecked.symbols,
-        };
-        bindings.validate()?;
-        Ok(bindings)
-    }
-}
-
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum References {
     Complete,
@@ -443,7 +318,7 @@ enum References {
 }
 
 /// Target surface a lowering or a build is for.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum BindingMetadataSurface {
     /// Native dynamic-library surface.
     Native,
@@ -470,7 +345,6 @@ mod tests {
     use std::collections::BTreeSet;
 
     use boltffi_ast::PackageInfo as SourcePackageInfo;
-    use serde_json::Value;
 
     use crate::{
         BindingErrorKind, Bindings, Decl, DeclarationId, DeclarationRef, FunctionId, Native,
@@ -633,7 +507,7 @@ mod tests {
     }
 
     #[test]
-    fn dependency_closed_preserves_version_identity_order_and_first_seen_symbols() {
+    fn dependency_closed_preserves_identity_order_and_first_seen_symbols() {
         let bindings = lower_bindings(
             r#"
             #[export]
@@ -646,7 +520,6 @@ mod tests {
             pub fn third(value: i32) -> i32 { value }
             "#,
         );
-        let version = bindings.version();
         let package = bindings.package().clone();
         let first = declaration_id(&bindings, "first");
         let third = declaration_id(&bindings, "third");
@@ -655,7 +528,6 @@ mod tests {
             .dependency_closed(&BTreeSet::from([first, third]))
             .expect("ordered retention");
 
-        assert_eq!(bindings.version(), version);
         assert_eq!(bindings.package(), &package);
         assert_eq!(
             bindings.decls().iter().map(Decl::id).collect::<Vec<_>>(),
@@ -771,28 +643,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn deserialization_rejects_reference_shape_mismatches() {
-        let bindings = lower_bindings(
-            r#"
-            #[data]
-            pub struct Message {
-                pub text: String,
-            }
-
-            #[export]
-            pub fn echo(value: Message) -> Message { value }
-            "#,
-        );
-        let mut value = serde_json::to_value(bindings).expect("serialized bindings");
-        assert!(replace_variant(&mut value, "EncodedRecord", "DirectRecord"));
-
-        let error = serde_json::from_value::<Bindings<Native>>(value)
-            .expect_err("direct reference to encoded record");
-
-        assert!(error.to_string().contains("as direct record"));
-    }
-
     fn lower_bindings(source: &str) -> Bindings<Native> {
         let file = syn::parse_str(source).expect("valid source fixture");
         let source = boltffi_test_source::scan_file(file, SourcePackageInfo::new("demo", None))
@@ -843,23 +693,5 @@ mod tests {
             .find(|declaration| declaration.id() == id)
             .and_then(DeclarationRef::enumeration)
             .expect("enum declaration")
-    }
-
-    fn replace_variant(value: &mut Value, from: &str, to: &str) -> bool {
-        match value {
-            Value::Array(values) => values
-                .iter_mut()
-                .any(|value| replace_variant(value, from, to)),
-            Value::Object(fields) => match fields.remove(from) {
-                Some(payload) => {
-                    fields.insert(to.to_owned(), payload);
-                    true
-                }
-                None => fields
-                    .values_mut()
-                    .any(|value| replace_variant(value, from, to)),
-            },
-            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => false,
-        }
     }
 }

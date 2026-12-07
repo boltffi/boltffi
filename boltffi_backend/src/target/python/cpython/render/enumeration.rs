@@ -1,7 +1,7 @@
 use askama::Template as AskamaTemplate;
 use boltffi_binding::{
     CStyleEnumDecl, CStyleVariantDecl, CanonicalName, DataEnumDecl, EnumDecl, EnumId,
-    ExportedMethodDecl, InitializerDecl, Native, NativeSymbol, Receive,
+    InitializerDecl, MethodDecl, Native, NativeSymbol, Receive,
 };
 
 use crate::{
@@ -374,7 +374,7 @@ impl Enumeration {
     }
 
     fn method(
-        method: &ExportedMethodDecl<Native, NativeSymbol>,
+        method: &MethodDecl<Native, NativeSymbol>,
         symbols: &Symbols,
         receiver: Vec<argument::Conversion>,
         bridge: &PythonCExtBridgeContract,

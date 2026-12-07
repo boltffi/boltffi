@@ -1,16 +1,11 @@
-use super::encoded::callback_error::callback_error_value;
-
 use boltffi_ast::{
     AttributeInput, ExecutionKind, MethodDef, ParameterDef, ParameterPassing, Receiver, ReturnDef,
     TraitDef, TypeExpr,
 };
 use boltffi_binding::{
-    CallbackDecl, CallbackLocalFunction, CallbackLocalMethodDecl, CallbackLocalProtocol,
-    CanonicalName, ClosureParameter, ClosureReturn, CodecNode, Direction, ErrorDecl, ExecutionDecl,
-    ExportedCallable, HandlePresence, HandleTarget, ImportSymbol, ImportedCallable,
-    ImportedMethodDecl, IntoRust, Native, OutOfRust, OutgoingParam, ParamDecl, ParamDirection,
-    ParamPlan, Primitive, Receive, ReturnPlan, SourcePosition, SurfaceLower, VTableSlot, Wasm32,
-    native, wasm32,
+    CallbackDecl, CallbackLocalMethodDecl, CallbackLocalProtocol, Crossing, HandleTarget,
+    ImportSymbol, MethodDecl, Native, Param, Receive, Signature, SourcePosition, SurfaceLower,
+    VTableSlot, Wasm32, wasm32,
 };
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
@@ -21,31 +16,17 @@ use crate::expansion::{
     error::Error,
     rust_api,
     wrapper::{
-        self,
-        closure::RustClosure,
-        export::ExportSurface,
         names,
         param::{Parameters, Retention},
+        projection::TypeCrossing,
+        returns::{InvokeReturn, ReturnCrossing, incoming::Incoming},
+        target::Target,
     },
 };
-
-use super::projection::{Lent, Slot, TypeCrossing};
-use super::returns::encoded::ReturnedBuffer;
-
-const FAILED_CONTINUING: &str = "boltffi: an infallible async callback completed with a failure status; the trait method has no Result to report it through, so this is a host language binding bug, not a normal error -- continuing as if it completed successfully";
-
-const FAILED_KEEPING_VALUE: &str = "boltffi: an infallible async callback completed with a failure status; the trait method has no Result to report it through, so this is a host language binding bug, not a normal error -- continuing with the completion value anyway";
-
-const FAILED_UNDECODABLE: &str = "boltffi: an infallible async callback completed with a failure status; the trait method has no Result to report it through and its payload requires wire-decoding, which has no defined shape on failure -- this is a host language binding bug, not a normal error";
-
-const FAILED_WITHOUT_HANDLE: &str = "an infallible async callback returning a required handle completed with a failure status; there is no valid handle to continue with";
-
-const FAILED_FALLIBLE: &str = "boltffi: a fallible async callback completed with a failure status; its declared error crosses as a failed outcome, so this is a host language binding bug, not a normal error";
 
 pub struct Trait<'expansion, 'lowered, S: SurfaceLower> {
     pair: DeclarationPair<'lowered, TraitDef, CallbackDecl<S>>,
     expansion: &'expansion Expansion<'lowered, S>,
-    trait_object_impls: bool,
 }
 
 impl<'expansion, 'lowered, S: SurfaceLower> Trait<'expansion, 'lowered, S> {
@@ -53,16 +34,7 @@ impl<'expansion, 'lowered, S: SurfaceLower> Trait<'expansion, 'lowered, S> {
         pair: DeclarationPair<'lowered, TraitDef, CallbackDecl<S>>,
         expansion: &'expansion Expansion<'lowered, S>,
     ) -> Self {
-        Self {
-            pair,
-            expansion,
-            trait_object_impls: true,
-        }
-    }
-
-    pub fn with_trait_object_impls(mut self, trait_object_impls: bool) -> Self {
-        self.trait_object_impls = trait_object_impls;
-        self
+        Self { pair, expansion }
     }
 
     fn handle_conversions(
@@ -125,7 +97,7 @@ impl<'expansion, 'lowered, S: SurfaceLower> Trait<'expansion, 'lowered, S> {
             Some(AttributeInput::Tokens(tokens)) => {
                 let tokens = tokens
                     .parse::<TokenStream>()
-                    .map_err(|_| Error::SourceSyntaxMismatch("async_trait attribute input"))?;
+                    .map_err(|_| Error::message("async_trait attribute input"))?;
                 Ok(quote! { #[::async_trait::async_trait(#tokens)] })
             }
             Some(AttributeInput::Value(_) | AttributeInput::List(_)) => {
@@ -135,7 +107,7 @@ impl<'expansion, 'lowered, S: SurfaceLower> Trait<'expansion, 'lowered, S> {
     }
 }
 
-impl<'expansion, 'lowered, S: CallbackMethodSurface> Trait<'expansion, 'lowered, S> {
+impl<'expansion, 'lowered, S: Target> Trait<'expansion, 'lowered, S> {
     fn method_shapes<TargetName>(
         &self,
         methods: &CallbackMethods<'lowered, S, TargetName>,
@@ -166,7 +138,7 @@ impl<'expansion, 'lowered> Trait<'expansion, 'lowered, Native> {
             source.methods.as_slice(),
             vtable.methods(),
             local_protocol.map(CallbackLocalProtocol::methods),
-        )?;
+        );
         let local_names = names.local();
         let supports_trait_object = methods.supports_trait_object();
         let method_shapes = self.method_shapes(&methods)?;
@@ -187,16 +159,10 @@ impl<'expansion, 'lowered> Trait<'expansion, 'lowered, Native> {
         let local_methods = methods
             .iter()
             .zip(method_shapes.iter())
-            .filter_map(|(method, shape)| match (method.local, local_names) {
-                (Some(local), Some(local_names)) => Some(shape.native_local_method(
-                    method.binding.target(),
-                    local.target(),
-                    local_names,
-                )),
-                (Some(_), None) => Some(Err(Error::SourceSyntaxMismatch(
-                    "callback local method exists without local protocol names",
-                ))),
-                (None, _) => None,
+            .filter_map(|(method, shape)| {
+                method.local.zip(local_names).map(|(local, local_names)| {
+                    shape.native_local_method(method.binding.target(), local, local_names)
+                })
             })
             .collect::<Result<Vec<_>, _>>()?;
         let local_method_fields = local_methods
@@ -221,9 +187,7 @@ impl<'expansion, 'lowered> Trait<'expansion, 'lowered, Native> {
         let dart_shim_methods = methods
             .iter()
             .zip(method_shapes.iter())
-            .filter(|(_, shape)| {
-                !matches!(shape.callable.execution(), ExecutionDecl::Asynchronous(_))
-            })
+            .filter(|(_, shape)| !shape.callable.is_async())
             .map(|(method, shape)| shape.dart_shim_method(method.binding.target()))
             .collect::<Result<Vec<_>, _>>()?;
         let dart_shim_tokens = super::dart_shim::render(
@@ -305,7 +269,7 @@ impl<'expansion, 'lowered> Trait<'expansion, 'lowered, Native> {
         };
         let foreign_conversions =
             Self::handle_conversions(&cfg, &quote! { #foreign_ident }, from_handle);
-        let trait_object_tokens = if supports_trait_object && self.trait_object_impls {
+        let trait_object_tokens = if supports_trait_object {
             Self::trait_object(&cfg, trait_path, foreign_ident, from_handle)
         } else {
             Default::default()
@@ -406,7 +370,7 @@ impl<'expansion, 'lowered> Trait<'expansion, 'lowered, Wasm32> {
             source.methods.as_slice(),
             protocol.methods(),
             local_protocol.map(CallbackLocalProtocol::methods),
-        )?;
+        );
         let local_names = names.local();
         let supports_trait_object = methods.supports_trait_object();
         let method_shapes = self.method_shapes(&methods)?;
@@ -431,22 +395,21 @@ impl<'expansion, 'lowered> Trait<'expansion, 'lowered, Wasm32> {
         let local_proxy_methods = methods
             .iter()
             .zip(method_shapes.iter())
-            .filter_map(|(method, shape)| match (method.local, local_names) {
-                (Some(_), Some(local_names)) => Some(shape.wasm_local_proxy_method(local_names)),
-                _ => None,
+            .filter_map(|(method, shape)| {
+                method
+                    .local
+                    .zip(local_names)
+                    .map(|(_, local_names)| shape.wasm_local_proxy_method(local_names))
             })
             .collect::<Result<Vec<_>, _>>()?;
         let local_methods = methods
             .iter()
             .zip(method_shapes.iter())
-            .filter_map(|(method, shape)| match (method.local, local_names) {
-                (Some(local), Some(local_names)) => {
-                    Some(shape.wasm_local_method(local.target(), local_names))
-                }
-                (Some(_), None) => Some(Err(Error::SourceSyntaxMismatch(
-                    "callback local method exists without local protocol names",
-                ))),
-                (None, _) => None,
+            .filter_map(|(method, shape)| {
+                method
+                    .local
+                    .zip(local_names)
+                    .map(|(local, local_names)| shape.wasm_local_method(local, local_names))
             })
             .collect::<Result<Vec<_>, _>>()?;
         let trait_ident = &names.trait_ident;
@@ -492,7 +455,7 @@ impl<'expansion, 'lowered> Trait<'expansion, 'lowered, Wasm32> {
             Self::handle_conversions(&cfg, &quote! { #foreign_ident }, |wrap| {
                 from_handle(wrap, None)
             });
-        let trait_object_tokens = if supports_trait_object && self.trait_object_impls {
+        let trait_object_tokens = if supports_trait_object {
             {
                 Self::trait_object(&cfg, trait_path, foreign_ident, |wrap| {
                     from_handle(wrap, local_names)
@@ -681,7 +644,7 @@ impl<'expansion, 'lowered> Trait<'expansion, 'lowered, Wasm32> {
 
 struct MethodPair<'lowered, S: SurfaceLower, TargetName> {
     source: &'lowered MethodDef,
-    binding: &'lowered ImportedMethodDecl<S, TargetName>,
+    binding: &'lowered MethodDecl<S, TargetName>,
     local: Option<&'lowered CallbackLocalMethodDecl<S>>,
 }
 
@@ -692,36 +655,20 @@ struct CallbackMethods<'lowered, S: SurfaceLower, TargetName> {
 impl<'lowered, S: SurfaceLower, TargetName> CallbackMethods<'lowered, S, TargetName> {
     fn new(
         source: &'lowered [MethodDef],
-        binding: &'lowered [ImportedMethodDecl<S, TargetName>],
+        binding: &'lowered [MethodDecl<S, TargetName>],
         local: Option<&'lowered [CallbackLocalMethodDecl<S>]>,
-    ) -> Result<Self, Error> {
-        if source.len() != binding.len() || local.is_some_and(|local| source.len() != local.len()) {
-            return Err(Error::SourceSyntaxMismatch(
-                "source callback method count does not match binding method count",
-            ));
-        }
+    ) -> Self {
         let methods = source
             .iter()
             .zip(binding)
             .enumerate()
-            .map(|(index, (source, binding))| {
-                let local = local.and_then(|local| local.get(index));
-                let source_name = CanonicalName::from(&source.name);
-                if &source_name != binding.name()
-                    || local.is_some_and(|local| &source_name != local.name())
-                {
-                    return Err(Error::SourceSyntaxMismatch(
-                        "callback method identity does not match binding method identity",
-                    ));
-                }
-                Ok(MethodPair {
-                    source,
-                    binding,
-                    local,
-                })
+            .map(|(index, (source, binding))| MethodPair {
+                source,
+                binding,
+                local: local.and_then(|local| local.get(index)),
             })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self { methods })
+            .collect();
+        Self { methods }
     }
 
     fn iter(&self) -> impl Iterator<Item = &MethodPair<'lowered, S, TargetName>> {
@@ -777,43 +724,36 @@ impl<'lowered, S: SurfaceLower, TargetName> CallbackMethods<'lowered, S, TargetN
     }
 }
 
-struct MethodShape<'expansion, 'lowered, S: CallbackMethodSurface> {
+struct MethodShape<'expansion, 'lowered, S: Target> {
     source: &'lowered MethodDef,
-    callable: &'lowered ImportedCallable<S>,
-    foreign: Lent,
+    callable: &'lowered Signature<S>,
+    foreign: Parameters,
     local: Parameters,
-    returned: MethodReturn<'expansion, 'lowered, S>,
+    received: Incoming<'lowered, S>,
+    expansion: &'expansion Expansion<'lowered, S>,
 }
 
 impl<'expansion, 'lowered, S> MethodShape<'expansion, 'lowered, S>
 where
-    S: CallbackMethodSurface,
+    S: Target,
 {
     fn new(
         source: &'lowered MethodDef,
-        callable: &'lowered ImportedCallable<S>,
-        local_callable: Option<&'lowered ExportedCallable<S>>,
+        callable: &'lowered Signature<S>,
+        local_callable: Option<&'lowered Signature<S>>,
         expansion: &'expansion Expansion<'lowered, S>,
     ) -> Result<Self, Error> {
-        let asynchronous = matches!(callable.execution(), ExecutionDecl::Asynchronous(_));
-        if asynchronous
+        if callable.is_async()
             && callable
                 .params()
                 .iter()
-                .any(|parameter| parameter.payload().class_handle().is_some())
+                .any(|parameter| parameter.crossing().class_handle().is_some())
         {
             return Err(Error::UnsupportedExpansion(
                 "owned class parameters require a synchronous callback method",
             ));
         }
-        let local_params = local_callable.map(ExportedCallable::params);
-        if callable.params().len() != source.parameters.len()
-            || local_params.is_some_and(|params| params.len() != source.parameters.len())
-        {
-            return Err(Error::SourceSyntaxMismatch(
-                "source callback method parameter count does not match binding parameter count",
-            ));
-        }
+        let local_params = local_callable.map(Signature::params);
         let (foreign, local) = callable
             .params()
             .iter()
@@ -835,19 +775,14 @@ where
             .collect::<Result<Vec<_>, _>>()?
             .into_iter()
             .unzip();
-        let returned = MethodReturn::new(
-            callable.returns().plan(),
-            callable.error(),
-            local_callable,
-            rust_api::Return::new(&source.returns),
-            expansion,
-        )?;
+        let received = Incoming::new(callable, rust_api::Return::new(&source.returns))?;
         Ok(Self {
             source,
             callable,
             foreign,
             local,
-            returned,
+            received,
+            expansion,
         })
     }
 
@@ -855,12 +790,11 @@ where
         &self,
         slot: &VTableSlot,
     ) -> Result<super::dart_shim::DartShimMethod, Error> {
-        let foreign_return = &self.returned.foreign_return_type;
         let unanswered = match self.callable.error() {
-            ErrorDecl::EncodedViaReturnSlot { .. } => {
+            Some(_) => {
                 quote! { ::boltffi::__private::FfiFallible::rejected() }
             }
-            ErrorDecl::None(_) => {
+            None => {
                 quote! { ::core::panic!("boltffi: the Dart isolate did not answer a callback") }
             }
         };
@@ -873,7 +807,7 @@ where
                 .enumerate()
                 .map(|(index, ty)| (format_ident!("p{index}"), ty.clone()))
                 .collect(),
-            returned: (!foreign_return.is_empty()).then(|| foreign_return.clone()),
+            returned: self.received.slot(),
             unanswered,
         })
     }
@@ -881,9 +815,8 @@ where
     fn native_vtable_field(&self, slot: &VTableSlot) -> Result<TokenStream, Error> {
         let slot = names::spelled(slot.as_str())?;
         let parameters = &self.foreign.ffi_types;
-        let return_tokens = &self.returned;
-        if matches!(self.callable.execution(), ExecutionDecl::Asynchronous(_)) {
-            let completion = return_tokens.native_async_completion_type()?;
+        if self.callable.is_async() {
+            let completion = self.received.completion();
             return Ok(quote! {
                 pub #slot: extern "C" fn(
                     handle: u64,
@@ -893,7 +826,7 @@ where
                 )
             });
         }
-        let return_type = return_tokens.foreign_return_type();
+        let return_type = self.received.arrow();
         Ok(quote! {
             pub #slot: extern "C" fn(handle: u64 #(, #parameters)*) #return_type
         })
@@ -905,10 +838,9 @@ where
         let source_parameters = self.source_parameters()?;
         let return_signature = self.return_signature()?;
         let slot = names::spelled(slot.as_str())?;
-        let return_tokens = &self.returned;
         let setup = &self.foreign.setup;
         let arguments = &self.foreign.arguments;
-        if matches!(self.callable.execution(), ExecutionDecl::Asynchronous(_)) {
+        if self.callable.is_async() {
             let call = quote! {
                 ((*self.vtable).#slot)(
                     self.handle,
@@ -917,7 +849,7 @@ where
                     __boltffi_completion_data
                 )
             };
-            let body = return_tokens.native_async_foreign_body(call)?;
+            let body = self.received.awaited(call)?;
             return Ok(quote! {
                 async fn #method_ident(#receiver #(, #source_parameters)*) #return_signature {
                     #(#setup)*
@@ -928,7 +860,7 @@ where
         let call = quote! {
             ((*self.vtable).#slot)(self.handle #(, #arguments)*)
         };
-        let body = return_tokens.foreign_body(call)?;
+        let body = self.received.body(call)?;
         Ok(quote! {
             fn #method_ident(#receiver #(, #source_parameters)*) #return_signature {
                 #(#setup)*
@@ -940,24 +872,22 @@ where
     fn native_local_method(
         &self,
         slot: &VTableSlot,
-        function: &CallbackLocalFunction,
+        local: &'lowered CallbackLocalMethodDecl<S>,
         names: &LocalCallbackNames,
     ) -> Result<LocalNativeMethod, Error> {
         let slot_ident = names::spelled(slot.as_str())?;
-        let function_ident = names::function(function)?;
-        let return_tokens = &self.returned;
+        let function_ident = names::function(local.target())?;
+        let returned = self.sent(local, &function_ident)?;
         let ffi_parameters = &self.local.ffi_parameters;
         let setup = self.local.received.iter().chain(&self.local.checked);
         let arguments = &self.local.arguments;
-        let return_type = return_tokens.local_return_type();
+        let return_type = returned.return_type();
         let method_ident = names::spelled(self.source.name.spelling())?;
         let local_state_ident = &names.state_ident;
         let receiver_handle = Ident::new("handle", Span::mixed_site());
         let callback = Ident::new("callback", Span::mixed_site());
-        let call = quote! { #callback.#method_ident(#(#arguments),*) };
-        let local_return = return_tokens.local_body(function_ident.clone(), call)?;
-        let local_return_items = local_return.items;
-        let body = local_return.body;
+        let body = returned.body(quote! { #callback.#method_ident(#(#arguments),*) });
+        let local_return_items = returned.items();
         Ok(LocalNativeMethod {
             vtable_field: quote! { #slot_ident: #function_ident },
             function: quote! {
@@ -988,13 +918,13 @@ where
                 quote! { #ident: #parameter }
             })
             .collect::<Vec<_>>();
-        if matches!(self.callable.execution(), ExecutionDecl::Asynchronous(_)) {
+        if self.callable.is_async() {
             let ident = import.ident();
             return Ok(import.declaration(quote! {
                 fn #ident(handle: u32, request_id: u32 #(, #import_parameters)*);
             }));
         }
-        let return_type = self.returned.foreign_return_type();
+        let return_type = self.received.arrow();
         let ident = import.ident();
         Ok(import.declaration(quote! {
             fn #ident(handle: u32 #(, #import_parameters)*) #return_type;
@@ -1007,10 +937,9 @@ where
         let source_parameters = self.source_parameters()?;
         let return_signature = self.return_signature()?;
         let import = names::spelled(import.name().as_str())?;
-        let return_tokens = &self.returned;
         let setup = &self.foreign.setup;
         let arguments = &self.foreign.arguments;
-        if matches!(self.callable.execution(), ExecutionDecl::Asynchronous(_)) {
+        if self.callable.is_async() {
             let call = quote! {
                 {
                     #(#setup)*
@@ -1021,7 +950,7 @@ where
                     )
                 }
             };
-            let body = return_tokens.wasm_async_foreign_body(call)?;
+            let body = self.received.completed(call)?;
             return Ok(quote! {
                 async fn #method_ident(#receiver #(, #source_parameters)*) #return_signature {
                     #body
@@ -1029,7 +958,7 @@ where
             });
         }
         let call = quote! { #import(self.handle #(, #arguments)*) };
-        let body = return_tokens.foreign_body(call)?;
+        let body = self.received.body(call)?;
         Ok(quote! {
             fn #method_ident(#receiver #(, #source_parameters)*) #return_signature {
                 #(#setup)*
@@ -1059,24 +988,22 @@ where
 
     fn wasm_local_method(
         &self,
-        function: &CallbackLocalFunction,
+        local: &'lowered CallbackLocalMethodDecl<S>,
         names: &LocalCallbackNames,
     ) -> Result<TokenStream, Error> {
-        let function_ident = names::function(function)?;
-        let return_tokens = &self.returned;
+        let function_ident = names::function(local.target())?;
+        let returned = self.sent(local, &function_ident)?;
         let ffi_parameters = &self.local.ffi_parameters;
         let setup = self.local.received.iter().chain(&self.local.checked);
         let arguments = &self.local.arguments;
-        let return_type = return_tokens.local_return_type();
+        let return_type = returned.return_type();
         let method_ident = names::spelled(self.source.name.spelling())?;
         let local_lookup_ident = &names.lookup_ident;
         let receiver_handle = Ident::new("handle", Span::mixed_site());
         let callback = Ident::new("callback", Span::mixed_site());
         let cfg = quote! { #[cfg(target_arch = "wasm32")] };
-        let call = quote! { #callback.#method_ident(#(#arguments),*) };
-        let local_return = return_tokens.local_body(function_ident.clone(), call)?;
-        let local_return_items = local_return.items;
-        let body = local_return.body;
+        let body = returned.body(quote! { #callback.#method_ident(#(#arguments),*) });
+        let local_return_items = returned.items();
         Ok(quote! {
             #(#local_return_items)*
             #cfg
@@ -1090,6 +1017,21 @@ where
                 #body
             }
         })
+    }
+
+    fn sent(
+        &self,
+        local: &'lowered CallbackLocalMethodDecl<S>,
+        owner: &Ident,
+    ) -> Result<InvokeReturn, Error> {
+        ReturnCrossing::new(
+            local.callable().returns(),
+            local.callable().error(),
+            rust_api::Return::new(&self.source.returns),
+            owner,
+            self.expansion,
+        )
+        .map(InvokeReturn::new)
     }
 
     fn receiver(&self) -> Result<TokenStream, Error> {
@@ -1128,7 +1070,7 @@ where
 impl<'expansion, 'lowered> MethodShape<'expansion, 'lowered, Wasm32> {
     fn wasm_complete_export(&self) -> Option<Result<TokenStream, Error>> {
         match self.callable.execution() {
-            ExecutionDecl::Asynchronous(wasm32::AsyncProtocol::CallbackCompletion { complete }) => {
+            Some(wasm32::AsyncProtocol::CallbackCompletion { complete }) => {
                 let complete_ident = names::spelled(complete.name().as_str());
                 Some(complete_ident.map(|complete_ident| {
                     quote! {
@@ -1154,24 +1096,24 @@ impl<'expansion, 'lowered> MethodShape<'expansion, 'lowered, Wasm32> {
                     }
                 }))
             }
-            ExecutionDecl::Asynchronous(_) => Some(Err(Error::UnsupportedExpansion(
+            Some(_) => Some(Err(Error::UnsupportedExpansion(
                 "wasm callback async completion protocol",
             ))),
-            ExecutionDecl::Synchronous(_) => None,
+            None => None,
         }
     }
 }
 
 struct MethodParameter<'lowered, S: SurfaceLower> {
-    binding: &'lowered ParamDecl<S, OutOfRust>,
-    local: Option<&'lowered ParamDecl<S, IntoRust>>,
+    binding: &'lowered Param<S>,
+    local: Option<&'lowered Param<S>>,
     source: &'lowered ParameterDef,
 }
 
-impl<'lowered, S: CallbackMethodSurface> MethodParameter<'lowered, S> {
+impl<'lowered, S: Target> MethodParameter<'lowered, S> {
     fn new(
-        binding: &'lowered ParamDecl<S, OutOfRust>,
-        local: Option<&'lowered ParamDecl<S, IntoRust>>,
+        binding: &'lowered Param<S>,
+        local: Option<&'lowered Param<S>>,
         source: &'lowered ParameterDef,
     ) -> Self {
         Self {
@@ -1181,52 +1123,46 @@ impl<'lowered, S: CallbackMethodSurface> MethodParameter<'lowered, S> {
         }
     }
 
-    fn tokens(self) -> Result<(Lent, Parameters), Error> {
+    fn tokens(self) -> Result<(Parameters, Parameters), Error> {
         Ok((self.foreign_tokens()?, self.local_tokens()?))
     }
 
-    fn foreign_tokens(&self) -> Result<Lent, Error> {
-        match self.binding.payload() {
-            OutgoingParam::Value(plan) => self.foreign_value_tokens(plan),
-            OutgoingParam::Closure(closure) => {
-                S::foreign_closure_parameter_tokens(closure, self.source)
-            }
+    fn foreign_tokens(&self) -> Result<Parameters, Error> {
+        match self.binding.crossing() {
+            Crossing::Closure(closure) => S::foreign_closure_parameter_tokens(closure, self.source),
+            crossing => self.foreign_value_tokens(crossing),
         }
     }
 
-    fn foreign_value_tokens(&self, plan: &ParamPlan<S, OutOfRust>) -> Result<Lent, Error> {
+    fn foreign_value_tokens(&self, plan: &Crossing<S>) -> Result<Parameters, Error> {
         let crossing = match plan {
-            ParamPlan::Custom { .. }
-            | ParamPlan::Direct { receive: (), .. }
-            | ParamPlan::DirectVec { .. }
-            | ParamPlan::Encoded { receive: (), .. } => TypeCrossing::new(self.written_type()?),
-            ParamPlan::ScalarOption { primitive } => {
-                rust_api::Parameter::new(self.source).scalar_option(*primitive)?;
-                TypeCrossing::scalar_option(*primitive)
-            }
-            ParamPlan::Handle {
-                target: target @ HandleTarget::Class(_),
-                presence,
-                receive: (),
+            Crossing::Custom { .. }
+            | Crossing::Direct(_)
+            | Crossing::DirectVec { .. }
+            | Crossing::Encoded(_) => TypeCrossing::new(self.written_type()?),
+            Crossing::ScalarOption { primitive, .. } => TypeCrossing::scalar_option(*primitive),
+            Crossing::Handle {
+                target: HandleTarget::Class(_),
                 ..
             } => {
-                rust_api::Parameter::new(self.source).class_handle(
-                    target,
-                    *presence,
-                    Receive::ByValue,
-                )?;
+                if self.source.passing != ParameterPassing::Value {
+                    return Err(Error::message(
+                        "source class handle passing does not match binding receive mode",
+                    ));
+                }
                 TypeCrossing::new(self.written_type()?)
             }
-            ParamPlan::Handle {
+            Crossing::Handle {
                 target: HandleTarget::Callback(_) | HandleTarget::Stream(_),
                 ..
-            } => {
+            }
+            | Crossing::Closure(_) => {
                 return Err(Error::UnsupportedExpansion(
                     "callback method parameter shape",
                 ));
             }
         };
-        Lent::new(
+        Parameters::lent(
             &names::spelled(self.source.name.spelling())?,
             &crossing,
             self.receive(),
@@ -1264,938 +1200,9 @@ impl<'lowered, S: CallbackMethodSurface> MethodParameter<'lowered, S> {
     }
 }
 
-struct MethodReturn<'expansion, 'lowered, S: CallbackMethodSurface> {
-    plan: &'lowered ReturnPlan<S, IntoRust>,
-    error: &'lowered ErrorDecl<S, IntoRust>,
-    local_plan: Option<&'lowered ReturnPlan<S, OutOfRust>>,
-    local_error: Option<&'lowered ErrorDecl<S, OutOfRust>>,
-    source: rust_api::Return<'lowered>,
-    value: rust_api::Return<'lowered>,
-    expansion: &'expansion Expansion<'lowered, S>,
-    foreign_return_type: TokenStream,
-    local_return_type: TokenStream,
-}
-
-struct NativeAsyncPayload {
-    ty: TokenStream,
-    value: TokenStream,
-}
-
-struct LocalReturn<'lowered, S: CallbackMethodSurface> {
-    plan: &'lowered ReturnPlan<S, OutOfRust>,
-    error: &'lowered ErrorDecl<S, OutOfRust>,
-}
-
-enum InfallibleMethodReturn<'lowered, S: CallbackMethodSurface, D: Direction>
-where
-    D::Opposite: ParamDirection<S>,
-{
-    Void,
-    Crossed,
-    Handle {
-        target: &'lowered HandleTarget,
-        carrier: S::HandleCarrier,
-        presence: HandlePresence,
-    },
-    ScalarOption {
-        primitive: Primitive,
-    },
-    DirectVec,
-    Closure {
-        closure: &'lowered ClosureReturn<S, D>,
-    },
-}
-
-impl<'lowered, S, D> InfallibleMethodReturn<'lowered, S, D>
-where
-    S: CallbackMethodSurface,
-    D: Direction,
-    D::Opposite: ParamDirection<S>,
-{
-    fn from_plan(plan: &'lowered ReturnPlan<S, D>) -> Result<Self, Error> {
-        match plan {
-            ReturnPlan::Custom { .. } | ReturnPlan::DirectViaReturnSlot { .. } => Ok(Self::Crossed),
-            ReturnPlan::Void => Ok(Self::Void),
-            ReturnPlan::EncodedViaReturnSlot { codec, shape, .. } => {
-                wrapper::encoded::require_runtime_wire(D::codec_root(codec))?;
-                shape.require_by_value()?;
-                Ok(Self::Crossed)
-            }
-            ReturnPlan::HandleViaReturnSlot {
-                target,
-                carrier,
-                presence,
-            } => Ok(Self::Handle {
-                target,
-                carrier: *carrier,
-                presence: *presence,
-            }),
-            ReturnPlan::ScalarOptionViaReturnSlot { primitive, .. } => Ok(Self::ScalarOption {
-                primitive: *primitive,
-            }),
-            ReturnPlan::DirectVecViaReturnSlot { .. } => Ok(Self::DirectVec),
-            ReturnPlan::ClosureViaReturnSlot(closure) => Ok(Self::Closure { closure }),
-        }
-    }
-}
-
-impl<'expansion, 'lowered, S> MethodReturn<'expansion, 'lowered, S>
-where
-    S: CallbackMethodSurface,
-{
-    fn new(
-        plan: &'lowered ReturnPlan<S, IntoRust>,
-        error: &'lowered ErrorDecl<S, IntoRust>,
-        local_callable: Option<&'lowered ExportedCallable<S>>,
-        source: rust_api::Return<'lowered>,
-        expansion: &'expansion Expansion<'lowered, S>,
-    ) -> Result<Self, Error> {
-        let closure_carrier = Self::closure_carrier(plan, error, source)?;
-        let foreign_return_type = Self::returned(
-            plan,
-            error,
-            source,
-            closure_carrier.clone(),
-            Slot::IntoRustReturn,
-        )?;
-        let local_plan = local_callable.map(|callable| callable.returns().plan());
-        let local_error = local_callable.map(ExportedCallable::error);
-        let local_return_type = match (local_plan, local_error) {
-            (Some(plan), Some(error)) => {
-                Self::returned(plan, error, source, closure_carrier, Slot::OutOfRustReturn)?
-            }
-            (None, None) => TokenStream::new(),
-            _ => {
-                return Err(Error::SourceSyntaxMismatch(
-                    "callback local return is incomplete",
-                ));
-            }
-        };
-        let value = match error {
-            ErrorDecl::None(_) => source,
-            ErrorDecl::EncodedViaReturnSlot { .. } => source.ok()?,
-        };
-        Ok(Self {
-            plan,
-            error,
-            local_plan,
-            local_error,
-            source,
-            value,
-            expansion,
-            foreign_return_type,
-            local_return_type,
-        })
-    }
-
-    fn closure_carrier(
-        plan: &'lowered ReturnPlan<S, IntoRust>,
-        error: &'lowered ErrorDecl<S, IntoRust>,
-        source: rust_api::Return<'lowered>,
-    ) -> Result<Option<TokenStream>, Error> {
-        let ReturnPlan::ClosureViaReturnSlot(closure) = plan else {
-            return Ok(None);
-        };
-        let closure_source = match error {
-            ErrorDecl::None(_) => source.closure(closure.presence())?,
-            ErrorDecl::EncodedViaReturnSlot { .. } => source.ok()?.closure(closure.presence())?,
-        };
-        let received = S::closure_param(wrapper::param::closure::Input::returned(
-            closure,
-            closure_source,
-            names::local("closure", Span::call_site()),
-            TokenStream::new(),
-        ))?;
-        match &received.ffi_types[..] {
-            [carrier] => Ok(Some(carrier.clone())),
-            _ => Err(Error::SourceSyntaxMismatch(
-                "closure return crosses as one carrier",
-            )),
-        }
-    }
-
-    fn returned<D>(
-        plan: &'lowered ReturnPlan<S, D>,
-        error: &'lowered ErrorDecl<S, D>,
-        source: rust_api::Return<'lowered>,
-        closure_carrier: Option<TokenStream>,
-        slot: Slot,
-    ) -> Result<TokenStream, Error>
-    where
-        D: Direction,
-        D::Opposite: ParamDirection<S>,
-    {
-        match error {
-            ErrorDecl::None(_) => Self::returned_value(plan, source, closure_carrier, slot),
-            ErrorDecl::EncodedViaReturnSlot { shape, .. } => {
-                shape.require_by_value()?;
-                let success = Self::returned_value(plan, source.ok()?, closure_carrier, slot)?;
-                Ok(match success.is_empty() {
-                    true => quote! { ::boltffi::__private::FfiFallible<()> },
-                    false => quote! { ::boltffi::__private::FfiFallible<#success> },
-                })
-            }
-        }
-    }
-
-    fn returned_value<D>(
-        plan: &'lowered ReturnPlan<S, D>,
-        source: rust_api::Return<'lowered>,
-        closure_carrier: Option<TokenStream>,
-        slot: Slot,
-    ) -> Result<TokenStream, Error>
-    where
-        D: Direction,
-        D::Opposite: ParamDirection<S>,
-    {
-        match InfallibleMethodReturn::from_plan(plan)? {
-            InfallibleMethodReturn::Void => Ok(TokenStream::new()),
-            InfallibleMethodReturn::Handle { carrier, .. } => {
-                let carrier = S::handle_carrier(carrier)?;
-                let ty = carrier.ty();
-                Ok(quote! { #ty })
-            }
-            InfallibleMethodReturn::ScalarOption { primitive } => {
-                source.scalar_option(primitive)?;
-                Ok(TypeCrossing::scalar_option(primitive).slot(slot))
-            }
-            InfallibleMethodReturn::Crossed | InfallibleMethodReturn::DirectVec => {
-                Ok(TypeCrossing::new(Self::source_type(source)?).slot(slot))
-            }
-            InfallibleMethodReturn::Closure { .. } => closure_carrier.ok_or(
-                Error::SourceSyntaxMismatch("callback closure return has no foreign closure"),
-            ),
-        }
-    }
-
-    fn foreign_return_type(&self) -> TokenStream {
-        Self::arrow(&self.foreign_return_type)
-    }
-
-    fn local_return_type(&self) -> TokenStream {
-        Self::arrow(&self.local_return_type)
-    }
-
-    fn arrow(return_type: &TokenStream) -> TokenStream {
-        match return_type.is_empty() {
-            true => TokenStream::new(),
-            false => quote! { -> #return_type },
-        }
-    }
-
-    fn native_async_completion_type(&self) -> Result<TokenStream, Error> {
-        let NativeAsyncPayload { ty, .. } = self.native_async_payload()?;
-        Ok(match (self.error, self.plan) {
-            (ErrorDecl::EncodedViaReturnSlot { .. }, _) => quote! {
-                ::boltffi::__private::AsyncCallback<::boltffi::__private::FfiFallible<#ty>>
-            },
-            (_, ReturnPlan::Void) => quote! { ::boltffi::__private::AsyncCallbackVoid },
-            _ => quote! { ::boltffi::__private::AsyncCallback<#ty> },
-        })
-    }
-
-    fn native_async_foreign_body(&self, call: TokenStream) -> Result<TokenStream, Error> {
-        let NativeAsyncPayload { ty, value } = self.native_async_payload()?;
-        if let ErrorDecl::EncodedViaReturnSlot { codec, shape, .. } = self.error {
-            return self.settled_native_async_body(call, ty, value, codec.root(), *shape);
-        }
-        let (payload, on_failure) = match InfallibleMethodReturn::from_plan(self.plan)? {
-            InfallibleMethodReturn::Void => (None, Self::reported(FAILED_CONTINUING)),
-            InfallibleMethodReturn::DirectVec => (Some(ty), Self::fatal(FAILED_UNDECODABLE)),
-            InfallibleMethodReturn::Handle {
-                presence: HandlePresence::Nullable,
-                ..
-            }
-            | InfallibleMethodReturn::Crossed
-            | InfallibleMethodReturn::ScalarOption { .. } => {
-                (Some(ty), Self::reported(FAILED_KEEPING_VALUE))
-            }
-            InfallibleMethodReturn::Handle { .. } => (Some(ty), Self::fatal(FAILED_WITHOUT_HANDLE)),
-            InfallibleMethodReturn::Closure { .. } => {
-                return Err(Error::UnsupportedExpansion("async callback closure return"));
-            }
-        };
-        Ok(Self::native_async_body(
-            payload.as_ref(),
-            call,
-            on_failure,
-            value,
-        ))
-    }
-
-    fn native_async_payload(&self) -> Result<NativeAsyncPayload, Error> {
-        match InfallibleMethodReturn::from_plan(self.plan)? {
-            InfallibleMethodReturn::Void => Ok(NativeAsyncPayload {
-                ty: quote! { () },
-                value: quote! { () },
-            }),
-            InfallibleMethodReturn::Crossed => {
-                let crossing = TypeCrossing::new(self.direct_source_type()?);
-                Ok(NativeAsyncPayload {
-                    ty: crossing.slot(Slot::IntoRustReturn),
-                    value: Self::received_by(&crossing, quote! { __boltffi_result }),
-                })
-            }
-            InfallibleMethodReturn::Handle {
-                target,
-                carrier,
-                presence,
-            } => Ok(NativeAsyncPayload {
-                ty: S::handle_carrier(carrier)?.ty().clone(),
-                value: self.foreign_handle_value(target, presence, quote! { __boltffi_result })?,
-            }),
-            InfallibleMethodReturn::ScalarOption { primitive } => {
-                self.value.scalar_option(primitive)?;
-                let rust_type = self.direct_source_type()?;
-                let received = wrapper::returns::scalar_option::IncomingInput::new(
-                    rust_type,
-                    quote! { __boltffi_result },
-                )
-                .render();
-                Ok(NativeAsyncPayload {
-                    ty: received.slot().clone(),
-                    value: received.value().clone(),
-                })
-            }
-            InfallibleMethodReturn::DirectVec => Ok(NativeAsyncPayload {
-                ty: quote! { ::boltffi::__private::FfiBuf },
-                value: wrapper::returns::direct_vec::IncomingInput::new(
-                    self.value.direct_vec_element_type()?,
-                    quote! { __boltffi_result },
-                )
-                .render(),
-            }),
-            InfallibleMethodReturn::Closure { .. } => {
-                Err(Error::UnsupportedExpansion("async callback closure return"))
-            }
-        }
-    }
-
-    fn settled_native_async_body(
-        &self,
-        call: TokenStream,
-        payload_type: TokenStream,
-        success: TokenStream,
-        error_codec: &CodecNode,
-        error_shape: S::BufferShape,
-    ) -> Result<TokenStream, Error> {
-        error_shape.require_by_value()?;
-        let error_type = self.source.fallible()?.error_written_type()?;
-        let bytes = quote! { unsafe { __boltffi_error.as_byte_slice() } };
-        let declared_error = self.async_fallible_error_value(error_codec, bytes.clone())?;
-        let error = callback_error_value(
-            &error_type,
-            quote! { ::core::result::Result::Ok(#bytes) },
-            declared_error,
-        );
-        Ok(Self::native_async_body(
-            Some(&quote! { ::boltffi::__private::FfiFallible<#payload_type> }),
-            call,
-            Self::fatal(FAILED_FALLIBLE),
-            quote! {
-                match __boltffi_result.settle() {
-                    Ok(Ok(__boltffi_result)) => Ok(#success),
-                    Ok(Err(__boltffi_error)) => Err(#error),
-                    Err(__boltffi_outcome) => panic!(
-                        "boltffi: an async callback ended with unknown outcome {}",
-                        __boltffi_outcome.code()
-                    ),
-                }
-            },
-        ))
-    }
-
-    fn wasm_async_foreign_body(&self, call: TokenStream) -> Result<TokenStream, Error> {
-        if let ErrorDecl::EncodedViaReturnSlot { codec, shape, .. } = self.error {
-            return self.wasm_async_fallible_body(call, codec.root(), *shape);
-        }
-        let tail = match self.wasm_async_value()? {
-            Some(value) => {
-                let on_failure = Self::fatal(FAILED_UNDECODABLE);
-                quote! {
-                    if !__boltffi_completion.code.is_success() {
-                        #on_failure
-                    }
-                    #value
-                }
-            }
-            None => {
-                let on_failure = Self::reported(FAILED_CONTINUING);
-                quote! {
-                    if !__boltffi_completion.code.is_success() {
-                        #on_failure
-                    }
-                }
-            }
-        };
-        Ok(Self::wasm_async_body(call, tail))
-    }
-
-    fn wasm_async_value(&self) -> Result<Option<TokenStream>, Error> {
-        match InfallibleMethodReturn::from_plan(self.plan)? {
-            InfallibleMethodReturn::Void => Ok(None),
-            InfallibleMethodReturn::Crossed => {
-                let rust_type = self.direct_source_type()?;
-                Ok(Some(Self::wasm_completion_value(quote! { #rust_type })))
-            }
-            InfallibleMethodReturn::Handle {
-                target,
-                carrier,
-                presence,
-            } => {
-                let carrier_tokens = S::handle_carrier(carrier)?;
-                let carrier_type = carrier_tokens.ty();
-                self.foreign_handle_value(
-                    target,
-                    presence,
-                    Self::wasm_completion_value(carrier_type.clone()),
-                )
-                .map(Some)
-            }
-            InfallibleMethodReturn::ScalarOption { primitive } => {
-                self.value.scalar_option(primitive)?;
-                let rust_type = self.direct_source_type()?;
-                Ok(Some(Self::wasm_completion_value(quote! { #rust_type })))
-            }
-            InfallibleMethodReturn::DirectVec => self.wasm_async_direct_vec_value().map(Some),
-            InfallibleMethodReturn::Closure { .. } => {
-                Err(Error::UnsupportedExpansion("async callback closure return"))
-            }
-        }
-    }
-
-    fn wasm_completion_value(ty: TokenStream) -> TokenStream {
-        quote! {
-            match ::boltffi::__private::wire::decode::<#ty, _>(
-                __boltffi_completion.data.as_slice()
-            ) {
-                Ok(__boltffi_value) => __boltffi_value,
-                Err(error) => {
-                    panic!(
-                        "async callback return conversion failed: {:?}",
-                        error
-                    )
-                }
-            }
-        }
-    }
-
-    fn wasm_async_direct_vec_value(&self) -> Result<TokenStream, Error> {
-        Ok(wrapper::returns::direct_vec::IncomingInput::from_bytes(
-            &self.value.direct_vec_element_type()?,
-            quote! { __boltffi_completion.data.as_slice() },
-        ))
-    }
-
-    fn async_fallible_error_value(
-        &self,
-        codec: &CodecNode,
-        bytes: TokenStream,
-    ) -> Result<TokenStream, Error> {
-        let fallible = self.source.fallible()?;
-        let error_type = fallible.error_written_type()?;
-        wrapper::encoded::incoming::Value::new(codec).expression(
-            wrapper::encoded::incoming::Bytes::new(
-                &error_type,
-                fallible.error(),
-                bytes,
-                quote! {
-                    panic!("async callback error conversion failed: {:?}", error)
-                },
-            ),
-        )
-    }
-
-    fn wasm_async_fallible_body(
-        &self,
-        call: TokenStream,
-        error_codec: &CodecNode,
-        error_shape: S::BufferShape,
-    ) -> Result<TokenStream, Error> {
-        error_shape.require_by_value()?;
-        let error_type = self.source.fallible()?.error_written_type()?;
-        let bytes = quote! { __boltffi_completion.data.as_slice() };
-        let success = self.wasm_async_value()?.unwrap_or_else(|| quote! { () });
-        let declared_error = self.async_fallible_error_value(error_codec, bytes.clone())?;
-        let raised = quote! {
-            if __boltffi_completion.code
-                == ::boltffi::__private::AsyncCallbackCompletionCode::Cancelled
-            {
-                ::core::result::Result::Err(::boltffi::__private::UnexpectedFfiCallbackError::new(
-                    "async callback request was cancelled",
-                ))
-            } else {
-                ::core::result::Result::Ok(#bytes)
-            }
-        };
-        let error = callback_error_value(&error_type, raised, declared_error);
-        Ok(Self::wasm_async_body(
-            call,
-            quote! {
-                if __boltffi_completion.code.is_success() {
-                    Ok(#success)
-                } else {
-                    Err(#error)
-                }
-            },
-        ))
-    }
-
-    fn native_async_body(
-        payload: Option<&TokenStream>,
-        call: TokenStream,
-        on_failure: TokenStream,
-        tail: TokenStream,
-    ) -> TokenStream {
-        let (start, result) = match payload {
-            Some(payload) => (
-                quote! { ::boltffi::__private::ForeignCall::<#payload>::start },
-                quote! { __boltffi_result },
-            ),
-            None => (
-                quote! { ::boltffi::__private::ForeignCall::start_void },
-                quote! { () },
-            ),
-        };
-        quote! {
-            let (__boltffi_status, #result) =
-                unsafe {
-                    #start(|__boltffi_completion, __boltffi_completion_data| unsafe {
-                        #call;
-                    })
-                }
-                .await;
-            if __boltffi_status.is_err() {
-                #on_failure
-            }
-            #tail
-        }
-    }
-
-    fn wasm_async_body(call: TokenStream, tail: TokenStream) -> TokenStream {
-        quote! {
-            let __boltffi_registry = ::boltffi::__private::AsyncCallbackRegistry::current();
-            let __boltffi_request = __boltffi_registry.allocate();
-            let __boltffi_wait = __boltffi_registry.wait(__boltffi_request);
-            unsafe {
-                #call;
-            }
-            let __boltffi_completion = __boltffi_wait.await;
-            #tail
-        }
-    }
-
-    fn reported(message: &str) -> TokenStream {
-        quote! { eprintln!(#message); }
-    }
-
-    fn fatal(message: &str) -> TokenStream {
-        quote! { panic!(#message); }
-    }
-
-    fn foreign_body(&self, call: TokenStream) -> Result<TokenStream, Error> {
-        if let ErrorDecl::EncodedViaReturnSlot { codec, shape, .. } = self.error {
-            return self.settled_foreign_body(call, codec.root(), *shape);
-        }
-        self.foreign_value(call)
-    }
-
-    fn foreign_value(&self, call: TokenStream) -> Result<TokenStream, Error> {
-        match InfallibleMethodReturn::from_plan(self.plan)? {
-            InfallibleMethodReturn::Void => Ok(quote! {
-                unsafe {
-                    #call;
-                }
-            }),
-            InfallibleMethodReturn::Crossed => Ok(Self::received_by(
-                &TypeCrossing::new(self.direct_source_type()?),
-                call,
-            )),
-            InfallibleMethodReturn::Handle {
-                target, presence, ..
-            } => self.foreign_handle_value(target, presence, quote! { unsafe { #call } }),
-            InfallibleMethodReturn::ScalarOption { primitive } => {
-                self.received_optional_scalar(primitive, quote! { unsafe { #call } })
-            }
-            InfallibleMethodReturn::DirectVec => {
-                let element = self.value.direct_vec_element_type()?;
-                Ok(wrapper::returns::direct_vec::IncomingInput::new(
-                    element,
-                    quote! { unsafe { #call } },
-                )
-                .render())
-            }
-            InfallibleMethodReturn::Closure { closure } => self.received_closure(closure, call),
-        }
-    }
-
-    fn received_optional_scalar(
-        &self,
-        primitive: Primitive,
-        returned: TokenStream,
-    ) -> Result<TokenStream, Error> {
-        self.value.scalar_option(primitive)?;
-        Ok(wrapper::returns::scalar_option::IncomingInput::new(
-            self.direct_source_type()?,
-            returned,
-        )
-        .render()
-        .value()
-        .clone())
-    }
-
-    fn received_closure(
-        &self,
-        closure: &'lowered ClosureReturn<S, IntoRust>,
-        call: TokenStream,
-    ) -> Result<TokenStream, Error> {
-        let received = S::closure_param(wrapper::param::closure::Input::returned(
-            closure,
-            self.value.closure(closure.presence())?,
-            names::local("closure", Span::call_site()),
-            quote! {
-                panic!("callback method closure return conversion failed")
-            },
-        ))?;
-        let ([carrier], [argument]) = (&received.ffi_parameters[..], &received.arguments[..])
-        else {
-            return Err(Error::SourceSyntaxMismatch(
-                "closure return crosses as one carrier",
-            ));
-        };
-        let (received, checked) = (&received.received, &received.checked);
-        Ok(quote! {
-            {
-                let #carrier = unsafe { #call };
-                #(#received)*
-                #(#checked)*
-                #argument
-            }
-        })
-    }
-
-    fn settled_foreign_body(
-        &self,
-        call: TokenStream,
-        error_codec: &CodecNode,
-        error_shape: S::BufferShape,
-    ) -> Result<TokenStream, Error> {
-        error_shape.require_by_value()?;
-        let fallible = self.source.fallible()?;
-        let error_type = fallible.error_written_type()?;
-        let bytes = quote! { unsafe { __boltffi_error.as_byte_slice() } };
-        let declared_error = wrapper::encoded::incoming::Value::new(error_codec).expression(
-            wrapper::encoded::incoming::Bytes::new(
-                &error_type,
-                fallible.error(),
-                bytes.clone(),
-                quote! { panic!("callback method error conversion failed: {:?}", error) },
-            ),
-        )?;
-        let error_value = callback_error_value(
-            &error_type,
-            quote! { ::core::result::Result::Ok(#bytes) },
-            declared_error,
-        );
-        let success = self.foreign_value(quote! { __boltffi_success })?;
-        Ok(quote! {
-            {
-                let __boltffi_fallible = unsafe { #call };
-                match __boltffi_fallible.settle() {
-                    Ok(Ok(__boltffi_success)) => Ok(#success),
-                    Ok(Err(__boltffi_error)) => Err(#error_value),
-                    Err(__boltffi_outcome) => panic!(
-                        "boltffi: a callback ended with unknown outcome {}",
-                        __boltffi_outcome.code()
-                    ),
-                }
-            }
-        })
-    }
-
-    fn settled_local_body(
-        &self,
-        owner: Ident,
-        call: TokenStream,
-        error_codec: &CodecNode,
-    ) -> Result<LocalMethodBody, Error> {
-        let LocalMethodBody {
-            items,
-            body: success,
-        } = self.local_value(owner, quote! { __boltffi_success })?;
-        let error_value = wrapper::encoded::outgoing::Value::new(error_codec)
-            .buffer(quote! { __boltffi_error })?;
-        Ok(LocalMethodBody {
-            items,
-            body: quote! {
-                match #call {
-                    Ok(__boltffi_success) => ::boltffi::__private::FfiFallible::succeeded({ #success }),
-                    Err(__boltffi_error) => ::boltffi::__private::FfiFallible::failed(#error_value),
-                }
-            },
-        })
-    }
-
-    fn local_body(&self, owner: Ident, call: TokenStream) -> Result<LocalMethodBody, Error> {
-        let local_return = self.local_return()?;
-        if let ErrorDecl::EncodedViaReturnSlot { codec, shape, .. } = local_return.error {
-            shape.require_by_value()?;
-            return self.settled_local_body(owner, call, codec.root());
-        }
-        self.local_value(owner, call)
-    }
-
-    fn local_value(&self, owner: Ident, call: TokenStream) -> Result<LocalMethodBody, Error> {
-        let plan = self.local_return()?.plan;
-        match InfallibleMethodReturn::from_plan(plan)? {
-            InfallibleMethodReturn::Void => Ok(LocalMethodBody::new(quote! { #call })),
-            InfallibleMethodReturn::Handle {
-                target: HandleTarget::Callback(callback),
-                carrier,
-                presence,
-            } => {
-                let result = names::local("result", Span::call_site());
-                let value = S::callback(wrapper::returns::callback::Input::new(
-                    self.expansion,
-                    *callback,
-                    carrier,
-                    result.clone(),
-                    self.value
-                        .callback_return(&HandleTarget::Callback(*callback), presence)?,
-                ))?;
-                Ok(LocalMethodBody::new(quote! {
-                    {
-                        let #result = #call;
-                        #value
-                    }
-                }))
-            }
-            InfallibleMethodReturn::Handle {
-                target: HandleTarget::Stream(_),
-                ..
-            } => Err(Error::UnsupportedExpansion("callback method stream return")),
-            InfallibleMethodReturn::ScalarOption { primitive } => {
-                self.value.scalar_option(primitive)?;
-                self.sent_local_return(call)
-            }
-            InfallibleMethodReturn::Crossed
-            | InfallibleMethodReturn::DirectVec
-            | InfallibleMethodReturn::Handle {
-                target: HandleTarget::Class(_),
-                ..
-            } => self.sent_local_return(call),
-            InfallibleMethodReturn::Closure { closure } => {
-                let result = names::local("closure", owner.span());
-                let (items, _, value) = S::closure(
-                    closure,
-                    &self.value.closure(closure.presence())?,
-                    &result,
-                    &owner,
-                )?;
-                Ok(LocalMethodBody {
-                    items,
-                    body: quote! {
-                        let #result = #call;
-                        #value
-                    },
-                })
-            }
-        }
-    }
-
-    fn sent_local_return(&self, call: TokenStream) -> Result<LocalMethodBody, Error> {
-        let crosses = TypeCrossing::new(self.direct_source_type()?).by_value();
-        Ok(LocalMethodBody::new(
-            quote! { #crosses::send_return(#call) },
-        ))
-    }
-
-    fn foreign_handle_value(
-        &self,
-        target: &HandleTarget,
-        presence: HandlePresence,
-        value: TokenStream,
-    ) -> Result<TokenStream, Error> {
-        let callback = self.value.callback_return(target, presence)?;
-        let proxy = callback.proxy();
-        let handle = S::callback_handle(value);
-        Ok(match (callback.form(), callback.presence()) {
-            (rust_api::CallbackCarrier::BoxedDyn, HandlePresence::Required) => quote! {
-                unsafe {
-                    ::boltffi::__private::callback_box(#proxy, #handle) as _
-                }
-            },
-            (rust_api::CallbackCarrier::ArcDyn, HandlePresence::Required) => quote! {
-                unsafe {
-                    ::boltffi::__private::callback_arc(#proxy, #handle) as _
-                }
-            },
-            (rust_api::CallbackCarrier::ImplTrait, HandlePresence::Required) => quote! {
-                unsafe {
-                    *::boltffi::__private::callback_box(#proxy, #handle)
-                }
-            },
-            (rust_api::CallbackCarrier::BoxedDyn, HandlePresence::Nullable) => quote! {
-                if #handle.is_null() {
-                    None
-                } else {
-                    Some(unsafe {
-                        ::boltffi::__private::callback_box(#proxy, #handle) as _
-                    })
-                }
-            },
-            (rust_api::CallbackCarrier::ArcDyn, HandlePresence::Nullable) => quote! {
-                if #handle.is_null() {
-                    None
-                } else {
-                    Some(unsafe {
-                        ::boltffi::__private::callback_arc(#proxy, #handle) as _
-                    })
-                }
-            },
-            (rust_api::CallbackCarrier::ImplTrait, HandlePresence::Nullable) => quote! {
-                if #handle.is_null() {
-                    None
-                } else {
-                    Some(unsafe {
-                        *::boltffi::__private::callback_box(#proxy, #handle)
-                    })
-                }
-            },
-        })
-    }
-
-    fn direct_source_type(&self) -> Result<Type, Error> {
-        Self::source_type(self.value)
-    }
-
-    fn received_by(crossing: &TypeCrossing, value: TokenStream) -> TokenStream {
-        let crosses = crossing.by_value();
-        TypeCrossing::received_or(
-            quote! { unsafe { #crosses::receive_return(#value) } },
-            quote! { "callback return" },
-            &quote! { panic!("boltffi: a callback returned a value Rust rejected") },
-        )
-    }
-
-    fn source_type(source: rust_api::Return<'lowered>) -> Result<Type, Error> {
-        source.written_type()?.ok_or(Error::SourceSyntaxMismatch(
-            "callback method return requires source return type",
-        ))
-    }
-
-    fn local_return(&self) -> Result<LocalReturn<'lowered, S>, Error> {
-        match (self.local_plan, self.local_error) {
-            (Some(plan), Some(error)) => Ok(LocalReturn { plan, error }),
-            (None, None) => Err(Error::UnsupportedExpansion(
-                "callback local protocol return",
-            )),
-            _ => Err(Error::SourceSyntaxMismatch(
-                "callback local return is incomplete",
-            )),
-        }
-    }
-}
-
-pub trait CallbackMethodSurface: ExportSurface {
-    fn callback_handle(value: TokenStream) -> TokenStream;
-
-    fn foreign_closure_parameter_tokens<'lowered>(
-        closure: &'lowered ClosureParameter<Self, OutOfRust>,
-        source: &'lowered ParameterDef,
-    ) -> Result<Lent, Error>;
-}
-
-fn require_present_closure(presence: HandlePresence) -> Result<(), Error> {
-    match presence {
-        HandlePresence::Required => Ok(()),
-        HandlePresence::Nullable => Err(Error::Unsupported(
-            "a callback trait method can't take an optional closure yet; take \
-             `Box<dyn Fn(..)>` instead",
-        )),
-    }
-}
-
-impl CallbackMethodSurface for Native {
-    fn callback_handle(value: TokenStream) -> TokenStream {
-        value
-    }
-
-    fn foreign_closure_parameter_tokens<'lowered>(
-        closure: &'lowered ClosureParameter<Self, OutOfRust>,
-        source: &'lowered ParameterDef,
-    ) -> Result<Lent, Error> {
-        let native::ClosureRegistration::InvokeContextRelease = closure.registration().shape();
-        require_present_closure(closure.presence())?;
-        let closure_source = rust_api::Closure::new(&source.type_expr, closure.presence())?;
-        let rust_closure = RustClosure::new(&closure_source, closure.form(), closure.presence())?;
-        let ident = names::spelled(source.name.spelling())?;
-        let call = names::derived(&ident, "call");
-        let context = names::derived(&ident, "context");
-        let release = names::derived(&ident, "release");
-        let (exports, carrier) = rust_closure.native_exports(closure.invoke(), &call, &release)?;
-        let context_value = rust_closure.context_value(&ident);
-        let call_type = carrier.call();
-        Ok(Lent {
-            ffi_types: vec![carrier.required()],
-            setup: vec![quote! {
-                #exports
-                let #context = Box::into_raw(Box::new(#context_value)) as *mut ::core::ffi::c_void;
-            }],
-            arguments: vec![quote! {
-                ::boltffi::__private::FfiClosure::new(#call as #call_type, #context, #release)
-            }],
-            ..Lent::default()
-        })
-    }
-}
-
-impl CallbackMethodSurface for Wasm32 {
-    fn callback_handle(value: TokenStream) -> TokenStream {
-        quote! { ::boltffi::__private::CallbackHandle::from_wasm_handle(#value) }
-    }
-
-    fn foreign_closure_parameter_tokens<'lowered>(
-        closure: &'lowered ClosureParameter<Self, OutOfRust>,
-        source: &'lowered ParameterDef,
-    ) -> Result<Lent, Error> {
-        require_present_closure(closure.presence())?;
-        let closure_source = rust_api::Closure::new(&source.type_expr, closure.presence())?;
-        let rust_closure = RustClosure::new(&closure_source, closure.form(), closure.presence())?;
-        let ident = names::spelled(source.name.spelling())?;
-        let handle = names::parameter(&ident, "handle");
-        let registration = closure.registration().shape();
-        let call = names::spelled(registration.call().name().as_str())?;
-        let release = names::spelled(registration.free().name().as_str())?;
-        let context_value = rust_closure.context_value(&ident);
-        Ok(Lent {
-            items: vec![rust_closure.wasm_exports(closure.invoke(), &call, &release)?],
-            ffi_types: vec![quote! { u32 }],
-            setup: vec![quote! {
-                let #handle = Box::into_raw(Box::new(#context_value)) as usize as u32;
-            }],
-            arguments: vec![quote! { #handle }],
-        })
-    }
-}
-
 struct LocalNativeMethod {
     vtable_field: TokenStream,
     function: TokenStream,
-}
-
-struct LocalMethodBody {
-    items: Vec<TokenStream>,
-    body: TokenStream,
-}
-
-impl LocalMethodBody {
-    fn new(body: TokenStream) -> Self {
-        Self {
-            items: Vec::new(),
-            body,
-        }
-    }
 }
 
 struct CallbackNames {

@@ -1,8 +1,8 @@
 use boltffi_ast::PackageInfo;
 use boltffi_binding::{
-    Bindings, CanonicalName, ClassDecl, ConstantDecl, ConstantValueDecl, Decl, DefaultValue,
-    DirectValueType, HandlePresence, HandleTarget, IncomingParam, IntegerValue, Native, ParamPlan,
-    Primitive, Receive, RecordDecl, ReturnPlan, TypeRef, lower,
+    Bindings, CanonicalName, ClassDecl, ConstantDecl, ConstantValueDecl, Crossing, Decl,
+    DefaultValue, DirectValueType, HandlePresence, HandleTarget, IntegerValue, Native, Primitive,
+    Receive, RecordDecl, TypeRef, lower,
 };
 use boltffi_test_source::scan_file;
 
@@ -224,12 +224,12 @@ fn scans_and_lowers_point_contract_to_bindings() {
         engine.methods()[1].callable().receiver(),
         Some(Receive::ByRef)
     );
-    match engine.methods()[1].callable().returns().plan() {
-        ReturnPlan::HandleViaReturnSlot {
+    match engine.methods()[1].callable().returns() {
+        Some(Crossing::Handle {
             target: HandleTarget::Class(class_id),
             presence: HandlePresence::Required,
             ..
-        } => assert_eq!(class_id, &marker.id()),
+        }) => assert_eq!(class_id, &marker.id()),
         other => panic!("expected required marker handle return, got {other:?}"),
     }
 
@@ -277,27 +277,24 @@ fn scans_and_lowers_point_contract_to_bindings() {
             _ => None,
         })
         .expect("round_trip_time function");
-    match round_trip.callable().params()[0].payload() {
-        IncomingParam::Value(ParamPlan::Custom { id, representation }) => {
+    let parameter = &round_trip.callable().params()[0];
+    assert_eq!(parameter.receive(), Receive::ByValue);
+    match parameter.crossing() {
+        Crossing::Custom { id, representation } => {
             assert_eq!(*id, custom_id);
             assert!(matches!(
                 representation.as_ref(),
-                ParamPlan::Direct {
-                    ty: DirectValueType::Primitive(Primitive::I64),
-                    receive: Receive::ByValue,
-                }
+                Crossing::Direct(DirectValueType::Primitive(Primitive::I64))
             ));
         }
         other => panic!("expected the custom param to cross as its number, got {other:?}"),
     }
-    match round_trip.callable().returns().plan() {
-        ReturnPlan::Custom { id, representation } => {
+    match round_trip.callable().returns() {
+        Some(Crossing::Custom { id, representation }) => {
             assert_eq!(*id, custom_id);
             assert!(matches!(
                 representation.as_ref(),
-                ReturnPlan::DirectViaReturnSlot {
-                    ty: DirectValueType::Primitive(Primitive::I64),
-                }
+                Crossing::Direct(DirectValueType::Primitive(Primitive::I64))
             ));
         }
         other => panic!("expected the custom return to cross as its number, got {other:?}"),

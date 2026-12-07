@@ -3,9 +3,8 @@ use boltffi_ast::{
     SourceContract, SourceName, TypeExpr,
 };
 use boltffi_binding::{
-    DirectValueType, HandlePresence, HandleTarget, IntoRust, Native, OutOfRust, ParamPlan, Receive,
-    RecordCrossing, ReturnPlan, StreamItemPlan, SurfaceLower, Wasm32, lower_param, lower_return,
-    lower_stream_item,
+    Crossing, DirectValueType, HandlePresence, HandleTarget, Native, Receive, RecordCrossing,
+    StreamItemPlan, SurfaceLower, Wasm32, lower_param, lower_return, lower_stream_item,
 };
 use std::fmt::Display;
 
@@ -96,39 +95,39 @@ impl Role {
         self,
         contract: &SourceContract,
         question: &TypeExpr,
-    ) -> Option<ReturnPlan<S, OutOfRust>> {
+    ) -> Option<Crossing<S>> {
         match self {
-            Self::InOption => lower_return::<S>(contract, question).ok(),
+            Self::InOption => lower_return::<S>(contract, question).ok().flatten(),
             _ => None,
         }
     }
 
     fn way<S: SurfaceLower>(
         self,
-        plan: &ParamPlan<S, IntoRust>,
-        returned: Option<&ReturnPlan<S, OutOfRust>>,
+        plan: &Crossing<S>,
+        returned: Option<&Crossing<S>>,
         rust_type: &TokenStream,
         crossing: &TokenStream,
     ) -> Result<TokenStream, String> {
         Ok(match (self, plan) {
-            (Self::Itself | Self::ByRef | Self::ByMut, ParamPlan::Direct { ty, .. }) => {
+            (Self::Itself | Self::ByRef | Self::ByMut, Crossing::Direct(ty)) => {
                 direct_way(ty, rust_type, crossing)
             }
-            (Self::InSequence, ParamPlan::DirectVec { .. }) => {
+            (Self::InSequence, Crossing::DirectVec { .. }) => {
                 quote! { #crossing::DirectVec<#rust_type> }
             }
-            (Self::InSlice, ParamPlan::DirectVec { .. }) => {
+            (Self::InSlice, Crossing::DirectVec { .. }) => {
                 quote! { #crossing::DirectSlice<#rust_type> }
             }
-            (Self::InSliceMut, ParamPlan::DirectVec { .. }) => {
+            (Self::InSliceMut, Crossing::DirectVec { .. }) => {
                 quote! { #crossing::DirectSliceMut<#rust_type> }
             }
-            (Self::InOption, ParamPlan::ScalarOption { .. }) => {
+            (Self::InOption, Crossing::ScalarOption { .. }) => {
                 quote! { #crossing::ScalarOption<#rust_type> }
             }
             (
                 Self::Itself | Self::ByRef | Self::ByMut,
-                ParamPlan::Handle {
+                Crossing::Handle {
                     target: HandleTarget::Class(_),
                     presence: HandlePresence::Required,
                     ..
@@ -136,26 +135,24 @@ impl Role {
             ) => quote! { #crossing::InstanceHandle<#rust_type> },
             (
                 Self::InOption,
-                ParamPlan::Handle {
+                Crossing::Handle {
                     target: HandleTarget::Class(_),
                     presence: HandlePresence::Nullable,
                     ..
                 },
             ) => quote! { #crossing::OptionalInstanceHandle<#rust_type> },
-            (Self::InOption, ParamPlan::Encoded { .. })
+            (Self::InOption, Crossing::Encoded(_))
                 if matches!(
                     returned,
-                    Some(ReturnPlan::ScalarOptionViaReturnSlot {
-                        enum_target: Some(_),
+                    Some(Crossing::ScalarOption {
+                        enumeration: Some(_),
                         ..
                     })
                 ) =>
             {
                 quote! { #crossing::OptionalEnum<#rust_type> }
             }
-            (role, ParamPlan::Encoded { .. }) => {
-                role.encoded_way(rust_type, crossing, &quote! { () })
-            }
+            (role, Crossing::Encoded(_)) => role.encoded_way(rust_type, crossing, &quote! { () }),
             _ => {
                 return Err(format!(
                     "BoltFFI has no way of crossing for `{rust_type}` as a `{}` that matches its plan",
@@ -265,8 +262,8 @@ impl Builtin {
         let stream = surface_impls(
             &quote! { #crossing::CrossesInStream },
             &rust_type,
-            self.stream_way::<Native>(no_declarations, &rust_type, &crossing)?,
-            self.stream_way::<Wasm32>(no_declarations, &rust_type, &crossing)?,
+            self.stream_way::<Native>(no_declarations, &rust_type, &crossing),
+            self.stream_way::<Wasm32>(no_declarations, &rust_type, &crossing),
         );
         let impls = quote! {
             #impls
@@ -283,13 +280,13 @@ impl Builtin {
         no_declarations: &SourceContract,
         rust_type: &TokenStream,
         crossing: &TokenStream,
-    ) -> Result<Option<TokenStream>, String> {
+    ) -> Option<TokenStream> {
         if !self.roles().contains(&Role::Itself) {
-            return Ok(None);
+            return None;
         }
-        Ok(lower_stream_item::<S>(no_declarations, &self.type_expr())
+        lower_stream_item::<S>(no_declarations, &self.type_expr())
             .ok()
-            .map(|plan| stream_way(&plan, rust_type, crossing)))
+            .map(|plan| stream_way(&plan, rust_type, crossing))
     }
 
     fn way<S: SurfaceLower>(
@@ -304,23 +301,23 @@ impl Builtin {
             Ok(plan) => plan,
             Err(_) if role == Role::Itself => {
                 return Ok(match lower_return::<S>(no_declarations, &question) {
-                    Ok(ReturnPlan::Void) => Some(quote! { #crossing::Void }),
+                    Ok(None) => Some(quote! { #crossing::Void }),
                     _ => None,
                 });
             }
             Err(_) => return Ok(None),
         };
         let mechanism = match (role, &plan, self) {
-            (Role::Itself, ParamPlan::Encoded { .. }, Self::Text)
-            | (Role::ByRef | Role::ByMut, ParamPlan::Encoded { .. }, Self::Str) => {
+            (Role::Itself, Crossing::Encoded(_), Self::Text)
+            | (Role::ByRef | Role::ByMut, Crossing::Encoded(_), Self::Str) => {
                 Some(quote! { #crossing::Text })
             }
-            (Role::ByRef, ParamPlan::Encoded { .. }, Self::Text) => {
+            (Role::ByRef, Crossing::Encoded(_), Self::Text) => {
                 Some(quote! { #crossing::Received<#crossing::Text> })
             }
             (
                 Role::InSequence | Role::InSlice | Role::InSliceMut,
-                ParamPlan::Encoded { .. },
+                Crossing::Encoded(_),
                 Self::Number(Primitive::U8),
             ) => Some(quote! { #crossing::Bytes }),
             _ => None,
@@ -576,14 +573,15 @@ struct HomedWay {
     bounds: TokenStream,
 }
 
-fn moves_through_runtime_wire<S: SurfaceLower>(plan: &ParamPlan<S, IntoRust>) -> bool {
+fn moves_through_runtime_wire<S: SurfaceLower>(plan: &Crossing<S>) -> bool {
     match plan {
-        ParamPlan::Encoded { codec, .. } => require_runtime_wire(codec.root()).is_ok(),
-        ParamPlan::Direct { .. }
-        | ParamPlan::Handle { .. }
-        | ParamPlan::ScalarOption { .. }
-        | ParamPlan::DirectVec { .. }
-        | ParamPlan::Custom { .. } => true,
+        Crossing::Encoded(encoded) => require_runtime_wire(encoded.write().root()).is_ok(),
+        Crossing::Direct(_)
+        | Crossing::Handle { .. }
+        | Crossing::ScalarOption { .. }
+        | Crossing::DirectVec { .. }
+        | Crossing::Closure(_)
+        | Crossing::Custom { .. } => true,
     }
 }
 
@@ -599,17 +597,18 @@ fn stream_way<S: SurfaceLower>(
 }
 
 fn declared_stream_way<S: SurfaceLower>(
-    plan: &ParamPlan<S, IntoRust>,
+    plan: &Crossing<S>,
     rust_type: &TokenStream,
     crossing: &TokenStream,
 ) -> Option<TokenStream> {
     match plan {
-        ParamPlan::Direct { ty, .. } => Some(direct_way(ty, rust_type, crossing)),
-        ParamPlan::Encoded { .. } => Some(quote! { #crossing::Encoded<#rust_type, ()> }),
-        ParamPlan::Handle { .. }
-        | ParamPlan::ScalarOption { .. }
-        | ParamPlan::DirectVec { .. }
-        | ParamPlan::Custom { .. } => None,
+        Crossing::Direct(ty) => Some(direct_way(ty, rust_type, crossing)),
+        Crossing::Encoded(_) => Some(quote! { #crossing::Encoded<#rust_type, ()> }),
+        Crossing::Handle { .. }
+        | Crossing::ScalarOption { .. }
+        | Crossing::DirectVec { .. }
+        | Crossing::Closure(_)
+        | Crossing::Custom { .. } => None,
     }
 }
 
@@ -638,8 +637,8 @@ fn encoded_whatever_it_holds<Unlowered>(
     }
 }
 
-fn is_encoded<S: SurfaceLower>(plan: &ParamPlan<S, IntoRust>) -> bool {
-    matches!(plan, ParamPlan::Encoded { .. })
+fn is_encoded<S: SurfaceLower>(plan: &Crossing<S>) -> bool {
+    matches!(plan, Crossing::Encoded(_))
 }
 
 fn surface_impls(
@@ -748,7 +747,7 @@ pub fn declared_impls<S: SurfaceLower>(
                         .filter(moves_through_runtime_wire)
                         .map(|plan| {
                             role.way(&plan, returned.as_ref(), &rust_type, &crossing)
-                                .map_err(Error::UnmatchedCrossing)
+                                .map_err(Error::message)
                         })
                         .transpose()
                 })
@@ -814,7 +813,7 @@ impl DecidedWay<'_> {
                     <#rust_type as #crossing::DeclaredRecord>::CROSSES_AS_MEMORY
                 }> as #crossing::Choose<#in_memory, #encoded>>::Way
             })),
-            (Ok(_), Ok(_)) => Some(Err(Error::UnmatchedCrossing(format!(
+            (Ok(_), Ok(_)) => Some(Err(Error::message(format!(
                 "`{rust_type}` crosses as a `{crosses}` only in one of the ways a record can cross"
             )))),
         }

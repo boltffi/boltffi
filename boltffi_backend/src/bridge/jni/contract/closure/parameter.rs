@@ -1,13 +1,3 @@
-//! Closure parameters accepted by generated native methods.
-//!
-//! Java passes an inline closure to Rust as an opaque handle token. The C bridge
-//! expects the native call function, context pointer, and release function for
-//! the registered closure signature.
-//!
-//! This module records that expansion from one JNI parameter into the C bridge
-//! arguments. Native method rendering can pass the prepared argument list
-//! forward without knowing how closure handles are stored.
-
 use boltffi_binding::HandlePresence;
 
 use crate::{
@@ -44,20 +34,23 @@ impl ClosureParameter {
         vec![self.closure.clone()]
     }
 
-    /// Creates a JNI closure parameter from one C closure parameter group.
-    pub fn from_c_group(
-        group: &c::ClosureParameter,
+    /// Creates the JNI closure parameter `name` for a C closure of the given
+    /// presence and call shape.
+    pub fn new(
+        name: &str,
+        presence: HandlePresence,
+        call: &c::ClosureCall,
         registrations: &[ClosureRegistration],
     ) -> Result<Self> {
         let registration = registrations
             .iter()
-            .find(|registration| registration.signature() == group.call().signature())
+            .find(|registration| registration.signature() == call.signature())
             .ok_or(Error::BrokenBridgeContract {
                 bridge: JNI_BRIDGE,
                 invariant: "closure parameter has no JNI closure registration",
             })?;
-        let name = Identifier::escape(group.name())?;
-        let (call, release) = match group.presence() {
+        let name = Identifier::escape(name)?;
+        let (call_expression, release) = match presence {
             HandlePresence::Required => (
                 Expression::identifier(registration.call().clone()),
                 Expression::identifier(registration.release().clone()),
@@ -73,8 +66,8 @@ impl ClosureParameter {
         );
         Ok(Self {
             closure: Expression::closure(
-                &TypeFragment::anonymous(group.call().carrier())?,
-                call,
+                &TypeFragment::anonymous(call.carrier())?,
+                call_expression,
                 context,
                 release,
             ),

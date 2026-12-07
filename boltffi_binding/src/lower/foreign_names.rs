@@ -13,7 +13,7 @@ enum Namespace {
     Constant,
 }
 
-pub(super) fn require_unique(source: &SourceContract) -> Result<(), LowerError> {
+pub fn require_unique(source: &SourceContract) -> Result<(), LowerError> {
     let types = source
         .records
         .iter()

@@ -6,16 +6,16 @@ pub use signature::Signature;
 
 use boltffi_binding::{
     CStyleEnumDecl, ClassDecl, ConstantDecl, ConstantValueDecl, DataEnumDecl, DeclarationId,
-    DeclarationRef, DirectRecordDecl, EncodedRecordDecl, EnumDecl, ExportedCallable,
-    ExportedMethodDecl, InitializerDecl, Native, NativeSymbol, RecordDecl, SymbolId,
+    DeclarationRef, DirectRecordDecl, EncodedRecordDecl, EnumDecl, InitializerDecl, MethodDecl,
+    Native, NativeSymbol, RecordDecl, Signature as BindingSignature, SymbolId,
 };
 
 use crate::core::Result;
 
 use self::receiver::ReceiverParameter;
 use super::{
-    C_BRIDGE_LAYER, ClosureCall, Identifier, Parameter, ParameterGroup, ParameterIndex, Type,
-    names::Names,
+    C_BRIDGE_LAYER, ClosureCall, Identifier, Parameter, ParameterKind, Slot, Type, names::Names,
+    slots,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -34,7 +34,6 @@ pub struct Function {
     origin: Origin,
     name: Identifier,
     params: Vec<Parameter>,
-    parameter_groups: Vec<ParameterGroup>,
     returns: Type,
     returned_closure: Option<ClosureCall>,
 }
@@ -107,7 +106,7 @@ impl Function {
             DeclarationId::Record(record.id()),
             record.initializers(),
             record.methods(),
-            ReceiverParameter::Direct(Type::DirectRecord(names.record(record.id())?)),
+            ReceiverParameter::Record(Type::DirectRecord(names.record(record.id())?)),
             names,
         )
     }
@@ -133,7 +132,7 @@ impl Function {
             DeclarationId::Enum(enumeration.id()),
             enumeration.initializers(),
             enumeration.methods(),
-            ReceiverParameter::Direct(Type::CStyleEnum {
+            ReceiverParameter::Scalar(Type::CStyleEnum {
                 name: names.enumeration(enumeration.id())?,
                 repr: Box::new(Type::primitive(enumeration.repr().primitive())?),
             }),
@@ -155,14 +154,14 @@ impl Function {
         let declaration = DeclarationId::Class(class.id());
         let receiver = ReceiverParameter::Handle(Parameter::new(
             "receiver",
-            Type::handle_carrier(class.handle())?,
+            ParameterKind::Scalar(Type::handle_carrier(class.handle())?),
         )?);
         let release = Self::exported(
             declaration,
             class.release(),
             vec![Parameter::new(
                 "handle",
-                Type::handle_carrier(class.handle())?,
+                ParameterKind::Scalar(Type::handle_carrier(class.handle())?),
             )?],
             Type::Void,
         )?;
@@ -192,7 +191,7 @@ impl Function {
     fn associated_functions(
         declaration: DeclarationId,
         initializers: &[InitializerDecl<Native>],
-        methods: &[ExportedMethodDecl<Native, NativeSymbol>],
+        methods: &[MethodDecl<Native, NativeSymbol>],
         receiver: ReceiverParameter,
         names: &Names,
     ) -> Result<Vec<Self>> {
@@ -236,7 +235,7 @@ impl Function {
     fn from_callable(
         declaration: DeclarationId,
         symbol: &NativeSymbol,
-        callable: &ExportedCallable<Native>,
+        callable: &BindingSignature<Native>,
         receiver: impl IntoIterator<Item = Parameter>,
         names: &Names,
     ) -> Result<Vec<Self>> {
@@ -249,12 +248,10 @@ impl Function {
         params: Vec<Parameter>,
         returns: Type,
     ) -> Result<Self> {
-        let parameter_groups = ParameterGroup::from_params(&params)?;
         Ok(Self {
             origin,
             name: Identifier::parse(name)?,
             params,
-            parameter_groups,
             returns,
             returned_closure: None,
         })
@@ -290,19 +287,14 @@ impl Function {
         self.name.as_str()
     }
 
-    /// Returns the parameters in C ABI order.
+    /// Returns the parameters, one per crossing, in declaration order.
     pub fn params(&self) -> &[Parameter] {
         &self.params
     }
 
-    /// Returns source-level parameter groups in declaration order.
-    pub fn parameter_groups(&self) -> &[ParameterGroup] {
-        &self.parameter_groups
-    }
-
-    /// Returns the C ABI parameter at the given position.
-    pub fn parameter(&self, index: ParameterIndex) -> &Parameter {
-        &self.params[index.position()]
+    /// Returns the C slots of the parameters, in C ABI order.
+    pub fn slots(&self) -> Vec<Slot> {
+        slots(&self.params)
     }
 
     /// Returns the call shape of the closure this function returns.

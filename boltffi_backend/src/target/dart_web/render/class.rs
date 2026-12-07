@@ -47,7 +47,7 @@ fn render_class_initializer(
 }
 
 fn render_class_method(
-    method: &boltffi_binding::ExportedMethodDecl<Wasm32, boltffi_binding::NativeSymbol>,
+    method: &boltffi_binding::MethodDecl<Wasm32, boltffi_binding::NativeSymbol>,
     class_ref: &str,
     context: &RenderContext<Wasm32>,
 ) -> Result<String> {
@@ -155,10 +155,7 @@ impl Class {
                 let js_name = Name::new(member).js_member_name();
                 let args = (0..callable.params().len())
                     .map(|i| format!("JSAny? arg{i}"))
-                    .chain(
-                        matches!(callable.execution(), ExecutionDecl::Asynchronous(_))
-                            .then(|| "JSAny? options".to_owned()),
-                    )
+                    .chain(callable.is_async().then(|| "JSAny? options".to_owned()))
                     .collect::<Vec<_>>()
                     .join(", ");
                 Some(format!(

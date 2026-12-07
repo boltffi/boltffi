@@ -112,7 +112,7 @@ fn flattened(attribute: Attribute) -> Vec<Attribute> {
         .collect()
 }
 
-pub(crate) fn is_conditional(item: &Item) -> bool {
+pub fn is_conditional(item: &Item) -> bool {
     use syn::visit::Visit;
     #[derive(Default)]
     struct Conditional(bool);
@@ -128,12 +128,7 @@ pub(crate) fn is_conditional(item: &Item) -> bool {
     conditional.0
 }
 
-pub(crate) fn defer(
-    kind: Kind,
-    attribute: TokenStream,
-    raw: TokenStream,
-    item: &Item,
-) -> TokenStream {
+pub fn defer(kind: Kind, attribute: TokenStream, raw: TokenStream, item: &Item) -> TokenStream {
     let mut flat = Flatten::default();
     let mut item = item.clone();
     syn::visit_mut::VisitMut::visit_item_mut(&mut flat, &mut item);
@@ -183,13 +178,13 @@ pub(crate) fn defer(
     }
 }
 
-pub(crate) struct Evaluated {
-    pub(crate) kind: Kind,
-    pub(crate) attribute: TokenStream,
-    pub(crate) item: Item,
+pub struct Evaluated {
+    pub kind: Kind,
+    pub attribute: TokenStream,
+    pub item: Item,
 }
 
-pub(crate) fn evaluate(input: syn::DeriveInput) -> syn::Result<Evaluated> {
+pub fn evaluate(input: syn::DeriveInput) -> syn::Result<Evaluated> {
     let syn::Data::Enum(data) = &input.data else {
         return Err(syn::Error::new_spanned(
             &input,

@@ -8,8 +8,8 @@ use boltffi_backend::bridge::c::CBridge;
 use boltffi_backend::core::bridge::BridgeBackend;
 #[cfg(not(miri))]
 use boltffi_binding::{
-    Bindings, Decl, EnumDecl, ErrorDecl, ExportedCallable, IncomingParam, IntoRust, Native,
-    OutOfRust, ParamPlan, Receive, RecordDecl, ReturnPlan, TypeRef, lower,
+    Bindings, Crossing, Decl, EnumDecl, Native, Param, Receive, RecordDecl, Signature, TypeRef,
+    lower,
 };
 
 #[cfg(not(miri))]
@@ -185,11 +185,9 @@ fn mutable_byte_fixture_lowers_to_encoded_mutable_receive() {
         })
         .unwrap_or_else(|| panic!("fill_bytes function in {function_names:?}"));
     let parameter = &function.callable().params()[0];
-    match parameter.payload() {
-        IncomingParam::Value(ParamPlan::Encoded { ty, receive, .. }) => {
-            assert_eq!(ty, &TypeRef::Bytes);
-            assert_eq!(receive, &Receive::ByMutRef);
-        }
+    assert_eq!(parameter.receive(), Receive::ByMutRef);
+    match parameter.crossing() {
+        Crossing::Encoded(encoded) => assert_eq!(encoded.ty(), &TypeRef::Bytes),
         other => panic!("expected mutable encoded byte parameter, got {other:?}"),
     }
 }
@@ -341,7 +339,7 @@ fn collect_enum_rows(enumeration: &EnumDecl<Native>, rows: &mut BTreeSet<&'stati
 }
 
 #[cfg(not(miri))]
-fn collect_callable_rows(callable: &ExportedCallable<Native>, rows: &mut BTreeSet<&'static str>) {
+fn collect_callable_rows(callable: &Signature<Native>, rows: &mut BTreeSet<&'static str>) {
     match callable.receiver() {
         Some(Receive::ByValue) => {
             rows.insert("receiver:by-value");
@@ -357,64 +355,38 @@ fn collect_callable_rows(callable: &ExportedCallable<Native>, rows: &mut BTreeSe
     callable
         .params()
         .iter()
-        .for_each(|param| collect_param_rows(param.payload(), rows));
-    collect_return_rows(callable.returns().plan(), rows);
-    collect_error_rows(callable.error(), rows);
-}
-
-#[cfg(not(miri))]
-fn collect_param_rows(param: &IncomingParam<Native>, rows: &mut BTreeSet<&'static str>) {
-    match param {
-        IncomingParam::Value(plan) => collect_value_param_rows(plan, rows),
-        IncomingParam::Closure(_) => {
-            rows.insert("param:closure");
-        }
-    }
-}
-
-#[cfg(not(miri))]
-fn collect_value_param_rows(plan: &ParamPlan<Native, IntoRust>, rows: &mut BTreeSet<&'static str>) {
-    match plan {
-        ParamPlan::Direct { receive, .. } => {
-            rows.insert(receive_row("param:direct", *receive));
-        }
-        ParamPlan::Encoded { receive, .. } => {
-            rows.insert(receive_row("param:encoded", *receive));
-        }
-        ParamPlan::Handle { receive, .. } => {
-            rows.insert(receive_row("param:handle", *receive));
-        }
-        ParamPlan::ScalarOption { .. } => {
-            rows.insert("param:scalar-option");
-        }
-        ParamPlan::DirectVec { .. } => {
-            rows.insert("param:direct-vec");
-        }
-        ParamPlan::Custom { .. } => {
-            rows.insert("param:custom");
-        }
-    }
-}
-
-#[cfg(not(miri))]
-fn collect_return_rows(plan: &ReturnPlan<Native, OutOfRust>, rows: &mut BTreeSet<&'static str>) {
-    rows.insert(match plan {
-        ReturnPlan::Void => "return:void",
-        ReturnPlan::DirectViaReturnSlot { .. } => "return:direct:return-slot",
-        ReturnPlan::EncodedViaReturnSlot { .. } => "return:encoded:return-slot",
-        ReturnPlan::HandleViaReturnSlot { .. } => "return:handle:return-slot",
-        ReturnPlan::ScalarOptionViaReturnSlot { .. } => "return:scalar-option:return-slot",
-        ReturnPlan::DirectVecViaReturnSlot { .. } => "return:direct-vec:return-slot",
-        ReturnPlan::ClosureViaReturnSlot(_) => "return:closure:return-slot",
-        ReturnPlan::Custom { .. } => "return:custom",
+        .for_each(|param| collect_param_rows(param, rows));
+    collect_return_rows(callable.returns(), rows);
+    rows.insert(match callable.error() {
+        None => "error:none",
+        Some(_) => "error:encoded:return-slot",
     });
 }
 
 #[cfg(not(miri))]
-fn collect_error_rows(error: &ErrorDecl<Native, OutOfRust>, rows: &mut BTreeSet<&'static str>) {
-    rows.insert(match error {
-        ErrorDecl::None(_) => "error:none",
-        ErrorDecl::EncodedViaReturnSlot { .. } => "error:encoded:return-slot",
+fn collect_param_rows(param: &Param<Native>, rows: &mut BTreeSet<&'static str>) {
+    rows.insert(match param.crossing() {
+        Crossing::Direct(_) => receive_row("param:direct", param.receive()),
+        Crossing::Encoded(_) => receive_row("param:encoded", param.receive()),
+        Crossing::Handle { .. } => receive_row("param:handle", param.receive()),
+        Crossing::ScalarOption { .. } => "param:scalar-option",
+        Crossing::DirectVec { .. } => "param:direct-vec",
+        Crossing::Closure(_) => "param:closure",
+        Crossing::Custom { .. } => "param:custom",
+    });
+}
+
+#[cfg(not(miri))]
+fn collect_return_rows(returns: Option<&Crossing<Native>>, rows: &mut BTreeSet<&'static str>) {
+    rows.insert(match returns {
+        None => "return:void",
+        Some(Crossing::Direct(_)) => "return:direct:return-slot",
+        Some(Crossing::Encoded(_)) => "return:encoded:return-slot",
+        Some(Crossing::Handle { .. }) => "return:handle:return-slot",
+        Some(Crossing::ScalarOption { .. }) => "return:scalar-option:return-slot",
+        Some(Crossing::DirectVec { .. }) => "return:direct-vec:return-slot",
+        Some(Crossing::Closure(_)) => "return:closure:return-slot",
+        Some(Crossing::Custom { .. }) => "return:custom",
     });
 }
 

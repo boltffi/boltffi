@@ -14,29 +14,23 @@ use proc_macro2::{Literal, TokenStream};
 use quote::{format_ident, quote};
 
 use crate::expansion::crossing::{record_fields, record_repr};
+use crate::invocation::Kind;
 
-pub(crate) fn facade() -> TokenStream {
+pub fn facade() -> TokenStream {
     let name = format_ident!("{}", facade_name());
     quote! { ::#name }
 }
 
-pub(crate) fn facade_name() -> String {
+pub fn facade_name() -> String {
     match proc_macro_crate::crate_name("boltffi") {
         Ok(proc_macro_crate::FoundCrate::Name(name)) => name,
         _ => "boltffi".to_owned(),
     }
 }
 
-pub(crate) enum Capture {
-    Item,
-    Class(TokenStream),
-    Methods,
-    ClassMethods,
-}
-
-pub(crate) fn item_tokens(
+pub fn item_tokens(
     item: &TokenStream,
-    capture: Capture,
+    kind: Kind,
     captured: &Result<Fragments, syn::Error>,
 ) -> TokenStream {
     let Ok(item) = syn::parse2::<syn::Item>(item.clone()) else {
@@ -51,11 +45,11 @@ pub(crate) fn item_tokens(
         syn::Item::Const(item) => item.ident.to_string(),
         _ => return TokenStream::new(),
     };
-    let identity = match (&item, &capture) {
+    let identity = match (&item, kind) {
         (
             syn::Item::Struct(syn::ItemStruct { ident, .. })
             | syn::Item::Enum(syn::ItemEnum { ident, .. }),
-            Capture::Class(_),
+            Kind::Export,
         ) => {
             let identity = local_identity_tokens(ident, &name);
             let class = class_identity_tokens(ident);
@@ -66,8 +60,8 @@ pub(crate) fn item_tokens(
             | syn::Item::Enum(syn::ItemEnum { ident, .. }),
             _,
         ) => Some(local_identity_tokens(ident, &name)),
-        (syn::Item::Impl(item), capture) => {
-            matches!(capture, Capture::ClassMethods).then(|| exported_class_tokens(&item.self_ty))
+        (syn::Item::Impl(item), kind) => {
+            (kind == Kind::ExportMethods).then(|| exported_class_tokens(&item.self_ty))
         }
         _ => None,
     };
@@ -98,16 +92,16 @@ fn frames(captured: &Result<Fragments, syn::Error>, name: &str) -> TokenStream {
     }
 }
 
-pub(crate) type Fragments = Vec<(SourceFragment, Vec<boltffi_scan::SlotSource>)>;
+pub type Fragments = Vec<(SourceFragment, Vec<boltffi_scan::SlotSource>)>;
 
-pub(crate) fn fragments(
+pub fn fragments(
     item: &syn::Item,
-    capture: &Capture,
-    error: bool,
+    kind: Kind,
+    attribute: &TokenStream,
 ) -> Result<Fragments, boltffi_scan::ScanError> {
-    if let (Some(declaration), Capture::Class(marker_args)) = (ClassDeclaration::of(item), capture)
-    {
-        return capture_class(declaration, marker_args.clone())
+    let error = kind == Kind::Error;
+    if let (Some(declaration), Kind::Export) = (ClassDeclaration::of(item), kind) {
+        return capture_class(declaration, attribute.clone())
             .map(|captured| vec![(SourceFragment::Class(captured.def), captured.slots)]);
     }
     match item {
@@ -126,8 +120,8 @@ pub(crate) fn fragments(
         syn::Item::Const(item) => capture_constant(item)
             .map(|captured| vec![(SourceFragment::Constant(captured.def), captured.slots)]),
         syn::Item::Impl(item) => {
-            let captured = match capture {
-                Capture::ClassMethods => capture_class_methods(item),
+            let captured = match kind {
+                Kind::ExportMethods => capture_class_methods(item),
                 _ => capture_methods(item),
             }?;
             Ok(vec![(
@@ -146,7 +140,7 @@ pub(crate) fn fragments(
     }
 }
 
-pub(crate) fn interned_string_pool_tokens(captured: &Result<Fragments, syn::Error>) -> TokenStream {
+pub fn interned_string_pool_tokens(captured: &Result<Fragments, syn::Error>) -> TokenStream {
     if proc_macro_crate::crate_name("boltffi").is_err() {
         return TokenStream::new();
     }
@@ -167,7 +161,7 @@ pub(crate) fn interned_string_pool_tokens(captured: &Result<Fragments, syn::Erro
     }
 }
 
-pub(crate) fn unsupported_tokens(name: &str, reason: &str) -> TokenStream {
+pub fn unsupported_tokens(name: &str, reason: &str) -> TokenStream {
     record_tokens(
         &SourceFragment::Unsupported {
             name: name.to_owned(),
@@ -177,7 +171,7 @@ pub(crate) fn unsupported_tokens(name: &str, reason: &str) -> TokenStream {
     )
 }
 
-pub(crate) fn scaffolding_tokens() -> TokenStream {
+pub fn scaffolding_tokens() -> TokenStream {
     let facade = facade();
     let linkage = match std::env::var("CARGO_CRATE_NAME") {
         Ok(crate_name) => {
@@ -331,7 +325,7 @@ fn frame_tokens(json: TokenStream, slots: &[boltffi_scan::SlotSource]) -> TokenS
     }
 }
 
-pub(crate) fn custom_ffi_tokens(
+pub fn custom_ffi_tokens(
     item: &TokenStream,
     captured: &Result<Fragments, syn::Error>,
 ) -> TokenStream {
@@ -348,7 +342,7 @@ pub(crate) fn custom_ffi_tokens(
     }
 }
 
-pub(crate) fn custom_type_tokens(
+pub fn custom_type_tokens(
     item: &TokenStream,
     captured: &Result<Fragments, syn::Error>,
 ) -> TokenStream {
@@ -376,7 +370,7 @@ pub(crate) fn custom_type_tokens(
     }
 }
 
-pub(crate) fn trait_identity_tokens(item: &syn::ItemTrait) -> TokenStream {
+pub fn trait_identity_tokens(item: &syn::ItemTrait) -> TokenStream {
     let vis = &item.vis;
     let ident = &item.ident;
     let marker = trait_marker(ident);
@@ -399,7 +393,7 @@ pub(crate) fn trait_identity_tokens(item: &syn::ItemTrait) -> TokenStream {
     }
 }
 
-pub(crate) fn trait_marker(trait_ident: &syn::Ident) -> syn::Ident {
+pub fn trait_marker(trait_ident: &syn::Ident) -> syn::Ident {
     format_ident!("__BoltffiTrait{}", trait_ident)
 }
 
@@ -465,7 +459,7 @@ fn type_leaf_name(ty: &syn::Type) -> Option<String> {
 }
 
 #[cfg(test)]
-pub(crate) fn with_trait_identities(code: TokenStream) -> TokenStream {
+pub fn with_trait_identities(code: TokenStream) -> TokenStream {
     let identities = syn::parse2::<syn::File>(code.clone())
         .map(|file| {
             file.items

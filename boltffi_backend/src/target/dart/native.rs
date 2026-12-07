@@ -2,10 +2,7 @@ use askama::Template;
 use boltffi_binding::{Primitive, RecordId};
 
 use crate::{
-    bridge::c::{
-        CBridgeContract, CallbackSlot, ClosureCall, Function, Parameter, ParameterIndex, Type,
-        TypeFragment,
-    },
+    bridge::c::{CBridgeContract, Function, Parameter, Type, TypeFragment},
     core::{Error, Result},
 };
 
@@ -19,42 +16,13 @@ pub fn direct_record_struct(bridge: &CBridgeContract, id: RecordId) -> Result<St
     Ok(format!("_$${}", record.name()))
 }
 
-pub trait NativeParameterSource {
-    fn parameter(&self, index: ParameterIndex) -> &Parameter;
-}
-
-pub trait NativeCallableSource: NativeParameterSource {
-    fn returns(&self) -> &Type;
-}
-
-impl NativeParameterSource for Function {
-    fn parameter(&self, index: ParameterIndex) -> &Parameter {
-        Function::parameter(self, index)
-    }
-}
-
-impl NativeCallableSource for Function {
-    fn returns(&self) -> &Type {
-        Function::returns(self)
-    }
-}
-
-impl NativeParameterSource for CallbackSlot {
-    fn parameter(&self, index: ParameterIndex) -> &Parameter {
-        CallbackSlot::parameter(self, index)
-    }
-}
-
-impl NativeParameterSource for ClosureCall {
-    fn parameter(&self, index: ParameterIndex) -> &Parameter {
-        ClosureCall::parameter(self, index)
-    }
-}
-
-impl NativeCallableSource for ClosureCall {
-    fn returns(&self) -> &Type {
-        ClosureCall::returns(self)
-    }
+/// The flat C slot position each parameter starts at, counting from `first`.
+pub fn slot_positions(parameters: &[Parameter], first: usize) -> impl Iterator<Item = usize> + '_ {
+    parameters.iter().scan(first, |position, parameter| {
+        let start = *position;
+        *position += parameter.slots().len();
+        Some(start)
+    })
 }
 
 use super::syntax::Identifier;
@@ -296,7 +264,7 @@ pub fn fallible_struct(fallible: &Type) -> Result<String> {
 
 pub fn declaration(function: &Function) -> Result<String> {
     let parameters = function
-        .params()
+        .slots()
         .iter()
         .map(|parameter| {
             NativeType::from_c(parameter.ty()).and_then(|ty| {

@@ -33,9 +33,7 @@ impl ValueExpression {
     pub fn root(value: &ValueRef) -> Result<Expression> {
         match value.root() {
             ValueRoot::SelfValue => Identifier::parse("self").map(Expression::identifier),
-            ValueRoot::Named(name) | ValueRoot::Local(name) => {
-                Name::new(name).function().map(Expression::identifier)
-            }
+            ValueRoot::Named(name) => Name::new(name).function().map(Expression::identifier),
             ValueRoot::Binder(binder) => Ok(Expression::identifier(Self::binder(*binder)?)),
         }
     }

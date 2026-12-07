@@ -1,44 +1,39 @@
-use boltffi_ast::{ClassDef, StreamDef, TypeExpr};
-use boltffi_binding::{ClassDecl, Native, Receive, StreamDecl, Wasm32};
+use boltffi_ast::{StreamDef, TypeExpr};
+use boltffi_binding::{Receive, StreamDecl};
 use proc_macro2::TokenStream;
 use quote::quote;
-use syn::{Ident, Path, parse_quote};
+use syn::{Path, parse_quote};
 
 use crate::expansion::{
     contract::DeclarationPair,
     error::Error,
     rust_api,
     wrapper::{
-        export::ExportSurface,
         names,
         param::{Parameters, Retention},
         projection::TypeCrossing,
+        target::Target,
     },
 };
 
 pub struct Stream<'lowered, S: boltffi_binding::SurfaceLower> {
     stream: DeclarationPair<'lowered, StreamDef, StreamDecl<S>>,
-    subscription: Subscription<'lowered, S>,
+    subscription: Subscription,
 }
 
-enum Subscription<'lowered, S: boltffi_binding::SurfaceLower> {
+enum Subscription {
     Function,
-    Method {
-        owner: DeclarationPair<'lowered, ClassDef, ClassDecl<S>>,
-        rust_type: Path,
-    },
+    Method { rust_type: Path },
 }
 
 impl<'lowered, S: boltffi_binding::SurfaceLower> Stream<'lowered, S> {
     pub fn new(
         stream: DeclarationPair<'lowered, StreamDef, StreamDecl<S>>,
-        owner: DeclarationPair<'lowered, ClassDef, ClassDecl<S>>,
         owner_rust_type: Path,
     ) -> Self {
         Self {
             stream,
             subscription: Subscription::Method {
-                owner,
                 rust_type: owner_rust_type,
             },
         }
@@ -52,9 +47,8 @@ impl<'lowered, S: boltffi_binding::SurfaceLower> Stream<'lowered, S> {
     }
 }
 
-impl<'lowered, S: StreamSurface> Stream<'lowered, S> {
+impl<'lowered, S: Target> Stream<'lowered, S> {
     pub fn render(self) -> Result<TokenStream, Error> {
-        self.validate_subscription()?;
         let protocol = self.stream.binding().protocol();
         let [subscribe, pop_batch, wait, poll, unsubscribe, free] = [
             protocol.subscribe(),
@@ -71,7 +65,7 @@ impl<'lowered, S: StreamSurface> Stream<'lowered, S> {
         )?;
         let item_type =
             rust_api::TypeTokens::new(&Self::owned(&self.stream.source().item_type))?.into_type();
-        let handle = S::handle_carrier(self.stream.binding().handle())?;
+        let handle = S::handle_carrier(self.stream.binding().handle());
         let (handle_type, handle_zero) = (handle.ty(), handle.zero());
         let subscription = quote! {
             let subscription = unsafe {
@@ -164,32 +158,6 @@ impl<'lowered, S: StreamSurface> Stream<'lowered, S> {
         })
     }
 
-    fn validate_subscription(&self) -> Result<(), Error> {
-        match &self.subscription {
-            Subscription::Function => {
-                if self.stream.source().owner.is_some() || self.stream.binding().owner().is_some() {
-                    return Err(Error::SourceSyntaxMismatch(
-                        "stream subscription source does not match ownerless stream",
-                    ));
-                }
-                Ok(())
-            }
-            Subscription::Method { owner, .. } => {
-                if self.stream.source().owner.as_ref() != Some(&owner.source().id) {
-                    return Err(Error::SourceSyntaxMismatch(
-                        "source stream owner does not match source class",
-                    ));
-                }
-                if self.stream.binding().owner() != Some(owner.binding().id()) {
-                    return Err(Error::SourceSyntaxMismatch(
-                        "lowered stream owner does not match lowered class",
-                    ));
-                }
-                Ok(())
-            }
-        }
-    }
-
     fn owned(item: &TypeExpr) -> TypeExpr {
         match item {
             TypeExpr::Str => TypeExpr::String,
@@ -205,62 +173,6 @@ impl<'lowered, S: StreamSurface> Stream<'lowered, S> {
                 TypeExpr::map(*kind, Self::owned(key), Self::owned(value))
             }
             _ => item.clone(),
-        }
-    }
-}
-
-pub trait StreamSurface: ExportSurface {
-    fn subscription_poll(
-        poll: &Ident,
-        handle_type: &TokenStream,
-        handle_zero: &TokenStream,
-        subscription: &TokenStream,
-    ) -> TokenStream;
-}
-
-impl StreamSurface for Native {
-    fn subscription_poll(
-        poll: &Ident,
-        handle_type: &TokenStream,
-        handle_zero: &TokenStream,
-        subscription: &TokenStream,
-    ) -> TokenStream {
-        quote! {
-            #[unsafe(no_mangle)]
-            pub unsafe extern "C" fn #poll(
-                subscription_handle: #handle_type,
-                callback_data: u64,
-                callback: ::boltffi::__private::StreamContinuationCallback,
-            ) {
-                if subscription_handle == #handle_zero {
-                    callback(callback_data, ::boltffi::__private::StreamPollResult::Closed);
-                    return;
-                }
-                #subscription
-                subscription.poll(callback_data, callback);
-            }
-        }
-    }
-}
-
-impl StreamSurface for Wasm32 {
-    fn subscription_poll(
-        poll: &Ident,
-        handle_type: &TokenStream,
-        handle_zero: &TokenStream,
-        subscription: &TokenStream,
-    ) -> TokenStream {
-        quote! {
-            #[unsafe(no_mangle)]
-            pub unsafe extern "C" fn #poll(
-                subscription_handle: #handle_type,
-            ) {
-                if subscription_handle == #handle_zero {
-                    return;
-                }
-                #subscription
-                subscription.poll_wasm(subscription_handle);
-            }
         }
     }
 }

@@ -15,7 +15,7 @@ pub use self::syntax::Syntax;
 
 use boltffi_binding::{
     Bindings, CallbackDecl, ClassDecl, ConstantDecl, CustomTypeDecl, DeclarationRef, EnumDecl,
-    FunctionDecl, Native, RecordDecl, StreamDecl,
+    FunctionDecl, Native, RecordDecl, StreamDecl, Walk,
 };
 
 use crate::{
@@ -188,11 +188,9 @@ impl host::HostBackend for CHost {
             declarations = declarations
                 .into_iter()
                 .filter_map(|declaration| {
-                    let mut references = std::collections::BTreeSet::new();
-                    declaration
+                    if declaration
                         .declaration()
-                        .append_referenced_declarations(&mut references);
-                    if references
+                        .referenced_declarations()
                         .iter()
                         .all(|reference| rendered.contains(reference))
                     {

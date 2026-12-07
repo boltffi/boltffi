@@ -33,9 +33,7 @@ impl ValueExpression {
     pub fn render(self) -> Result<Expression> {
         let root = match self.value.root() {
             ValueRoot::SelfValue => self.current,
-            ValueRoot::Named(name) | ValueRoot::Local(name) => {
-                Name::new(name).parameter().map(Expression::identifier)?
-            }
+            ValueRoot::Named(name) => Name::new(name).parameter().map(Expression::identifier)?,
             ValueRoot::Binder(binder) => Expression::identifier(Self::binder(*binder)?),
         };
         self.value.path().iter().try_fold(root, Self::field)

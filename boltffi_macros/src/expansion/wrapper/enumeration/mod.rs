@@ -1,8 +1,5 @@
 use boltffi_ast::{EnumDef, FieldDef, TypeExpr, VariantDef, VariantPayload};
-use boltffi_binding::{
-    CStyleEnumDecl, CanonicalName, DataEnumDecl, DataVariantDecl, DataVariantPayload,
-    EncodedFieldDecl, EnumDecl, FieldKey,
-};
+use boltffi_binding::{CStyleEnumDecl, DataEnumDecl, DataVariantDecl, EncodedFieldDecl, EnumDecl};
 use proc_macro2::TokenStream;
 use quote::quote;
 use syn::{Ident, Type};
@@ -11,11 +8,7 @@ use crate::expansion::{
     contract::{DeclarationPair, Expansion},
     error::Error,
     rust_api,
-    wrapper::{
-        self,
-        export::{Export, ExportSurface},
-        names,
-    },
+    wrapper::{self, export::Export, names, target::Target},
 };
 
 pub struct Enumeration<'expansion, 'lowered, S: boltffi_binding::SurfaceLower> {
@@ -59,7 +52,7 @@ impl<'expansion, 'lowered, S: boltffi_binding::SurfaceLower> Enumeration<'expans
     }
 }
 
-impl<'expansion, 'lowered, S: ExportSurface> Enumeration<'expansion, 'lowered, S> {
+impl<'expansion, 'lowered, S: Target> Enumeration<'expansion, 'lowered, S> {
     pub fn render_exports(self, rust_type: Type) -> Result<TokenStream, Error> {
         let (initializers, methods) = match self.pair.binding() {
             EnumDecl::CStyle(binding) => (binding.initializers(), binding.methods()),
@@ -82,22 +75,11 @@ impl<'lowered, S: boltffi_binding::SurfaceLower> CStyle<'lowered, S> {
             "source enum name is not a Rust identifier",
         )?;
         let repr = wrapper::type_ref::primitive(self.binding.repr().primitive());
-        if self.source.variants.len() != self.binding.variants().len() {
-            return Err(Error::SourceSyntaxMismatch(
-                "source and binding enum variant counts differ",
-            ));
-        }
         let variants = self
             .source
             .variants
             .iter()
-            .zip(self.binding.variants())
-            .map(|(source, binding)| {
-                if binding.name() != &CanonicalName::from(&source.name) {
-                    return Err(Error::SourceSyntaxMismatch(
-                        "source and binding enum variant names differ",
-                    ));
-                }
+            .map(|source| {
                 names::source(
                     &source.name,
                     "source enum variant name is not a Rust identifier",
@@ -168,7 +150,7 @@ impl<'lowered, S: boltffi_binding::SurfaceLower> Data<'lowered, S> {
             "source enum name is not a Rust identifier",
         )?;
         let arms = self
-            .variants()?
+            .variants()
             .iter()
             .map(|variant| variant.arms(&enumeration))
             .collect::<Result<Vec<_>, _>>()?;
@@ -219,28 +201,15 @@ impl<'lowered, S: boltffi_binding::SurfaceLower> Data<'lowered, S> {
         })
     }
 
-    fn variants(&self) -> Result<Vec<DataVariant<'lowered>>, Error> {
-        if self.source.variants.len() != self.binding.variants().len() {
-            return Err(Error::SourceSyntaxMismatch(
-                "source and binding enum variant counts differ",
-            ));
-        }
+    fn variants(&self) -> Vec<DataVariant<'lowered>> {
         self.source
             .variants
             .iter()
             .zip(self.binding.variants())
-            .map(|(source, binding)| {
-                let expected = CanonicalName::from(&source.name);
-                if binding.name() != &expected {
-                    return Err(Error::SourceSyntaxMismatch(
-                        "source and binding enum variant names differ",
-                    ));
-                }
-                Ok(DataVariant {
-                    source,
-                    binding,
-                    fields: DataVariant::fields(source, binding)?,
-                })
+            .map(|(source, binding)| DataVariant {
+                source,
+                binding,
+                fields: DataVariant::fields(source, binding),
             })
             .collect()
     }
@@ -323,55 +292,31 @@ impl<'lowered> DataVariant<'lowered> {
     fn fields(
         source: &'lowered VariantDef,
         binding: &'lowered DataVariantDecl,
-    ) -> Result<Vec<DataField<'lowered>>, Error> {
-        match (&source.payload, binding.payload()) {
-            (VariantPayload::Unit, DataVariantPayload::Unit) => Ok(Vec::new()),
-            (VariantPayload::Tuple(source_fields), DataVariantPayload::Tuple(binding_fields)) => {
-                if source_fields.len() != binding_fields.len() {
-                    return Err(Error::SourceSyntaxMismatch(
-                        "source and binding enum tuple payload counts differ",
-                    ));
-                }
-                Ok(source_fields
-                    .iter()
-                    .enumerate()
-                    .zip(binding_fields)
-                    .map(|((index, type_expr), binding)| DataField {
-                        source: FieldSource::Tuple { index, type_expr },
-                        binding,
-                    })
-                    .collect())
-            }
-            (VariantPayload::Struct(source_fields), DataVariantPayload::Struct(binding_fields)) => {
-                if source_fields.len() != binding_fields.len() {
-                    return Err(Error::SourceSyntaxMismatch(
-                        "source and binding enum struct payload counts differ",
-                    ));
-                }
-                Ok(source_fields
-                    .iter()
-                    .zip(binding_fields)
-                    .map(|(field, binding)| DataField {
-                        source: FieldSource::Struct(field),
-                        binding,
-                    })
-                    .collect())
-            }
-            _ => Err(Error::SourceSyntaxMismatch(
-                "source and binding enum payload shapes differ",
-            )),
-        }
+    ) -> Vec<DataField<'lowered>> {
+        let sources = match &source.payload {
+            VariantPayload::Unit => Vec::new(),
+            VariantPayload::Tuple(types) => types
+                .iter()
+                .enumerate()
+                .map(|(index, type_expr)| FieldSource::Tuple { index, type_expr })
+                .collect(),
+            VariantPayload::Struct(fields) => fields.iter().map(FieldSource::Struct).collect(),
+        };
+        sources
+            .into_iter()
+            .zip(binding.payload().fields())
+            .map(|(source, binding)| DataField { source, binding })
+            .collect()
     }
 }
 
 impl<'lowered> DataField<'lowered> {
     fn tokens(&self) -> Result<DataFieldTokens, Error> {
-        self.source.validate_key(self.binding.key())?;
         let binding = self.source.binding()?;
         let used = names::derived(&binding, "used");
-        let rust_type = rust_api::TypeTokens::new(self.source.type_expr()?)?.into_type();
+        let rust_type = rust_api::TypeTokens::new(self.source.type_expr())?.into_type();
         wrapper::encoded::require_runtime_wire(self.binding.codec().write().root())?;
-        rust_api::IncomingEncodedType::new(self.source.type_expr()?).require_supported()?;
+        rust_api::IncomingEncodedType::new(self.source.type_expr()).require_supported()?;
         let wire = quote! { ::boltffi::__private::wire };
         Ok(DataFieldTokens {
             wire_size: quote! {
@@ -395,24 +340,6 @@ impl<'lowered> DataField<'lowered> {
 }
 
 impl<'lowered> FieldSource<'lowered> {
-    fn validate_key(self, key: &FieldKey) -> Result<(), Error> {
-        match (self, key) {
-            (Self::Tuple { index, .. }, FieldKey::Position(position))
-                if index == *position as usize =>
-            {
-                Ok(())
-            }
-            (Self::Struct(field), FieldKey::Named(name))
-                if name == &CanonicalName::from(&field.name) =>
-            {
-                Ok(())
-            }
-            _ => Err(Error::SourceSyntaxMismatch(
-                "source and binding enum payload field keys differ",
-            )),
-        }
-    }
-
     fn binding(self) -> Result<Ident, Error> {
         match self {
             Self::Tuple { index, .. } => Ok(names::indexed("payload", index)),
@@ -423,10 +350,10 @@ impl<'lowered> FieldSource<'lowered> {
         }
     }
 
-    fn type_expr(self) -> Result<&'lowered TypeExpr, Error> {
+    fn type_expr(self) -> &'lowered TypeExpr {
         match self {
-            Self::Tuple { type_expr, .. } => Ok(type_expr),
-            Self::Struct(field) => Ok(&field.type_expr),
+            Self::Tuple { type_expr, .. } => type_expr,
+            Self::Struct(field) => &field.type_expr,
         }
     }
 }

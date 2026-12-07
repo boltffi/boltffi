@@ -1,8 +1,4 @@
-use boltffi_binding::{
-    ClosureReturn, CustomTypeId, DirectValueType, DirectVectorElementType, ErrorChannel, ErrorDecl,
-    HandlePresence, HandleTarget, IntoRust, Native, Primitive, ReturnPlan, ReturnPlanRender,
-    TypeRef, WritePlan, native,
-};
+use boltffi_binding::{Crossing, Encoded, Native, native};
 
 use crate::{
     bridge::{
@@ -25,14 +21,14 @@ pub struct ForeignReturn {
 
 impl ForeignReturn {
     pub fn new(
-        plan: &ReturnPlan<Native, IntoRust>,
-        error: &ErrorDecl<Native, IntoRust>,
+        plan: Option<&Crossing<Native>>,
+        error: Option<&Encoded<Native>>,
         c_type: &c::Type,
         bridge: &PythonCExtBridgeContract,
         context: &RenderContext<Native>,
     ) -> Result<Self> {
-        match (error.channel(), c_type) {
-            (ErrorChannel::None, _) => {
+        match (error, c_type) {
+            (None, _) => {
                 let value = ReturnValue::new(plan, c_type, bridge, context)?;
                 Ok(Self {
                     marshaling: value.marshaling.clone(),
@@ -40,16 +36,11 @@ impl ForeignReturn {
                     fallible: None,
                 })
             }
-            (
-                ErrorChannel::Encoded {
-                    codec,
-                    shape: native::BufferShape::Buffer,
-                    ..
-                },
-                c::Type::Fallible(success),
-            ) => {
+            (Some(encoded), c::Type::Fallible(success))
+                if encoded.shape() == native::BufferShape::Buffer =>
+            {
                 let value = ReturnValue::new(plan, success, bridge, context)?;
-                let error = OwnedPayload::write(codec)?;
+                let error = OwnedPayload::write(encoded.write())?;
                 Ok(Self {
                     marshaling: value.marshaling.or(&error.marshaling()),
                     value,
@@ -109,16 +100,17 @@ pub struct ReturnValue {
 
 impl ReturnValue {
     fn new(
-        plan: &ReturnPlan<Native, IntoRust>,
+        plan: Option<&Crossing<Native>>,
         c_type: &c::Type,
         bridge: &PythonCExtBridgeContract,
         context: &RenderContext<Native>,
     ) -> Result<Self> {
-        plan.render_with(&mut ReturnValueRender {
+        ReturnValueRender {
             c_type,
             bridge,
             context,
-        })
+        }
+        .crossing(plan)
     }
 
     pub fn has_value(&self) -> bool {
@@ -140,76 +132,47 @@ struct ReturnValueRender<'render> {
     context: &'render RenderContext<'render, Native>,
 }
 
-impl<'plan, 'render> ReturnPlanRender<'plan, Native, IntoRust> for ReturnValueRender<'render> {
-    type Output = Result<ReturnValue>;
-
-    fn void(&mut self) -> Self::Output {
-        Ok(ReturnValue {
-            c_type: TypeFragment::anonymous(self.c_type)?,
-            default_value: Expression::literal(Literal::compound_zero()),
-            wire: false,
-            parser: None,
-            value: None,
-            marshaling: Marshaling::none(),
-        })
-    }
-
-    fn direct(&mut self, ty: &'plan DirectValueType) -> Self::Output {
-        self.direct_slot(direct::NativeSlot::from_direct_value(
-            ty,
-            self.bridge,
-            self.context,
-        )?)
-    }
-
-    fn encoded(
-        &mut self,
-        _: &'plan TypeRef,
-        codec: &'plan WritePlan,
-        shape: native::BufferShape,
-    ) -> Self::Output {
-        if shape != native::BufferShape::Buffer {
-            return Self::unsupported();
-        }
-        let encoded = OwnedPayload::write(codec)?;
-        self.wire_slot(encoded.parser().clone(), encoded.marshaling())
-    }
-
-    fn handle(
-        &mut self,
-        _: &'plan HandleTarget,
-        _: native::HandleCarrier,
-        _: HandlePresence,
-    ) -> Self::Output {
-        Self::unsupported()
-    }
-
-    fn scalar_option(&mut self, primitive: Primitive) -> Self::Output {
-        self.direct_slot(direct::NativeSlot::from_option(primitive)?)
-    }
-
-    fn direct_vector(&mut self, element: &'plan DirectVectorElementType) -> Self::Output {
-        let element = direct_vector::Element::from_element(element, self.bridge, self.context)?;
-        self.wire_slot(
-            element.vector_encoder().clone(),
-            Marshaling::direct_vector(element),
-        )
-    }
-
-    fn closure(&mut self, _: &'plan ClosureReturn<Native, IntoRust>) -> Self::Output {
-        Self::unsupported()
-    }
-
-    fn custom(
-        &mut self,
-        _: CustomTypeId,
-        representation: &'plan ReturnPlan<Native, IntoRust>,
-    ) -> Self::Output {
-        representation.render_with(self)
-    }
-}
-
 impl<'render> ReturnValueRender<'render> {
+    fn crossing(&self, crossing: Option<&Crossing<Native>>) -> Result<ReturnValue> {
+        let Some(crossing) = crossing else {
+            return Ok(ReturnValue {
+                c_type: TypeFragment::anonymous(self.c_type)?,
+                default_value: Expression::literal(Literal::compound_zero()),
+                wire: false,
+                parser: None,
+                value: None,
+                marshaling: Marshaling::none(),
+            });
+        };
+        match crossing {
+            Crossing::Direct(ty) => self.direct_slot(direct::NativeSlot::from_direct_value(
+                ty,
+                self.bridge,
+                self.context,
+            )?),
+            Crossing::Encoded(encoded) => {
+                if encoded.shape() != native::BufferShape::Buffer {
+                    return Self::unsupported();
+                }
+                let payload = OwnedPayload::write(encoded.write())?;
+                self.wire_slot(payload.parser().clone(), payload.marshaling())
+            }
+            Crossing::ScalarOption { primitive, .. } => {
+                self.direct_slot(direct::NativeSlot::from_option(*primitive)?)
+            }
+            Crossing::DirectVec { element, .. } => {
+                let element =
+                    direct_vector::Element::from_element(element, self.bridge, self.context)?;
+                self.wire_slot(
+                    element.vector_encoder().clone(),
+                    Marshaling::direct_vector(element),
+                )
+            }
+            Crossing::Handle { .. } | Crossing::Closure(_) => Self::unsupported(),
+            Crossing::Custom { representation, .. } => self.crossing(Some(representation)),
+        }
+    }
+
     fn direct_slot(&self, direct: direct::NativeSlot) -> Result<ReturnValue> {
         Ok(ReturnValue {
             c_type: self.slot_type()?,

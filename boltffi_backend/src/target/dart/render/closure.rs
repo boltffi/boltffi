@@ -1,15 +1,9 @@
-use boltffi_binding::{
-    ClosureParameter as BindingClosureParameter, ErrorDecl, HandlePresence, IntoRust, Native,
-    OutgoingParam,
-};
+use boltffi_binding::{Closure as BindingClosure, HandlePresence, Native};
 
 use boltffi_binding::CanonicalName;
 
 use crate::{
-    bridge::c::{
-        CBridgeContract, ClosureCall, ClosureParameter as CClosureParameter, ParameterGroup,
-        Type as CBridgeType,
-    },
+    bridge::c::{CBridgeContract, ClosureCall, Type as CBridgeType},
     core::{Error, HelperId, RenderContext, Result},
 };
 
@@ -25,7 +19,7 @@ use super::{
 };
 use crate::target::dart::{
     name_style::Name,
-    native::NativeFunctionSignature,
+    native::{NativeFunctionSignature, slot_positions},
     syntax::{Identifier, Parameter, TypeFragment},
     type_name,
 };
@@ -41,34 +35,29 @@ pub struct ClosureArgument {
 impl ClosureArgument {
     pub fn from_declaration(
         source_name: &boltffi_binding::CanonicalName,
-        closure: &BindingClosureParameter<Native, IntoRust>,
-        protocol: &CClosureParameter,
+        closure: &BindingClosure<Native>,
+        call: &ClosureCall,
         bridge: &CBridgeContract,
         context: &RenderContext<Native>,
     ) -> Result<Self> {
         let source = Name::new(source_name).lower_camel()?;
         let invoke = closure.invoke();
-        let call = protocol.call();
-        if invoke.params().len() > call.parameter_groups().len() {
-            return broken("Dart closure parameter groups are incomplete");
-        }
-        let (parameter_groups, return_groups) =
-            call.parameter_groups().split_at(invoke.params().len());
-        if !return_groups.is_empty() {
-            return broken("Dart closure call carries return parameter groups");
-        }
         let parameters = invoke
             .params()
             .iter()
-            .zip(parameter_groups)
-            .map(|(parameter, parameter_group)| {
-                let OutgoingParam::Value(_) = parameter.payload() else {
+            .zip(
+                call.parameters()
+                    .iter()
+                    .zip(slot_positions(call.parameters(), 0)),
+            )
+            .map(|(parameter, (c_parameter, position))| {
+                if parameter.crossing().as_closure().is_some() {
                     return super::super::unsupported("nested closure parameter");
-                };
+                }
                 CallbackParameter::from_declaration(
                     parameter,
-                    parameter_group,
-                    call,
+                    c_parameter,
+                    position,
                     bridge,
                     context,
                 )
@@ -77,14 +66,8 @@ impl ClosureArgument {
 
         let call_pointer = call.call_type();
         let signature = NativeFunctionSignature::from_pointer(call_pointer)?;
-        let CBridgeType::FunctionPointer { params, .. } = call_pointer else {
-            return broken("Dart closure call lane is not a C function pointer");
-        };
-        if params.len() != 1 + group_parameters(call).len() {
-            return broken("Dart closure call signature disagrees with its parameter contract");
-        }
 
-        let public_return = public_return_type(invoke.returns().plan(), context)?;
+        let public_return = public_return_type(invoke.returns(), context)?;
         let closure_type = TypeFragment::function(
             public_return,
             parameters
@@ -113,23 +96,21 @@ impl ClosureArgument {
             .flat_map(|parameter| parameter.entry_setup().iter().cloned())
             .collect::<Vec<_>>();
         match invoke.error() {
-            ErrorDecl::None(_) => invoke_body.extend(render_infallible_entry_return(
-                invoke.returns().plan(),
+            None => invoke_body.extend(render_infallible_entry_return(
+                invoke.returns(),
                 &source_call,
                 bridge,
                 context,
             )?),
-            ErrorDecl::EncodedViaReturnSlot { ty, codec, .. } => {
-                invoke_body.extend(render_fallible_entry_return(
-                    invoke.returns().plan(),
-                    ty,
-                    codec,
-                    call.returns(),
-                    &source_call,
-                    bridge,
-                    context,
-                )?)
-            }
+            Some(encoded) => invoke_body.extend(render_fallible_entry_return(
+                invoke.returns(),
+                encoded.ty(),
+                encoded.write(),
+                call.returns(),
+                &source_call,
+                bridge,
+                context,
+            )?),
         }
 
         let returns = native_return(call_pointer)?;
@@ -144,10 +125,8 @@ impl ClosureArgument {
             indent(&invoke_body.join("\n"), 2)
         );
         let error_key = match invoke.error() {
-            ErrorDecl::None(_) => "infallible".to_owned(),
-            ErrorDecl::EncodedViaReturnSlot { ty, .. } => {
-                type_name::type_ref(ty, context)?.to_string()
-            }
+            None => "infallible".to_owned(),
+            Some(encoded) => type_name::type_ref(encoded.ty(), context)?.to_string(),
         };
         let class = helper_class_name(&format!(
             "{}__{}__{}",
@@ -210,42 +189,16 @@ fn native_parameters(
     signature: &NativeFunctionSignature,
 ) -> Result<Vec<Parameter>> {
     let names = std::iter::once(Identifier::parse("_p$context"))
-        .chain(group_parameters(closure).iter().map(|parameter| {
-            crate::target::dart::native::parameter_name(parameter.name())
-                .and_then(Identifier::parse)
+        .chain(closure.slots().iter().map(|slot| {
+            crate::target::dart::native::parameter_name(slot.name()).and_then(Identifier::parse)
         }))
         .collect::<Result<Vec<_>>>()?;
-    if names.len() != signature.parameters().len() {
-        return broken("Dart closure parameter names disagree with its native signature");
-    }
     signature
         .parameters()
         .iter()
         .zip(names)
         .map(|(ty, name)| Ok(Parameter::new(name, TypeFragment::new(ty.dart()))))
         .collect()
-}
-
-fn group_parameters(closure: &ClosureCall) -> Vec<&crate::bridge::c::Parameter> {
-    closure
-        .parameter_groups()
-        .iter()
-        .flat_map(parameter_group_indices)
-        .map(|index| closure.parameter(index))
-        .collect()
-}
-
-fn parameter_group_indices(
-    group: &ParameterGroup,
-) -> impl Iterator<Item = crate::bridge::c::ParameterIndex> + '_ {
-    let indices = match group {
-        ParameterGroup::Value(index) | ParameterGroup::CompletionStatusOut(index) => {
-            vec![*index]
-        }
-        ParameterGroup::DirectVectorSpan(vector) => vec![vector.span()],
-        _ => Vec::new(),
-    };
-    indices.into_iter()
 }
 
 fn native_return(call_pointer: &CBridgeType) -> Result<&CBridgeType> {

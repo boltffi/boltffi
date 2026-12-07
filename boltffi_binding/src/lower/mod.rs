@@ -269,8 +269,8 @@ mod tests {
     };
 
     use crate::{
-        CanonicalName, CodecNode, Decl, DeclarationId, FunctionId, Native, ParamPlan, ReadPlan,
-        ReturnPlan, TypeRef, ValueRef, WritePlan, native,
+        CanonicalName, ClosureRegistration, CodecNode, Crossing, Decl, DeclarationId, FunctionId,
+        Native, TypeRef, ValueRef, native,
     };
 
     use super::{lower, lower_invocation, lower_with_declarations};
@@ -296,16 +296,13 @@ mod tests {
         decls
             .iter()
             .filter_map(|decl| match decl {
-                Decl::Function(function) => match function.callable().returns().plan() {
-                    ReturnPlan::ClosureViaReturnSlot(closure) => Some(
-                        closure
-                            .registration()
-                            .shape()
-                            .call()
-                            .name()
-                            .as_str()
-                            .to_owned(),
-                    ),
+                Decl::Function(function) => match function.callable().returns() {
+                    Some(Crossing::Closure(closure)) => match closure.registration() {
+                        ClosureRegistration::Outgoing(registration) => {
+                            Some(registration.call().name().as_str().to_owned())
+                        }
+                        ClosureRegistration::Incoming(_) => None,
+                    },
                     _ => None,
                 },
                 _ => None,
@@ -396,25 +393,33 @@ mod tests {
             other => panic!("expected function declaration, got {other:?}"),
         };
 
-        assert_eq!(
-            function.callable().params()[0].as_value().unwrap(),
-            &ParamPlan::Encoded {
-                ty: TypeRef::Builtin(BuiltinType::Duration),
-                codec: WritePlan::new(
-                    ValueRef::named(CanonicalName::single("value")),
-                    CodecNode::Builtin(BuiltinType::Duration)
-                ),
-                shape: native::BufferShape::Span,
-                receive: crate::Receive::ByValue,
+        let param = &function.callable().params()[0];
+        assert_eq!(param.receive(), crate::Receive::ByValue);
+        match param.crossing() {
+            Crossing::Encoded(encoded) => {
+                assert_eq!(encoded.ty(), &TypeRef::Builtin(BuiltinType::Duration));
+                assert_eq!(
+                    encoded.write().value(),
+                    &ValueRef::named(CanonicalName::single("value"))
+                );
+                assert_eq!(
+                    encoded.write().root(),
+                    &CodecNode::Builtin(BuiltinType::Duration)
+                );
+                assert_eq!(encoded.shape(), native::BufferShape::Span);
             }
-        );
-        assert_eq!(
-            function.callable().returns().plan(),
-            &ReturnPlan::EncodedViaReturnSlot {
-                ty: TypeRef::Builtin(BuiltinType::Duration),
-                codec: ReadPlan::new(CodecNode::Builtin(BuiltinType::Duration)),
-                shape: native::BufferShape::Buffer,
+            other => panic!("expected an encoded duration param, got {other:?}"),
+        }
+        match function.callable().returns() {
+            Some(Crossing::Encoded(encoded)) => {
+                assert_eq!(encoded.ty(), &TypeRef::Builtin(BuiltinType::Duration));
+                assert_eq!(
+                    encoded.read().root(),
+                    &CodecNode::Builtin(BuiltinType::Duration)
+                );
+                assert_eq!(encoded.shape(), native::BufferShape::Buffer);
             }
-        );
+            other => panic!("expected an encoded duration return, got {other:?}"),
+        }
     }
 }

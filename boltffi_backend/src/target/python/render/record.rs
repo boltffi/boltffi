@@ -1,6 +1,6 @@
 use boltffi_binding::{
     ConstantOwner, DirectFieldDecl, DirectRecordDecl, EncodedFieldDecl, EncodedRecordDecl,
-    ExportedMethodDecl, FieldKey, InitializerDecl, Native, NativeSymbol, Receive,
+    FieldKey, InitializerDecl, MethodDecl, Native, NativeSymbol, Receive,
 };
 
 use crate::{
@@ -169,7 +169,7 @@ impl RecordClass {
     }
 
     fn static_methods(
-        methods: &[ExportedMethodDecl<Native, NativeSymbol>],
+        methods: &[MethodDecl<Native, NativeSymbol>],
         symbols: &record_render::Symbols,
         package: &Package,
     ) -> Result<Vec<AssociatedCallable>> {
@@ -192,7 +192,7 @@ impl RecordClass {
     }
 
     fn instance_methods(
-        methods: &[ExportedMethodDecl<Native, NativeSymbol>],
+        methods: &[MethodDecl<Native, NativeSymbol>],
         symbols: &record_render::Symbols,
         package: &Package,
     ) -> Result<Vec<AssociatedCallable>> {

@@ -1,12 +1,15 @@
 use askama::Template;
 use boltffi_binding::{
-    DefaultValue, DirectValueType, DirectVectorElementType, ErrorDecl, ExecutionDecl,
-    ExportedCallable, HandlePresence, HandleTarget, IncomingParam, Native, NativeSymbol, ParamPlan,
-    ReadPlan, Receive, RecordDecl, RecordId, ReturnPlan, TypeRef, native as binding_native,
+    Crossing, DefaultValue, DirectValueType, DirectVectorElementType, Encoded, HandlePresence,
+    HandleTarget, Native, NativeSymbol, ReadPlan, Receive, RecordDecl, RecordId, Signature,
+    TypeRef, native as binding_native,
 };
 
 use crate::{
-    bridge::c::{CBridgeContract, Function as CFunction, ParameterGroup, Type as CBridgeType},
+    bridge::c::{
+        CBridgeContract, Function as CFunction, Parameter as CParameter, ParameterKind,
+        Type as CBridgeType,
+    },
     core::{AuxChunk, Emitted, Error, HelperId, RenderContext, Result},
 };
 
@@ -14,7 +17,7 @@ use super::super::{
     codec::{Reader, Sizer, ValueScope, Writer},
     default_value::DefaultExpression,
     name_style::Name,
-    native::{self as dart_native, NativeCallableSource, NativeParameterSource},
+    native::{self as dart_native},
     syntax::{Expression, Identifier, Literal, Parameter, TypeFragment},
     type_name,
 };
@@ -114,11 +117,8 @@ struct OutPointer {
 }
 
 impl OutPointer {
-    fn from_index(
-        index: crate::bridge::c::ParameterIndex,
-        function: &impl NativeParameterSource,
-    ) -> Result<Self> {
-        match function.parameter(index).ty() {
+    fn from_pointer(pointer: &CBridgeType) -> Result<Self> {
+        match pointer {
             CBridgeType::MutPointer(inner) => Ok(Self {
                 ty: inner.as_ref().clone(),
             }),
@@ -157,7 +157,7 @@ impl Function {
     pub fn from_callable(
         name: &boltffi_binding::CanonicalName,
         symbol: &NativeSymbol,
-        callable: &ExportedCallable<Native>,
+        callable: &Signature<Native>,
         placement: Placement,
         bridge: &CBridgeContract,
         context: &RenderContext<Native>,
@@ -166,8 +166,8 @@ impl Function {
         let name = Name::new(name).lower_camel()?;
         let start_function = dart_native::bridge_function(symbol, bridge.functions())?;
         let completion = match callable.execution() {
-            ExecutionDecl::Synchronous(_) => None,
-            ExecutionDecl::Asynchronous(binding_native::AsyncProtocol::PollHandle {
+            None => None,
+            Some(binding_native::AsyncProtocol::PollHandle {
                 poll,
                 complete,
                 cancel,
@@ -179,12 +179,13 @@ impl Function {
                 free,
                 completion: dart_native::bridge_function(complete, bridge.functions())?,
             }),
-            ExecutionDecl::Asynchronous(_) => {
+            Some(_) => {
                 return super::super::unsupported("async protocol other than poll handle");
             }
         };
 
-        let mut group_index = 0;
+        let mut c_parameters = start_function.params().iter();
+        let mut position = 0;
         let mut receiver_setup = Vec::new();
         let mut receiver_writeback = Vec::new();
         let mut receiver_cleanup = Vec::new();
@@ -201,15 +202,13 @@ impl Function {
             {
                 return super::super::unsupported("asynchronous mutable encoded record receiver");
             }
-            let group = start_function.parameter_groups().get(group_index).ok_or(
-                Error::BrokenBridgeContract {
-                    bridge: "c",
-                    invariant: "Dart method receiver is missing from the C bridge",
-                },
-            )?;
-            group_index += 1;
+            let c_receiver = c_parameters.next().ok_or(Error::BrokenBridgeContract {
+                bridge: "c",
+                invariant: "Dart method receiver is missing from the C bridge",
+            })?;
             let receiver_argument =
-                render_receiver(receiver, receive, group, start_function, bridge, context)?;
+                render_receiver(receiver, receive, c_receiver, position, bridge, context)?;
+            position += c_receiver.slots().len();
             receiver_setup.extend(receiver_argument.setup);
             arguments.extend(receiver_argument.native_arguments);
             receiver_writeback.extend(receiver_argument.writeback);
@@ -220,23 +219,23 @@ impl Function {
             .params()
             .iter()
             .map(|parameter| {
-                let group = start_function.parameter_groups().get(group_index).ok_or(
-                    Error::BrokenBridgeContract {
-                        bridge: "c",
-                        invariant: "Dart parameter is missing from the C bridge",
-                    },
-                )?;
-                group_index += 1;
+                let c_parameter = c_parameters.next().ok_or(Error::BrokenBridgeContract {
+                    bridge: "c",
+                    invariant: "Dart parameter is missing from the C bridge",
+                })?;
+                let parameter_position = position;
+                position += c_parameter.slots().len();
                 let default_value = parameter.meta().default();
-                let (dart_parameter, default) = match parameter.payload() {
-                    IncomingParam::Value(plan) => {
+                let (dart_parameter, default) = match parameter.crossing().as_closure() {
+                    None => {
+                        let crossing = parameter.crossing();
                         if completion.is_some()
                             && matches!(
-                                plan,
-                                ParamPlan::Direct {
-                                    ty: DirectValueType::Record(_),
-                                    receive: Receive::ByMutRef,
-                                }
+                                (crossing, parameter.receive()),
+                                (
+                                    Crossing::Direct(DirectValueType::Record(_)),
+                                    Receive::ByMutRef
+                                )
                             )
                         {
                             return super::super::unsupported(
@@ -245,16 +244,17 @@ impl Function {
                         }
                         let dart_parameter = render_parameter(
                             Name::new(parameter.name()).lower_camel()?,
-                            plan,
-                            group,
-                            start_function,
+                            crossing,
+                            parameter.receive(),
+                            c_parameter,
+                            parameter_position,
                             bridge,
                             context,
                         )?;
                         let default = default_value
                             .map(|value| {
                                 let value_type =
-                                    plan.value_type().ok_or(Error::UnsupportedTarget {
+                                    crossing.value_type().ok_or(Error::UnsupportedTarget {
                                         target: "dart",
                                         shape: "default value for this parameter type",
                                     })?;
@@ -263,14 +263,14 @@ impl Function {
                             .transpose()?;
                         (dart_parameter, default)
                     }
-                    IncomingParam::Closure(declaration) => {
-                        let ParameterGroup::Closure(protocol) = group else {
+                    Some(declaration) => {
+                        let ParameterKind::Closure { call, .. } = c_parameter.kind() else {
                             return broken("Dart closure parameter disagrees with C bridge group");
                         };
                         let closure = ClosureArgument::from_declaration(
                             parameter.name(),
                             declaration,
-                            protocol,
+                            call,
                             bridge,
                             context,
                         )?;
@@ -301,25 +301,14 @@ impl Function {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let (return_function, return_groups) = completion.as_ref().map_or_else(
-            || {
-                (
-                    start_function,
-                    &start_function.parameter_groups()[group_index..],
-                )
-            },
-            |asynchronous| {
-                (
-                    asynchronous.completion,
-                    &asynchronous.completion.parameter_groups()[1..],
-                )
-            },
-        );
+        let return_function = completion
+            .as_ref()
+            .map_or(start_function, |asynchronous| asynchronous.completion);
         let returns = render_return(
-            callable.returns().plan(),
+            callable.returns(),
             callable.error(),
-            return_function,
-            return_groups,
+            return_function.returns(),
+            completion.is_some(),
             bridge,
             context,
         )?;
@@ -519,12 +508,8 @@ impl Function {
 }
 
 impl DartParameter {
-    fn spanned(
-        mut self,
-        index: crate::bridge::c::ParameterIndex,
-        function: &impl NativeParameterSource,
-    ) -> Result<Self> {
-        self.argument = self.argument.into_span(index, function)?;
+    fn spanned(mut self, position: usize, span: &CBridgeType) -> Result<Self> {
+        self.argument = self.argument.into_span(position, span)?;
         Ok(self)
     }
 
@@ -593,16 +578,12 @@ impl DartArgument {
         }
     }
 
-    fn into_span(
-        mut self,
-        index: crate::bridge::c::ParameterIndex,
-        function: &impl NativeParameterSource,
-    ) -> Result<Self> {
+    fn into_span(mut self, position: usize, span: &CBridgeType) -> Result<Self> {
         let [pointer, length] = self.native_arguments.as_slice() else {
             return broken("Dart span argument does not hold one pointer and one length");
         };
-        let carrier = dart_native::NativeType::from_c(function.parameter(index).ty())?;
-        self.native_arguments = vec![carrier.lent_span(index.position(), pointer, length)];
+        let carrier = dart_native::NativeType::from_c(span)?;
+        self.native_arguments = vec![carrier.lent_span(position, pointer, length)];
         Ok(self)
     }
 
@@ -679,7 +660,7 @@ impl FunctionPlacement {
 
 pub fn associated_functions(
     initializers: &[boltffi_binding::InitializerDecl<Native>],
-    methods: &[boltffi_binding::ExportedMethodDecl<Native, NativeSymbol>],
+    methods: &[boltffi_binding::MethodDecl<Native, NativeSymbol>],
     initializer_placement: Placement,
     receiver: Receiver,
     bridge: &CBridgeContract,
@@ -723,14 +704,23 @@ struct AsyncFunctions<'bridge> {
 
 pub fn render_parameter(
     name: Identifier,
-    plan: &ParamPlan<Native, boltffi_binding::IntoRust>,
-    group: &ParameterGroup,
-    function: &impl NativeParameterSource,
+    crossing: &Crossing<Native>,
+    receive: Receive,
+    c_parameter: &CParameter,
+    position: usize,
     bridge: &CBridgeContract,
     context: &RenderContext<Native>,
 ) -> Result<DartParameter> {
-    if let ParamPlan::Custom { id, .. } = plan {
-        let rendered = render_parameter(name, plan.crossing(), group, function, bridge, context)?;
+    if let Crossing::Custom { id, .. } = crossing {
+        let rendered = render_parameter(
+            name,
+            crossing.resolved(),
+            receive,
+            c_parameter,
+            position,
+            bridge,
+            context,
+        )?;
         return Ok(DartParameter {
             signature: rendered
                 .signature
@@ -738,35 +728,25 @@ pub fn render_parameter(
             ..rendered
         });
     }
-    match plan {
-        ParamPlan::Direct { ty, receive } => {
+    match crossing {
+        Crossing::Direct(ty) => {
             let public_type = type_name::direct_value(ty, context)?;
-            let argument = render_direct_argument(name.as_str(), ty, *receive, group, function)?;
+            let argument = render_direct_argument(name.as_str(), ty, receive, c_parameter.kind())?;
             Ok(DartParameter::new(name, public_type, argument))
         }
-        ParamPlan::Encoded { ty, codec, .. } => match group {
-            ParameterGroup::Value(index) => match function.parameter(*index).ty() {
-                CBridgeType::Span => {
-                    render_encoded_parameter(name, ty, codec, context)?.spanned(*index, function)
-                }
-                CBridgeType::SpanMut | CBridgeType::MutPointer(_) => {
-                    super::super::unsupported("mutable encoded parameter")
-                }
-                _ => broken("encoded Dart parameter disagrees with C bridge group"),
-            },
+        Crossing::Encoded(encoded) => match c_parameter.kind() {
+            ParameterKind::Encoded(span @ CBridgeType::Span) => {
+                render_encoded_parameter(name, encoded.ty(), encoded.write(), context)?
+                    .spanned(position, span)
+            }
+            ParameterKind::Encoded(_) => super::super::unsupported("mutable encoded parameter"),
             _ => broken("encoded Dart parameter disagrees with C bridge group"),
         },
-        ParamPlan::Handle {
-            target,
-            presence,
-            receive,
-            ..
+        Crossing::Handle {
+            target, presence, ..
         } => {
-            let ParameterGroup::Value(_) = group else {
-                return broken("handle Dart parameter disagrees with C bridge group");
-            };
             if let HandleTarget::Class(class) = target
-                && *receive == Receive::ByValue
+                && receive == Receive::ByValue
             {
                 let declaration = context.class(*class).ok_or(Error::BrokenBridgeContract {
                     bridge: "c",
@@ -807,17 +787,13 @@ pub fn render_parameter(
                 DartArgument::new(Vec::new(), vec![argument], Vec::new()),
             ))
         }
-        ParamPlan::DirectVec {
-            element,
-            shape,
-            receive,
-        } => {
-            let span = match (shape, group) {
-                (
-                    binding_native::BufferShape::Span | binding_native::BufferShape::SpanMut,
-                    ParameterGroup::DirectVectorSpan(vector),
-                ) => vector.span(),
-                _ => return broken("direct-vector Dart parameter disagrees with C bridge group"),
+        Crossing::DirectVec { element, shape } => {
+            let (
+                binding_native::BufferShape::Span | binding_native::BufferShape::SpanMut,
+                ParameterKind::DirectVector { span, .. },
+            ) = (shape, c_parameter.kind())
+            else {
+                return broken("direct-vector Dart parameter disagrees with C bridge group");
             };
             let storage = format!("_l${}Storage", name.as_str());
             let parameter = match element {
@@ -868,16 +844,16 @@ pub fn render_parameter(
                     DartParameter::new(name, TypeFragment::new(format!("List<{public}>")), argument)
                 }
             };
-            parameter.spanned(span, function)
+            parameter.spanned(position, span)
         }
-        ParamPlan::ScalarOption { primitive } => {
-            let ParameterGroup::Value(index) = group else {
+        Crossing::ScalarOption { primitive, .. } => {
+            let ParameterKind::Option(option) = c_parameter.kind() else {
                 return broken("scalar-option Dart parameter disagrees with C bridge group");
             };
-            let carrier = dart_native::NativeType::from_c(function.parameter(*index).ty())?;
+            let carrier = dart_native::NativeType::from_c(option)?;
             let argument = DartArgument::new(
                 Vec::new(),
-                vec![carrier.lent_option(index.position(), name.as_str())],
+                vec![carrier.lent_option(position, name.as_str())],
                 Vec::new(),
             );
             Ok(DartParameter::new(
@@ -893,8 +869,8 @@ pub fn render_parameter(
 fn render_receiver(
     receiver: &Receiver,
     receive: Receive,
-    group: &ParameterGroup,
-    function: &impl NativeParameterSource,
+    c_receiver: &CParameter,
+    position: usize,
     bridge: &CBridgeContract,
     context: &RenderContext<Native>,
 ) -> Result<DartArgument> {
@@ -905,7 +881,7 @@ fn render_receiver(
             Vec::new(),
         )),
         Receiver::DirectValue(ty @ DirectValueType::Record(_)) => {
-            render_direct_argument("this", ty, receive, group, function)
+            render_direct_argument("this", ty, receive, c_receiver.kind())
         }
         Receiver::DirectValue(DirectValueType::Enum(_)) if receive == Receive::ByMutRef => {
             super::super::unsupported("mutable enum receiver")
@@ -934,23 +910,24 @@ fn render_receiver(
                 vec![format!("{storage}.ptr"), format!("{writer}.len")],
                 vec![format!("_$$BoltStoragePool.releaseStorage({storage});")],
             );
-            match (receive, group) {
-                (Receive::ByValue | Receive::ByRef, ParameterGroup::Value(index))
-                    if function.parameter(*index).ty() == &CBridgeType::Span =>
-                {
-                    argument = argument.into_span(*index, function)?;
+            match (receive, c_receiver.kind()) {
+                (
+                    Receive::ByValue | Receive::ByRef,
+                    ParameterKind::Encoded(span @ CBridgeType::Span),
+                ) => {
+                    argument = argument.into_span(position, span)?;
                 }
-                (Receive::ByMutRef, ParameterGroup::Value(index))
-                    if function.parameter(*index).ty()
-                        == &CBridgeType::MutPointer(Box::new(CBridgeType::Writeback)) =>
-                {
+                (
+                    Receive::ByMutRef,
+                    ParameterKind::Encoded(writeback_pointer @ CBridgeType::MutPointer(_)),
+                ) => {
                     let Receiver::EncodedRecord(record_id) = receiver else {
                         return super::super::unsupported("mutable data enum receiver");
                     };
                     let Some(RecordDecl::Encoded(record)) = context.record(*record_id) else {
                         return broken("encoded Dart receiver has no encoded record declaration");
                     };
-                    let writeback = OutPointer::from_index(*index, function)?;
+                    let writeback = OutPointer::from_pointer(writeback_pointer)?;
                     let [pointer, length] = argument.native_arguments.as_slice() else {
                         return broken(
                             "encoded Dart receiver does not hold one pointer and one length",
@@ -992,14 +969,10 @@ fn render_direct_argument(
     value: &str,
     ty: &DirectValueType,
     receive: Receive,
-    group: &ParameterGroup,
-    function: &impl NativeParameterSource,
+    kind: &ParameterKind,
 ) -> Result<DartArgument> {
     match ty {
         DirectValueType::Primitive(_) | DirectValueType::Enum(_) => {
-            let ParameterGroup::Value(_) = group else {
-                return broken("scalar direct Dart parameter disagrees with C bridge group");
-            };
             if receive == Receive::ByMutRef {
                 return super::super::unsupported("mutable scalar parameter");
             }
@@ -1016,42 +989,38 @@ fn render_direct_argument(
             } else {
                 format!("{value}.")
             };
-            match (receive, group) {
-                (Receive::ByValue, ParameterGroup::Value(_)) => Ok(DartArgument::new(
+            match (receive, kind) {
+                (Receive::ByValue, _) => Ok(DartArgument::new(
                     Vec::new(),
                     vec![format!("{recv}_m$toStruct()")],
                     Vec::new(),
                 )),
-                (Receive::ByRef, ParameterGroup::Value(index)) => {
-                    match function.parameter(*index).ty() {
-                        CBridgeType::ConstPointer(inner) => {
-                            let native = dart_native::NativeType::from_c(inner)?;
-                            let storage = format!("_l${}Storage", value.trim_start_matches("this"));
-                            Ok(DartArgument::new(
-                                vec![
-                                    format!(
-                                        "final {storage} = _$$BoltCallocPtr<{}>.alloc($$ffi.sizeOf<{}>());",
-                                        native.native(),
-                                        native.native(),
-                                    ),
-                                    format!("{recv}_m$writeStruct({storage}.ptr);"),
-                                ],
-                                vec![format!("{storage}.ptr")],
-                                Vec::new(),
-                            ))
-                        }
-                        CBridgeType::DirectRecord(_) | CBridgeType::Named(_) => {
-                            Ok(DartArgument::new(
-                                Vec::new(),
-                                vec![format!("{recv}_m$toStruct()")],
-                                Vec::new(),
-                            ))
-                        }
-                        _ => broken("borrowed direct record disagrees with its C parameter type"),
+                (Receive::ByRef, ParameterKind::Record(c_ty)) => match c_ty {
+                    CBridgeType::ConstPointer(inner) => {
+                        let native = dart_native::NativeType::from_c(inner)?;
+                        let storage = format!("_l${}Storage", value.trim_start_matches("this"));
+                        Ok(DartArgument::new(
+                            vec![
+                                format!(
+                                    "final {storage} = _$$BoltCallocPtr<{}>.alloc($$ffi.sizeOf<{}>());",
+                                    native.native(),
+                                    native.native(),
+                                ),
+                                format!("{recv}_m$writeStruct({storage}.ptr);"),
+                            ],
+                            vec![format!("{storage}.ptr")],
+                            Vec::new(),
+                        ))
                     }
-                }
-                (Receive::ByMutRef, ParameterGroup::Value(index)) => {
-                    let record = OutPointer::from_index(*index, function)?;
+                    CBridgeType::DirectRecord(_) | CBridgeType::Named(_) => Ok(DartArgument::new(
+                        Vec::new(),
+                        vec![format!("{recv}_m$toStruct()")],
+                        Vec::new(),
+                    )),
+                    _ => broken("borrowed direct record disagrees with its C parameter type"),
+                },
+                (Receive::ByMutRef, ParameterKind::Record(c_ty)) => {
+                    let record = OutPointer::from_pointer(c_ty)?;
                     let storage = format!("_l${}Storage", value.trim_start_matches("this"));
                     Ok(DartArgument::with_cleanup(
                         vec![
@@ -1072,30 +1041,32 @@ fn render_direct_argument(
 }
 
 pub fn render_return(
-    plan: &ReturnPlan<Native, boltffi_binding::OutOfRust>,
-    error: &ErrorDecl<Native, boltffi_binding::OutOfRust>,
-    function: &impl NativeCallableSource,
-    groups: &[ParameterGroup],
+    returns: Option<&Crossing<Native>>,
+    error: Option<&Encoded<Native>>,
+    c_returns: &CBridgeType,
+    asynchronous: bool,
     bridge: &CBridgeContract,
     context: &RenderContext<Native>,
 ) -> Result<DartReturn> {
-    if let ReturnPlan::Custom { id, .. } = plan {
-        let rendered = render_return(plan.crossing(), error, function, groups, bridge, context)?;
+    if let Some(crossing @ Crossing::Custom { id, .. }) = returns {
+        let rendered = render_return(
+            Some(crossing.resolved()),
+            error,
+            c_returns,
+            asynchronous,
+            bridge,
+            context,
+        )?;
         return Ok(DartReturn {
             public_type: type_name::type_ref(&TypeRef::Custom(*id), context)?,
             ..rendered
         });
     }
-    let mut group_index = 0;
-    let completion_status = match groups.first() {
-        Some(ParameterGroup::CompletionStatusOut(index)) => {
-            group_index += 1;
-            Some(OutPointer::from_index(*index, function)?)
-        }
-        _ => None,
-    };
-    let mut value = match plan {
-        ReturnPlan::Void => DartReturn {
+    let completion_status = asynchronous.then_some(OutPointer {
+        ty: CBridgeType::Status,
+    });
+    let mut value = match returns {
+        None => DartReturn {
             public_type: TypeFragment::new("void"),
             before_call: Vec::new(),
             arguments: Vec::new(),
@@ -1104,20 +1075,18 @@ pub fn render_return(
             finally: Vec::new(),
             expression: None,
         },
-        ReturnPlan::DirectViaReturnSlot { ty } => direct_return(ty, context)?,
-        ReturnPlan::EncodedViaReturnSlot { ty, codec, .. } => {
-            encoded_return(ty, codec, bridge, context)?
+        Some(Crossing::Direct(ty)) => direct_return(ty, context)?,
+        Some(Crossing::Encoded(encoded)) => {
+            encoded_return(encoded.ty(), encoded.read(), bridge, context)?
         }
-        ReturnPlan::HandleViaReturnSlot {
+        Some(Crossing::Handle {
             target, presence, ..
-        } => handle_return(target, *presence, context)?,
-        ReturnPlan::ScalarOptionViaReturnSlot { primitive, .. } => {
-            scalar_option_return(*primitive)?
-        }
-        ReturnPlan::DirectVecViaReturnSlot { element } => {
+        }) => handle_return(target, *presence, context)?,
+        Some(Crossing::ScalarOption { primitive, .. }) => scalar_option_return(*primitive)?,
+        Some(Crossing::DirectVec { element, .. }) => {
             direct_vector_return(element, bridge, context)?
         }
-        ReturnPlan::ClosureViaReturnSlot(closure) => {
+        Some(Crossing::Closure(closure)) => {
             let protocol =
                 bridge
                     .closure(closure.signature())
@@ -1152,29 +1121,26 @@ pub fn render_return(
         value.arguments.insert(0, pointer);
     }
     match error {
-        ErrorDecl::None(_) => {
-            if function.returns() == &CBridgeType::Status {
+        None => {
+            if c_returns == &CBridgeType::Status {
                 value.call_result = Some("_l$status".to_owned());
                 error_checks.push(status_check("_l$status.code"));
             }
         }
-        ErrorDecl::EncodedViaReturnSlot { ty, codec, .. } => {
+        Some(encoded) => {
             value.call_result = Some("_l$fallible".to_owned());
             error_checks.extend(outcome_check(
                 "_l$fallible",
-                ty,
-                codec,
+                encoded.ty(),
+                encoded.read(),
                 "call",
                 bridge,
                 context,
             )?);
-            if !matches!(plan, ReturnPlan::Void) {
+            if returns.is_some() {
                 error_checks.push("final _l$result = _l$fallible.success;".to_owned());
             }
         }
-    }
-    if group_index != groups.len() {
-        return broken("Dart callable left unconsumed C return parameter groups");
     }
     value.after_call.splice(0..0, error_checks);
     Ok(value)

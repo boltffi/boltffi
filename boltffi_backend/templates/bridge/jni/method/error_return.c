@@ -1,9 +1,14 @@
-{%- if method.returns_bytes || method.returns_record %}
+{%- match method.returns().success() %}
+{%- when NativeReturn::Bytes | NativeReturn::StatusWriteback(_) | NativeReturn::Record(_) %}
     return NULL;
-{%- else if method.returns_void || method.checks_status %}
+{%- when NativeReturn::Void | NativeReturn::Status | NativeReturn::Deferred(_) %}
     return;
-{%- else if method.returns_boolean %}
+{%- when NativeReturn::Value(scalar) %}
+{%- if scalar.jni_type().is_boolean() %}
     return JNI_FALSE;
 {%- else %}
     return 0;
 {%- endif %}
+{%- else %}
+    return 0;
+{%- endmatch %}

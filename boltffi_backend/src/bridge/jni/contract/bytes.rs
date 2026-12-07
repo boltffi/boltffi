@@ -1,13 +1,3 @@
-//! Encoded direct-buffer parameters passed from the JVM into Rust.
-//!
-//! Encoded values enter JNI as a direct buffer plus an exact used length, while
-//! the lower C bridge accepts a borrowed pointer plus length.
-//!
-//! This module records the stable names for that borrow. It does not decide what
-//! the bytes mean and it does not inspect codec plans. By this point lowering
-//! has already selected an encoded parameter; the JNI contract only describes
-//! how the direct buffer is held long enough to reach the C ABI.
-
 use crate::{
     bridge::c::{self, Expression, Identifier},
     core::Result,
@@ -66,30 +56,25 @@ impl BytesParameter {
         self.slots
     }
 
-    /// Creates a byte-array parameter from a C `FfiSpan` or `FfiSpanMut`
-    /// parameter.
-    pub fn from_c_span(span: &c::Parameter) -> Result<Self> {
-        match span.ty() {
-            c::Type::SpanMut => Self::named(span.name(), ByteSlots::SpanMut),
-            _ => Self::named(span.name(), ByteSlots::Span),
+    /// Creates the byte-array parameter `name` for its encoded C type: an
+    /// `FfiSpan`, an `FfiSpanMut` or an `FfiWriteback *`.
+    pub fn from_c_encoded(name: &str, ty: &c::Type) -> Result<Self> {
+        match ty {
+            c::Type::SpanMut => Self::named(name, ByteSlots::SpanMut, None),
+            c::Type::MutPointer(_) => {
+                Self::named(name, ByteSlots::Writeback, Some(BytesWriteback::of(name)?))
+            }
+            _ => Self::named(name, ByteSlots::Span, None),
         }
     }
 
-    fn named(name: &str, slots: ByteSlots) -> Result<Self> {
+    fn named(name: &str, slots: ByteSlots, writeback: Option<BytesWriteback>) -> Result<Self> {
         Ok(Self {
             pointer: Identifier::parse(format!("__boltffi_{name}_ptr"))?,
             length: Identifier::parse(format!("__boltffi_{name}_len"))?,
             name: Identifier::escape(name)?,
             slots,
-            writeback: None,
-        })
-    }
-
-    /// Creates a byte-array parameter from a C `FfiWriteback *` parameter.
-    pub fn from_c_writeback(writeback: &c::Parameter) -> Result<Self> {
-        Ok(Self {
-            writeback: Some(BytesWriteback::from_c_writeback(writeback)?),
-            ..Self::named(writeback.name(), ByteSlots::Writeback)?
+            writeback,
         })
     }
 }
@@ -113,10 +98,10 @@ impl BytesWriteback {
         Expression::member(Expression::identifier(self.local.clone()), "output")
     }
 
-    /// Creates mutation storage from a C `FfiWriteback *` parameter.
-    pub fn from_c_writeback(writeback: &c::Parameter) -> Result<Self> {
+    /// Creates the mutation storage of the `FfiWriteback *` parameter `name`.
+    pub fn of(name: &str) -> Result<Self> {
         Ok(Self {
-            local: Identifier::parse(format!("__boltffi_{}_writeback", writeback.name()))?,
+            local: Identifier::parse(format!("__boltffi_{name}_writeback"))?,
         })
     }
 }

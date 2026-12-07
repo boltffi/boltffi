@@ -42,7 +42,7 @@ impl ConstantStub {
                 Self::from_inline(documentation, owner, python_name, ty, value, package)
             }
             ConstantValueDecl::Accessor { callable, .. } => {
-                let returned = ReturnStub::from_plan(callable.returns().plan(), package)?;
+                let returned = ReturnStub::from_plan(callable.returns(), package)?;
                 let native_name = match owner_name {
                     Some(owner) => Name::associated_constant(owner, constant.name())?,
                     None => Name::new(constant.name()).function()?,

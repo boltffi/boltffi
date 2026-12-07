@@ -410,9 +410,7 @@ fn described(
         | invocation::Kind::Error
         | invocation::Kind::Export
         | invocation::Kind::DataImpl
-        | invocation::Kind::ExportMethods => {
-            capture::item_tokens(&item, kind.capture(&attribute), &captured)
-        }
+        | invocation::Kind::ExportMethods => capture::item_tokens(&item, kind, &captured),
         invocation::Kind::CustomFfi => capture::custom_ffi_tokens(&item, &captured),
         invocation::Kind::CustomType => capture::custom_type_tokens(&item, &captured),
         invocation::Kind::Pool => capture::interned_string_pool_tokens(&captured),

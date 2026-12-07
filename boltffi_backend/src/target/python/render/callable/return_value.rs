@@ -1,8 +1,6 @@
 use boltffi_binding::{
-    ClosureReturn, CodecNode, CustomTypeId, DirectValueType, DirectVectorElementType, ErrorChannel,
-    ExportedCallable, HandlePresence, HandleTarget, IncomingParam, IntoRust, Native, OutOfRust,
-    ParamDecl, ParamPlan, ParamPlanRender, Primitive, ReadPlan, Receive, ReturnPlan,
-    ReturnPlanRender, TypeRef, WritePlan, native,
+    CodecNode, Crossing, HandlePresence, HandleTarget, Native, Param, ReadPlan, Receive, Signature,
+    native,
 };
 
 use crate::{
@@ -28,24 +26,23 @@ impl ReturnStub {
         }
     }
 
-    pub fn from_callable(callable: &ExportedCallable<Native>, package: &Package) -> Result<Self> {
+    pub fn from_callable(callable: &Signature<Native>, package: &Package) -> Result<Self> {
         if let Some(returned) = Self::from_mutable_parameter(callable, package)? {
             return Ok(returned);
         }
-        match callable.error().channel() {
-            ErrorChannel::None
-            | ErrorChannel::Encoded {
-                shape: native::BufferShape::Buffer,
-                ..
-            } => Self::from_plan(callable.returns().plan(), package),
-            ErrorChannel::Encoded { .. } => Err(Error::UnsupportedTarget {
+        match callable.error() {
+            None => Self::from_plan(callable.returns(), package),
+            Some(encoded) if encoded.shape() == native::BufferShape::Buffer => {
+                Self::from_plan(callable.returns(), package)
+            }
+            Some(_) => Err(Error::UnsupportedTarget {
                 target: "python",
                 shape: "fallible error buffer shape",
             }),
         }
     }
 
-    pub fn from_plan(plan: &ReturnPlan<Native, OutOfRust>, package: &Package) -> Result<Self> {
+    pub fn from_plan(plan: Option<&Crossing<Native>>, package: &Package) -> Result<Self> {
         Ok(Self {
             annotation: TypeHint::from_return(plan, package)?.into_annotation(),
             value: ReturnedValue::from_plan(plan, package)?,
@@ -71,20 +68,62 @@ impl ReturnStub {
     }
 
     fn from_mutable_parameter(
-        callable: &ExportedCallable<Native>,
+        callable: &Signature<Native>,
         package: &Package,
     ) -> Result<Option<Self>> {
-        if !matches!(callable.error().channel(), ErrorChannel::None)
-            || !matches!(callable.returns().plan(), ReturnPlan::Void)
-        {
+        if callable.error().is_some() || callable.returns().is_some() {
             return Ok(None);
         }
         callable
             .params()
             .iter()
-            .map(|parameter| MutableParameterReturn { package }.render(parameter))
+            .map(|parameter| Self::mutable_parameter(parameter, package))
             .collect::<Result<Vec<_>>>()
             .map(|returned| returned.into_iter().flatten().next())
+    }
+
+    fn mutable_parameter(parameter: &Param<Native>, package: &Package) -> Result<Option<Self>> {
+        Self::mutable_crossing(parameter.crossing(), parameter.receive(), package)
+    }
+
+    fn mutable_crossing(
+        crossing: &Crossing<Native>,
+        receive: Receive,
+        package: &Package,
+    ) -> Result<Option<Self>> {
+        match crossing {
+            Crossing::Encoded(encoded) => {
+                if receive != Receive::ByMutRef {
+                    return Ok(None);
+                }
+                match encoded.shape() {
+                    native::BufferShape::Writeback => Ok(Some(Self {
+                        annotation: TypeHint::from_type_ref(encoded.ty(), package)?
+                            .into_annotation(),
+                        value: ReturnedValue::from_encoded_codec(encoded.write().root(), package)?,
+                    })),
+                    _ => Err(Error::UnsupportedTarget {
+                        target: "python",
+                        shape: "mutable encoded parameter",
+                    }),
+                }
+            }
+            Crossing::DirectVec { element, .. } => match receive {
+                Receive::ByMutRef => Ok(Some(Self {
+                    annotation: TypeHint::from_direct_vector_parameter(element, package)?
+                        .into_annotation(),
+                    value: ReturnedValue::Native,
+                })),
+                _ => Ok(None),
+            },
+            Crossing::Custom { representation, .. } => {
+                Self::mutable_crossing(representation, receive, package)
+            }
+            Crossing::Direct(_)
+            | Crossing::Handle { .. }
+            | Crossing::ScalarOption { .. }
+            | Crossing::Closure(_) => Ok(None),
+        }
     }
 }
 
@@ -100,8 +139,47 @@ impl ReturnedValue {
         Self::ClassHandle(class_name)
     }
 
-    pub fn from_plan(plan: &ReturnPlan<Native, OutOfRust>, package: &Package) -> Result<Self> {
-        plan.render_with(&mut ReturnedValueRender { package })
+    pub fn from_plan(plan: Option<&Crossing<Native>>, package: &Package) -> Result<Self> {
+        let Some(crossing) = plan else {
+            return Ok(Self::Void);
+        };
+        match crossing {
+            Crossing::Direct(_) | Crossing::ScalarOption { .. } | Crossing::DirectVec { .. } => {
+                Ok(Self::Native)
+            }
+            Crossing::Encoded(encoded) => match encoded.shape() {
+                native::BufferShape::Buffer => {
+                    let codec = encoded.read();
+                    if package.has_native_encoded_crossing(codec.root())? {
+                        Ok(Self::Native)
+                    } else {
+                        match EncodedCrossing::of(codec.root()) {
+                            EncodedCrossing::Utf8Text | EncodedCrossing::Bytes => Ok(Self::Native),
+                            EncodedCrossing::WireBytes => Self::from_encoded_plan(codec, package),
+                        }
+                    }
+                }
+                _ => Err(Error::UnsupportedTarget {
+                    target: "python",
+                    shape: "unknown return stub",
+                }),
+            },
+            Crossing::Handle {
+                target, presence, ..
+            } => match (target, presence) {
+                (HandleTarget::Class(class_id), HandlePresence::Required) => {
+                    Ok(Self::class_handle(package.class_name(class_id)?))
+                }
+                _ => Ok(Self::Native),
+            },
+            Crossing::Closure(_) => Err(Error::UnsupportedTarget {
+                target: "python",
+                shape: "closure return",
+            }),
+            Crossing::Custom { representation, .. } => {
+                Self::from_plan(Some(representation), package)
+            }
+        }
     }
 
     pub fn statement(&self, native_call: Expression) -> Result<Statement> {
@@ -161,175 +239,5 @@ impl ReturnedValue {
     fn from_encoded_codec(codec: &CodecNode, package: &Package) -> Result<Self> {
         CodecExpression::read_codec(codec, package)
             .map(|decode| Self::Wire(decode.into_expression()))
-    }
-}
-
-struct MutableParameterReturn<'package> {
-    package: &'package Package<'package>,
-}
-
-impl<'package> MutableParameterReturn<'package> {
-    fn render(&self, parameter: &ParamDecl<Native, IntoRust>) -> Result<Option<ReturnStub>> {
-        match parameter.payload() {
-            IncomingParam::Value(plan) => plan.render_with(&mut MutableParameterReturnRender {
-                package: self.package,
-            }),
-            IncomingParam::Closure(_) => Ok(None),
-        }
-    }
-}
-
-struct MutableParameterReturnRender<'package> {
-    package: &'package Package<'package>,
-}
-
-impl<'plan, 'package> ParamPlanRender<'plan, Native, IntoRust>
-    for MutableParameterReturnRender<'package>
-{
-    type Output = Result<Option<ReturnStub>>;
-
-    fn direct(&mut self, _: &DirectValueType, _: Receive) -> Self::Output {
-        Ok(None)
-    }
-
-    fn encoded(
-        &mut self,
-        ty: &TypeRef,
-        codec: &WritePlan,
-        shape: native::BufferShape,
-        receive: Receive,
-    ) -> Self::Output {
-        if receive != Receive::ByMutRef {
-            return Ok(None);
-        }
-        match shape {
-            native::BufferShape::Writeback => Ok(Some(ReturnStub {
-                annotation: TypeHint::from_type_ref(ty, self.package)?.into_annotation(),
-                value: ReturnedValue::from_encoded_codec(codec.root(), self.package)?,
-            })),
-            _ => Err(Error::UnsupportedTarget {
-                target: "python",
-                shape: "mutable encoded parameter",
-            }),
-        }
-    }
-
-    fn handle(
-        &mut self,
-        _: &HandleTarget,
-        _: native::HandleCarrier,
-        _: HandlePresence,
-        _: Receive,
-    ) -> Self::Output {
-        Ok(None)
-    }
-
-    fn scalar_option(&mut self, _: Primitive) -> Self::Output {
-        Ok(None)
-    }
-
-    fn direct_vector(
-        &mut self,
-        element: &DirectVectorElementType,
-        _: native::BufferShape,
-        receive: Receive,
-    ) -> Self::Output {
-        match receive {
-            Receive::ByMutRef => Ok(Some(ReturnStub {
-                annotation: TypeHint::from_direct_vector_parameter(element, self.package)?
-                    .into_annotation(),
-                value: ReturnedValue::Native,
-            })),
-            _ => Ok(None),
-        }
-    }
-
-    fn custom(
-        &mut self,
-        _: CustomTypeId,
-        representation: &'plan ParamPlan<Native, IntoRust>,
-    ) -> Self::Output {
-        representation.render_with(self)
-    }
-}
-
-struct ReturnedValueRender<'package> {
-    package: &'package Package<'package>,
-}
-
-impl<'plan, 'package> ReturnPlanRender<'plan, Native, OutOfRust> for ReturnedValueRender<'package> {
-    type Output = Result<ReturnedValue>;
-
-    fn void(&mut self) -> Self::Output {
-        Ok(ReturnedValue::Void)
-    }
-
-    fn direct(&mut self, _: &DirectValueType) -> Self::Output {
-        Ok(ReturnedValue::Native)
-    }
-
-    fn encoded(
-        &mut self,
-        _: &TypeRef,
-        codec: &ReadPlan,
-        shape: native::BufferShape,
-    ) -> Self::Output {
-        match shape {
-            native::BufferShape::Buffer => {
-                if self.package.has_native_encoded_crossing(codec.root())? {
-                    Ok(ReturnedValue::Native)
-                } else {
-                    match EncodedCrossing::of(codec.root()) {
-                        EncodedCrossing::Utf8Text | EncodedCrossing::Bytes => {
-                            Ok(ReturnedValue::Native)
-                        }
-                        EncodedCrossing::WireBytes => {
-                            ReturnedValue::from_encoded_plan(codec, self.package)
-                        }
-                    }
-                }
-            }
-            _ => Err(Error::UnsupportedTarget {
-                target: "python",
-                shape: "unknown return stub",
-            }),
-        }
-    }
-
-    fn handle(
-        &mut self,
-        target: &HandleTarget,
-        _: native::HandleCarrier,
-        presence: HandlePresence,
-    ) -> Self::Output {
-        match (target, presence) {
-            (HandleTarget::Class(class_id), HandlePresence::Required) => Ok(
-                ReturnedValue::class_handle(self.package.class_name(class_id)?),
-            ),
-            _ => Ok(ReturnedValue::Native),
-        }
-    }
-
-    fn scalar_option(&mut self, _: Primitive) -> Self::Output {
-        Ok(ReturnedValue::Native)
-    }
-
-    fn direct_vector(&mut self, _: &DirectVectorElementType) -> Self::Output {
-        Ok(ReturnedValue::Native)
-    }
-
-    fn closure(&mut self, _: &ClosureReturn<Native, OutOfRust>) -> Self::Output {
-        Err(Error::UnsupportedTarget {
-            target: "python",
-            shape: "closure return",
-        })
-    }
-
-    fn custom(
-        &mut self,
-        _: CustomTypeId,
-        representation: &'plan ReturnPlan<Native, OutOfRust>,
-    ) -> Self::Output {
-        representation.render_with(self)
     }
 }

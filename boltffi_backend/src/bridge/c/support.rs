@@ -1,6 +1,6 @@
 use crate::core::{Error, Result};
 
-use super::{C_BRIDGE_LAYER, Function, Parameter, Type};
+use super::{C_BRIDGE_LAYER, Function, Parameter, ParameterKind, Type};
 
 /// C ABI support functions supplied by the BoltFFI runtime.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -16,37 +16,49 @@ impl SupportFunctions {
             functions: vec![
                 Function::new(
                     "boltffi_free_string",
-                    vec![Parameter::new("string", Type::String)?],
+                    vec![Parameter::new(
+                        "string",
+                        ParameterKind::Scalar(Type::String),
+                    )?],
                     Type::Void,
                 )?,
                 Function::new(
                     "boltffi_free_buf",
-                    vec![Parameter::new("buf", Type::Buffer)?],
+                    vec![Parameter::new("buf", ParameterKind::Scalar(Type::Buffer))?],
                     Type::Void,
                 )?,
                 Function::new(
                     "boltffi_buf_into_string",
-                    vec![Parameter::new("buf", Type::Buffer)?],
+                    vec![Parameter::new("buf", ParameterKind::Scalar(Type::Buffer))?],
                     Type::String,
                 )?,
                 Function::new(
                     "boltffi_buf_from_bytes",
                     vec![
-                        Parameter::new("ptr", Type::ConstPointer(Box::new(Type::Uint8)))?,
-                        Parameter::new("len", Type::PointerWidth)?,
+                        Parameter::new(
+                            "ptr",
+                            ParameterKind::Scalar(Type::ConstPointer(Box::new(Type::Uint8))),
+                        )?,
+                        Parameter::new("len", ParameterKind::Scalar(Type::PointerWidth))?,
                     ],
                     Type::Buffer,
                 )?,
                 Function::new(
                     "boltffi_buf_with_len",
-                    vec![Parameter::new("len", Type::PointerWidth)?],
+                    vec![Parameter::new(
+                        "len",
+                        ParameterKind::Scalar(Type::PointerWidth),
+                    )?],
                     Type::Buffer,
                 )?,
                 Function::new(
                     "boltffi_callback_error",
                     vec![
-                        Parameter::new("message", Type::ConstPointer(Box::new(Type::Uint8)))?,
-                        Parameter::new("length", Type::PointerWidth)?,
+                        Parameter::new(
+                            "message",
+                            ParameterKind::Scalar(Type::ConstPointer(Box::new(Type::Uint8))),
+                        )?,
+                        Parameter::new("length", ParameterKind::Scalar(Type::PointerWidth))?,
                     ],
                     Type::Buffer,
                 )?,
@@ -54,7 +66,7 @@ impl SupportFunctions {
                     "boltffi_last_error_message",
                     vec![Parameter::new(
                         "out",
-                        Type::MutPointer(Box::new(Type::String)),
+                        ParameterKind::Scalar(Type::MutPointer(Box::new(Type::String))),
                     )?],
                     Type::Status,
                 )?,

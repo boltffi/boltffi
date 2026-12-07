@@ -1,17 +1,3 @@
-//! Backend entry point for one generated JNI source file.
-//!
-//! A JVM target places `JniBridge` above a `CBridge` in the backend stack. The
-//! target supplies only the JVM-facing choices: package name, owner class, and
-//! generated file path. The Rust ABI still comes from the lower C bridge
-//! contract, including symbol names, record layouts, callback vtables, stream
-//! protocols, and buffer release functions.
-//!
-//! Rendering is a two-step operation. First, the bridge builds a
-//! `JniBridgeContract` from the C bridge contract. Then the template layer turns
-//! that contract into a C file containing `Java_*` native methods, callback
-//! dispatchers, closure trampolines, stream helpers, async completion glue, and
-//! the support code needed to call the C ABI safely from JNI.
-
 use std::path::PathBuf;
 
 use boltffi_binding::Native;

@@ -1,4 +1,4 @@
-use std::{error, fmt};
+use std::{borrow::Cow, error, fmt};
 
 use boltffi_ast::DeclarationId as SourceDeclarationId;
 use boltffi_binding::{DeclarationId, LowerError, SourceLocation, SourcePosition};
@@ -16,18 +16,18 @@ pub enum Error {
 
     WrongDeclaration,
 
-    SourceSyntaxMismatch(&'static str),
-
     UnsupportedExpansion(&'static str),
 
-    UnmatchedCrossing(String),
-
-    Unsupported(&'static str),
+    Message(Cow<'static, str>),
 
     Located(Box<Error>, SourceLocation),
 }
 
 impl Error {
+    pub fn message(message: impl Into<Cow<'static, str>>) -> Self {
+        Self::Message(message.into())
+    }
+
     /// Where in the source the error was raised, when the lowering pass or expansion knew it.
     pub fn location(&self) -> Option<&SourceLocation> {
         match self {
@@ -75,10 +75,8 @@ impl fmt::Display for Error {
             Self::WrongDeclaration => {
                 formatter.write_str("lowered declaration has the wrong source kind")
             }
-            Self::SourceSyntaxMismatch(message) => formatter.write_str(message),
             Self::UnsupportedExpansion(kind) => write!(formatter, "unsupported expansion: {kind}"),
-            Self::UnmatchedCrossing(message) => formatter.write_str(message),
-            Self::Unsupported(message) => formatter.write_str(message),
+            Self::Message(message) => formatter.write_str(message),
             Self::Located(error, _) => error.fmt(formatter),
         }
     }

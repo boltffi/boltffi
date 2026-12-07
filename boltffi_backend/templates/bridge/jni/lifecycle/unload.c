@@ -2,14 +2,14 @@ JNIEXPORT void JNICALL JNI_OnUnload(JavaVM *vm, void *reserved) {
     (void)reserved;
     JNIEnv *env = NULL;
     if ((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) == JNI_OK) {
-{%- if uses_continuations %}
+{%- if helpers.contains(&Helper::Continuations) %}
         boltffi_jni_continuation_unload(env);
 {%- endif %}
-{%- for callback in callbacks %}
-        {{ callback.unload }}(env);
+{%- for callback in contract.callbacks() %}
+        {{ callback.unload() }}(env);
 {%- endfor %}
-{%- for closure in closures %}
-        {{ closure.unload }}(env);
+{%- for closure in contract.closures() %}
+        {{ closure.unload() }}(env);
 {%- endfor %}
         if (boltffi_jni_native_class != NULL) {
             (*env)->DeleteGlobalRef(env, boltffi_jni_native_class);

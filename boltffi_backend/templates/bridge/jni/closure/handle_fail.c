@@ -1,5 +1,5 @@
-{%- if handle.closure.returns_void %}
+{%- if let JvmMethodReturn::Void { .. } = closure.returns() %}
         return;
 {%- else %}
-        return {{ handle.failure_value }};
+        return {{ closure.returns().jni_failure_value() }};
 {%- endif %}

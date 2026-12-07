@@ -6,6 +6,7 @@ mod constant;
 mod direct;
 pub mod direct_vector;
 pub mod enumeration;
+mod foreign_param;
 mod foreign_return;
 pub mod function;
 mod method;

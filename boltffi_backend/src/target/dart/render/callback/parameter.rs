@@ -1,18 +1,18 @@
 use super::super::class::OwnedClassArgument;
 use boltffi_binding::{
-    DirectValueType, DirectVectorElementType, HandlePresence, HandleTarget, Native, OutOfRust,
-    OutgoingParam, ParamPlan, TypeRef,
+    Crossing, DirectValueType, DirectVectorElementType, HandlePresence, HandleTarget, Native,
+    Param, TypeRef,
 };
 
 use crate::{
-    bridge::c::{CBridgeContract, ParameterGroup, ParameterIndex},
+    bridge::c::{CBridgeContract, Parameter as CParameter, ParameterKind},
     core::{Error, RenderContext, Result},
 };
 
 use super::super::super::{
     codec::{Reader, Sizer, ValueScope, Writer},
     name_style::Name,
-    native::{self, NativeParameterSource, NativeType},
+    native::{self, NativeType},
     render::direct_vector::PrimitiveVector,
     syntax::{Identifier, Parameter, TypeFragment},
     type_name,
@@ -48,19 +48,26 @@ impl CallbackParameter {
     }
 
     pub fn from_declaration(
-        parameter: &boltffi_binding::ParamDecl<Native, OutOfRust>,
-        group: &ParameterGroup,
-        parameters: &impl NativeParameterSource,
+        parameter: &Param<Native>,
+        c_parameter: &CParameter,
+        position: usize,
         bridge: &CBridgeContract,
         context: &RenderContext<Native>,
     ) -> Result<Self> {
-        let OutgoingParam::Value(plan) = parameter.payload() else {
+        if parameter.crossing().as_closure().is_some() {
             return super::unsupported("callback closure parameter");
-        };
+        }
         let name = Name::new(parameter.name()).lower_camel()?;
-        let rendered = Self::from_plan(name, plan.crossing(), group, parameters, bridge, context)?;
-        match plan {
-            ParamPlan::Custom { id, .. } => Ok(Self {
+        let rendered = Self::from_crossing(
+            name,
+            parameter.crossing().resolved(),
+            c_parameter,
+            position,
+            bridge,
+            context,
+        )?;
+        match parameter.crossing() {
+            Crossing::Custom { id, .. } => Ok(Self {
                 signature: rendered
                     .signature
                     .with_type(type_name::type_ref(&TypeRef::Custom(*id), context)?),
@@ -70,23 +77,22 @@ impl CallbackParameter {
         }
     }
 
-    fn from_plan(
+    fn from_crossing(
         name: Identifier,
-        plan: &ParamPlan<Native, OutOfRust>,
-        group: &ParameterGroup,
-        parameters: &impl NativeParameterSource,
+        crossing: &Crossing<Native>,
+        c_parameter: &CParameter,
+        position: usize,
         bridge: &CBridgeContract,
         context: &RenderContext<Native>,
     ) -> Result<Self> {
-        match plan {
-            ParamPlan::Direct { ty, .. } => Self::direct(name, ty, group, parameters, context),
-            ParamPlan::Encoded { ty, codec, .. } => {
-                let ParameterGroup::Value(index) = group else {
+        match crossing {
+            Crossing::Direct(ty) => Self::direct(name, ty, c_parameter, context),
+            Crossing::Encoded(encoded) => {
+                let (ty, codec) = (encoded.ty(), encoded.read());
+                let ParameterKind::Encoded(span_type) = c_parameter.kind() else {
                     return broken("encoded callback parameter group");
                 };
-                let span = super::super::super::native::parameter_name(
-                    parameters.parameter(*index).name(),
-                )?;
+                let span = native::parameter_name(c_parameter.name())?;
                 let reader = format!("_l${name}Reader");
                 let storage = format!("_l${name}Storage");
                 let writer = format!("_l${name}Writer");
@@ -111,12 +117,11 @@ impl CallbackParameter {
                     .into_iter()
                     .map(super::super::super::codec::WriteStatement::into_source)
                     .collect::<Vec<_>>();
-                let lent = Self::lent_span(
-                    *index,
-                    parameters,
+                let lent = NativeType::from_c(span_type)?.lent_span(
+                    position,
                     &format!("{storage}.ptr"),
                     &format!("{writer}.len"),
-                )?;
+                );
                 Ok(Self::new(
                     name,
                     public_type,
@@ -137,14 +142,13 @@ impl CallbackParameter {
                 )
                 .released(&storage))
             }
-            ParamPlan::ScalarOption { primitive } => {
-                let ParameterGroup::Value(index) = group else {
+            Crossing::ScalarOption { primitive, .. } => {
+                let ParameterKind::Option(option) = c_parameter.kind() else {
                     return broken("scalar-option callback parameter group");
                 };
-                let parameter = parameters.parameter(*index);
-                let native_name = native::parameter_name(parameter.name())?;
-                let carrier = NativeType::from_c(parameter.ty())?;
-                let lent = carrier.lent_option(index.position(), name.as_str());
+                let native_name = native::parameter_name(c_parameter.name())?;
+                let carrier = NativeType::from_c(option)?;
+                let lent = carrier.lent_option(position, name.as_str());
                 Ok(Self::new(
                     name,
                     type_name::primitive_type(*primitive)?.optional(),
@@ -154,12 +158,12 @@ impl CallbackParameter {
                     vec![lent],
                 ))
             }
-            ParamPlan::DirectVec { element, .. } => {
-                Self::direct_vector(name, element, group, parameters, bridge, context)
+            Crossing::DirectVec { element, .. } => {
+                Self::direct_vector(name, element, c_parameter, position, bridge, context)
             }
-            ParamPlan::Handle {
+            Crossing::Handle {
                 target, presence, ..
-            } => Self::handle(name, target, *presence, group, parameters, context),
+            } => Self::handle(name, target, *presence, c_parameter, context),
             _ => super::unsupported("unknown callback parameter crossing"),
         }
     }
@@ -167,15 +171,10 @@ impl CallbackParameter {
     fn direct(
         name: Identifier,
         ty: &DirectValueType,
-        group: &ParameterGroup,
-        parameters: &impl NativeParameterSource,
+        c_parameter: &CParameter,
         context: &RenderContext<Native>,
     ) -> Result<Self> {
-        let ParameterGroup::Value(index) = group else {
-            return broken("direct callback parameter group");
-        };
-        let native_name =
-            super::super::super::native::parameter_name(parameters.parameter(*index).name())?;
+        let native_name = native::parameter_name(c_parameter.name())?;
         let (entry_argument, proxy_argument) = match ty {
             DirectValueType::Primitive(_) => (native_name.to_owned(), name.to_string()),
             DirectValueType::Enum(_) => (
@@ -207,17 +206,18 @@ impl CallbackParameter {
     fn direct_vector(
         name: Identifier,
         element: &DirectVectorElementType,
-        group: &ParameterGroup,
-        parameters: &impl NativeParameterSource,
+        c_parameter: &CParameter,
+        position: usize,
         bridge: &CBridgeContract,
         context: &RenderContext<Native>,
     ) -> Result<Self> {
-        let ParameterGroup::DirectVectorSpan(vector) = group else {
+        let ParameterKind::DirectVector {
+            span: span_type, ..
+        } = c_parameter.kind()
+        else {
             return broken("direct-vector callback parameter group");
         };
-        let span_index = vector.span();
-        let span =
-            super::super::super::native::parameter_name(parameters.parameter(span_index).name())?;
+        let span = native::parameter_name(c_parameter.name())?;
         let pointer = format!("{span}.ptr");
         let public_type = type_name::direct_vector(element, context)?;
         match element {
@@ -228,12 +228,11 @@ impl CallbackParameter {
                 let storage = format!("_l${name}Storage");
                 let entry_argument = vector.copied_from(&pointer, &format!("{span}.len"))?;
                 let populate = vector.populate(&storage, name.as_str())?;
-                let lent = Self::lent_span(
-                    span_index,
-                    parameters,
+                let lent = NativeType::from_c(span_type)?.lent_span(
+                    position,
                     &format!("{storage}.ptr"),
                     &format!("{name}.length"),
-                )?;
+                );
                 let proxy_setup = vec![
                     format!(
                         "final {storage} = _$$BoltStoragePool.acquireStorage($$ffi.sizeOf<{}>() * {name}.length);",
@@ -259,12 +258,11 @@ impl CallbackParameter {
                 let entry_argument = format!(
                     "List<{public_record}>.generate({span}.len, (_l$index) => {public_record}._m$fromStruct(({pointer}.cast<{native}>() + _l$index).ref))"
                 );
-                let lent = Self::lent_span(
-                    span_index,
-                    parameters,
+                let lent = NativeType::from_c(span_type)?.lent_span(
+                    position,
                     &format!("{storage}.ptr"),
                     &format!("{name}.length"),
-                )?;
+                );
                 let proxy_setup = vec![
                     format!(
                         "final {storage} = _$$BoltStoragePool.acquireStorage($$ffi.sizeOf<{native}>() * {name}.length);"
@@ -290,15 +288,10 @@ impl CallbackParameter {
         name: Identifier,
         target: &HandleTarget,
         presence: HandlePresence,
-        group: &ParameterGroup,
-        parameters: &impl NativeParameterSource,
+        c_parameter: &CParameter,
         context: &RenderContext<Native>,
     ) -> Result<Self> {
-        let ParameterGroup::Value(index) = group else {
-            return broken("handle callback parameter group");
-        };
-        let native_name =
-            super::super::super::native::parameter_name(parameters.parameter(*index).name())?;
+        let native_name = native::parameter_name(c_parameter.name())?;
         let required_type = type_name::handle(target, HandlePresence::Required, context)?;
         let public_type = type_name::handle(target, presence, context)?;
         match target {
@@ -383,21 +376,6 @@ impl CallbackParameter {
         &self.signature
     }
 
-    fn lent_span(
-        index: ParameterIndex,
-        parameters: &impl NativeParameterSource,
-        pointer: &str,
-        length: &str,
-    ) -> Result<String> {
-        Ok(
-            NativeType::from_c(parameters.parameter(index).ty())?.lent_span(
-                index.position(),
-                pointer,
-                length,
-            ),
-        )
-    }
-
     pub fn public_type(&self) -> &TypeFragment {
         self.signature.ty()
     }
@@ -420,14 +398,6 @@ impl CallbackParameter {
 
     pub fn proxy_cleanup(&self) -> &[String] {
         &self.proxy_cleanup
-    }
-}
-
-pub fn group_indices(group: &ParameterGroup) -> Result<Vec<usize>> {
-    match group {
-        ParameterGroup::Value(index) => Ok(vec![index.position()]),
-        ParameterGroup::DirectVectorSpan(vector) => Ok(vec![vector.span().position()]),
-        _ => broken("callback source parameter group"),
     }
 }
 

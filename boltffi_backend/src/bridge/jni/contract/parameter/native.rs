@@ -1,14 +1,3 @@
-//! Parameters accepted by generated JNI native methods.
-//!
-//! A Java call enters the bridge through a `Java_*` function, but Rust is still
-//! reached through the lower C bridge. One Java parameter can expand to one C
-//! argument, several C arguments, or a grouped protocol such as bytes, direct
-//! records, callback handles, closures, continuations, or direct vectors.
-//!
-//! This module owns that method-parameter contract. It keeps the Java-facing
-//! parameter beside the exact C expressions passed to the lower bridge, so
-//! method rendering does not need to inspect C parameter groups again.
-
 use crate::{
     bridge::{
         c::{Expression, Identifier, TypeFragment},
@@ -21,6 +10,7 @@ use crate::{
 };
 
 use crate::bridge::jni::JNI_BRIDGE;
+use crate::bridge::jni::contract::CParameter;
 
 /// JNI parameter accepted by one native method.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -135,6 +125,58 @@ impl NativeParameter {
             | NativeParameterKind::Continuation(_) => None,
             NativeParameterKind::DirectVector(parameter) => Some(parameter),
         }
+    }
+
+    /// The generated function's parameters this value takes; a buffer also takes its length.
+    pub fn jni_parameters(&self) -> Vec<CParameter> {
+        let own = |name: &Identifier, ty: TypeFragment| CParameter::new(name.clone(), ty);
+        match &self.kind {
+            NativeParameterKind::Scalar(parameter) => {
+                vec![own(parameter.name(), parameter.ty().as_type_fragment())]
+            }
+            NativeParameterKind::Option(parameter) => {
+                vec![own(parameter.name(), parameter.value().jni_type())]
+            }
+            NativeParameterKind::Bytes(parameter) => vec![
+                own(parameter.name(), TypeFragment::new("jobject")),
+                own(parameter.length(), TypeFragment::new("jint")),
+            ],
+            NativeParameterKind::DirectVector(parameter) => {
+                vec![own(parameter.name(), parameter.array_type())]
+            }
+            NativeParameterKind::Record(parameter) => {
+                vec![own(parameter.name(), TypeFragment::new("jobject"))]
+            }
+            NativeParameterKind::Callback(parameter) => vec![own(parameter.name(), parameter.ty())],
+            NativeParameterKind::Closure(parameter) => vec![own(parameter.name(), parameter.ty())],
+            NativeParameterKind::Continuation(parameter) => {
+                vec![own(parameter.name(), parameter.ty())]
+            }
+        }
+    }
+
+    /// Whether any parameter is a direct buffer or record the call must validate before
+    /// reading.
+    pub fn borrows_direct(parameters: &[Self]) -> bool {
+        parameters.iter().any(|parameter| {
+            matches!(
+                parameter.kind,
+                NativeParameterKind::Bytes(_) | NativeParameterKind::Record(_)
+            )
+        })
+    }
+
+    /// Whether any parameter borrows Java memory, such as a buffer, array or record, that a
+    /// failing path must release.
+    pub fn borrows(parameters: &[Self]) -> bool {
+        parameters.iter().any(|parameter| {
+            matches!(
+                parameter.kind,
+                NativeParameterKind::Bytes(_)
+                    | NativeParameterKind::DirectVector(_)
+                    | NativeParameterKind::Record(_)
+            )
+        })
     }
 
     /// Returns whether this parameter supplies a callback handle.

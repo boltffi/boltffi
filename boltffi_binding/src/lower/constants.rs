@@ -352,9 +352,9 @@ mod tests {
 
     use crate::lower::{LowerError, LowerErrorKind, lower};
     use crate::{
-        Bindings, CanonicalName, ConstantDecl, ConstantId, ConstantOwner, ConstantValueDecl, Decl,
-        DefaultValue, DirectValueType, IntegerValue, Native, Primitive as BindingPrimitive,
-        ReturnPlan, SurfaceLower, TypeRef, Wasm32,
+        Bindings, CanonicalName, ClosureRegistration, ConstantDecl, ConstantId, ConstantOwner,
+        ConstantValueDecl, Crossing, Decl, DefaultValue, DirectValueType, IntegerValue, Native,
+        Primitive as BindingPrimitive, SurfaceLower, TypeRef, Wasm32,
     };
 
     fn package() -> SourceContract {
@@ -666,16 +666,17 @@ mod tests {
             ConstantValueDecl::Accessor { callable, .. } => {
                 assert!(callable.params().is_empty());
                 assert!(callable.receiver().is_none());
-                assert!(matches!(
-                    callable.returns().plan(),
-                    ReturnPlan::DirectViaReturnSlot {
-                        ty: DirectValueType::Record(id)
-                    }
-                        | ReturnPlan::EncodedViaReturnSlot {
-                            ty: TypeRef::Record(id),
-                            ..
-                        } if *id == color
-                ));
+                assert!(
+                    matches!(
+                        callable.returns(),
+                        Some(Crossing::Direct(DirectValueType::Record(id)))
+                            if *id == color
+                    ) || matches!(
+                        callable.returns(),
+                        Some(Crossing::Encoded(encoded))
+                            if matches!(encoded.ty(), TypeRef::Record(id) if *id == color)
+                    )
+                );
             }
             other => panic!("expected associated accessor constant, got {other:?}"),
         }
@@ -726,27 +727,6 @@ mod tests {
             fallback.value(),
             ConstantValueDecl::Accessor { .. }
         ));
-    }
-
-    #[test]
-    fn missing_owner_deserializes_as_top_level_constant() {
-        let bindings = lower_constants_ok::<Native>(vec![constant(
-            "demo::ANSWER",
-            "ANSWER",
-            TypeExpr::Primitive(Primitive::U32),
-            ConstExpr::Literal(Literal::Integer(IntegerLiteral::new(42, "42"))),
-        )]);
-        let mut serialized =
-            serde_json::to_value(only_constant(&bindings)).expect("constant serializes");
-        let serde_json::Value::Object(fields) = &mut serialized else {
-            panic!("constant serialization should be an object");
-        };
-        fields.remove("owner");
-
-        let decoded: ConstantDecl<Native> =
-            serde_json::from_value(serialized).expect("legacy constant deserializes");
-
-        assert_eq!(decoded.owner(), None);
     }
 
     #[test]
@@ -1145,11 +1125,14 @@ mod tests {
         )]);
 
         match only_constant(&bindings).value() {
-            ConstantValueDecl::Accessor { callable, .. } => match callable.returns().plan() {
-                ReturnPlan::ClosureViaReturnSlot(closure) => assert_eq!(
-                    closure.registration().shape().call().name().as_str(),
-                    "boltffi_closure_const_4demo7HANDLER_0_call"
-                ),
+            ConstantValueDecl::Accessor { callable, .. } => match callable.returns() {
+                Some(Crossing::Closure(closure)) => match closure.registration() {
+                    ClosureRegistration::Outgoing(registration) => assert_eq!(
+                        registration.call().name().as_str(),
+                        "boltffi_closure_const_4demo7HANDLER_0_call"
+                    ),
+                    other => panic!("expected outgoing closure registration, got {other:?}"),
+                },
                 other => panic!("expected closure return, got {other:?}"),
             },
             other => panic!("expected accessor constant value, got {other:?}"),

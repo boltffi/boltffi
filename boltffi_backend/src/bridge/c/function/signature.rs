@@ -1,15 +1,14 @@
 use boltffi_binding::{
-    CallableScope, ClosureParameter as BindingClosureParameter, ClosureReturn, ClosureSignature,
-    CustomTypeId, DeclarationId, DirectValueType, DirectVectorElementType, Direction, ErrorDecl,
-    ExecutionDecl, ExportedCallable, ForeignBody, HandlePresence, HandleTarget, IncomingParam,
-    IntoRust, Native, NativeSymbol, OutOfRust, OutgoingParam, ParamDecl, ParamDirection, ParamPlan,
-    ParamPlanRender, Primitive, Receive, ReturnPlan, ReturnPlanRender, RustBody, TypeRef, native,
+    Body, Closure, Crossing, DeclarationId, DirectValueType, HandleTarget, Native, NativeSymbol,
+    Param, Receive, Signature as BindingSignature, native,
 };
 
 use crate::core::{Error, Result};
 
 use super::{Function, poll::PollHandleSymbols};
-use crate::bridge::c::{C_BRIDGE_LAYER, ClosureCall, Parameter, Type, name, names::Names};
+use crate::bridge::c::{
+    C_BRIDGE_LAYER, ClosureCall, Parameter, ParameterKind, Type, name, names::Names,
+};
 
 #[derive(Clone, Debug)]
 pub struct Signature {
@@ -17,229 +16,25 @@ pub struct Signature {
     receiver: Vec<Parameter>,
 }
 
-struct ValueParameter {
-    signature: Signature,
-    name: String,
+fn takes_ownership(body: Body, receive: Receive) -> bool {
+    body == Body::Foreign || receive == Receive::ByValue
 }
 
-struct CallableReturnType {
-    signature: Signature,
-}
-
-trait ReceiveParameter {
-    fn takes_ownership(self) -> bool;
-    fn class_parameter_name(self, name: &str) -> String;
-    fn direct_param_type(self, ty: &DirectValueType, value: Type) -> Type;
-}
-
-/// C ABI projection for the callable body behind a closure handle.
-pub trait ClosureInvokeScope: CallableScope
-where
-    Self::ParamDirection: ParamDirection<Native>,
-{
-    fn parameters(
-        signature: &Signature,
-        params: &[ParamDecl<Native, Self::ParamDirection>],
-    ) -> Result<Vec<Parameter>>;
-}
-
-impl ReceiveParameter for Receive {
-    fn class_parameter_name(self, name: &str) -> String {
-        name.to_owned()
+fn class_parameter_name(body: Body, name: &str) -> String {
+    match body {
+        Body::Rust => name.to_owned(),
+        Body::Foreign => format!("__boltffi_class_{name}"),
     }
+}
 
-    fn takes_ownership(self) -> bool {
-        self == Receive::ByValue
-    }
-
-    fn direct_param_type(self, ty: &DirectValueType, value: Type) -> Type {
-        match (ty, self) {
-            (DirectValueType::Record(_), Receive::ByRef) => Type::ConstPointer(Box::new(value)),
-            (_, Receive::ByMutRef) => Type::MutPointer(Box::new(value)),
-            _ => value,
+fn direct_param_type(body: Body, receive: Receive, ty: &DirectValueType, value: Type) -> Type {
+    match (body, ty, receive) {
+        (Body::Foreign, _, _) => value,
+        (Body::Rust, DirectValueType::Record(_), Receive::ByRef) => {
+            Type::ConstPointer(Box::new(value))
         }
-    }
-}
-
-impl ReceiveParameter for () {
-    fn class_parameter_name(self, name: &str) -> String {
-        format!("__boltffi_class_{name}")
-    }
-
-    fn takes_ownership(self) -> bool {
-        true
-    }
-
-    fn direct_param_type(self, _: &DirectValueType, value: Type) -> Type {
-        value
-    }
-}
-
-impl ClosureInvokeScope for ForeignBody {
-    fn parameters(
-        signature: &Signature,
-        params: &[ParamDecl<Native, Self::ParamDirection>],
-    ) -> Result<Vec<Parameter>> {
-        signature.imported_params(params)
-    }
-}
-
-impl ClosureInvokeScope for RustBody {
-    fn parameters(
-        signature: &Signature,
-        params: &[ParamDecl<Native, Self::ParamDirection>],
-    ) -> Result<Vec<Parameter>> {
-        signature.exported_params(params)
-    }
-}
-
-impl<'plan, D> ParamPlanRender<'plan, Native, D> for ValueParameter
-where
-    D: Direction,
-    D::Receive: ReceiveParameter,
-{
-    type Output = Result<Vec<Parameter>>;
-
-    fn direct(&mut self, ty: &'plan DirectValueType, receive: D::Receive) -> Self::Output {
-        let value = self.signature.names.direct_value(ty)?;
-        Ok(vec![Parameter::new(
-            self.name.as_str(),
-            receive.direct_param_type(ty, value),
-        )?])
-    }
-
-    fn encoded(
-        &mut self,
-        _: &'plan TypeRef,
-        _: &'plan D::Codec,
-        shape: native::BufferShape,
-        _: D::Receive,
-    ) -> Self::Output {
-        match shape {
-            native::BufferShape::Span => Ok(vec![Parameter::new(self.name.as_str(), Type::Span)?]),
-            native::BufferShape::SpanMut => {
-                Ok(vec![Parameter::new(self.name.as_str(), Type::SpanMut)?])
-            }
-            native::BufferShape::Writeback => Ok(vec![Parameter::new(
-                self.name.as_str(),
-                Type::MutPointer(Box::new(Type::Writeback)),
-            )?]),
-            native::BufferShape::Buffer => Err(Error::UnexpectedBindingShape {
-                layer: C_BRIDGE_LAYER,
-                shape: "native encoded parameter shape",
-            }),
-        }
-    }
-
-    fn handle(
-        &mut self,
-        target: &'plan HandleTarget,
-        carrier: native::HandleCarrier,
-        _: HandlePresence,
-        receive: D::Receive,
-    ) -> Self::Output {
-        let ty = Type::handle_target(target, carrier)?;
-        let parameter = match target {
-            HandleTarget::Class(class) if receive.takes_ownership() => Parameter::owned_class(
-                receive.class_parameter_name(&self.name),
-                ty,
-                self.signature.names.class_release(*class)?,
-            )?,
-            _ => Parameter::new(self.name.as_str(), ty)?,
-        };
-        Ok(vec![parameter])
-    }
-
-    fn scalar_option(&mut self, primitive: Primitive) -> Self::Output {
-        Ok(vec![Parameter::new(
-            self.name.as_str(),
-            Type::option(primitive)?,
-        )?])
-    }
-
-    fn direct_vector(
-        &mut self,
-        element: &'plan DirectVectorElementType,
-        shape: native::BufferShape,
-        _: D::Receive,
-    ) -> Self::Output {
-        let span = match shape {
-            native::BufferShape::Span => Type::Span,
-            native::BufferShape::SpanMut => Type::SpanMut,
-            _ => {
-                return Err(Error::UnexpectedBindingShape {
-                    layer: C_BRIDGE_LAYER,
-                    shape: "native direct-vector parameter shape",
-                });
-            }
-        };
-        let element = self.signature.names.direct_value(&element.value())?;
-        Ok(vec![Parameter::direct_vector_span(
-            &self.name, span, element,
-        )?])
-    }
-
-    fn custom(
-        &mut self,
-        _: CustomTypeId,
-        representation: &'plan ParamPlan<Native, D>,
-    ) -> Self::Output {
-        representation.render_with(self)
-    }
-}
-
-impl<'plan, D> ReturnPlanRender<'plan, Native, D> for CallableReturnType
-where
-    D: Direction,
-    D::Opposite: ParamDirection<Native>,
-    D::InvokeScope: ClosureInvokeScope,
-{
-    type Output = Result<Type>;
-
-    fn void(&mut self) -> Self::Output {
-        Ok(Type::Void)
-    }
-
-    fn direct(&mut self, ty: &'plan DirectValueType) -> Self::Output {
-        self.signature.names.direct_value(ty)
-    }
-
-    fn encoded(
-        &mut self,
-        _: &'plan TypeRef,
-        _: &'plan D::Codec,
-        shape: native::BufferShape,
-    ) -> Self::Output {
-        self.signature.encoded_return(shape)
-    }
-
-    fn handle(
-        &mut self,
-        target: &'plan HandleTarget,
-        carrier: native::HandleCarrier,
-        _: HandlePresence,
-    ) -> Self::Output {
-        Type::handle_target(target, carrier)
-    }
-
-    fn scalar_option(&mut self, primitive: Primitive) -> Self::Output {
-        Type::option(primitive)
-    }
-
-    fn direct_vector(&mut self, _: &'plan DirectVectorElementType) -> Self::Output {
-        Ok(Type::Buffer)
-    }
-
-    fn closure(&mut self, closure: &'plan ClosureReturn<Native, D>) -> Self::Output {
-        Ok(self.signature.closure_call(closure)?.carrier().clone())
-    }
-
-    fn custom(
-        &mut self,
-        _: CustomTypeId,
-        representation: &'plan ReturnPlan<Native, D>,
-    ) -> Self::Output {
-        representation.render_with(self)
+        (Body::Rust, _, Receive::ByMutRef) => Type::MutPointer(Box::new(value)),
+        _ => value,
     }
 }
 
@@ -255,13 +50,13 @@ impl Signature {
         self,
         declaration: DeclarationId,
         symbol: &NativeSymbol,
-        callable: &ExportedCallable<Native>,
+        callable: &BindingSignature<Native>,
     ) -> Result<Vec<Function>> {
         match callable.execution() {
-            ExecutionDecl::Synchronous(_) => self
+            None => self
                 .synchronous(declaration, symbol, callable)
                 .map(|function| vec![function]),
-            ExecutionDecl::Asynchronous(native::AsyncProtocol::PollHandle {
+            Some(native::AsyncProtocol::PollHandle {
                 poll,
                 complete,
                 cancel,
@@ -273,17 +68,15 @@ impl Signature {
                 callable,
                 PollHandleSymbols::new(symbol, poll, complete, cancel, free, panic_message),
             ),
-            ExecutionDecl::Asynchronous(
+            Some(
                 native::AsyncProtocol::NativeFuture | native::AsyncProtocol::Continuation { .. },
             ) => Err(Error::UnsupportedCAbi {
                 shape: "native async protocol",
             }),
-            ExecutionDecl::Asynchronous(native::AsyncProtocol::CallbackCompletion) => {
-                Err(Error::UnexpectedBindingShape {
-                    layer: C_BRIDGE_LAYER,
-                    shape: "callback completion protocol on exported callable",
-                })
-            }
+            Some(native::AsyncProtocol::CallbackCompletion) => Err(Error::UnexpectedBindingShape {
+                layer: C_BRIDGE_LAYER,
+                shape: "callback completion protocol on exported callable",
+            }),
         }
     }
 
@@ -291,31 +84,27 @@ impl Signature {
         &self,
         declaration: DeclarationId,
         symbol: &NativeSymbol,
-        callable: &ExportedCallable<Native>,
+        callable: &BindingSignature<Native>,
     ) -> Result<Function> {
         let params: Vec<Parameter> = self
             .receiver
             .clone()
             .into_iter()
-            .chain(self.exported_params(callable.params())?)
+            .chain(self.params(callable)?)
             .collect();
-        let returns = match (
-            callable.returns().plan(),
-            callable.error(),
-            params.is_empty(),
-        ) {
-            (ReturnPlan::Void, ErrorDecl::None(_), true) => Type::Void,
-            (ReturnPlan::Void, ErrorDecl::None(_), false) => Type::Status,
-            (plan, error, _) => self.return_type(plan, error)?,
+        let returns = match (callable.returns(), callable.error(), params.is_empty()) {
+            (None, None, true) => Type::Void,
+            (None, None, false) => Type::Status,
+            _ => self.return_type(callable)?,
         };
         Ok(Function::exported(declaration, symbol, params, returns)?
-            .returning(self.returned_closure(callable.returns().plan())?))
+            .returning(self.returned_closure(callable)?))
     }
 
     fn async_poll_handle(
         &self,
         declaration: DeclarationId,
-        callable: &ExportedCallable<Native>,
+        callable: &BindingSignature<Native>,
         symbols: PollHandleSymbols,
     ) -> Result<Vec<Function>> {
         let start = Function::exported(
@@ -324,22 +113,26 @@ impl Signature {
             self.receiver
                 .clone()
                 .into_iter()
-                .chain(self.exported_params(callable.params())?)
+                .chain(self.params(callable)?)
                 .collect(),
             Type::FutureHandle,
         )?;
-        let complete_params = std::iter::once(Parameter::new("handle", Type::FutureHandle)?)
-            .chain([Parameter::completion_status_out("out_status")?])
-            .collect();
+        let handle = || Parameter::new("handle", ParameterKind::Scalar(Type::FutureHandle));
+        let complete_params = vec![
+            handle()?,
+            Parameter::new("out_status", ParameterKind::StatusOut)?,
+        ];
         Ok(vec![
             start,
             Function::exported(
                 declaration,
                 &symbols.poll,
                 vec![
-                    Parameter::new("handle", Type::FutureHandle)?,
-                    Parameter::continuation_data("callback")?,
-                    Parameter::continuation_callback("callback", Type::Int8)?,
+                    handle()?,
+                    Parameter::new(
+                        "callback",
+                        ParameterKind::Continuation { result: Type::Int8 },
+                    )?,
                 ],
                 Type::Int8,
             )?,
@@ -347,182 +140,157 @@ impl Signature {
                 declaration,
                 &symbols.complete,
                 complete_params,
-                self.return_type(callable.returns().plan(), callable.error())?,
+                self.return_type(callable)?,
             )?
-            .returning(self.returned_closure(callable.returns().plan())?),
+            .returning(self.returned_closure(callable)?),
             Function::exported(
                 declaration,
                 &symbols.panic_message,
-                vec![Parameter::new("handle", Type::FutureHandle)?],
+                vec![handle()?],
                 Type::Buffer,
             )?,
-            Function::exported(
-                declaration,
-                &symbols.cancel,
-                vec![Parameter::new("handle", Type::FutureHandle)?],
-                Type::Void,
-            )?,
-            Function::exported(
-                declaration,
-                &symbols.free,
-                vec![Parameter::new("handle", Type::FutureHandle)?],
-                Type::Void,
-            )?,
+            Function::exported(declaration, &symbols.cancel, vec![handle()?], Type::Void)?,
+            Function::exported(declaration, &symbols.free, vec![handle()?], Type::Void)?,
         ])
     }
 
-    fn exported_params(&self, params: &[ParamDecl<Native, IntoRust>]) -> Result<Vec<Parameter>> {
-        params
+    /// Returns the C ABI parameters of a callable's source parameters.
+    pub fn params(&self, signature: &BindingSignature<Native>) -> Result<Vec<Parameter>> {
+        signature
+            .params()
             .iter()
-            .map(|param| {
-                let name = name::Spelling::new(param.name()).parameter();
-                match param.payload() {
-                    IncomingParam::Value(plan) => self.value_param(&name, plan),
-                    IncomingParam::Closure(closure) => self.incoming_closure_param(&name, closure),
-                }
-            })
+            .map(|param| self.param(signature.body(), param))
             .collect::<Result<Vec<_>>>()
             .map(Vec::into_iter)
             .map(|parameters| parameters.flatten().collect())
     }
 
-    pub fn imported_params(
+    fn param(&self, body: Body, param: &Param<Native>) -> Result<Vec<Parameter>> {
+        let name = name::Spelling::new(param.name()).parameter();
+        self.crossing_param(&name, body, param.receive(), param.crossing())
+    }
+
+    fn crossing_param(
         &self,
-        params: &[ParamDecl<Native, OutOfRust>],
+        name: &str,
+        body: Body,
+        receive: Receive,
+        crossing: &Crossing<Native>,
     ) -> Result<Vec<Parameter>> {
-        params
-            .iter()
-            .map(|param| {
-                let name = name::Spelling::new(param.name()).parameter();
-                match param.payload() {
-                    OutgoingParam::Value(plan) => self.value_param(&name, plan),
-                    OutgoingParam::Closure(closure) => self.outgoing_closure_param(&name, closure),
+        let parameter = |kind| Parameter::new(name, kind);
+        let crossing = match crossing {
+            Crossing::Direct(ty) => {
+                let value = direct_param_type(body, receive, ty, self.names.direct_value(ty)?);
+                match ty {
+                    DirectValueType::Record(_) => ParameterKind::Record(value),
+                    DirectValueType::Primitive(_) | DirectValueType::Enum(_) => {
+                        ParameterKind::Scalar(value)
+                    }
                 }
-            })
-            .collect::<Result<Vec<_>>>()
-            .map(Vec::into_iter)
-            .map(|parameters| parameters.flatten().collect())
+            }
+            Crossing::Encoded(encoded) => ParameterKind::Encoded(match encoded.shape() {
+                native::BufferShape::Span => Type::Span,
+                native::BufferShape::SpanMut => Type::SpanMut,
+                native::BufferShape::Writeback => Type::MutPointer(Box::new(Type::Writeback)),
+                native::BufferShape::Buffer => {
+                    return Err(Error::UnexpectedBindingShape {
+                        layer: C_BRIDGE_LAYER,
+                        shape: "native encoded parameter shape",
+                    });
+                }
+            }),
+            Crossing::Handle {
+                target, carrier, ..
+            } => {
+                let ty = Type::handle_target(target, *carrier)?;
+                match target {
+                    HandleTarget::Class(class) if takes_ownership(body, receive) => {
+                        return Ok(vec![Parameter::new(
+                            class_parameter_name(body, name),
+                            ParameterKind::Class {
+                                ty,
+                                release: Some(self.names.class_release(*class)?),
+                            },
+                        )?]);
+                    }
+                    HandleTarget::Class(_) => ParameterKind::Class { ty, release: None },
+                    HandleTarget::Callback(_) => ParameterKind::Callback(ty),
+                    HandleTarget::Stream(_) => ParameterKind::Scalar(ty),
+                }
+            }
+            Crossing::ScalarOption { primitive, .. } => {
+                ParameterKind::Option(Type::option(*primitive)?)
+            }
+            Crossing::DirectVec { element, shape } => ParameterKind::DirectVector {
+                span: match shape {
+                    native::BufferShape::Span => Type::Span,
+                    native::BufferShape::SpanMut => Type::SpanMut,
+                    _ => {
+                        return Err(Error::UnexpectedBindingShape {
+                            layer: C_BRIDGE_LAYER,
+                            shape: "native direct-vector parameter shape",
+                        });
+                    }
+                },
+                element: self.names.direct_value(&element.value())?,
+            },
+            Crossing::Closure(closure) => ParameterKind::Closure {
+                presence: closure.presence(),
+                call: Box::new(self.closure_call(closure)?),
+            },
+            Crossing::Custom { representation, .. } => {
+                return self.crossing_param(name, body, receive, representation);
+            }
+        };
+        Ok(vec![parameter(crossing)?])
     }
 
-    fn value_param<D>(&self, name: &str, plan: &ParamPlan<Native, D>) -> Result<Vec<Parameter>>
-    where
-        D: Direction,
-        D::Receive: ReceiveParameter,
-    {
-        plan.render_with(&mut ValueParameter {
-            signature: self.clone(),
-            name: name.to_owned(),
-        })
-    }
-
-    fn incoming_closure_param(
+    pub fn returned_closure(
         &self,
-        name: &str,
-        closure: &BindingClosureParameter<Native, IntoRust>,
-    ) -> Result<Vec<Parameter>> {
-        let invoke = closure.invoke();
-        self.closure_param(
-            name,
-            closure.signature(),
-            closure.presence(),
-            self.imported_params(invoke.params())?,
-            invoke.returns().plan(),
-            invoke.error(),
-        )
-    }
-
-    fn outgoing_closure_param(
-        &self,
-        name: &str,
-        closure: &BindingClosureParameter<Native, OutOfRust>,
-    ) -> Result<Vec<Parameter>> {
-        let invoke = closure.invoke();
-        self.closure_param(
-            name,
-            closure.signature(),
-            closure.presence(),
-            self.exported_params(invoke.params())?,
-            invoke.returns().plan(),
-            invoke.error(),
-        )
-    }
-
-    fn closure_param<D>(
-        &self,
-        name: &str,
-        signature: &ClosureSignature,
-        presence: HandlePresence,
-        params: Vec<Parameter>,
-        returns: &ReturnPlan<Native, D>,
-        error: &ErrorDecl<Native, D>,
-    ) -> Result<Vec<Parameter>>
-    where
-        D: Direction,
-        D::Opposite: ParamDirection<Native>,
-        D::InvokeScope: ClosureInvokeScope,
-    {
-        Ok(vec![Parameter::closure(
-            name,
-            presence,
-            ClosureCall::new(signature, params, self.return_type(returns, error)?)?,
-        )?])
-    }
-
-    /// Returns the call shape of the closure a callable returns.
-    pub fn returned_closure<D>(&self, plan: &ReturnPlan<Native, D>) -> Result<Option<ClosureCall>>
-    where
-        D: Direction,
-        D::Opposite: ParamDirection<Native>,
-        D::InvokeScope: ClosureInvokeScope,
-    {
-        match plan {
-            ReturnPlan::ClosureViaReturnSlot(closure) => self.closure_call(closure).map(Some),
+        signature: &BindingSignature<Native>,
+    ) -> Result<Option<ClosureCall>> {
+        match signature.returns() {
+            Some(Crossing::Closure(closure)) => self.closure_call(closure).map(Some),
             _ => Ok(None),
         }
     }
 
-    fn closure_call<D>(&self, closure: &ClosureReturn<Native, D>) -> Result<ClosureCall>
-    where
-        D: Direction,
-        D::Opposite: ParamDirection<Native>,
-        D::InvokeScope: ClosureInvokeScope,
-    {
+    fn closure_call(&self, closure: &Closure<Native>) -> Result<ClosureCall> {
         let invoke = closure.invoke();
         ClosureCall::new(
             closure.signature(),
-            D::InvokeScope::parameters(self, invoke.params())?,
-            self.return_type(invoke.returns().plan(), invoke.error())?,
+            self.params(invoke)?,
+            self.return_type(invoke)?,
         )
     }
 
-    pub fn return_type<D>(
-        &self,
-        plan: &ReturnPlan<Native, D>,
-        error: &ErrorDecl<Native, D>,
-    ) -> Result<Type>
-    where
-        D: Direction,
-        D::Opposite: ParamDirection<Native>,
-        D::InvokeScope: ClosureInvokeScope,
-    {
-        match error {
-            ErrorDecl::None(_) => self.return_slot_type(plan),
-            ErrorDecl::EncodedViaReturnSlot { shape, .. } => {
-                self.encoded_return(*shape)?;
-                Ok(Type::Fallible(Box::new(self.return_slot_type(plan)?)))
+    pub fn return_type(&self, signature: &BindingSignature<Native>) -> Result<Type> {
+        match signature.error() {
+            None => self.return_slot_type(signature.returns()),
+            Some(error) => {
+                self.encoded_return(error.shape())?;
+                Ok(Type::Fallible(Box::new(
+                    self.return_slot_type(signature.returns())?,
+                )))
             }
         }
     }
 
-    fn return_slot_type<D>(&self, plan: &ReturnPlan<Native, D>) -> Result<Type>
-    where
-        D: Direction,
-        D::Opposite: ParamDirection<Native>,
-        D::InvokeScope: ClosureInvokeScope,
-    {
-        plan.render_with(&mut CallableReturnType {
-            signature: self.clone(),
-        })
+    fn return_slot_type(&self, returns: Option<&Crossing<Native>>) -> Result<Type> {
+        match returns {
+            None => Ok(Type::Void),
+            Some(Crossing::Direct(ty)) => self.names.direct_value(ty),
+            Some(Crossing::Encoded(encoded)) => self.encoded_return(encoded.shape()),
+            Some(Crossing::Handle {
+                target, carrier, ..
+            }) => Type::handle_target(target, *carrier),
+            Some(Crossing::ScalarOption { primitive, .. }) => Type::option(*primitive),
+            Some(Crossing::DirectVec { .. }) => Ok(Type::Buffer),
+            Some(Crossing::Closure(closure)) => Ok(self.closure_call(closure)?.carrier().clone()),
+            Some(Crossing::Custom { representation, .. }) => {
+                self.return_slot_type(Some(representation))
+            }
+        }
     }
 
     pub fn encoded_return(&self, shape: native::BufferShape) -> Result<Type> {
@@ -537,37 +305,8 @@ impl Signature {
         }
     }
 
-    pub fn async_completion<D>(
-        &self,
-        plan: &ReturnPlan<Native, D>,
-        error: &ErrorDecl<Native, D>,
-    ) -> Result<Type>
-    where
-        D: Direction,
-        D::Opposite: ParamDirection<Native>,
-        D::InvokeScope: ClosureInvokeScope,
-    {
-        let result = self.async_callback_payload_type(plan, error)?;
-        Ok(Type::FunctionPointer {
-            returns: Box::new(Type::Void),
-            params: std::iter::once(Type::MutPointer(Box::new(Type::Void)))
-                .chain([Type::Status])
-                .chain(result)
-                .collect(),
-        })
-    }
-
-    fn async_callback_payload_type<D>(
-        &self,
-        plan: &ReturnPlan<Native, D>,
-        error: &ErrorDecl<Native, D>,
-    ) -> Result<Option<Type>>
-    where
-        D: Direction,
-        D::Opposite: ParamDirection<Native>,
-        D::InvokeScope: ClosureInvokeScope,
-    {
-        self.return_type(plan, error)
+    pub fn completion_payload(&self, signature: &BindingSignature<Native>) -> Result<Option<Type>> {
+        self.return_type(signature)
             .map(|payload| (payload != Type::Void).then_some(payload))
     }
 }

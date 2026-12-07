@@ -104,12 +104,11 @@ mod tests {
     use crate::lower::lower;
     use crate::{
         BindingErrorKind, Bindings, CanonicalName, ClassDecl, ClassId, ClassThreadSafety,
-        CodecNode, Decl, DirectValueType, EnumId, ErrorDecl, ExecutionDecl, HandlePresence,
-        HandleTarget, InitializerId, LowerError, LowerErrorKind, MethodId, Native, NativeSymbol,
-        ParamPlan, Primitive as BindingPrimitive, Receive, RecordId, ReturnPlan, ReturnTypeRef,
-        Surface, SurfaceLower, TypeRef, UnsupportedType, Wasm32, native, wasm32,
+        CodecNode, Crossing, Decl, DirectValueType, EnumId, HandlePresence, HandleTarget,
+        InitializerId, LowerError, LowerErrorKind, MethodId, Native, NativeSymbol,
+        Primitive as BindingPrimitive, Receive, RecordId, ReturnTypeRef, Surface, SurfaceLower,
+        TypeRef, UnsupportedType, Wasm32, native, wasm32,
     };
-    use serde_json::{Value, json};
 
     fn package() -> SourceContract {
         SourceContract::new(SourcePackage::new("demo", Some("0.1.0".to_owned())))
@@ -261,25 +260,22 @@ mod tests {
                 .callable()
                 .params()
                 .first()
-                .map(|param| param.as_value().unwrap()),
-            Some(&ParamPlan::Direct {
-                ty: DirectValueType::Primitive(BindingPrimitive::U64),
-                receive: Receive::ByValue,
-            })
+                .map(|param| (param.crossing(), param.receive())),
+            Some((
+                &Crossing::Direct(DirectValueType::Primitive(BindingPrimitive::U64)),
+                Receive::ByValue,
+            ))
         );
         assert_eq!(
-            initializer.callable().returns().plan(),
-            &ReturnPlan::HandleViaReturnSlot {
+            initializer.callable().returns(),
+            Some(&Crossing::Handle {
                 target: HandleTarget::Class(ClassId::from_raw(0)),
                 carrier: native::HandleCarrier::U64,
                 presence: HandlePresence::Required,
-            }
+            })
         );
-        assert!(matches!(initializer.callable().error(), ErrorDecl::None(_)));
-        assert!(matches!(
-            initializer.callable().execution(),
-            ExecutionDecl::Synchronous(_)
-        ));
+        assert_eq!(initializer.callable().error(), None);
+        assert!(!initializer.callable().is_async());
 
         let class_method = class.methods().first().expect("expected method");
         assert_eq!(class.methods().len(), 1);
@@ -290,7 +286,7 @@ mod tests {
             "boltffi_method_class_4demo6Engine5start"
         );
         assert_eq!(class_method.callable().receiver(), Some(Receive::ByMutRef));
-        assert_eq!(class_method.callable().returns().plan(), &ReturnPlan::Void);
+        assert_eq!(class_method.callable().returns(), None);
     }
 
     #[test]
@@ -332,21 +328,17 @@ mod tests {
             "boltffi_init_class_4demo6Engine7try_new"
         );
         assert_eq!(
-            initializer.callable().returns().plan(),
-            &ReturnPlan::HandleViaReturnSlot {
+            initializer.callable().returns(),
+            Some(&Crossing::Handle {
                 target: HandleTarget::Class(ClassId::from_raw(0)),
                 carrier: native::HandleCarrier::U64,
                 presence: HandlePresence::Required,
-            }
+            })
         );
         match initializer.callable().error() {
-            ErrorDecl::EncodedViaReturnSlot {
-                ty,
-                codec,
-                shape: native::BufferShape::Buffer,
-            } => {
-                assert_eq!(ty, &TypeRef::String);
-                assert_eq!(codec.root(), &CodecNode::String);
+            Some(encoded) if encoded.shape() == native::BufferShape::Buffer => {
+                assert_eq!(encoded.ty(), &TypeRef::String);
+                assert_eq!(encoded.read().root(), &CodecNode::String);
             }
             other => panic!("expected encoded string error, got {other:?}"),
         }
@@ -371,10 +363,10 @@ mod tests {
             "boltffi_method_class_4demo6Engine7version"
         );
         assert_eq!(
-            class_method.callable().returns().plan(),
-            &ReturnPlan::DirectViaReturnSlot {
-                ty: DirectValueType::Primitive(BindingPrimitive::I32),
-            }
+            class_method.callable().returns(),
+            Some(&Crossing::Direct(DirectValueType::Primitive(
+                BindingPrimitive::I32
+            )))
         );
     }
 
@@ -403,34 +395,38 @@ mod tests {
                 .callable()
                 .params()
                 .first()
-                .map(|param| param.as_value().unwrap()),
-            Some(&ParamPlan::Handle {
-                target: HandleTarget::Class(ClassId::from_raw(1)),
-                carrier: native::HandleCarrier::U64,
-                receive: Receive::ByValue,
-                presence: HandlePresence::Required,
-            })
+                .map(|param| (param.crossing(), param.receive())),
+            Some((
+                &Crossing::Handle {
+                    target: HandleTarget::Class(ClassId::from_raw(1)),
+                    carrier: native::HandleCarrier::U64,
+                    presence: HandlePresence::Required,
+                },
+                Receive::ByValue,
+            ))
         );
         assert_eq!(
             class_method
                 .callable()
                 .params()
                 .get(1)
-                .map(|param| param.as_value().unwrap()),
-            Some(&ParamPlan::Handle {
-                target: HandleTarget::Class(ClassId::from_raw(0)),
-                carrier: native::HandleCarrier::U64,
-                receive: Receive::ByValue,
-                presence: HandlePresence::Required,
-            })
+                .map(|param| (param.crossing(), param.receive())),
+            Some((
+                &Crossing::Handle {
+                    target: HandleTarget::Class(ClassId::from_raw(0)),
+                    carrier: native::HandleCarrier::U64,
+                    presence: HandlePresence::Required,
+                },
+                Receive::ByValue,
+            ))
         );
         assert_eq!(
-            class_method.callable().returns().plan(),
-            &ReturnPlan::HandleViaReturnSlot {
+            class_method.callable().returns(),
+            Some(&Crossing::Handle {
                 target: HandleTarget::Class(ClassId::from_raw(1)),
                 carrier: native::HandleCarrier::U64,
                 presence: HandlePresence::Required,
-            }
+            })
         );
     }
 
@@ -452,21 +448,23 @@ mod tests {
                 .callable()
                 .params()
                 .first()
-                .map(|param| param.as_value().unwrap()),
-            Some(&ParamPlan::Handle {
-                target: HandleTarget::Class(ClassId::from_raw(0)),
-                carrier: wasm32::HandleCarrier::U32,
-                receive: Receive::ByValue,
-                presence: HandlePresence::Required,
-            })
+                .map(|param| (param.crossing(), param.receive())),
+            Some((
+                &Crossing::Handle {
+                    target: HandleTarget::Class(ClassId::from_raw(0)),
+                    carrier: wasm32::HandleCarrier::U32,
+                    presence: HandlePresence::Required,
+                },
+                Receive::ByValue,
+            ))
         );
         assert_eq!(
-            class_method.callable().returns().plan(),
-            &ReturnPlan::HandleViaReturnSlot {
+            class_method.callable().returns(),
+            Some(&Crossing::Handle {
                 target: HandleTarget::Class(ClassId::from_raw(0)),
                 carrier: wasm32::HandleCarrier::U32,
                 presence: HandlePresence::Required,
-            }
+            })
         );
     }
 
@@ -596,58 +594,6 @@ mod tests {
     }
 
     #[test]
-    fn deserialized_bindings_reject_mutable_class_receiver_without_unsafe_single_threaded_export() {
-        let bindings = lower_class::<Native>({
-            let mut class = class(
-                "demo::Engine",
-                "Engine",
-                vec![method("start", Receiver::Mutable, ReturnDef::Void)],
-            );
-            class.thread_safety = SourceClassThreadSafety::UnsafeSingleThreaded;
-            class
-        });
-        let mut value = serde_json::to_value(&bindings).expect("bindings serialize");
-        let Value::Array(decls) = &mut value["decls"] else {
-            panic!("serialized bindings decls must be an array");
-        };
-        let class = decls
-            .iter_mut()
-            .find_map(|decl| decl.get_mut("Class"))
-            .expect("serialized class declaration");
-        class["thread_safety"] = json!("RequireSendSync");
-
-        let error =
-            serde_json::from_value::<Bindings<Native>>(value).expect_err("invalid contract");
-
-        assert!(
-            error
-                .to_string()
-                .contains("mutable class receivers require")
-        );
-    }
-
-    #[test]
-    fn serialized_class_callables_stay_top_level_for_version_compatibility() {
-        let bindings = lower_class::<Native>(class(
-            "demo::Engine",
-            "Engine",
-            vec![method("version", Receiver::Shared, ReturnDef::Void)],
-        ));
-
-        let value = serde_json::to_value(&bindings).expect("bindings serialize");
-        let class = value["decls"]
-            .as_array()
-            .and_then(|decls| decls.iter().find_map(|decl| decl.get("Class")))
-            .expect("serialized class declaration");
-
-        assert!(class.get("callables").is_none());
-        assert!(class.get("thread_safety").is_some());
-        assert!(class.get("initializers").is_some());
-        assert!(class.get("methods").is_some());
-        serde_json::from_value::<Bindings<Native>>(value).expect("top-level class shape reads");
-    }
-
-    #[test]
     fn class_methods_reference_record_and_enum_ids_exactly() {
         let point = record(
             "demo::Point",
@@ -697,19 +643,19 @@ mod tests {
             class
                 .methods()
                 .first()
-                .map(|method| method.callable().returns().plan()),
-            Some(&ReturnPlan::DirectViaReturnSlot {
-                ty: DirectValueType::Record(RecordId::from_raw(0)),
-            })
+                .map(|method| method.callable().returns()),
+            Some(Some(&Crossing::Direct(DirectValueType::Record(
+                RecordId::from_raw(0)
+            ))))
         );
         assert_eq!(
             class
                 .methods()
                 .get(1)
-                .map(|method| method.callable().returns().plan()),
-            Some(&ReturnPlan::DirectViaReturnSlot {
-                ty: DirectValueType::Enum(EnumId::from_raw(0)),
-            })
+                .map(|method| method.callable().returns()),
+            Some(Some(&Crossing::Direct(DirectValueType::Enum(
+                EnumId::from_raw(0)
+            ))))
         );
     }
 
@@ -736,13 +682,15 @@ mod tests {
                 .callable()
                 .params()
                 .first()
-                .and_then(|param| param.as_value()),
-            Some(&ParamPlan::Handle {
-                target: HandleTarget::Class(ClassId::from_raw(0)),
-                carrier: native::HandleCarrier::U64,
-                receive: Receive::ByValue,
-                presence: HandlePresence::Required,
-            })
+                .map(|param| (param.crossing(), param.receive())),
+            Some((
+                &Crossing::Handle {
+                    target: HandleTarget::Class(ClassId::from_raw(0)),
+                    carrier: native::HandleCarrier::U64,
+                    presence: HandlePresence::Required,
+                },
+                Receive::ByValue,
+            ))
         );
     }
 
@@ -770,13 +718,15 @@ mod tests {
                 .callable()
                 .params()
                 .first()
-                .and_then(|param| param.as_value()),
-            Some(&ParamPlan::Handle {
-                target: HandleTarget::Class(ClassId::from_raw(0)),
-                carrier: native::HandleCarrier::U64,
-                receive: Receive::ByValue,
-                presence: HandlePresence::Nullable,
-            })
+                .map(|param| (param.crossing(), param.receive())),
+            Some((
+                &Crossing::Handle {
+                    target: HandleTarget::Class(ClassId::from_raw(0)),
+                    carrier: native::HandleCarrier::U64,
+                    presence: HandlePresence::Nullable,
+                },
+                Receive::ByValue,
+            ))
         );
     }
 
@@ -801,12 +751,12 @@ mod tests {
             .clone();
 
         assert_eq!(
-            class_method.callable().returns().plan(),
-            &ReturnPlan::HandleViaReturnSlot {
+            class_method.callable().returns(),
+            Some(&Crossing::Handle {
                 target: HandleTarget::Class(ClassId::from_raw(0)),
                 carrier: native::HandleCarrier::U64,
                 presence: HandlePresence::Nullable,
-            }
+            })
         );
     }
 
@@ -824,12 +774,12 @@ mod tests {
         let class_method = class.methods().first().expect("expected method");
         assert_eq!(class_method.name(), &CanonicalName::single("maybe_new"));
         assert_eq!(
-            class_method.callable().returns().plan(),
-            &ReturnPlan::HandleViaReturnSlot {
+            class_method.callable().returns(),
+            Some(&Crossing::Handle {
                 target: HandleTarget::Class(ClassId::from_raw(0)),
                 carrier: native::HandleCarrier::U64,
                 presence: HandlePresence::Nullable,
-            }
+            })
         );
     }
 
@@ -847,12 +797,12 @@ mod tests {
             .expect("expected method");
 
         assert_eq!(
-            class_method.callable().returns().plan(),
-            &ReturnPlan::HandleViaReturnSlot {
+            class_method.callable().returns(),
+            Some(&Crossing::Handle {
                 target: HandleTarget::Class(ClassId::from_raw(0)),
                 carrier: native::HandleCarrier::U64,
                 presence: HandlePresence::Nullable,
-            }
+            })
         );
     }
 
@@ -879,12 +829,12 @@ mod tests {
         let bindings = lower_contract::<Native>(contract).expect("contract should lower");
         let methods = class_by_id(&bindings, ClassId::from_raw(1)).methods();
 
-        let required_carrier = match methods[0].callable().params()[0].as_value().unwrap() {
-            ParamPlan::Handle { carrier, .. } => *carrier,
+        let required_carrier = match methods[0].callable().params()[0].crossing() {
+            Crossing::Handle { carrier, .. } => *carrier,
             other => panic!("expected handle, got {other:?}"),
         };
-        let nullable_carrier = match methods[1].callable().params()[0].as_value().unwrap() {
-            ParamPlan::Handle { carrier, .. } => *carrier,
+        let nullable_carrier = match methods[1].callable().params()[0].crossing() {
+            Crossing::Handle { carrier, .. } => *carrier,
             other => panic!("expected handle, got {other:?}"),
         };
         assert_eq!(required_carrier, nullable_carrier);
@@ -914,13 +864,15 @@ mod tests {
                 .callable()
                 .params()
                 .first()
-                .and_then(|param| param.as_value()),
-            Some(&ParamPlan::Handle {
-                target: HandleTarget::Class(ClassId::from_raw(0)),
-                carrier: wasm32::HandleCarrier::U32,
-                receive: Receive::ByValue,
-                presence: HandlePresence::Nullable,
-            })
+                .map(|param| (param.crossing(), param.receive())),
+            Some((
+                &Crossing::Handle {
+                    target: HandleTarget::Class(ClassId::from_raw(0)),
+                    carrier: wasm32::HandleCarrier::U32,
+                    presence: HandlePresence::Nullable,
+                },
+                Receive::ByValue,
+            ))
         );
     }
 
@@ -936,7 +888,7 @@ mod tests {
             "boltffi_method_class_4demo6Engine7compute"
         );
         match methods[0].callable().execution() {
-            ExecutionDecl::Asynchronous(native::AsyncProtocol::PollHandle {
+            Some(native::AsyncProtocol::PollHandle {
                 handle,
                 poll,
                 complete,
@@ -986,7 +938,7 @@ mod tests {
             "boltffi_init_class_4demo6Engine3new"
         );
         match initializers[0].callable().execution() {
-            ExecutionDecl::Asynchronous(wasm32::AsyncProtocol::PollHandle {
+            Some(wasm32::AsyncProtocol::PollHandle {
                 handle,
                 poll_sync,
                 complete,

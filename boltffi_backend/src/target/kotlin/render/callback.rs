@@ -1,10 +1,7 @@
 use askama::Template as AskamaTemplate;
 use boltffi_binding::{
-    CallbackDecl, CallbackId, ClosureReturn, CustomTypeId, DirectValueType,
-    DirectVectorElementType, Direction, EnumId, ErrorChannel, ExecutionDecl, HandlePresence,
-    HandleTarget, ImportedMethodDecl, IntoRust, Native, OutOfRust, OutgoingParam, ParamDecl,
-    ParamPlan, ParamPlanRender, Primitive, ReadPlan, ReturnPlan as BindingReturnPlan,
-    ReturnPlanRender, Surface, TypeRef, VTableSlot, WritePlan,
+    CallbackDecl, CallbackId, Crossing, DirectValueType, Encoded, EnumId, HandlePresence,
+    HandleTarget, MethodDecl, Native, Primitive, TypeRef, VTableSlot, WritePlan,
 };
 
 use crate::{
@@ -15,21 +12,22 @@ use crate::{
     core::{Emitted, Error, RenderContext, Result},
     target::kotlin::{
         KotlinApiStyle, KotlinHost,
-        codec::{Reader, ScalarOption, WireBuffer},
+        codec::{ScalarOption, WireBuffer},
         name_style::Name,
         primitive::KotlinPrimitive,
         render::{
             Documentation,
-            class::{ClassHandle, OwnedCallTemplate, OwnedClassArgument},
+            class::ClassHandle,
             direct_vector::DirectVector,
             enumeration::Enumeration,
+            function::{ExportedCall, ExportedCallRenderer, ReceiverCarrier},
             jvm_invocation,
             native::NativeCall,
             record::Record,
             signature::{Parameter, validate_reserved_members},
             type_name::KotlinType,
         },
-        syntax::{ArgumentList, Expression, Identifier, Literal, Statement, TypeName},
+        syntax::{ArgumentList, Expression, Identifier, Statement, TypeName},
     },
 };
 
@@ -49,7 +47,7 @@ pub struct Callback {
     handle_name: TypeName,
     handle_release: Option<Identifier>,
     methods: Vec<Method>,
-    handle_methods: Vec<HandleMethod>,
+    handle_methods: Vec<ExportedCall>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -69,16 +67,6 @@ pub struct Method {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct HandleMethod {
-    name: Identifier,
-    parameters: Vec<Parameter>,
-    returns: Option<TypeName>,
-    setup: Vec<Statement>,
-    call: Vec<Statement>,
-    cleanup: Vec<Statement>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AsyncMethodBody {
     statements: Vec<Statement>,
     failure: Statement,
@@ -95,25 +83,13 @@ struct CallbackRegistrationSet<'bridge> {
     registrations: &'bridge [CallbackRegistration],
 }
 
-struct ReturnRender<'context> {
+pub struct ReturnRender<'context> {
     source_name: Name,
     host: &'context KotlinHost,
     context: &'context RenderContext<'context, Native>,
 }
 
-struct HandleParameterRender<'context> {
-    source_name: Name,
-    name: Identifier,
-    host: &'context KotlinHost,
-    context: &'context RenderContext<'context, Native>,
-}
-
-struct HandleReturnRender<'context> {
-    host: &'context KotlinHost,
-    context: &'context RenderContext<'context, Native>,
-}
-
-struct ReturnValue {
+pub struct ReturnValue {
     public_ty: Option<TypeName>,
     jvm_ty: Option<TypeName>,
     conversion: ReturnConversion,
@@ -123,48 +99,18 @@ enum ReturnConversion {
     Void,
     Direct(DirectValueType),
     DirectRecord,
-    DirectEnum {
-        repr: Primitive,
-    },
-    Encoded {
-        codec: <IntoRust as Direction>::Codec,
-        source_name: Name,
-    },
+    DirectEnum { repr: Primitive },
+    Encoded { codec: WritePlan, source_name: Name },
     ScalarOption(Primitive),
     DirectVector(DirectVector),
     ClassHandle(ClassHandle),
     CallbackHandle(CallbackHandle),
 }
 
-struct FallibleReturn<'error> {
+pub struct FallibleReturn<'error> {
     source_name: Name,
     error_ty: &'error TypeRef,
     error_codec: &'error WritePlan,
-}
-
-struct HandleParameter {
-    owned_class: Option<OwnedClassArgument>,
-    public: Parameter,
-    native_arguments: Vec<Expression>,
-    setup: Vec<Statement>,
-    cleanup: Vec<Statement>,
-}
-
-struct HandleReturn {
-    ty: Option<TypeName>,
-    conversion: HandleReturnConversion,
-}
-
-enum HandleReturnConversion {
-    Void,
-    Direct(Primitive),
-    DirectRecord(TypeName),
-    DirectEnum(TypeName),
-    DirectVector(DirectVector),
-    Encoded(ReadPlan),
-    ClassHandle(ClassHandle),
-    CallbackHandle(CallbackHandle),
-    ScalarOption(Primitive),
 }
 
 struct AsyncCompletion {
@@ -212,7 +158,7 @@ impl Callback {
             .methods()
             .iter()
             .zip(registration.handle_methods())
-            .map(|(source, method)| HandleMethod::from_declaration(source, method, host, context))
+            .map(|(source, method)| Self::handle_method(source, method, host, bridge, context))
             .collect::<Result<Vec<_>>>()?;
         let handle_name = TypeName::new(format!("{name}Handle"));
         validate_reserved_members(
@@ -221,7 +167,7 @@ impl Callback {
             handle_methods
                 .iter()
                 .filter(|method| method.parameters().is_empty())
-                .map(HandleMethod::name),
+                .map(ExportedCall::name),
         )?;
         let handle_release = bridge
             .callback_handle_lifecycle()
@@ -244,6 +190,48 @@ impl Callback {
             methods,
             handle_methods,
         })
+    }
+
+    fn handle_method(
+        source: &MethodDecl<Native, VTableSlot>,
+        method: &JniCallbackHandleMethod,
+        host: &KotlinHost,
+        bridge: &JniBridgeContract,
+        context: &RenderContext<Native>,
+    ) -> Result<ExportedCall> {
+        let callable = source.callable();
+        if callable.error().is_some() {
+            return Err(KotlinHost::unsupported("callback method error return"));
+        }
+        if callable.is_async() {
+            return Err(KotlinHost::unsupported("async callback method"));
+        }
+        if callable
+            .params()
+            .iter()
+            .any(|parameter| matches!(parameter.crossing(), Crossing::Closure(_)))
+        {
+            return Err(KotlinHost::unsupported(
+                "callback handle method closure parameter",
+            ));
+        }
+        if source.target().as_str() != method.slot().as_str() {
+            return Err(Error::BrokenBridgeContract {
+                bridge: "jni",
+                invariant: "callback declaration method does not match JNI handle method",
+            });
+        }
+        let receiver = ReceiverCarrier::direct(Expression::call(
+            Expression::this(),
+            Identifier::parse("requireOpen")?,
+            ArgumentList::default(),
+        ));
+        ExportedCallRenderer::new(host, bridge, context).callback_handle(
+            Name::new(source.name()).function()?,
+            method.method().as_str(),
+            callable,
+            receiver,
+        )
     }
 
     pub fn render(self) -> Result<Emitted> {
@@ -291,7 +279,7 @@ impl Callback {
         self.methods.len() == 1
     }
 
-    pub fn handle_methods(&self) -> &[HandleMethod] {
+    pub fn handle_methods(&self) -> &[ExportedCall] {
         &self.handle_methods
     }
 }
@@ -358,7 +346,7 @@ impl AsyncMethodBody {
 
 impl Method {
     fn from_declaration(
-        source: &ImportedMethodDecl<Native, VTableSlot>,
+        source: &MethodDecl<Native, VTableSlot>,
         method: &JniCallbackMethod,
         host: &KotlinHost,
         bridge: &JniBridgeContract,
@@ -371,10 +359,7 @@ impl Method {
                 invariant: "callback declaration method does not match JNI registration method",
             });
         }
-        let asynchronous = match callable.execution() {
-            ExecutionDecl::Synchronous(_) => false,
-            ExecutionDecl::Asynchronous(_) => true,
-        };
+        let asynchronous = callable.is_async();
         let async_completion = if asynchronous {
             Some(AsyncCompletion::from_method(method, bridge)?)
         } else {
@@ -396,13 +381,9 @@ impl Method {
                 })?;
         }
         let source_name = Name::new(source.name());
-        let fallible =
-            FallibleReturn::from_channel(source_name.clone(), callable.error().channel())?;
-        let return_value = callable.returns().plan().render_with(&mut ReturnRender {
-            source_name,
-            host,
-            context,
-        })?;
+        let fallible = FallibleReturn::from_error(source_name.clone(), callable.error());
+        let return_value =
+            ReturnRender::new(source_name, host, context).render(callable.returns())?;
         let implementation = Expression::identifier(Identifier::parse("impl")?);
         let interface_call = Expression::call(
             implementation,
@@ -539,138 +520,48 @@ impl AsyncCompletion {
 }
 
 impl<'error> FallibleReturn<'error> {
-    fn from_channel(
-        source_name: Name,
-        channel: ErrorChannel<'error, Native, IntoRust>,
-    ) -> Result<Option<Self>> {
-        match channel {
-            ErrorChannel::None => Ok(None),
-            ErrorChannel::Encoded { ty, codec, .. } => Ok(Some(Self {
-                source_name,
-                error_ty: ty,
-                error_codec: codec,
-            })),
-        }
+    pub fn from_error(source_name: Name, error: Option<&'error Encoded<Native>>) -> Option<Self> {
+        error.map(|error| Self {
+            source_name,
+            error_ty: error.ty(),
+            error_codec: error.write(),
+        })
     }
 
-    fn guard(
+    pub fn guard(
         &self,
         call: Expression,
         host: &KotlinHost,
         context: &RenderContext<Native>,
     ) -> Result<Expression> {
         let error = self.source_name.generated("error")?;
-        let bytes = self.error_expression(
-            self.error_payload(Expression::identifier(error.clone()))?,
+        let payload = self.error_payload(Expression::identifier(error.clone()))?;
+        self.throw_buffer(
+            call,
+            error,
+            payload,
+            self.catch_type(host, context)?,
             host,
             context,
-        )?;
-        Ok(call.try_catch(
-            error,
-            self.catch_type(host, context)?,
-            Expression::throwing(Expression::construct(
-                TypeName::new("BoltFfiErrorBufferException"),
-                [bytes].into_iter().collect::<ArgumentList>(),
-            )),
-        ))
-    }
-}
-
-impl HandleMethod {
-    pub fn name(&self) -> &Identifier {
-        &self.name
+        )
     }
 
-    pub fn parameters(&self) -> &[Parameter] {
-        &self.parameters
-    }
-
-    pub fn returns(&self) -> Option<&TypeName> {
-        self.returns.as_ref()
-    }
-
-    pub fn setup(&self) -> &[Statement] {
-        &self.setup
-    }
-
-    pub fn call(&self) -> &[Statement] {
-        &self.call
-    }
-
-    pub fn cleanup(&self) -> &[Statement] {
-        &self.cleanup
-    }
-
-    pub fn has_cleanup(&self) -> bool {
-        !self.cleanup.is_empty()
-    }
-}
-
-impl HandleMethod {
-    fn from_declaration(
-        source: &ImportedMethodDecl<Native, VTableSlot>,
-        method: &JniCallbackHandleMethod,
+    pub fn guard_declared(
+        &self,
+        call: Expression,
         host: &KotlinHost,
         context: &RenderContext<Native>,
-    ) -> Result<Self> {
-        let callable = source.callable();
-        if !matches!(callable.error().channel(), ErrorChannel::None) {
-            return Err(KotlinHost::unsupported("callback method error return"));
-        }
-        if !matches!(callable.execution(), ExecutionDecl::Synchronous(_)) {
-            return Err(KotlinHost::unsupported("async callback method"));
-        }
-        if source.target().as_str() != method.slot().as_str() {
-            return Err(Error::BrokenBridgeContract {
-                bridge: "jni",
-                invariant: "callback declaration method does not match JNI handle method",
-            });
-        }
-        let parameters = callable
-            .params()
-            .iter()
-            .map(|parameter| HandleParameter::from_declaration(parameter, host, context))
-            .collect::<Result<Vec<_>>>()?;
-        let returned = callable
-            .returns()
-            .plan()
-            .render_with(&mut HandleReturnRender { host, context })?;
-        let native_arguments = std::iter::once(Expression::call(
-            Expression::this(),
-            Identifier::parse("requireOpen")?,
-            ArgumentList::default(),
-        ))
-        .chain(
-            parameters
-                .iter()
-                .flat_map(|parameter| parameter.native_arguments.iter().cloned()),
+    ) -> Result<Expression> {
+        let error = self.source_name.generated("error")?;
+        let payload = Expression::identifier(error.clone());
+        self.throw_buffer(
+            call,
+            error,
+            payload,
+            KotlinType::type_ref(self.error_ty, context)?,
+            host,
+            context,
         )
-        .collect::<Vec<_>>();
-        let native_call = OwnedCallTemplate::expression(
-            Identifier::escape(method.method().as_str())?,
-            native_arguments,
-            parameters
-                .iter()
-                .filter_map(|parameter| parameter.owned_class.as_ref())
-                .collect(),
-        )?;
-        Ok(Self {
-            name: Name::new(source.name()).function()?,
-            parameters: parameters
-                .iter()
-                .map(|parameter| parameter.public.clone())
-                .collect(),
-            returns: returned.ty.clone(),
-            setup: parameters
-                .iter()
-                .flat_map(|parameter| parameter.setup.iter().cloned())
-                .collect(),
-            call: returned.statements(native_call, host, context)?,
-            cleanup: parameters
-                .into_iter()
-                .flat_map(|parameter| parameter.cleanup)
-                .collect(),
-        })
     }
 }
 
@@ -768,199 +659,94 @@ impl<'bridge> CallbackRegistrationSet<'bridge> {
     }
 }
 
-impl HandleParameter {
-    fn from_declaration(
-        parameter: &ParamDecl<Native, OutOfRust>,
-        host: &KotlinHost,
-        context: &RenderContext<Native>,
-    ) -> Result<Self> {
-        let OutgoingParam::Value(plan) = parameter.payload() else {
-            return Err(KotlinHost::unsupported(
-                "callback handle method closure parameter",
-            ));
-        };
-        let source_name = Name::new(parameter.name());
-        let name = source_name.parameter()?;
-        plan.render_with(&mut HandleParameterRender {
+impl<'context> ReturnRender<'context> {
+    pub fn new(
+        source_name: Name,
+        host: &'context KotlinHost,
+        context: &'context RenderContext<'context, Native>,
+    ) -> Self {
+        Self {
             source_name,
-            name,
             host,
             context,
-        })
+        }
     }
-}
 
-impl<'plan> ParamPlanRender<'plan, Native, OutOfRust> for HandleParameterRender<'_> {
-    type Output = Result<HandleParameter>;
+    pub fn render(&self, returns: Option<&Crossing<Native>>) -> Result<ReturnValue> {
+        returns.map_or_else(
+            || {
+                Ok(ReturnValue {
+                    public_ty: None,
+                    jvm_ty: None,
+                    conversion: ReturnConversion::Void,
+                })
+            },
+            |crossing| self.crossing(crossing),
+        )
+    }
 
-    fn direct(
-        &mut self,
-        ty: &'plan DirectValueType,
-        _receive: <OutOfRust as Direction>::Receive,
-    ) -> Self::Output {
-        let value = Expression::identifier(self.name.clone());
-        match ty {
-            DirectValueType::Primitive(primitive) => Ok(HandleParameter {
-                owned_class: None,
-                public: Parameter::new(
-                    self.name.clone(),
-                    KotlinPrimitive::new(*primitive).api_type()?,
-                ),
-                native_arguments: vec![KotlinPrimitive::new(*primitive).native_argument(value)?],
-                setup: Vec::new(),
-                cleanup: Vec::new(),
+    fn crossing(&self, crossing: &Crossing<Native>) -> Result<ReturnValue> {
+        match crossing {
+            Crossing::Direct(ty) => self.direct(ty),
+            Crossing::Encoded(encoded) => Ok(ReturnValue {
+                public_ty: Some(KotlinType::type_ref(encoded.ty(), self.context)?),
+                jvm_ty: Some(TypeName::byte_array(false)),
+                conversion: ReturnConversion::Encoded {
+                    codec: encoded.write().clone(),
+                    source_name: self.source_name.clone(),
+                },
             }),
-            DirectValueType::Record(record) => {
-                let ty = Record::type_name_from_id(*record, self.context)?;
-                Ok(HandleParameter {
-                    owned_class: None,
-                    public: Parameter::new(self.name.clone(), ty),
-                    native_arguments: vec![Record::direct_buffer_expression(value)?],
-                    setup: Vec::new(),
-                    cleanup: Vec::new(),
+            Crossing::Handle {
+                target, presence, ..
+            } => match target {
+                HandleTarget::Class(class) => {
+                    let handle = ClassHandle::new(*class, *presence, self.context)?;
+                    Ok(ReturnValue {
+                        public_ty: Some(handle.ty()?),
+                        jvm_ty: Some(TypeName::long()),
+                        conversion: ReturnConversion::ClassHandle(handle),
+                    })
+                }
+                HandleTarget::Callback(callback) => {
+                    let handle = CallbackHandle::new(*callback, *presence, self.context)?;
+                    Ok(ReturnValue {
+                        public_ty: Some(handle.ty()?),
+                        jvm_ty: Some(TypeName::long()),
+                        conversion: ReturnConversion::CallbackHandle(handle),
+                    })
+                }
+                HandleTarget::Stream(_) => {
+                    Err(KotlinHost::unsupported("callback method stream return"))
+                }
+            },
+            Crossing::ScalarOption { primitive, .. } => {
+                let option = ScalarOption::new(*primitive);
+                Ok(ReturnValue {
+                    public_ty: Some(option.ty()?),
+                    jvm_ty: Some(option.carrier()?),
+                    conversion: ReturnConversion::ScalarOption(*primitive),
                 })
             }
-            DirectValueType::Enum(enumeration) => {
-                let enumeration = Enumeration::from_id(*enumeration, self.host, self.context)?;
-                Ok(HandleParameter {
-                    owned_class: None,
-                    public: Parameter::new(self.name.clone(), enumeration.name().clone()),
-                    native_arguments: vec![
-                        KotlinPrimitive::new(enumeration.repr()?).native_argument(
-                            Expression::property(value, Identifier::parse("value")?),
-                        )?,
-                    ],
-                    setup: Vec::new(),
-                    cleanup: Vec::new(),
+            Crossing::DirectVec { element, .. } => {
+                let vector = DirectVector::from_element(element, self.context)?;
+                Ok(ReturnValue {
+                    public_ty: Some(vector.ty().clone()),
+                    jvm_ty: Some(TypeName::byte_array(false)),
+                    conversion: ReturnConversion::DirectVector(vector),
+                })
+            }
+            Crossing::Closure(_) => Err(KotlinHost::unsupported("callback method closure return")),
+            Crossing::Custom { id, representation } => {
+                let returned = self.crossing(representation)?;
+                Ok(ReturnValue {
+                    public_ty: Some(KotlinType::type_ref(&TypeRef::Custom(*id), self.context)?),
+                    ..returned
                 })
             }
         }
     }
 
-    fn encoded(
-        &mut self,
-        ty: &'plan TypeRef,
-        codec: &'plan <OutOfRust as Direction>::Codec,
-        _shape: <Native as Surface>::BufferShape,
-        _receive: <OutOfRust as Direction>::Receive,
-    ) -> Self::Output {
-        let write = WireBuffer::new(&self.source_name)?.write_value(
-            &codec.write_self_value(),
-            Expression::identifier(self.name.clone()),
-            self.host,
-            self.context,
-        )?;
-        let (setup, native_arguments, cleanup) = write.into_direct_parts();
-        Ok(HandleParameter {
-            owned_class: None,
-            public: Parameter::new(self.name.clone(), KotlinType::type_ref(ty, self.context)?),
-            native_arguments,
-            setup,
-            cleanup,
-        })
-    }
-
-    fn handle(
-        &mut self,
-        target: &'plan HandleTarget,
-        _carrier: <Native as Surface>::HandleCarrier,
-        presence: HandlePresence,
-        _receive: <OutOfRust as Direction>::Receive,
-    ) -> Self::Output {
-        let value = Expression::identifier(self.name.clone());
-        match target {
-            HandleTarget::Class(class) => {
-                let handle = ClassHandle::new(*class, presence, self.context)?;
-                let declaration = self.context.class(*class).ok_or_else(|| {
-                    KotlinHost::unsupported("missing class declaration for ownership transfer")
-                })?;
-                let local = self.source_name.generated("owned_handle")?;
-                Ok(HandleParameter {
-                    owned_class: Some(OwnedClassArgument {
-                        parameter: self.name.clone(),
-                        local: local.clone(),
-                        release: Identifier::escape(declaration.release().name().as_str())?,
-                        presence,
-                    }),
-                    public: Parameter::new(self.name.clone(), handle.ty()?),
-                    native_arguments: vec![Expression::identifier(local)],
-                    setup: Vec::new(),
-                    cleanup: Vec::new(),
-                })
-            }
-            HandleTarget::Callback(callback) => {
-                let handle = CallbackHandle::new(*callback, presence, self.context)?;
-                Ok(HandleParameter {
-                    owned_class: None,
-                    public: Parameter::new(self.name.clone(), handle.ty()?),
-                    native_arguments: vec![handle.parameter_argument(value)?],
-                    setup: Vec::new(),
-                    cleanup: Vec::new(),
-                })
-            }
-            HandleTarget::Stream(_) => Err(KotlinHost::unsupported(
-                "callback handle method stream parameter",
-            )),
-        }
-    }
-
-    fn scalar_option(&mut self, primitive: Primitive) -> Self::Output {
-        let option = ScalarOption::new(primitive);
-        Ok(HandleParameter {
-            owned_class: None,
-            public: Parameter::new(self.name.clone(), option.ty()?),
-            native_arguments: vec![option.argument(Expression::identifier(self.name.clone()))?],
-            setup: Vec::new(),
-            cleanup: Vec::new(),
-        })
-    }
-
-    fn direct_vector(
-        &mut self,
-        element: &'plan DirectVectorElementType,
-        _: <Native as Surface>::BufferShape,
-        _: (),
-    ) -> Self::Output {
-        let vector = DirectVector::from_element(element, self.context)?;
-        Ok(HandleParameter {
-            owned_class: None,
-            public: Parameter::new(self.name.clone(), vector.ty().clone()),
-            native_arguments: vec![
-                vector.native_argument(Expression::identifier(self.name.clone()))?,
-            ],
-            setup: Vec::new(),
-            cleanup: Vec::new(),
-        })
-    }
-
-    fn custom(
-        &mut self,
-        id: CustomTypeId,
-        representation: &'plan ParamPlan<Native, OutOfRust>,
-    ) -> Self::Output {
-        let parameter = representation.render_with(self)?;
-        Ok(HandleParameter {
-            public: Parameter::new(
-                self.name.clone(),
-                KotlinType::type_ref(&TypeRef::Custom(id), self.context)?,
-            ),
-            ..parameter
-        })
-    }
-}
-
-impl<'plan> ReturnPlanRender<'plan, Native, IntoRust> for ReturnRender<'_> {
-    type Output = Result<ReturnValue>;
-
-    fn void(&mut self) -> Self::Output {
-        Ok(ReturnValue {
-            public_ty: None,
-            jvm_ty: None,
-            conversion: ReturnConversion::Void,
-        })
-    }
-
-    fn direct(&mut self, ty: &'plan DirectValueType) -> Self::Output {
+    fn direct(&self, ty: &DirectValueType) -> Result<ReturnValue> {
         match ty {
             DirectValueType::Primitive(primitive) => Ok(ReturnValue {
                 public_ty: Some(KotlinPrimitive::new(*primitive).api_type()?),
@@ -980,192 +766,6 @@ impl<'plan> ReturnPlanRender<'plan, Native, IntoRust> for ReturnRender<'_> {
                 Self::direct_enum(*enumeration, self.host, self.context)
             }
         }
-    }
-
-    fn encoded(
-        &mut self,
-        ty: &'plan TypeRef,
-        codec: &'plan <IntoRust as Direction>::Codec,
-        _shape: <Native as Surface>::BufferShape,
-    ) -> Self::Output {
-        Ok(ReturnValue {
-            public_ty: Some(KotlinType::type_ref(ty, self.context)?),
-            jvm_ty: Some(TypeName::byte_array(false)),
-            conversion: ReturnConversion::Encoded {
-                codec: codec.clone(),
-                source_name: self.source_name.clone(),
-            },
-        })
-    }
-
-    fn handle(
-        &mut self,
-        target: &'plan HandleTarget,
-        _carrier: <Native as Surface>::HandleCarrier,
-        presence: HandlePresence,
-    ) -> Self::Output {
-        match target {
-            HandleTarget::Class(class) => {
-                let handle = ClassHandle::new(*class, presence, self.context)?;
-                Ok(ReturnValue {
-                    public_ty: Some(handle.ty()?),
-                    jvm_ty: Some(TypeName::long()),
-                    conversion: ReturnConversion::ClassHandle(handle),
-                })
-            }
-            HandleTarget::Callback(callback) => {
-                let handle = CallbackHandle::new(*callback, presence, self.context)?;
-                Ok(ReturnValue {
-                    public_ty: Some(handle.ty()?),
-                    jvm_ty: Some(TypeName::long()),
-                    conversion: ReturnConversion::CallbackHandle(handle),
-                })
-            }
-            HandleTarget::Stream(_) => {
-                Err(KotlinHost::unsupported("callback method stream return"))
-            }
-        }
-    }
-
-    fn scalar_option(&mut self, primitive: Primitive) -> Self::Output {
-        let option = ScalarOption::new(primitive);
-        Ok(ReturnValue {
-            public_ty: Some(option.ty()?),
-            jvm_ty: Some(option.carrier()?),
-            conversion: ReturnConversion::ScalarOption(primitive),
-        })
-    }
-
-    fn direct_vector(&mut self, element: &'plan DirectVectorElementType) -> Self::Output {
-        let vector = DirectVector::from_element(element, self.context)?;
-        Ok(ReturnValue {
-            public_ty: Some(vector.ty().clone()),
-            jvm_ty: Some(TypeName::byte_array(false)),
-            conversion: ReturnConversion::DirectVector(vector),
-        })
-    }
-
-    fn closure(&mut self, _closure: &'plan ClosureReturn<Native, IntoRust>) -> Self::Output {
-        Err(KotlinHost::unsupported("callback method closure return"))
-    }
-
-    fn custom(
-        &mut self,
-        id: CustomTypeId,
-        representation: &'plan BindingReturnPlan<Native, IntoRust>,
-    ) -> Self::Output {
-        let returned = representation.render_with(self)?;
-        Ok(ReturnValue {
-            public_ty: Some(KotlinType::type_ref(&TypeRef::Custom(id), self.context)?),
-            ..returned
-        })
-    }
-}
-
-impl<'plan> ReturnPlanRender<'plan, Native, IntoRust> for HandleReturnRender<'_> {
-    type Output = Result<HandleReturn>;
-
-    fn void(&mut self) -> Self::Output {
-        Ok(HandleReturn {
-            ty: None,
-            conversion: HandleReturnConversion::Void,
-        })
-    }
-
-    fn direct(&mut self, ty: &'plan DirectValueType) -> Self::Output {
-        match ty {
-            DirectValueType::Primitive(primitive) => Ok(HandleReturn {
-                ty: Some(KotlinPrimitive::new(*primitive).api_type()?),
-                conversion: HandleReturnConversion::Direct(*primitive),
-            }),
-            DirectValueType::Record(record) => {
-                let ty = Record::type_name_from_id(*record, self.context)?;
-                Ok(HandleReturn {
-                    ty: Some(ty.clone()),
-                    conversion: HandleReturnConversion::DirectRecord(ty),
-                })
-            }
-            DirectValueType::Enum(enumeration) => {
-                let enumeration = Enumeration::from_id(*enumeration, self.host, self.context)?;
-                let ty = enumeration.name().clone();
-                Ok(HandleReturn {
-                    ty: Some(ty.clone()),
-                    conversion: HandleReturnConversion::DirectEnum(ty),
-                })
-            }
-        }
-    }
-
-    fn encoded(
-        &mut self,
-        ty: &'plan TypeRef,
-        codec: &'plan <IntoRust as Direction>::Codec,
-        _shape: <Native as Surface>::BufferShape,
-    ) -> Self::Output {
-        Ok(HandleReturn {
-            ty: Some(KotlinType::type_ref(ty, self.context)?),
-            conversion: HandleReturnConversion::Encoded(codec.read_plan()),
-        })
-    }
-
-    fn handle(
-        &mut self,
-        target: &'plan HandleTarget,
-        _carrier: <Native as Surface>::HandleCarrier,
-        presence: HandlePresence,
-    ) -> Self::Output {
-        match target {
-            HandleTarget::Class(class) => {
-                let handle = ClassHandle::new(*class, presence, self.context)?;
-                Ok(HandleReturn {
-                    ty: Some(handle.ty()?),
-                    conversion: HandleReturnConversion::ClassHandle(handle),
-                })
-            }
-            HandleTarget::Callback(callback) => {
-                let handle = CallbackHandle::new(*callback, presence, self.context)?;
-                Ok(HandleReturn {
-                    ty: Some(handle.ty()?),
-                    conversion: HandleReturnConversion::CallbackHandle(handle),
-                })
-            }
-            HandleTarget::Stream(_) => Err(KotlinHost::unsupported(
-                "callback handle method stream return",
-            )),
-        }
-    }
-
-    fn scalar_option(&mut self, primitive: Primitive) -> Self::Output {
-        Ok(HandleReturn {
-            ty: Some(ScalarOption::new(primitive).ty()?),
-            conversion: HandleReturnConversion::ScalarOption(primitive),
-        })
-    }
-
-    fn direct_vector(&mut self, element: &'plan DirectVectorElementType) -> Self::Output {
-        let vector = DirectVector::from_element(element, self.context)?;
-        Ok(HandleReturn {
-            ty: Some(vector.ty().clone()),
-            conversion: HandleReturnConversion::DirectVector(vector),
-        })
-    }
-
-    fn closure(&mut self, _closure: &'plan ClosureReturn<Native, IntoRust>) -> Self::Output {
-        Err(KotlinHost::unsupported(
-            "callback handle method closure return",
-        ))
-    }
-
-    fn custom(
-        &mut self,
-        id: CustomTypeId,
-        representation: &'plan BindingReturnPlan<Native, IntoRust>,
-    ) -> Self::Output {
-        let returned = representation.render_with(self)?;
-        Ok(HandleReturn {
-            ty: Some(KotlinType::type_ref(&TypeRef::Custom(id), self.context)?),
-            ..returned
-        })
     }
 }
 
@@ -1187,6 +787,14 @@ impl ReturnRender<'_> {
 }
 
 impl ReturnValue {
+    pub fn public_ty(&self) -> Option<&TypeName> {
+        self.public_ty.as_ref()
+    }
+
+    pub fn jvm_ty(&self) -> Option<&TypeName> {
+        self.jvm_ty.as_ref()
+    }
+
     fn completion_success_statements(
         &self,
         call: Expression,
@@ -1216,7 +824,7 @@ impl ReturnValue {
         }
     }
 
-    fn statements(
+    pub fn statements(
         &self,
         call: Expression,
         host: &KotlinHost,
@@ -1224,19 +832,9 @@ impl ReturnValue {
     ) -> Result<Vec<Statement>> {
         match &self.conversion {
             ReturnConversion::Void => Ok(vec![Statement::expression(call)]),
-            ReturnConversion::Direct(DirectValueType::Primitive(primitive)) => {
-                KotlinPrimitive::new(*primitive)
-                    .native_argument(call)
-                    .map(Statement::return_value)
-                    .map(|statement| vec![statement])
+            ReturnConversion::Direct(DirectValueType::Record(_) | DirectValueType::Enum(_)) => {
+                Err(KotlinHost::unsupported("callback method direct return"))
             }
-            ReturnConversion::DirectEnum { repr, .. } => KotlinPrimitive::new(*repr)
-                .native_argument(Expression::property(call, Identifier::parse("value")?))
-                .map(Statement::return_value)
-                .map(|statement| vec![statement]),
-            ReturnConversion::DirectRecord => Ok(vec![Statement::return_value(
-                Record::encode_expression(call)?,
-            )]),
             ReturnConversion::Encoded { codec, source_name } => {
                 let result = source_name.generated("result")?;
                 let bytes = source_name.generated("bytes")?;
@@ -1256,22 +854,13 @@ impl ReturnValue {
                     )))
                     .collect())
             }
-            ReturnConversion::ScalarOption(primitive) => Ok(vec![Statement::return_value(
-                ScalarOption::new(*primitive).argument(call)?,
-            )]),
-            ReturnConversion::DirectVector(vector) => Ok(vec![Statement::return_value(
-                vector.byte_array_expression(call)?,
-            )]),
-            ReturnConversion::ClassHandle(handle) => handle
-                .parameter_argument(call)
-                .map(Statement::return_value)
-                .map(|statement| vec![statement]),
-            ReturnConversion::CallbackHandle(handle) => handle
-                .parameter_argument(call)
-                .map(Statement::return_value)
-                .map(|statement| vec![statement]),
-            ReturnConversion::Direct(_) => {
-                Err(KotlinHost::unsupported("callback method direct return"))
+            _ => {
+                let (setup, payload, cleanup) = self.success_value(call, host, context)?;
+                Ok(setup
+                    .into_iter()
+                    .chain(std::iter::once(Statement::return_value(payload)))
+                    .chain(cleanup)
+                    .collect())
             }
         }
     }
@@ -1322,6 +911,26 @@ impl ReturnValue {
 }
 
 impl FallibleReturn<'_> {
+    fn throw_buffer(
+        &self,
+        call: Expression,
+        error: Identifier,
+        payload: Expression,
+        catch_type: TypeName,
+        host: &KotlinHost,
+        context: &RenderContext<Native>,
+    ) -> Result<Expression> {
+        let bytes = self.error_expression(payload, host, context)?;
+        Ok(call.try_catch(
+            error,
+            catch_type,
+            Expression::throwing(Expression::construct(
+                TypeName::new("BoltFfiErrorBufferException"),
+                [bytes].into_iter().collect::<ArgumentList>(),
+            )),
+        ))
+    }
+
     fn catch_type(&self, host: &KotlinHost, context: &RenderContext<Native>) -> Result<TypeName> {
         match self.error_ty {
             TypeRef::Record(record) => Record::type_name_from_id(*record, context)
@@ -1378,87 +987,5 @@ impl FallibleReturn<'_> {
                 .collect(),
             Expression::identifier(bytes),
         ))
-    }
-}
-
-impl HandleReturn {
-    fn statements(
-        &self,
-        call: Expression,
-        host: &KotlinHost,
-        context: &RenderContext<Native>,
-    ) -> Result<Vec<Statement>> {
-        self.value_statements(call, host, context).map(|body| {
-            if self.ty.is_some() {
-                Statement::with_return_value(body)
-            } else {
-                body
-            }
-        })
-    }
-
-    fn value_statements(
-        &self,
-        call: Expression,
-        host: &KotlinHost,
-        context: &RenderContext<Native>,
-    ) -> Result<Vec<Statement>> {
-        match &self.conversion {
-            HandleReturnConversion::Void => Ok(vec![Statement::expression(call)]),
-            HandleReturnConversion::Direct(primitive) => Ok(vec![
-                KotlinPrimitive::new(*primitive)
-                    .public_return(call)
-                    .map(Statement::expression)?,
-            ]),
-            HandleReturnConversion::DirectRecord(record) => {
-                let result = Identifier::parse("__boltffi_result")?;
-                let payload = call.or_else(Expression::throw_illegal_state(Literal::string(
-                    "null buffer returned",
-                )));
-                Ok(vec![
-                    Statement::value(result.clone(), payload),
-                    Statement::expression(Record::decode_expression(
-                        record.clone(),
-                        Expression::identifier(result),
-                    )?),
-                ])
-            }
-            HandleReturnConversion::DirectEnum(ty) => {
-                Ok(vec![Statement::expression(Expression::call(
-                    ty.clone(),
-                    Identifier::parse("fromValue")?,
-                    [call].into_iter().collect::<ArgumentList>(),
-                ))])
-            }
-            HandleReturnConversion::DirectVector(vector) => vector.value_statements(call),
-            HandleReturnConversion::Encoded(codec) => {
-                let result = Identifier::parse("__boltffi_result")?;
-                let reader = Identifier::parse("__boltffi_reader")?;
-                let payload = call.or_else(Expression::throw_illegal_state(Literal::string(
-                    "null buffer returned",
-                )));
-                let value = codec
-                    .render_with(&mut Reader::new(reader.clone(), host, context))?
-                    .into_expression();
-                Ok(vec![
-                    Statement::value(result.clone(), payload),
-                    Statement::value(
-                        reader,
-                        Expression::construct(
-                            TypeName::new("WireReader"),
-                            [Expression::identifier(result)]
-                                .into_iter()
-                                .collect::<ArgumentList>(),
-                        ),
-                    ),
-                    Statement::expression(value),
-                ])
-            }
-            HandleReturnConversion::ClassHandle(handle) => handle.value_statements(call),
-            HandleReturnConversion::CallbackHandle(handle) => handle.value_statements(call),
-            HandleReturnConversion::ScalarOption(primitive) => Ok(vec![Statement::expression(
-                ScalarOption::new(*primitive).value(call)?,
-            )]),
-        }
     }
 }

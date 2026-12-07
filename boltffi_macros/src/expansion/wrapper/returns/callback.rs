@@ -74,14 +74,14 @@ impl<'expansion, 'lowered, S: SurfaceLower> Input<'expansion, 'lowered, S> {
 
 impl Input<'_, '_, Native> {
     pub fn render(self) -> Result<TokenStream, Error> {
-        let carrier = wrapper::handle::CarrierTokens::native(self.carrier)?;
+        let carrier = wrapper::handle::CarrierTokens::native(self.carrier);
         self.handed_out(carrier.zero(), |handle| handle)
     }
 }
 
 impl Input<'_, '_, Wasm32> {
     pub fn render(self) -> Result<TokenStream, Error> {
-        let carrier = wrapper::handle::CarrierTokens::wasm32(self.carrier)?;
+        let carrier = wrapper::handle::CarrierTokens::wasm32(self.carrier);
         self.handed_out(carrier.zero(), |handle| quote! { #handle.handle() as u32 })
     }
 }

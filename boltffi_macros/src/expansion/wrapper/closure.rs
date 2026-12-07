@@ -1,8 +1,5 @@
 use boltffi_ast::{FnSig, ReturnDef};
-use boltffi_binding::{
-    ClosureForm, ExportedCallable, HandlePresence, IncomingParam, IntoRust, Native, ParamPlan,
-    ReturnPlan, Wasm32,
-};
+use boltffi_binding::{ClosureForm, Crossing, Native, Receive, Signature as Callable, Wasm32};
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 use syn::{Ident, Type};
@@ -11,12 +8,11 @@ use crate::expansion::{
     error::Error,
     rust_api,
     wrapper::{
-        self,
-        export::ExportSurface,
-        names,
+        self, names,
         param::{Parameters, Retention},
         projection::TypeCrossing,
-        returns::ReturnCrossing,
+        returns::{InvokeReturn, ReturnCrossing},
+        target::Target,
     },
 };
 
@@ -53,7 +49,7 @@ impl Signature {
 }
 
 pub struct Invoke<'lowered, S: boltffi_binding::SurfaceLower> {
-    callable: &'lowered ExportedCallable<S>,
+    callable: &'lowered Callable<S>,
     source: &'lowered FnSig,
     signature: &'lowered Signature,
 }
@@ -95,29 +91,7 @@ pub struct RustClosure<'source> {
 }
 
 impl<'source> RustClosure<'source> {
-    pub fn new(
-        source: &'source rust_api::Closure,
-        form: ClosureForm,
-        presence: HandlePresence,
-    ) -> Result<Self, Error> {
-        let matches_binding = source.function() == form
-            && matches!(
-                (presence, source.form()),
-                (
-                    HandlePresence::Required,
-                    rust_api::ClosureSourceForm::ImplTrait
-                        | rust_api::ClosureSourceForm::BoxedDyn
-                        | rust_api::ClosureSourceForm::FunctionPointer
-                ) | (
-                    HandlePresence::Nullable,
-                    rust_api::ClosureSourceForm::NullableBoxedDyn
-                )
-            );
-        if !matches_binding {
-            return Err(Error::SourceSyntaxMismatch(
-                "source closure form does not match binding closure",
-            ));
-        }
+    pub fn new(source: &'source rust_api::Closure, form: ClosureForm) -> Result<Self, Error> {
         Ok(Self {
             source,
             form,
@@ -127,11 +101,11 @@ impl<'source> RustClosure<'source> {
 
     pub fn native_exports(
         &self,
-        invoke: &ExportedCallable<Native>,
+        invoke: &Callable<Native>,
         call: &Ident,
         release: &Ident,
     ) -> Result<(TokenStream, NativeCarrier), Error> {
-        let invoke = Invoke::new(invoke, self.source.signature(), &self.signature)?;
+        let invoke = Invoke::new(invoke, self.source.signature(), &self.signature);
         let returned = invoke.return_tokens()?;
         let Parameters {
             items,
@@ -173,11 +147,11 @@ impl<'source> RustClosure<'source> {
 
     pub fn wasm_exports(
         &self,
-        invoke: &ExportedCallable<Wasm32>,
+        invoke: &Callable<Wasm32>,
         call: &Ident,
         release: &Ident,
     ) -> Result<TokenStream, Error> {
-        let invoke = Invoke::new(invoke, self.source.signature(), &self.signature)?;
+        let invoke = Invoke::new(invoke, self.source.signature(), &self.signature);
         let returned = invoke.return_tokens()?;
         let Parameters {
             items,
@@ -286,24 +260,19 @@ impl<'source> RustClosure<'source> {
 
 impl<'lowered, S: boltffi_binding::SurfaceLower> Invoke<'lowered, S> {
     pub fn new(
-        callable: &'lowered ExportedCallable<S>,
+        callable: &'lowered Callable<S>,
         source: &'lowered FnSig,
         signature: &'lowered Signature,
-    ) -> Result<Self, Error> {
-        if callable.params().len() != source.parameters.len() {
-            return Err(Error::SourceSyntaxMismatch(
-                "source closure parameter count does not match binding invoke parameter count",
-            ));
-        }
-        Ok(Self {
+    ) -> Self {
+        Self {
             callable,
             source,
             signature,
-        })
+        }
     }
 }
 
-impl<'lowered, S: ExportSurface> Invoke<'lowered, S> {
+impl<'lowered, S: Target> Invoke<'lowered, S> {
     pub fn parameters(&self, failure: &TokenStream) -> Result<Parameters, Error> {
         self.callable
             .params()
@@ -313,15 +282,17 @@ impl<'lowered, S: ExportSurface> Invoke<'lowered, S> {
             .enumerate()
             .map(|(index, ((param, source), rust_type))| {
                 let argument = names::indexed("arg", index);
-                let parameter = match param.payload() {
-                    IncomingParam::Value(plan) => Self::value(plan, argument, rust_type, failure)?,
-                    IncomingParam::Closure(closure) => {
+                let parameter = match param.crossing() {
+                    Crossing::Closure(closure) => {
                         S::closure_param(wrapper::param::closure::Input::new(
                             closure,
-                            rust_api::Closure::new(source, closure.presence())?,
+                            rust_api::Closure::new(source)?,
                             argument,
                             failure.clone(),
                         ))?
+                    }
+                    crossing => {
+                        Self::value(crossing, param.receive(), argument, rust_type, failure)?
                     }
                 };
                 match parameter.writebacks.is_empty() {
@@ -335,23 +306,25 @@ impl<'lowered, S: ExportSurface> Invoke<'lowered, S> {
     }
 
     fn value(
-        plan: &ParamPlan<S, IntoRust>,
+        crossing: &Crossing<S>,
+        receive: Receive,
         argument: Ident,
         rust_type: &Type,
         failure: &TokenStream,
     ) -> Result<Parameters, Error> {
-        let receive = match plan {
-            ParamPlan::Direct { receive, .. } => *receive,
-            ParamPlan::Encoded { codec, receive, .. } => {
-                wrapper::encoded::require_runtime_wire(codec.root())?;
-                *receive
+        let receive = match crossing {
+            Crossing::Direct(_) => receive,
+            Crossing::Encoded(encoded) => {
+                wrapper::encoded::require_runtime_wire(encoded.write().root())?;
+                receive
             }
-            ParamPlan::Custom { representation, .. } => {
-                return Self::value(representation, argument, rust_type, failure);
+            Crossing::Custom { representation, .. } => {
+                return Self::value(representation, receive, argument, rust_type, failure);
             }
-            ParamPlan::Handle { .. }
-            | ParamPlan::ScalarOption { .. }
-            | ParamPlan::DirectVec { .. } => {
+            Crossing::Handle { .. }
+            | Crossing::ScalarOption { .. }
+            | Crossing::DirectVec { .. }
+            | Crossing::Closure(_) => {
                 return Err(Error::UnsupportedExpansion(
                     "rust closure invoke parameter shape",
                 ));
@@ -367,58 +340,11 @@ impl<'lowered, S: ExportSurface> Invoke<'lowered, S> {
     }
 
     pub fn return_tokens(&self) -> Result<InvokeReturn, Error> {
-        if matches!(self.callable.returns().plan(), ReturnPlan::Void)
-            != matches!(self.source.returns, ReturnDef::Void)
-        {
-            return Err(Error::SourceSyntaxMismatch(
-                "source closure invoke return does not match binding return plan",
-            ));
-        }
         ReturnCrossing::of_value(
             self.callable.returns(),
             self.callable.error(),
             rust_api::Return::new(&self.source.returns),
         )
-        .map(|returned| InvokeReturn { returned })
-    }
-}
-
-pub struct InvokeReturn {
-    returned: Option<ReturnCrossing>,
-}
-
-impl InvokeReturn {
-    pub fn return_type(&self) -> TokenStream {
-        match &self.returned {
-            Some(returned) => {
-                let slot = returned.slot();
-                quote! { -> #slot }
-            }
-            None => TokenStream::new(),
-        }
-    }
-
-    pub fn body(&self, call: TokenStream) -> TokenStream {
-        match &self.returned {
-            Some(returned) => {
-                let bound = returned.bind(&call);
-                let sent = returned.sent();
-                quote! {
-                    #bound
-                    #sent
-                }
-            }
-            None => quote! { #call; },
-        }
-    }
-
-    pub fn failure(&self) -> TokenStream {
-        match &self.returned {
-            Some(returned) => {
-                let rejected = returned.rejected();
-                quote! { return #rejected; }
-            }
-            None => quote! { return; },
-        }
+        .map(InvokeReturn::new)
     }
 }

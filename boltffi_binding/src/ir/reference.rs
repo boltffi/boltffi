@@ -1,15 +1,12 @@
 use std::{collections::BTreeSet, fmt};
 
 use crate::{
-    BinderId, BuiltinType, ByteSize, CallbackId, ClassId, ClosureReturn, CodecPlan, CodecRead,
-    CodecWrite, ConstantDecl, ConstantOwner, ConstantValueDecl, CustomTypeDecl, CustomTypeId,
-    DataVariantPayload, Decl, DeclarationId, DeclarationRef, DirectValueType,
-    DirectVectorElementType, ElementCount, EnumDecl, EnumId, ErrorChannel, ExportedCallable,
-    FieldKey, HandlePresence, HandleTarget, ImportedCallable, IncomingParam, InitializerDecl,
-    IntoRust, IntrinsicOp, MapKind, Op, OpRender, OutOfRust, OutgoingParam, ParamPlan,
-    ParamPlanRender, Primitive, ReadPlan, Receive, RecordDecl, RecordId, ReturnPlan,
-    ReturnPlanRender, ReturnTypeRef, StreamDecl, StreamId, StreamItemPlanRender, Surface, TypeRef,
-    TypeRefRender, ValueRef, WritePlan,
+    BuiltinType, ByteSize, CallbackId, ClassId, CodecPlan, CodecRead, ConstantDecl, ConstantOwner,
+    ConstantValueDecl, Crossing, CustomTypeDecl, CustomTypeId, DataVariantPayload, Decl,
+    DeclarationId, DeclarationRef, DirectValueType, DirectVectorElementType, Encoded, EnumDecl,
+    EnumId, HandleTarget, InitializerDecl, MapKind, Primitive, ReadPlan, RecordDecl, RecordId,
+    ReturnTypeRef, Signature, StreamDecl, StreamId, StreamItemPlanRender, Surface, TypeRef,
+    TypeRefRender,
 };
 
 /// The declaration form required by an IR reference.
@@ -156,10 +153,10 @@ impl DeclarationReferences {
         references.insert_declaration_shape(DeclarationRef::from(declaration));
         declaration
             .exported_callables()
-            .for_each(|callable| references.insert_exported_callable(callable));
+            .for_each(|callable| references.insert_signature(callable));
         declaration
             .imported_callables()
-            .for_each(|callable| references.insert_imported_callable(callable));
+            .for_each(|callable| references.insert_signature(callable));
         references
     }
 
@@ -242,50 +239,39 @@ impl DeclarationReferences {
         });
     }
 
-    fn insert_exported_callable<S: Surface>(&mut self, callable: &ExportedCallable<S>) {
-        callable
+    fn insert_signature<S: Surface>(&mut self, signature: &Signature<S>) {
+        signature
             .params()
             .iter()
-            .for_each(|parameter| match parameter.payload() {
-                IncomingParam::Value(plan) => self.insert_incoming_param(plan),
-                IncomingParam::Closure(closure) => self.insert_imported_callable(closure.invoke()),
-            });
-        self.insert_outgoing_return(callable.returns().plan());
-        if let ErrorChannel::Encoded { ty, codec, .. } = callable.error().channel() {
-            self.insert_type(ty);
-            self.insert_read_plan(codec);
+            .for_each(|param| self.insert_crossing(param.crossing()));
+        signature
+            .returns()
+            .into_iter()
+            .for_each(|crossing| self.insert_crossing(crossing));
+        signature
+            .error()
+            .into_iter()
+            .for_each(|encoded| self.insert_encoded(encoded));
+    }
+
+    fn insert_crossing<S: Surface>(&mut self, crossing: &Crossing<S>) {
+        match crossing {
+            Crossing::Direct(ty) => self.insert_direct_value(ty),
+            Crossing::Encoded(encoded) => self.insert_encoded(encoded),
+            Crossing::Handle { target, .. } => self.insert_handle(target),
+            Crossing::ScalarOption { .. } => {}
+            Crossing::DirectVec { element, .. } => self.insert_direct_vector(element),
+            Crossing::Closure(closure) => self.insert_signature(closure.invoke()),
+            Crossing::Custom { id, representation } => {
+                self.insert_type(&TypeRef::Custom(*id));
+                self.insert_crossing(representation);
+            }
         }
     }
 
-    fn insert_imported_callable<S: Surface>(&mut self, callable: &ImportedCallable<S>) {
-        callable
-            .params()
-            .iter()
-            .for_each(|parameter| match parameter.payload() {
-                OutgoingParam::Value(plan) => self.insert_outgoing_param(plan),
-                OutgoingParam::Closure(closure) => self.insert_exported_callable(closure.invoke()),
-            });
-        self.insert_incoming_return(callable.returns().plan());
-        if let ErrorChannel::Encoded { ty, codec, .. } = callable.error().channel() {
-            self.insert_type(ty);
-            self.insert_write_plan(codec);
-        }
-    }
-
-    fn insert_incoming_param<S: Surface>(&mut self, plan: &ParamPlan<S, IntoRust>) {
-        plan.render_with(self);
-    }
-
-    fn insert_outgoing_param<S: Surface>(&mut self, plan: &ParamPlan<S, OutOfRust>) {
-        plan.render_with(self);
-    }
-
-    fn insert_outgoing_return<S: Surface>(&mut self, plan: &ReturnPlan<S, OutOfRust>) {
-        plan.render_with(self);
-    }
-
-    fn insert_incoming_return<S: Surface>(&mut self, plan: &ReturnPlan<S, IntoRust>) {
-        plan.render_with(self);
+    fn insert_encoded<S: Surface>(&mut self, encoded: &Encoded<S>) {
+        self.insert_type(encoded.ty());
+        self.insert_read_plan(encoded.read());
     }
 
     fn insert_return_type(&mut self, returns: &ReturnTypeRef) {
@@ -296,19 +282,10 @@ impl DeclarationReferences {
 
     fn insert_codec_plan(&mut self, plan: &CodecPlan) {
         self.insert_read_plan(plan.read());
-        self.insert_write_plan(plan.write());
     }
 
     fn insert_read_plan(&mut self, plan: &ReadPlan) {
         plan.render_with(self);
-    }
-
-    fn insert_write_plan(&mut self, plan: &WritePlan) {
-        plan.render_with(self);
-    }
-
-    fn insert_op<T>(&mut self, operation: &Op<T>) {
-        operation.render_with(self);
     }
 
     fn insert_type(&mut self, ty: &TypeRef) {
@@ -386,30 +363,6 @@ impl TypeRefRender for DeclarationReferences {
     fn map(&mut self, _: Self::Output, _: Self::Output) {}
 }
 
-impl OpRender for DeclarationReferences {
-    type Expr = ();
-
-    fn value(&mut self, _: &ValueRef) {}
-
-    fn byte_count(&mut self, _: u64) {}
-
-    fn integer(&mut self, _: i128) {}
-
-    fn add(&mut self, _: Self::Expr, _: Self::Expr) {}
-
-    fn mul(&mut self, _: Self::Expr, _: Self::Expr) {}
-
-    fn eq(&mut self, _: Self::Expr, _: Self::Expr) {}
-
-    fn field(&mut self, _: Self::Expr, _: &FieldKey) {}
-
-    fn intrinsic(&mut self, _: IntrinsicOp, _: Vec<Self::Expr>) {}
-
-    fn size_of(&mut self, ty: &DirectValueType) {
-        self.insert_direct_value(ty);
-    }
-}
-
 impl CodecRead for DeclarationReferences {
     type Expr = ();
 
@@ -453,270 +406,13 @@ impl CodecRead for DeclarationReferences {
 
     fn optional(&mut self, _: Self::Expr) {}
 
-    fn sequence(&mut self, len: &Op<ElementCount>, _: Self::Expr) {
-        self.insert_op(len);
-    }
+    fn sequence(&mut self, _: Self::Expr) {}
 
     fn tuple(&mut self, _: Vec<Self::Expr>) {}
 
     fn result(&mut self, _: Self::Expr, _: Self::Expr) {}
 
     fn map(&mut self, _: MapKind, _: Self::Expr, _: Self::Expr) {}
-}
-
-impl CodecWrite for DeclarationReferences {
-    type Stmt = ();
-
-    fn primitive(&mut self, _: Primitive, _: &ValueRef) -> Vec<Self::Stmt> {
-        Vec::new()
-    }
-
-    fn string(&mut self, _: &ValueRef) -> Vec<Self::Stmt> {
-        Vec::new()
-    }
-
-    fn interned_string(&mut self, _: &[String], _: &ValueRef) -> Vec<Self::Stmt> {
-        Vec::new()
-    }
-
-    fn bytes(&mut self, _: &ValueRef) -> Vec<Self::Stmt> {
-        Vec::new()
-    }
-
-    fn direct_record(&mut self, id: RecordId, _: &ValueRef) -> Vec<Self::Stmt> {
-        self.insert(DeclarationReference::direct_record(id));
-        Vec::new()
-    }
-
-    fn encoded_record(&mut self, id: RecordId, _: &ValueRef) -> Vec<Self::Stmt> {
-        self.insert(DeclarationReference::encoded_record(id));
-        Vec::new()
-    }
-
-    fn c_style_enum(&mut self, id: EnumId, _: &ValueRef) -> Vec<Self::Stmt> {
-        self.insert(DeclarationReference::c_style_enum(id));
-        Vec::new()
-    }
-
-    fn data_enum(&mut self, id: EnumId, _: &ValueRef) -> Vec<Self::Stmt> {
-        self.insert(DeclarationReference::data_enum(id));
-        Vec::new()
-    }
-
-    fn class_handle(&mut self, id: ClassId, _: &ValueRef) -> Vec<Self::Stmt> {
-        self.insert(DeclarationReference::class(id));
-        Vec::new()
-    }
-
-    fn callback_handle(&mut self, id: CallbackId, _: &ValueRef) -> Vec<Self::Stmt> {
-        self.insert(DeclarationReference::callback(id));
-        Vec::new()
-    }
-
-    fn custom<F>(
-        &mut self,
-        id: CustomTypeId,
-        value: &ValueRef,
-        representation: F,
-    ) -> Vec<Self::Stmt>
-    where
-        F: FnOnce(&mut Self, &ValueRef) -> Vec<Self::Stmt>,
-    {
-        self.insert(DeclarationReference::custom_type(id));
-        representation(self, value)
-    }
-
-    fn builtin(&mut self, _: BuiltinType, _: &ValueRef) -> Vec<Self::Stmt> {
-        Vec::new()
-    }
-
-    fn optional(&mut self, _: &ValueRef, _: BinderId, _: Vec<Self::Stmt>) -> Vec<Self::Stmt> {
-        Vec::new()
-    }
-
-    fn sequence(
-        &mut self,
-        _: &ValueRef,
-        len: &Op<ElementCount>,
-        _: BinderId,
-        _: Vec<Self::Stmt>,
-    ) -> Vec<Self::Stmt> {
-        self.insert_op(len);
-        Vec::new()
-    }
-
-    fn tuple(&mut self, _: &ValueRef, _: Vec<Vec<Self::Stmt>>) -> Vec<Self::Stmt> {
-        Vec::new()
-    }
-
-    fn result(
-        &mut self,
-        _: &ValueRef,
-        _: BinderId,
-        _: Vec<Self::Stmt>,
-        _: Vec<Self::Stmt>,
-    ) -> Vec<Self::Stmt> {
-        Vec::new()
-    }
-
-    fn map(
-        &mut self,
-        _: MapKind,
-        _: &ValueRef,
-        _: BinderId,
-        _: Vec<Self::Stmt>,
-        _: BinderId,
-        _: Vec<Self::Stmt>,
-    ) -> Vec<Self::Stmt> {
-        Vec::new()
-    }
-}
-
-impl<'plan, S: Surface> ParamPlanRender<'plan, S, IntoRust> for DeclarationReferences {
-    type Output = ();
-
-    fn direct(&mut self, ty: &'plan DirectValueType, _: Receive) {
-        self.insert_direct_value(ty);
-    }
-
-    fn encoded(
-        &mut self,
-        ty: &'plan TypeRef,
-        codec: &'plan WritePlan,
-        _: S::BufferShape,
-        _: Receive,
-    ) {
-        self.insert_type(ty);
-        self.insert_write_plan(codec);
-    }
-
-    fn handle(
-        &mut self,
-        target: &'plan HandleTarget,
-        _: S::HandleCarrier,
-        _: HandlePresence,
-        _: Receive,
-    ) {
-        self.insert_handle(target);
-    }
-
-    fn scalar_option(&mut self, _: Primitive) {}
-
-    fn direct_vector(
-        &mut self,
-        element: &'plan DirectVectorElementType,
-        _: S::BufferShape,
-        _: Receive,
-    ) {
-        self.insert_direct_vector(element);
-    }
-
-    fn custom(&mut self, id: CustomTypeId, representation: &'plan ParamPlan<S, IntoRust>) {
-        self.insert_type(&TypeRef::Custom(id));
-        representation.render_with(self);
-    }
-}
-
-impl<'plan, S: Surface> ParamPlanRender<'plan, S, OutOfRust> for DeclarationReferences {
-    type Output = ();
-
-    fn direct(&mut self, ty: &'plan DirectValueType, _: ()) {
-        self.insert_direct_value(ty);
-    }
-
-    fn encoded(&mut self, ty: &'plan TypeRef, codec: &'plan ReadPlan, _: S::BufferShape, _: ()) {
-        self.insert_type(ty);
-        self.insert_read_plan(codec);
-    }
-
-    fn handle(
-        &mut self,
-        target: &'plan HandleTarget,
-        _: S::HandleCarrier,
-        _: HandlePresence,
-        _: (),
-    ) {
-        self.insert_handle(target);
-    }
-
-    fn scalar_option(&mut self, _: Primitive) {}
-
-    fn direct_vector(&mut self, element: &'plan DirectVectorElementType, _: S::BufferShape, _: ()) {
-        self.insert_direct_vector(element);
-    }
-
-    fn custom(&mut self, id: CustomTypeId, representation: &'plan ParamPlan<S, OutOfRust>) {
-        self.insert_type(&TypeRef::Custom(id));
-        representation.render_with(self);
-    }
-}
-
-impl<'plan, S: Surface> ReturnPlanRender<'plan, S, IntoRust> for DeclarationReferences {
-    type Output = ();
-
-    fn void(&mut self) {}
-
-    fn direct(&mut self, ty: &'plan DirectValueType) {
-        self.insert_direct_value(ty);
-    }
-
-    fn encoded(&mut self, ty: &'plan TypeRef, codec: &'plan WritePlan, _: S::BufferShape) {
-        self.insert_type(ty);
-        self.insert_write_plan(codec);
-    }
-
-    fn handle(&mut self, target: &'plan HandleTarget, _: S::HandleCarrier, _: HandlePresence) {
-        self.insert_handle(target);
-    }
-
-    fn scalar_option(&mut self, _: Primitive) {}
-
-    fn direct_vector(&mut self, element: &'plan DirectVectorElementType) {
-        self.insert_direct_vector(element);
-    }
-
-    fn closure(&mut self, closure: &'plan ClosureReturn<S, IntoRust>) {
-        self.insert_imported_callable(closure.invoke());
-    }
-
-    fn custom(&mut self, id: CustomTypeId, representation: &'plan ReturnPlan<S, IntoRust>) {
-        self.insert_type(&TypeRef::Custom(id));
-        representation.render_with(self);
-    }
-}
-
-impl<'plan, S: Surface> ReturnPlanRender<'plan, S, OutOfRust> for DeclarationReferences {
-    type Output = ();
-
-    fn void(&mut self) {}
-
-    fn direct(&mut self, ty: &'plan DirectValueType) {
-        self.insert_direct_value(ty);
-    }
-
-    fn encoded(&mut self, ty: &'plan TypeRef, codec: &'plan ReadPlan, _: S::BufferShape) {
-        self.insert_type(ty);
-        self.insert_read_plan(codec);
-    }
-
-    fn handle(&mut self, target: &'plan HandleTarget, _: S::HandleCarrier, _: HandlePresence) {
-        self.insert_handle(target);
-    }
-
-    fn scalar_option(&mut self, _: Primitive) {}
-
-    fn direct_vector(&mut self, element: &'plan DirectVectorElementType) {
-        self.insert_direct_vector(element);
-    }
-
-    fn closure(&mut self, closure: &'plan ClosureReturn<S, OutOfRust>) {
-        self.insert_exported_callable(closure.invoke());
-    }
-
-    fn custom(&mut self, id: CustomTypeId, representation: &'plan ReturnPlan<S, OutOfRust>) {
-        self.insert_type(&TypeRef::Custom(id));
-        representation.render_with(self);
-    }
 }
 
 impl<'plan, S: Surface> StreamItemPlanRender<'plan, S> for DeclarationReferences {
@@ -737,11 +433,10 @@ mod tests {
     use std::collections::BTreeSet;
 
     use boltffi_ast::PackageInfo;
-    use serde_json::json;
 
     use crate::{
         Bindings, CallbackId, ClassId, CodecNode, CustomTypeId, DeclarationId, DeclarationRef,
-        ElementCount, EnumId, Native, Op, ReadPlan, RecordId, TypeRef, lower,
+        EnumId, Native, ReadPlan, RecordId, TypeRef, lower,
     };
 
     use super::{DeclarationReference, DeclarationReferences, DeclarationShape};
@@ -749,7 +444,6 @@ mod tests {
     #[test]
     fn collects_nested_type_and_codec_references() {
         let record = RecordId::from_raw(1);
-        let sized_record = RecordId::from_raw(2);
         let enumeration = EnumId::from_raw(3);
         let class = ClassId::from_raw(4);
         let callback = CallbackId::from_raw(5);
@@ -766,16 +460,7 @@ mod tests {
             }),
         });
         references.insert_type(&TypeRef::Custom(custom_type));
-        let size: Op<ElementCount> = serde_json::from_value(json!({
-            "node": {
-                "SizeOf": {
-                    "Record": sized_record.raw()
-                }
-            }
-        }))
-        .expect("size operation");
         references.insert_read_plan(&ReadPlan::new(CodecNode::Sequence {
-            len: size,
             element: Box::new(CodecNode::Custom {
                 id: custom_type,
                 representation: Box::new(CodecNode::DirectRecord(record)),
@@ -787,7 +472,6 @@ mod tests {
             BTreeSet::from([
                 DeclarationReference::record(record),
                 DeclarationReference::direct_record(record),
-                DeclarationReference::direct_record(sized_record),
                 DeclarationReference::enumeration(enumeration),
                 DeclarationReference::class(class),
                 DeclarationReference::callback(callback),

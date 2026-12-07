@@ -1,10 +1,10 @@
-{% for completion in method.completions %}
-    {{ completion.callback }}({{ completion.failure_arguments }});
+{% for completion in method.completions() %}
+    {{ completion.callback() }}({{ completion.failure_arguments() }});
 {% endfor -%}
-{% if let Some(fallible) = method.fallible %}
+{% if let Some(fallible) = method.fallible() %}
     return ({{ fallible }}){ .outcome = 1, .error = callback_error };
-{%- else if method.returns_void %}
+{%- else if let JvmMethodReturn::Void { .. } = method.returns() %}
     return;
 {%- else %}
-    return {{ method.failure_value }};
+    return {{ method.returns().failure_value() }};
 {%- endif %}

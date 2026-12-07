@@ -92,7 +92,7 @@ struct MethodPlan {
 
 impl Method {
     pub fn from_declaration(
-        source: &ImportedMethodDecl<Native, VTableSlot>,
+        source: &MethodDecl<Native, VTableSlot>,
         method: &JniCallbackMethod,
         bridge: &JniBridgeContract,
         version: JavaVersion,
@@ -104,11 +104,11 @@ impl Method {
             ));
         }
         let completion = match source.callable().execution() {
-            ExecutionDecl::Synchronous(_) => None,
-            ExecutionDecl::Asynchronous(native::AsyncProtocol::CallbackCompletion) => {
+            None => None,
+            Some(native::AsyncProtocol::CallbackCompletion) => {
                 Some(Completion::from_method(method, bridge, version)?)
             }
-            ExecutionDecl::Asynchronous(_) => {
+            Some(_) => {
                 return Err(JavaHost::unsupported("asynchronous callback protocol"));
             }
         };
@@ -128,7 +128,7 @@ impl Method {
     }
 
     pub fn from_closure(
-        closure: &IrClosureParameter<Native, IntoRust>,
+        closure: &IrClosure<Native>,
         registration: &ClosureRegistration,
         version: JavaVersion,
         context: &RenderContext<Native>,
@@ -138,7 +138,7 @@ impl Method {
                 "closure signature matches the JNI registration",
             ));
         }
-        if !matches!(closure.invoke().execution(), ExecutionDecl::Synchronous(_)) {
+        if closure.invoke().is_async() {
             return Err(JavaHost::unsupported("asynchronous closure invocation"));
         }
         Self::build(
@@ -157,7 +157,7 @@ impl Method {
     }
 
     fn build(
-        callable: &CallableDecl<Native, ForeignBody>,
+        callable: &Signature<Native>,
         plan: MethodPlan,
         version: JavaVersion,
         context: &RenderContext<Native>,
@@ -170,7 +170,7 @@ impl Method {
             doc,
             completion,
         } = plan;
-        let fallible = FallibleReturn::from_channel(source.clone(), callable.error().channel())?;
+        let fallible = FallibleReturn::from_error(source.clone(), callable.error());
         let mut parameters = callable
             .params()
             .iter()
@@ -192,14 +192,12 @@ impl Method {
                     Ok::<_, Error>(())
                 })?;
         }
-        let returned = callable
-            .returns()
-            .plan()
-            .render_with(&mut InvocationReturnRender {
-                source,
-                version,
-                context,
-            })?;
+        let returned = InvocationReturnRender {
+            source,
+            version,
+            context,
+        }
+        .returns(callable.returns())?;
         let implementation = Expression::identifier(Identifier::known("implementation"));
         let call = implementation.call(
             name.clone(),
@@ -384,33 +382,40 @@ impl AsyncBody {
 
 impl InvocationParameter {
     fn from_declaration(
-        parameter: &ParamDecl<Native, OutOfRust>,
+        parameter: &Param<Native>,
         version: JavaVersion,
         context: &RenderContext<Native>,
     ) -> Result<Self> {
         let source = Name::new(parameter.name());
         let name = source.parameter(version)?;
-        let plan = parameter
-            .payload()
-            .as_value()
-            .ok_or(JavaHost::unsupported("callback closure parameter"))?;
-        plan.render_with(&mut InvocationParameterRender {
+        InvocationParameterRender {
             source,
             name,
             version,
             context,
-        })
+        }
+        .crossing(parameter.crossing())
     }
 }
 
-impl<'plan> ParamPlanRender<'plan, Native, OutOfRust> for InvocationParameterRender<'_> {
-    type Output = Result<InvocationParameter>;
+impl InvocationParameterRender<'_> {
+    fn crossing(&mut self, crossing: &Crossing<Native>) -> Result<InvocationParameter> {
+        match crossing {
+            Crossing::Direct(ty) => self.direct(ty),
+            Crossing::Encoded(encoded) => self.encoded(encoded.ty(), encoded.read()),
+            Crossing::Handle {
+                target,
+                carrier,
+                presence,
+            } => self.handle(target, *carrier, *presence),
+            Crossing::ScalarOption { primitive, .. } => self.scalar_option(*primitive),
+            Crossing::DirectVec { element, .. } => self.direct_vector(element),
+            Crossing::Closure(_) => Err(JavaHost::unsupported("callback closure parameter")),
+            Crossing::Custom { representation, .. } => self.crossing(representation),
+        }
+    }
 
-    fn direct(
-        &mut self,
-        ty: &'plan DirectValueType,
-        _: <OutOfRust as Direction>::Receive,
-    ) -> Self::Output {
+    fn direct(&mut self, ty: &DirectValueType) -> Result<InvocationParameter> {
         let value = Expression::identifier(self.name.clone());
         match ty {
             DirectValueType::Primitive(primitive) => {
@@ -469,13 +474,7 @@ impl<'plan> ParamPlanRender<'plan, Native, OutOfRust> for InvocationParameterRen
         }
     }
 
-    fn encoded(
-        &mut self,
-        ty: &'plan TypeRef,
-        codec: &'plan <OutOfRust as Direction>::Codec,
-        _: native::BufferShape,
-        _: <OutOfRust as Direction>::Receive,
-    ) -> Self::Output {
+    fn encoded(&mut self, ty: &TypeRef, codec: &ReadPlan) -> Result<InvocationParameter> {
         let reader = self.source.generated("reader", self.version)?;
         let decoded = self.source.generated("value", self.version)?;
         let value = codec
@@ -512,11 +511,10 @@ impl<'plan> ParamPlanRender<'plan, Native, OutOfRust> for InvocationParameterRen
 
     fn handle(
         &mut self,
-        target: &'plan HandleTarget,
+        target: &HandleTarget,
         carrier: native::HandleCarrier,
         presence: HandlePresence,
-        _: <OutOfRust as Direction>::Receive,
-    ) -> Self::Output {
+    ) -> Result<InvocationParameter> {
         let value = Expression::identifier(self.name.clone());
         match target {
             HandleTarget::Class(class) => {
@@ -560,7 +558,7 @@ impl<'plan> ParamPlanRender<'plan, Native, OutOfRust> for InvocationParameterRen
         }
     }
 
-    fn scalar_option(&mut self, primitive: BindingPrimitive) -> Self::Output {
+    fn scalar_option(&mut self, primitive: BindingPrimitive) -> Result<InvocationParameter> {
         let option = ScalarOption::new(Primitive::try_from(primitive)?, self.version);
         Ok(InvocationParameter {
             public: Parameter::new(self.name.clone(), ValueType::Reference(option.ty())),
@@ -572,12 +570,7 @@ impl<'plan> ParamPlanRender<'plan, Native, OutOfRust> for InvocationParameterRen
         })
     }
 
-    fn direct_vector(
-        &mut self,
-        element: &'plan boltffi_binding::DirectVectorElementType,
-        _: native::BufferShape,
-        _: (),
-    ) -> Self::Output {
+    fn direct_vector(&mut self, element: &DirectVectorElementType) -> Result<InvocationParameter> {
         let vector = DirectVector::from_element(element, self.version, self.context)?;
         Ok(InvocationParameter {
             public: Parameter::new(self.name.clone(), ValueType::Reference(vector.ty().clone())),
@@ -592,37 +585,36 @@ impl<'plan> ParamPlanRender<'plan, Native, OutOfRust> for InvocationParameterRen
         })
     }
 
-    fn custom(
-        &mut self,
-        _: CustomTypeId,
-        representation: &'plan ParamPlan<Native, OutOfRust>,
-    ) -> Self::Output {
-        representation.render_with(self)
-    }
-}
-
-impl InvocationParameterRender<'_> {
     fn byte_array() -> TypeName {
         TypeName::array(TypeName::primitive(Primitive::Byte))
     }
 }
 
-impl<'plan> ReturnPlanRender<'plan, Native, boltffi_binding::IntoRust>
-    for InvocationReturnRender<'_>
-{
-    type Output = Result<InvocationReturn>;
-
-    fn void(&mut self) -> Self::Output {
-        Ok(InvocationReturn {
-            public: ReturnType::Void,
-            jvm: ReturnType::Void,
-            conversion: InvocationReturnConversion::Void,
-            wire_runtime: false,
-            direct_vector_runtime: false,
-        })
+impl InvocationReturnRender<'_> {
+    fn returns(&mut self, returns: Option<&Crossing<Native>>) -> Result<InvocationReturn> {
+        match returns {
+            None => Ok(InvocationReturn {
+                public: ReturnType::Void,
+                jvm: ReturnType::Void,
+                conversion: InvocationReturnConversion::Void,
+                wire_runtime: false,
+                direct_vector_runtime: false,
+            }),
+            Some(Crossing::Direct(ty)) => self.direct(ty),
+            Some(Crossing::Encoded(encoded)) => self.encoded(encoded.ty(), encoded.write()),
+            Some(Crossing::Handle {
+                target,
+                carrier,
+                presence,
+            }) => self.handle(target, *carrier, *presence),
+            Some(Crossing::ScalarOption { primitive, .. }) => self.scalar_option(*primitive),
+            Some(Crossing::DirectVec { element, .. }) => self.direct_vector(element),
+            Some(Crossing::Closure(_)) => Err(JavaHost::unsupported("callback closure return")),
+            Some(Crossing::Custom { representation, .. }) => self.returns(Some(representation)),
+        }
     }
 
-    fn direct(&mut self, ty: &'plan DirectValueType) -> Self::Output {
+    fn direct(&mut self, ty: &DirectValueType) -> Result<InvocationReturn> {
         match ty {
             DirectValueType::Primitive(primitive) => {
                 let value =
@@ -661,12 +653,7 @@ impl<'plan> ReturnPlanRender<'plan, Native, boltffi_binding::IntoRust>
         }
     }
 
-    fn encoded(
-        &mut self,
-        ty: &'plan TypeRef,
-        codec: &'plan <IntoRust as Direction>::Codec,
-        _: native::BufferShape,
-    ) -> Self::Output {
+    fn encoded(&mut self, ty: &TypeRef, codec: &WritePlan) -> Result<InvocationReturn> {
         let ty = JavaType::type_ref(ty, self.version, self.context)?;
         Ok(InvocationReturn {
             public: ReturnType::Value(ValueType::Reference(ty.clone())),
@@ -683,10 +670,10 @@ impl<'plan> ReturnPlanRender<'plan, Native, boltffi_binding::IntoRust>
 
     fn handle(
         &mut self,
-        target: &'plan HandleTarget,
+        target: &HandleTarget,
         carrier: native::HandleCarrier,
         presence: HandlePresence,
-    ) -> Self::Output {
+    ) -> Result<InvocationReturn> {
         match target {
             HandleTarget::Class(class) => {
                 let handle =
@@ -720,7 +707,7 @@ impl<'plan> ReturnPlanRender<'plan, Native, boltffi_binding::IntoRust>
         }
     }
 
-    fn scalar_option(&mut self, primitive: BindingPrimitive) -> Self::Output {
+    fn scalar_option(&mut self, primitive: BindingPrimitive) -> Result<InvocationReturn> {
         let option = ScalarOption::new(Primitive::try_from(primitive)?, self.version);
         Ok(InvocationReturn {
             public: ReturnType::Value(ValueType::Reference(option.ty())),
@@ -731,10 +718,7 @@ impl<'plan> ReturnPlanRender<'plan, Native, boltffi_binding::IntoRust>
         })
     }
 
-    fn direct_vector(
-        &mut self,
-        element: &'plan boltffi_binding::DirectVectorElementType,
-    ) -> Self::Output {
+    fn direct_vector(&mut self, element: &DirectVectorElementType) -> Result<InvocationReturn> {
         let vector = DirectVector::from_element(element, self.version, self.context)?;
         Ok(InvocationReturn {
             public: ReturnType::Value(ValueType::Reference(vector.ty().clone())),
@@ -743,21 +727,6 @@ impl<'plan> ReturnPlanRender<'plan, Native, boltffi_binding::IntoRust>
             wire_runtime: false,
             direct_vector_runtime: true,
         })
-    }
-
-    fn closure(
-        &mut self,
-        _: &'plan boltffi_binding::ClosureReturn<Native, boltffi_binding::IntoRust>,
-    ) -> Self::Output {
-        Err(JavaHost::unsupported("callback closure return"))
-    }
-
-    fn custom(
-        &mut self,
-        _: CustomTypeId,
-        representation: &'plan ReturnPlan<Native, IntoRust>,
-    ) -> Self::Output {
-        representation.render_with(self)
     }
 }
 
@@ -939,18 +908,12 @@ impl InvocationReturn {
 }
 
 impl FallibleReturn {
-    fn from_channel(
-        source: Name,
-        channel: ErrorChannel<'_, Native, IntoRust>,
-    ) -> Result<Option<Self>> {
-        match channel {
-            ErrorChannel::None => Ok(None),
-            ErrorChannel::Encoded { ty, codec, .. } => Ok(Some(Self {
-                source,
-                error_ty: ty.clone(),
-                error_codec: codec.clone(),
-            })),
-        }
+    fn from_error(source: Name, error: Option<&Encoded<Native>>) -> Option<Self> {
+        error.map(|encoded| Self {
+            source,
+            error_ty: encoded.ty().clone(),
+            error_codec: encoded.write().clone(),
+        })
     }
 
     fn catch_type(

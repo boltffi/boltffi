@@ -1,10 +1,10 @@
-JNIEXPORT void JNICALL {{ invoker.success }}(JNIEnv *env, jclass cls, jlong callback, jlong context{% if invoker.has_payload %}, {{ invoker.payload_jni_type }} result{% endif %}) {
+JNIEXPORT void JNICALL {{ invoker.success().as_identifier() }}(JNIEnv *env, jclass cls, jlong callback, jlong context{% if let Some(payload) = invoker.payload() %}, {{ payload.jni_type() }} result{% endif %}) {
     (void)cls;
     void (*complete)(void *, FfiStatus, {{ fallible }}) = (void (*)(void *, FfiStatus, {{ fallible }}))callback;
-{%- if invoker.has_payload %}
+{%- if let Some(payload) = invoker.payload() %}
 {% include "bridge/jni/callback_completion/value.c" %}
     complete((void *)context, (FfiStatus){.code = 0}, ({{ fallible }}){ .outcome = 0, .success = payload });
-{%- if invoker.payload_can_fail %}
+{%- if payload.is_bytes() || payload.is_record() %}
     return;
 __boltffi_payload_failed:
     complete((void *)context, (FfiStatus){.code = 0}, ({{ fallible }}){ .outcome = 1, .error = boltffi_jni_callback_error(env) });
@@ -15,7 +15,7 @@ __boltffi_payload_failed:
 {%- endif %}
 }
 
-JNIEXPORT void JNICALL {{ invoker.failure }}(JNIEnv *env, jclass cls, jlong callback, jlong context, jthrowable exception) {
+JNIEXPORT void JNICALL {{ invoker.failure().as_identifier() }}(JNIEnv *env, jclass cls, jlong callback, jlong context, jthrowable exception) {
     (void)cls;
     void (*complete)(void *, FfiStatus, {{ fallible }}) = (void (*)(void *, FfiStatus, {{ fallible }}))callback;
     FfiBuf_u8 error = {0};

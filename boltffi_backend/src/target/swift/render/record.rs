@@ -1,7 +1,7 @@
 use askama::Template;
 use boltffi_binding::{
     ConstantOwner, DirectFieldDecl, DirectRecordDecl, EncodedFieldDecl, EncodedRecordDecl,
-    ExportedMethodDecl, FieldKey, Native, NativeSymbol, RecordDecl, TypeRef,
+    FieldKey, MethodDecl, Native, NativeSymbol, RecordDecl, TypeRef,
 };
 
 use crate::{
@@ -392,7 +392,7 @@ impl Record {
     }
 
     fn methods(
-        methods: &[ExportedMethodDecl<Native, NativeSymbol>],
+        methods: &[MethodDecl<Native, NativeSymbol>],
         receiver: Option<Receiver>,
         bridge: &CBridgeContract,
         context: &RenderContext<Native>,

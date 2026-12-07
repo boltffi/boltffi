@@ -11,8 +11,8 @@ use crate::core::{
 
 use super::names::Names;
 use super::{
-    C_BRIDGE_CONTRACT, Callback, CallbackSlot, ClosureCall, Enum, Field, Function, Parameter,
-    ParameterGroup, Record, Stream, SupportFunctions, Type,
+    C_BRIDGE_CONTRACT, Callback, CallbackSlot, ClosureCall, Enum, Field, Function, ParameterKind,
+    Record, Stream, SupportFunctions, Type,
 };
 
 /// C ABI contract produced for native bindings.
@@ -145,16 +145,23 @@ impl CBridgeContract {
             .iter()
             .flat_map(|function| {
                 function
-                    .params()
-                    .iter()
-                    .map(Parameter::ty)
-                    .chain([function.returns()])
+                    .slots()
+                    .into_iter()
+                    .map(|slot| slot.ty().clone())
+                    .chain([function.returns().clone()])
             })
-            .chain(
-                callbacks
+            .chain(callbacks.iter().flat_map(|callback| {
+                callback
+                    .vtable()
+                    .fields()
                     .iter()
-                    .flat_map(|callback| callback.vtable().fields().iter().map(Field::ty)),
-            )
+                    .map(Field::ty)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            }))
+            .collect::<Vec<_>>();
+        let carriers = carriers
+            .iter()
             .flat_map(Type::parts)
             .filter(|ty| {
                 matches!(
@@ -269,10 +276,10 @@ impl CBridgeContract {
         let slots = self.callbacks.iter().flat_map(Callback::methods);
         self.functions
             .iter()
-            .flat_map(Function::parameter_groups)
-            .chain(slots.clone().flat_map(CallbackSlot::parameter_groups))
-            .filter_map(|group| match group {
-                ParameterGroup::Closure(closure) => Some(closure.call()),
+            .flat_map(Function::params)
+            .chain(slots.clone().flat_map(CallbackSlot::params))
+            .filter_map(|parameter| match parameter.kind() {
+                ParameterKind::Closure { call, .. } => Some(call.as_ref()),
                 _ => None,
             })
             .chain(self.functions.iter().filter_map(Function::returned_closure))

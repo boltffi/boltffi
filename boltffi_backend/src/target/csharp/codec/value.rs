@@ -38,9 +38,7 @@ impl ValueExpression {
     pub(super) fn render(self) -> Result<Expression> {
         match self.value.root() {
             ValueRoot::SelfValue => self.scope.render(self.value.path()),
-            ValueRoot::Named(name) | ValueRoot::Local(name) => {
-                self.scope.render_named(name, self.value.path())
-            }
+            ValueRoot::Named(name) => self.scope.render_named(name, self.value.path()),
             ValueRoot::Binder(binder) => Self::render_path(
                 Expression::identifier(Self::binder(*binder)?),
                 self.value.path(),

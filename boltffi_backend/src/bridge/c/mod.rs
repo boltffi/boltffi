@@ -26,10 +26,7 @@ pub use enumeration::{Enum, EnumVariant};
 pub use function::Function;
 pub use header::{CBridge, HeaderInclude};
 pub use identifier::Identifier;
-pub use parameter::{
-    CallbackCompletionParameter, ClosureCall, ClosureParameter, ContinuationParameter,
-    DirectVectorSpanParameter, Parameter, ParameterGroup, ParameterIndex,
-};
+pub use parameter::{ClosureCall, Parameter, ParameterKind, Slot, slots};
 pub use record::{Field, Record};
 pub use stream::{DirectStreamBatch, Stream, StreamBatch};
 pub use support::SupportFunctions;
@@ -46,7 +43,7 @@ mod tests {
 
     use crate::core::bridge::BridgeBackend;
 
-    use super::{CBridge, Identifier, ParameterGroup, Type};
+    use super::{CBridge, Identifier, ParameterKind, Type};
 
     fn bindings(source: &str) -> boltffi_binding::Bindings<Native> {
         let file = syn::parse_str(source).expect("valid source fixture");
@@ -266,17 +263,16 @@ mod tests {
             .iter()
             .find(|function| function.name() == "boltffi_function_4demo7install")
             .expect("exported function");
-        let [ParameterGroup::Closure(closure)] = function.parameter_groups() else {
-            panic!("expected one closure parameter group");
+        let [parameter] = function.params() else {
+            panic!("expected one closure parameter");
+        };
+        let ParameterKind::Closure { call, .. } = parameter.kind() else {
+            panic!("expected a closure parameter");
         };
 
-        assert_eq!(closure.name(), "callback");
-        assert_eq!(closure.call().signature().as_str(), "U32ToU32");
-        assert_eq!(function.parameter(closure.index()).name(), "callback");
-        assert_eq!(
-            function.parameter(closure.index()).ty(),
-            closure.call().carrier()
-        );
+        assert_eq!(parameter.name(), "callback");
+        assert_eq!(call.signature().as_str(), "U32ToU32");
+        assert_eq!(parameter.slots()[0].ty(), call.carrier());
     }
 
     #[test]
@@ -323,15 +319,18 @@ mod tests {
             .iter()
             .find(|function| function.name() == "boltffi_function_4demo7install")
             .expect("exported function");
-        let [ParameterGroup::Closure(closure)] = function.parameter_groups() else {
-            panic!("expected one closure parameter group");
+        let [parameter] = function.params() else {
+            panic!("expected one closure parameter");
         };
-        let [ParameterGroup::Value(argument)] = closure.call().parameter_groups() else {
-            panic!("expected closure span argument");
+        let ParameterKind::Closure { call, .. } = parameter.kind() else {
+            panic!("expected a closure parameter");
+        };
+        let [argument] = call.parameters() else {
+            panic!("expected one closure argument");
         };
 
-        assert_eq!(closure.call().parameter(*argument).name(), "arg0");
-        assert_eq!(closure.call().parameter(*argument).ty(), &Type::Span);
+        assert_eq!(argument.name(), "arg0");
+        assert_eq!(argument.kind(), &ParameterKind::Encoded(Type::Span));
     }
 
     #[test]
@@ -347,16 +346,24 @@ mod tests {
             .iter()
             .find(|function| function.name() == "boltffi_function_4demo7install")
             .expect("exported function");
-        let [ParameterGroup::Closure(closure)] = function.parameter_groups() else {
-            panic!("expected one closure parameter group");
+        let [parameter] = function.params() else {
+            panic!("expected one closure parameter");
         };
-        let [ParameterGroup::DirectVectorSpan(argument)] = closure.call().parameter_groups() else {
-            panic!("expected closure direct-vector span argument");
+        let ParameterKind::Closure { call, .. } = parameter.kind() else {
+            panic!("expected a closure parameter");
+        };
+        let [argument] = call.parameters() else {
+            panic!("expected one closure argument");
         };
 
         assert_eq!(argument.name(), "arg0");
-        assert_eq!(closure.call().parameter(argument.span()).ty(), &Type::Span);
-        assert_eq!(argument.element(), &Type::Uint32);
+        assert_eq!(
+            argument.kind(),
+            &ParameterKind::DirectVector {
+                span: Type::Span,
+                element: Type::Uint32,
+            }
+        );
     }
 
     #[test]
@@ -381,22 +388,21 @@ mod tests {
             .iter()
             .find(|slot| slot.name().as_str() == "on_event")
             .expect("callback method slot");
-        let [
-            ParameterGroup::Value(handle),
-            ParameterGroup::Closure(closure),
-        ] = slot.parameter_groups()
-        else {
-            panic!("expected handle plus closure parameter group");
+        let [parameter] = slot.params() else {
+            panic!("expected one closure parameter");
         };
+        let ParameterKind::Closure { call, .. } = parameter.kind() else {
+            panic!("expected a closure parameter");
+        };
+        let names = slot
+            .slots()
+            .iter()
+            .map(|slot| slot.name().to_owned())
+            .collect::<Vec<_>>();
 
-        assert_eq!(slot.parameter(*handle).name(), "handle");
-        assert_eq!(closure.name(), "callback");
-        assert_eq!(closure.call().signature().as_str(), "U32ToU32");
-        assert_eq!(slot.parameter(closure.index()).name(), "callback");
-        assert_eq!(
-            slot.parameter(closure.index()).ty(),
-            closure.call().carrier()
-        );
+        assert_eq!(names, ["handle", "callback"]);
+        assert_eq!(call.signature().as_str(), "U32ToU32");
+        assert_eq!(parameter.slots()[0].ty(), call.carrier());
     }
 
     #[test]
@@ -424,13 +430,12 @@ mod tests {
             .iter()
             .find(|function| function.name() == "boltffi_function_4demo7install")
             .expect("exported function");
-        let [ParameterGroup::Value(listener)] = function.parameter_groups() else {
+        let [listener] = function.params() else {
             panic!("expected one callback-handle parameter");
         };
-
         assert_eq!(
-            function.parameter(*listener).ty(),
-            &Type::CallbackHandle(callback.id())
+            listener.kind(),
+            &ParameterKind::Callback(Type::CallbackHandle(callback.id()))
         );
         assert_eq!(
             callback.create_handle().returns(),
@@ -453,12 +458,11 @@ mod tests {
             .iter()
             .find(|function| function.name() == "boltffi_function_4demo5greet")
             .expect("exported function");
-        let [ParameterGroup::Value(name)] = function.parameter_groups() else {
+        let [name] = function.params() else {
             panic!("expected one span parameter");
         };
-
-        assert_eq!(function.parameter(*name).name(), "name");
-        assert_eq!(function.parameter(*name).ty(), &Type::Span);
+        assert_eq!(name.name(), "name");
+        assert_eq!(name.kind(), &ParameterKind::Encoded(Type::Span));
     }
 
     #[test]
@@ -504,37 +508,26 @@ mod tests {
             .find(|function| function.name() == "boltffi_function_4demo4echo")
             .expect("by-value direct record parameter function");
 
-        let [ParameterGroup::Value(distance_point)] = distance.parameter_groups() else {
+        let point = || Type::DirectRecord(Identifier::parse("___Point").expect("identifier"));
+        let [distance_point] = distance.params() else {
             panic!("expected one direct-record parameter");
         };
-        let [
-            ParameterGroup::Value(scale_point),
-            ParameterGroup::Value(scale_factor),
-        ] = scale.parameter_groups()
-        else {
+        let [scale_point, scale_factor] = scale.params() else {
             panic!("expected direct-record pointer and scalar parameter");
         };
-        let [ParameterGroup::Value(echo_point)] = echo.parameter_groups() else {
+        let [echo_point] = echo.params() else {
             panic!("expected one direct-record parameter");
         };
-
         assert_eq!(
-            distance.parameter(*distance_point).ty(),
-            &Type::ConstPointer(Box::new(Type::DirectRecord(
-                Identifier::parse("___Point").expect("identifier")
-            )))
+            distance_point.kind(),
+            &ParameterKind::Record(Type::ConstPointer(Box::new(point())))
         );
         assert_eq!(
-            scale.parameter(*scale_point).ty(),
-            &Type::MutPointer(Box::new(Type::DirectRecord(
-                Identifier::parse("___Point").expect("identifier")
-            )))
+            scale_point.kind(),
+            &ParameterKind::Record(Type::MutPointer(Box::new(point())))
         );
-        assert_eq!(scale.parameter(*scale_factor).name(), "factor");
-        assert_eq!(
-            echo.parameter(*echo_point).ty(),
-            &Type::DirectRecord(Identifier::parse("___Point").expect("identifier"))
-        );
+        assert_eq!(scale_factor.name(), "factor");
+        assert_eq!(echo_point.kind(), &ParameterKind::Record(point()));
     }
 
     #[test]
@@ -559,16 +552,13 @@ mod tests {
             .iter()
             .find(|function| function.name() == "boltffi_method_data_4demo6Person6rename")
             .expect("encoded record method");
-        let [ParameterGroup::Value(receiver), ParameterGroup::Value(name)] =
-            function.parameter_groups()
-        else {
+        let [receiver, name] = function.params() else {
             panic!("expected receiver and name span parameters");
         };
-
-        assert_eq!(function.parameter(*receiver).name(), "receiver");
-        assert_eq!(function.parameter(*receiver).ty(), &Type::Span);
-        assert_eq!(function.parameter(*name).name(), "name");
-        assert_eq!(function.parameter(*name).ty(), &Type::Span);
+        assert_eq!(receiver.name(), "receiver");
+        assert_eq!(receiver.kind(), &ParameterKind::Encoded(Type::Span));
+        assert_eq!(name.name(), "name");
+        assert_eq!(name.kind(), &ParameterKind::Encoded(Type::Span));
     }
 
     #[test]
@@ -595,20 +585,16 @@ mod tests {
             .iter()
             .find(|function| function.name() == "boltffi_method_data_4demo5Point7move_by")
             .expect("mutable direct record method");
-        let [
-            ParameterGroup::Value(receiver),
-            ParameterGroup::Value(delta),
-        ] = function.parameter_groups()
-        else {
+        let [receiver, delta] = function.params() else {
             panic!("expected one receiver pointer and one value parameter");
         };
-
-        assert_eq!(function.parameter(*receiver).name(), "receiver");
+        assert_eq!(receiver.name(), "receiver");
         assert!(matches!(
-            function.parameter(*receiver).ty(),
-            Type::MutPointer(record) if matches!(record.as_ref(), Type::DirectRecord(_))
+            receiver.kind(),
+            ParameterKind::Record(Type::MutPointer(record))
+                if matches!(record.as_ref(), Type::DirectRecord(_))
         ));
-        assert_eq!(function.parameter(*delta).name(), "dx");
+        assert_eq!(delta.name(), "dx");
     }
 
     #[test]
@@ -626,23 +612,19 @@ mod tests {
             .iter()
             .find(|function| function.name() == "boltffi_async_function_4demo11fetch_count_poll")
             .expect("async poll function");
-        let [
-            ParameterGroup::Value(_),
-            ParameterGroup::Continuation(continuation),
-        ] = function.parameter_groups()
-        else {
-            panic!("expected handle plus continuation parameter groups");
+        let [_, continuation] = function.params() else {
+            panic!("expected handle plus continuation parameters");
         };
-
-        assert_eq!(continuation.name(), "callback");
+        let names = function
+            .slots()
+            .iter()
+            .map(|slot| slot.name().to_owned())
+            .collect::<Vec<_>>();
         assert_eq!(
-            function.parameter(continuation.data()).name(),
-            "callback_data"
+            continuation.kind(),
+            &ParameterKind::Continuation { result: Type::Int8 }
         );
-        assert_eq!(
-            function.parameter(continuation.callback()).name(),
-            "callback"
-        );
+        assert_eq!(names, ["handle", "callback_data", "callback"]);
     }
 
     #[test]
@@ -667,20 +649,15 @@ mod tests {
             .expect("async callback method");
 
         assert!(matches!(method.returns(), Type::Void));
-        let [
-            ParameterGroup::Value(_),
-            ParameterGroup::Value(_),
-            ParameterGroup::CallbackCompletion(completion),
-        ] = method.parameter_groups()
-        else {
-            panic!("expected handle, key, and callback completion groups");
-        };
-
-        assert_eq!(completion.name(), "complete");
-        assert_eq!(method.parameter(completion.callback()).name(), "complete");
-        assert_eq!(
-            method.parameter(completion.context()).name(),
-            "complete_context"
-        );
+        let names = method
+            .slots()
+            .iter()
+            .map(|slot| slot.name().to_owned())
+            .collect::<Vec<_>>();
+        assert!(matches!(
+            method.completion().map(|completion| completion.kind()),
+            Some(ParameterKind::CallbackCompletion { payload: Some(_) })
+        ));
+        assert_eq!(names, ["handle", "key", "complete", "complete_context"]);
     }
 }

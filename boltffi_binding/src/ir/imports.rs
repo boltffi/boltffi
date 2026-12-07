@@ -1,52 +1,41 @@
 use crate::{
-    Bindings, ClosureParameter, ClosureReturn, ClosureSignature, Decl, ExportedCallable,
-    ImportSymbol, ImportedCallable, IncomingParam, IntoRust, OutgoingParam, ReturnPlan, Wasm32,
+    Bindings, Closure, ClosureRegistration, ClosureSignature, Crossing, Decl, ImportSymbol,
+    Signature, Wasm32, wasm32::IncomingClosureRegistration,
 };
 
+/// A foreign closure the wasm module calls through imports.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-/// A foreign closure implementation Rust may invoke through Wasm imports.
-pub enum WasmIncomingClosure<'bindings> {
-    /// A closure passed into a Rust callable.
-    Parameter(&'bindings ClosureParameter<Wasm32, IntoRust>),
-    /// A closure returned by a foreign callable.
-    Return(&'bindings ClosureReturn<Wasm32, IntoRust>),
+pub struct WasmIncomingClosure<'bindings> {
+    closure: &'bindings Closure<Wasm32>,
+    registration: &'bindings IncomingClosureRegistration,
 }
 
 impl<'bindings> WasmIncomingClosure<'bindings> {
-    /// Returns the stable closure signature.
+    /// The closure's signature name.
     pub fn signature(self) -> &'bindings ClosureSignature {
-        match self {
-            Self::Parameter(closure) => closure.signature(),
-            Self::Return(closure) => closure.signature(),
-        }
+        self.closure.signature()
     }
 
-    /// Returns the Wasm registration shape.
-    pub fn registration(self) -> &'bindings crate::wasm32::IncomingClosureRegistration {
-        match self {
-            Self::Parameter(closure) => closure.registration().shape(),
-            Self::Return(closure) => closure.registration().shape(),
-        }
+    /// The imports that call and free the closure.
+    pub fn registration(self) -> &'bindings IncomingClosureRegistration {
+        self.registration
     }
 
-    /// Returns the closure invocation contract.
-    pub fn invoke(self) -> &'bindings ImportedCallable<Wasm32> {
-        match self {
-            Self::Parameter(closure) => closure.invoke(),
-            Self::Return(closure) => closure.invoke(),
-        }
+    /// How the closure is called.
+    pub fn invoke(self) -> &'bindings Signature<Wasm32> {
+        self.closure.invoke()
     }
 }
 
+/// Every import a wasm module needs, in first-use order.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-/// The imports required to instantiate one Wasm binding contract.
 pub struct WasmImports<'bindings> {
     symbols: Vec<&'bindings ImportSymbol>,
     closures: Vec<WasmIncomingClosure<'bindings>>,
 }
 
 impl<'bindings> WasmImports<'bindings> {
-    /// Collects every callback and closure import in declaration order.
+    /// Collects the imports of every declaration.
     pub fn from_bindings(bindings: &'bindings Bindings<Wasm32>) -> Self {
         bindings
             .decls()
@@ -54,10 +43,8 @@ impl<'bindings> WasmImports<'bindings> {
             .fold(Self::default(), |mut imports, declaration| {
                 declaration
                     .exported_callables()
-                    .for_each(|callable| imports.insert_exported(callable));
-                declaration
-                    .imported_callables()
-                    .for_each(|callable| imports.insert_imported(callable));
+                    .chain(declaration.imported_callables())
+                    .for_each(|signature| imports.insert_signature(signature));
                 if let Decl::Callback(callback) = declaration {
                     let protocol = callback.protocol();
                     imports.insert(protocol.free());
@@ -71,44 +58,43 @@ impl<'bindings> WasmImports<'bindings> {
             })
     }
 
-    /// Returns the imports in first-use order.
+    /// The import symbols.
     pub fn iter(&self) -> impl Iterator<Item = &'bindings ImportSymbol> + '_ {
         self.symbols.iter().copied()
     }
 
-    /// Returns foreign closure crossings in first-use order.
+    /// The foreign closures, one per signature.
     pub fn closures(&self) -> impl Iterator<Item = WasmIncomingClosure<'bindings>> + '_ {
         self.closures.iter().copied()
     }
 
-    fn insert_exported(&mut self, callable: &'bindings ExportedCallable<Wasm32>) {
-        callable.params().iter().for_each(|parameter| {
-            if let IncomingParam::Closure(closure) = parameter.payload() {
-                self.insert_closure(WasmIncomingClosure::Parameter(closure));
-                let registration = closure.registration().shape();
-                self.insert(registration.call());
-                self.insert(registration.free());
-                self.insert_imported(closure.invoke());
-            }
-        });
-        if let ReturnPlan::ClosureViaReturnSlot(closure) = callable.returns().plan() {
-            self.insert_exported(closure.invoke());
-        }
+    fn insert_signature(&mut self, signature: &'bindings Signature<Wasm32>) {
+        signature
+            .params()
+            .iter()
+            .map(|param| param.crossing())
+            .chain(signature.returns())
+            .filter_map(Crossing::as_closure)
+            .for_each(|closure| self.insert_closure(closure));
     }
 
-    fn insert_imported(&mut self, callable: &'bindings ImportedCallable<Wasm32>) {
-        callable.params().iter().for_each(|parameter| {
-            if let OutgoingParam::Closure(closure) = parameter.payload() {
-                self.insert_exported(closure.invoke());
+    fn insert_closure(&mut self, closure: &'bindings Closure<Wasm32>) {
+        if let ClosureRegistration::Incoming(registration) = closure.registration() {
+            let incoming = WasmIncomingClosure {
+                closure,
+                registration,
+            };
+            if !self
+                .closures
+                .iter()
+                .any(|existing| existing.signature() == incoming.signature())
+            {
+                self.closures.push(incoming);
             }
-        });
-        if let ReturnPlan::ClosureViaReturnSlot(closure) = callable.returns().plan() {
-            let registration = closure.registration().shape();
-            self.insert_closure(WasmIncomingClosure::Return(closure));
             self.insert(registration.call());
             self.insert(registration.free());
-            self.insert_imported(closure.invoke());
         }
+        self.insert_signature(closure.invoke());
     }
 
     fn insert(&mut self, symbol: &'bindings ImportSymbol) {
@@ -117,16 +103,6 @@ impl<'bindings> WasmImports<'bindings> {
                 && existing.name().as_str() == symbol.name().as_str()
         }) {
             self.symbols.push(symbol);
-        }
-    }
-
-    fn insert_closure(&mut self, closure: WasmIncomingClosure<'bindings>) {
-        if !self
-            .closures
-            .iter()
-            .any(|existing| existing.signature() == closure.signature())
-        {
-            self.closures.push(closure);
         }
     }
 }

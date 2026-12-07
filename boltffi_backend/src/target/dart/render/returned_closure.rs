@@ -1,11 +1,9 @@
 use askama::Template;
-use boltffi_binding::{
-    ClosureReturn as BindingClosureReturn, HandlePresence, IncomingParam, Native, OutOfRust,
-};
+use boltffi_binding::{Closure as BindingClosure, HandlePresence, Native};
 
 use crate::{
     bridge::c::{CBridgeContract, ClosureCall},
-    core::{Error, RenderContext, Result},
+    core::{RenderContext, Result},
 };
 
 use super::{
@@ -14,7 +12,7 @@ use super::{
 };
 use crate::target::dart::{
     name_style::Name,
-    native::NativeFunctionSignature,
+    native::{NativeFunctionSignature, slot_positions},
     syntax::{Identifier, Parameter, TypeFragment},
 };
 
@@ -42,34 +40,35 @@ pub struct ReturnedClosure {
 
 impl ReturnedClosure {
     pub fn from_declaration(
-        closure: &BindingClosureReturn<Native, OutOfRust>,
+        closure: &BindingClosure<Native>,
         protocol: &ClosureCall,
         bridge: &CBridgeContract,
         context: &RenderContext<Native>,
     ) -> Result<Self> {
         let invoke = closure.invoke();
-        if invoke.params().len() > protocol.parameter_groups().len() {
-            return broken("Dart returned closure parameter groups are incomplete");
-        }
-        let (parameter_groups, return_groups) =
-            protocol.parameter_groups().split_at(invoke.params().len());
         let parameters = invoke
             .params()
             .iter()
-            .zip(parameter_groups)
-            .map(|(parameter, group)| match parameter.payload() {
-                IncomingParam::Value(plan) => render_parameter(
-                    Name::new(parameter.name()).lower_camel()?,
-                    plan,
-                    group,
-                    protocol,
-                    bridge,
-                    context,
-                ),
-                IncomingParam::Closure(_) => {
-                    super::super::unsupported("nested returned-closure parameter")
-                }
-            })
+            .zip(
+                protocol
+                    .parameters()
+                    .iter()
+                    .zip(slot_positions(protocol.parameters(), 0)),
+            )
+            .map(
+                |(parameter, (c_parameter, position))| match parameter.crossing().as_closure() {
+                    None => render_parameter(
+                        Name::new(parameter.name()).lower_camel()?,
+                        parameter.crossing(),
+                        parameter.receive(),
+                        c_parameter,
+                        position,
+                        bridge,
+                        context,
+                    ),
+                    Some(_) => super::super::unsupported("nested returned-closure parameter"),
+                },
+            )
             .collect::<Result<Vec<_>>>()?;
         if parameters
             .iter()
@@ -79,10 +78,10 @@ impl ReturnedClosure {
         }
 
         let returns = render_return(
-            invoke.returns().plan(),
+            invoke.returns(),
             invoke.error(),
-            protocol,
-            return_groups,
+            protocol.returns(),
+            false,
             bridge,
             context,
         )?;
@@ -210,11 +209,4 @@ impl ReturnedClosureRegistration {
     fn nested_body(&self) -> String {
         indent(&self.statements.join("\n"), 4)
     }
-}
-
-fn broken<T>(invariant: &'static str) -> Result<T> {
-    Err(Error::BrokenBridgeContract {
-        bridge: "c",
-        invariant,
-    })
 }

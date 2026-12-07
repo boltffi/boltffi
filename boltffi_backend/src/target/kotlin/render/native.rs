@@ -1,9 +1,8 @@
 use std::collections::HashSet;
 
 use boltffi_binding::{
-    CallbackDecl, ClassDecl, ConstantDecl, ConstantValueDecl, EnumDecl, ExportedCallable,
-    ExportedMethodDecl, FunctionDecl, InitializerDecl, Native, NativeSymbol, RecordDecl,
-    StreamDecl,
+    CallbackDecl, ClassDecl, ConstantDecl, ConstantValueDecl, EnumDecl, FunctionDecl,
+    InitializerDecl, MethodDecl, Native, NativeSymbol, RecordDecl, Signature, StreamDecl,
 };
 
 use crate::{
@@ -134,7 +133,7 @@ impl<'bridge> NativeMethods<'bridge> {
     fn exported(
         &self,
         symbol: &NativeSymbol,
-        callable: &ExportedCallable<Native>,
+        callable: &Signature<Native>,
     ) -> Result<Vec<NativeFunction>> {
         let mut seen = HashSet::new();
         std::iter::once(symbol)
@@ -147,7 +146,7 @@ impl<'bridge> NativeMethods<'bridge> {
     fn associated(
         &self,
         initializers: &[InitializerDecl<Native>],
-        methods: &[ExportedMethodDecl<Native, NativeSymbol>],
+        methods: &[MethodDecl<Native, NativeSymbol>],
     ) -> Result<Vec<NativeFunction>> {
         initializers
             .iter()
@@ -217,7 +216,7 @@ impl NativeFunction {
                         .flatten(),
                 )
                 .collect(),
-            KotlinType::callback_handle_return(method)?,
+            KotlinType::native_return(method.returns())?,
         )
     }
 

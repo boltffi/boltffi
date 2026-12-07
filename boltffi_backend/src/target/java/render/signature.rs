@@ -1,10 +1,6 @@
 use std::{collections::HashSet, fmt};
 
-use boltffi_binding::{
-    CustomTypeId, DirectValueType, DirectVectorElementType, Direction, HandlePresence,
-    HandleTarget, IntoRust, Native, ParamDecl, ParamPlan, ParamPlanRender,
-    Primitive as BindingPrimitive, Receive, TypeRef, native,
-};
+use boltffi_binding::{Crossing, DirectValueType, HandleTarget, Native, Param, TypeRef};
 
 use crate::{
     core::{Error, RenderContext, Result},
@@ -106,30 +102,19 @@ impl<T> Parameter<T> {
 
 impl Parameter<ValueType> {
     pub fn from_declaration(
-        parameter: &ParamDecl<Native, IntoRust>,
+        parameter: &Param<Native>,
         version: JavaVersion,
         context: &RenderContext<Native>,
         package: Option<&JavaPackage>,
     ) -> Result<Self> {
         let name = Name::new(parameter.name()).parameter(version)?;
-        let signature = match parameter.payload().as_value() {
-            Some(plan) => plan.render_with(&mut ParameterRender {
-                name,
-                version,
-                context,
-                package,
-            }),
-            None => ClosureHandle::type_name(
-                parameter
-                    .payload()
-                    .as_closure()
-                    .ok_or_else(FunctionShape::unexpected_shape)?,
-                version,
-                package,
-            )
-            .map(ValueType::Reference)
-            .map(|ty| Parameter::new(name, ty)),
-        }?;
+        let signature = ParameterRender {
+            name,
+            version,
+            context,
+            package,
+        }
+        .crossing(parameter.crossing())?;
         let default = parameter
             .meta()
             .default()
@@ -404,19 +389,14 @@ impl fmt::Display for ValueType {
     }
 }
 
-impl<'plan> ParamPlanRender<'plan, Native, IntoRust> for ParameterRender<'_, '_> {
-    type Output = Result<Parameter<ValueType>>;
-
-    fn direct(&mut self, ty: &'plan DirectValueType, _: Receive) -> Self::Output {
-        match ty {
-            DirectValueType::Primitive(primitive) => {
-                let primitive = Primitive::try_from(*primitive)?;
-                Ok(Parameter::new(
-                    self.name.clone(),
-                    ValueType::Primitive(primitive),
-                ))
-            }
-            DirectValueType::Record(record) => Ok(Parameter::new(
+impl ParameterRender<'_, '_> {
+    fn crossing(&self, crossing: &Crossing<Native>) -> Result<Parameter<ValueType>> {
+        match crossing {
+            Crossing::Direct(DirectValueType::Primitive(primitive)) => Ok(Parameter::new(
+                self.name.clone(),
+                ValueType::Primitive(Primitive::try_from(*primitive)?),
+            )),
+            Crossing::Direct(DirectValueType::Record(record)) => Ok(Parameter::new(
                 self.name.clone(),
                 ValueType::Reference(self.generated_type(Record::type_name_for(
                     *record,
@@ -424,7 +404,7 @@ impl<'plan> ParamPlanRender<'plan, Native, IntoRust> for ParameterRender<'_, '_>
                     self.version,
                 )?)),
             )),
-            DirectValueType::Enum(enumeration) => Ok(Parameter::new(
+            Crossing::Direct(DirectValueType::Enum(enumeration)) => Ok(Parameter::new(
                 self.name.clone(),
                 ValueType::Reference(self.generated_type(Enumeration::type_name_for(
                     *enumeration,
@@ -432,33 +412,18 @@ impl<'plan> ParamPlanRender<'plan, Native, IntoRust> for ParameterRender<'_, '_>
                     self.version,
                 )?)),
             )),
-        }
-    }
-
-    fn encoded(
-        &mut self,
-        ty: &'plan TypeRef,
-        _: &'plan <IntoRust as Direction>::Codec,
-        _: native::BufferShape,
-        _: Receive,
-    ) -> Self::Output {
-        self.type_ref(ty)
-            .map(ValueType::Reference)
-            .map(|ty| Parameter::new(self.name.clone(), ty))
-    }
-
-    fn handle(
-        &mut self,
-        target: &'plan HandleTarget,
-        carrier: native::HandleCarrier,
-        presence: HandlePresence,
-        _: Receive,
-    ) -> Self::Output {
-        match target {
-            HandleTarget::Class(class) => ClassHandle::new(
+            Crossing::Encoded(encoded) => self
+                .type_ref(encoded.ty())
+                .map(ValueType::Reference)
+                .map(|ty| Parameter::new(self.name.clone(), ty)),
+            Crossing::Handle {
+                target: HandleTarget::Class(class),
+                carrier,
+                presence,
+            } => ClassHandle::new(
                 *class,
-                carrier,
-                presence,
+                *carrier,
+                *presence,
                 self.version,
                 self.context,
                 self.package,
@@ -466,10 +431,14 @@ impl<'plan> ParamPlanRender<'plan, Native, IntoRust> for ParameterRender<'_, '_>
             .map(|handle| {
                 Parameter::new(self.name.clone(), ValueType::Reference(handle.ty().clone()))
             }),
-            HandleTarget::Callback(callback) => CallbackHandle::new(
+            Crossing::Handle {
+                target: HandleTarget::Callback(callback),
+                carrier,
+                presence,
+            } => CallbackHandle::new(
                 *callback,
-                carrier,
-                presence,
+                *carrier,
+                *presence,
                 self.version,
                 self.context,
                 self.package,
@@ -477,39 +446,28 @@ impl<'plan> ParamPlanRender<'plan, Native, IntoRust> for ParameterRender<'_, '_>
             .map(|handle| {
                 Parameter::new(self.name.clone(), ValueType::Reference(handle.ty().clone()))
             }),
-            _ => Err(FunctionShape::unexpected_shape()),
+            Crossing::Handle { .. } => Err(FunctionShape::unexpected_shape()),
+            Crossing::ScalarOption { primitive, .. } => {
+                let primitive = Primitive::try_from(*primitive)?;
+                Ok(Parameter::new(
+                    self.name.clone(),
+                    ValueType::Reference(JavaType::optional_primitive(primitive, self.version)),
+                ))
+            }
+            Crossing::DirectVec { element, .. } => {
+                DirectVector::from_element(element, self.version, self.context).map(|vector| {
+                    Parameter::new(self.name.clone(), ValueType::Reference(vector.ty().clone()))
+                })
+            }
+            Crossing::Closure(closure) => {
+                ClosureHandle::type_name(closure, self.version, self.package)
+                    .map(ValueType::Reference)
+                    .map(|ty| Parameter::new(self.name.clone(), ty))
+            }
+            Crossing::Custom { representation, .. } => self.crossing(representation),
         }
     }
 
-    fn scalar_option(&mut self, primitive: BindingPrimitive) -> Self::Output {
-        let primitive = Primitive::try_from(primitive)?;
-        Ok(Parameter::new(
-            self.name.clone(),
-            ValueType::Reference(JavaType::optional_primitive(primitive, self.version)),
-        ))
-    }
-
-    fn direct_vector(
-        &mut self,
-        element: &'plan DirectVectorElementType,
-        _: native::BufferShape,
-        _: Receive,
-    ) -> Self::Output {
-        DirectVector::from_element(element, self.version, self.context).map(|vector| {
-            Parameter::new(self.name.clone(), ValueType::Reference(vector.ty().clone()))
-        })
-    }
-
-    fn custom(
-        &mut self,
-        _: CustomTypeId,
-        representation: &'plan ParamPlan<Native, IntoRust>,
-    ) -> Self::Output {
-        representation.render_with(self)
-    }
-}
-
-impl ParameterRender<'_, '_> {
     fn generated_type(&self, name: TypeIdentifier) -> TypeName {
         match self.package {
             Some(package) => package.type_name(name),

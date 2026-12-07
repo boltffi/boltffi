@@ -1,6 +1,6 @@
 use askama::Template as AskamaTemplate;
 use boltffi_binding::{
-    DirectValueType, EnumDecl, OutgoingParam, ParamPlan, Primitive, ReturnPlan, TypeRef, Wasm32,
+    Crossing, DirectValueType, EnumDecl, Primitive, Signature, TypeRef, Wasm32,
     WasmIncomingClosure, wasm32,
 };
 
@@ -38,42 +38,40 @@ impl ClosureAdapter {
         closure: WasmIncomingClosure<'_>,
         context: &RenderContext<Wasm32>,
     ) -> Result<Option<Self>> {
-        let Some(parameters) = closure
-            .invoke()
+        Self::from_parts(closure.invoke(), closure.registration(), context)
+    }
+
+    pub fn from_parts(
+        invoke: &Signature<Wasm32>,
+        registration: &wasm32::IncomingClosureRegistration,
+        context: &RenderContext<Wasm32>,
+    ) -> Result<Option<Self>> {
+        let Some(parameters) = invoke
             .params()
             .iter()
             .map(|parameter| {
-                let signature = match parameter.payload() {
-                    OutgoingParam::Value(ParamPlan::Direct {
-                        ty: DirectValueType::Primitive(primitive),
-                        ..
-                    }) => Self::primitive_signature(*primitive).map(str::to_owned),
-                    OutgoingParam::Value(ParamPlan::Direct {
-                        ty: DirectValueType::Record(id),
-                        ..
-                    }) => context
+                let signature = match parameter.crossing() {
+                    Crossing::Direct(DirectValueType::Primitive(primitive)) => {
+                        Self::primitive_signature(*primitive).map(str::to_owned)
+                    }
+                    Crossing::Direct(DirectValueType::Record(id)) => context
                         .record(*id)
                         .map(|record| Name::new(record.name()).type_name().to_string())
                         .ok_or(Error::UnsupportedTarget {
                             target: "typescript",
                             shape: "closure record without declaration",
                         }),
-                    OutgoingParam::Value(ParamPlan::Direct {
-                        ty: DirectValueType::Enum(id),
-                        ..
-                    }) => context
+                    Crossing::Direct(DirectValueType::Enum(id)) => context
                         .enumeration(*id)
                         .map(|enumeration| Name::new(enumeration.name()).type_name().to_string())
                         .ok_or(Error::UnsupportedTarget {
                             target: "typescript",
                             shape: "closure enum without declaration",
                         }),
-                    OutgoingParam::Value(ParamPlan::Encoded {
-                        ty,
-                        shape: wasm32::BufferShape::Span,
-                        ..
-                    }) => Self::type_signature(ty, context),
-                    OutgoingParam::Value(_) | OutgoingParam::Closure(_) => return Ok(None),
+                    Crossing::Encoded(encoded) if encoded.shape() == wasm32::BufferShape::Span => {
+                        Self::type_signature(encoded.ty(), context)
+                    }
+                    _ => return Ok(None),
                 }?;
                 Ok(Some(Parameter {
                     signature,
@@ -84,20 +82,13 @@ impl ClosureAdapter {
         else {
             return Ok(None);
         };
-        if !matches!(
-            closure.invoke().execution(),
-            boltffi_binding::ExecutionDecl::Synchronous(_)
-        ) {
+        if invoke.is_async() {
             return Ok(None);
         }
-        let Some(return_signature) = Self::return_signature(closure, context)? else {
+        let Some(return_signature) = Self::return_signature(invoke, context)? else {
             return Ok(None);
         };
-        let returns = ForeignReturn::new(
-            closure.invoke().returns().plan(),
-            closure.invoke().error(),
-            context,
-        )?;
+        let returns = ForeignReturn::new(invoke.returns(), invoke.error(), context)?;
         let parameter_signature = parameters
             .iter()
             .map(|parameter| parameter.signature.as_str())
@@ -125,8 +116,8 @@ impl ClosureAdapter {
             registry,
             register,
             unregister,
-            call_import: StringLiteral::new(closure.registration().call().name().as_str()),
-            free_import: StringLiteral::new(closure.registration().free().name().as_str()),
+            call_import: StringLiteral::new(registration.call().name().as_str()),
+            free_import: StringLiteral::new(registration.free().name().as_str()),
             parameters,
             invocation,
             returns,
@@ -162,40 +153,28 @@ impl ClosureAdapter {
     }
 
     fn return_signature(
-        closure: WasmIncomingClosure<'_>,
+        invoke: &Signature<Wasm32>,
         context: &RenderContext<Wasm32>,
     ) -> Result<Option<String>> {
-        let plan = closure.invoke().returns().plan();
-        if let boltffi_binding::ErrorDecl::EncodedViaReturnSlot {
-            ty,
-            shape: wasm32::BufferShape::Buffer,
-            ..
-        } = closure.invoke().error()
-        {
-            return match plan {
-                ReturnPlan::DirectViaReturnSlot {
-                    ty: DirectValueType::Primitive(Primitive::I32),
-                } => Ok(Some(format!(
-                    "ResultI32Err{}",
-                    Self::type_signature(ty, context)?
-                ))),
-                _ => Ok(None),
-            };
-        }
-        if !matches!(
-            closure.invoke().error().channel(),
-            boltffi_binding::ErrorChannel::None
-        ) {
-            return Ok(None);
+        let plan = invoke.returns();
+        match invoke.error() {
+            Some(error) if error.shape() == wasm32::BufferShape::Buffer => {
+                return match plan {
+                    Some(Crossing::Direct(DirectValueType::Primitive(Primitive::I32))) => Ok(Some(
+                        format!("ResultI32Err{}", Self::type_signature(error.ty(), context)?),
+                    )),
+                    _ => Ok(None),
+                };
+            }
+            Some(_) => return Ok(None),
+            None => {}
         }
         Ok(Some(match plan {
-            ReturnPlan::Void => String::new(),
-            ReturnPlan::DirectViaReturnSlot {
-                ty: DirectValueType::Primitive(primitive),
-            } => Self::primitive_signature(*primitive)?.to_owned(),
-            ReturnPlan::DirectViaReturnSlot {
-                ty: DirectValueType::Enum(id),
-            } => {
+            None => String::new(),
+            Some(Crossing::Direct(DirectValueType::Primitive(primitive))) => {
+                Self::primitive_signature(*primitive)?.to_owned()
+            }
+            Some(Crossing::Direct(DirectValueType::Enum(id))) => {
                 let enumeration = context.enumeration(*id).ok_or(Error::UnsupportedTarget {
                     target: "typescript",
                     shape: "closure enum without declaration",
@@ -205,9 +184,7 @@ impl ClosureAdapter {
                 };
                 Name::new(enumeration.name()).type_name().to_string()
             }
-            ReturnPlan::DirectViaReturnSlot {
-                ty: DirectValueType::Record(id),
-            } => match context.record(*id) {
+            Some(Crossing::Direct(DirectValueType::Record(id))) => match context.record(*id) {
                 Some(record @ boltffi_binding::RecordDecl::Direct(_)) => {
                     Name::new(record.name()).type_name().to_string()
                 }
@@ -219,11 +196,9 @@ impl ClosureAdapter {
                     });
                 }
             },
-            ReturnPlan::EncodedViaReturnSlot {
-                ty,
-                shape: wasm32::BufferShape::Buffer,
-                ..
-            } => Self::type_signature(ty, context)?,
+            Some(Crossing::Encoded(encoded)) if encoded.shape() == wasm32::BufferShape::Buffer => {
+                Self::type_signature(encoded.ty(), context)?
+            }
             _ => return Ok(None),
         }))
     }

@@ -24,12 +24,12 @@ enum StandIn {
     Pool,
 }
 
-pub(super) struct StandIns {
+pub struct StandIns {
     ids: BTreeMap<String, StandIn>,
 }
 
 impl StandIns {
-    pub(super) fn of(
+    pub fn of(
         fragments: &mut [(SourceFragment, Vec<TypeNode>, String)],
         methods_target: Option<MethodsTarget>,
     ) -> Self {
@@ -72,7 +72,7 @@ impl StandIns {
         Self { ids }
     }
 
-    pub(super) fn into_fragments(self) -> Vec<(SourceFragment, Vec<TypeNode>, String)> {
+    pub fn into_fragments(self) -> Vec<(SourceFragment, Vec<TypeNode>, String)> {
         self.ids
             .into_iter()
             .map(|(id, stand_in)| {

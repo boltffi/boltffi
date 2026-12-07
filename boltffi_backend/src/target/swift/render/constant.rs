@@ -1,7 +1,7 @@
 use askama::Template;
 use boltffi_binding::{
-    CanonicalName, ConstantDecl, ConstantOwner, ConstantValueDecl, EnumId, ExportedCallable,
-    Native, NativeSymbol,
+    CanonicalName, ConstantDecl, ConstantOwner, ConstantValueDecl, EnumId, Native, NativeSymbol,
+    Signature,
 };
 
 use crate::{
@@ -220,7 +220,7 @@ impl Constant {
 
     fn accessor_body(
         symbol: &NativeSymbol,
-        callable: &ExportedCallable<Native>,
+        callable: &Signature<Native>,
         bridge: &CBridgeContract,
         context: &RenderContext<Native>,
         body_prefix: &str,

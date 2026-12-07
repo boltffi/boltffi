@@ -1,20 +1,11 @@
-//! Direct-record parameters for JNI native methods.
-//!
-//! Java passes direct records as fixed-size byte arrays. The C bridge expects
-//! the concrete record ABI type, so the generated method copies the Java bytes
-//! into native storage before calling Rust. Mutable record parameters need a
-//! second native local and a byte-array writeback after the call.
-//!
-//! This module owns that parameter contract: input byte array, native record
-//! value, and optional writeback. Templates receive those facts directly instead
-//! of deciding record mutability from the source type.
-
 use crate::{
     bridge::c::{self, Expression, Identifier},
-    core::Result,
+    core::{Error, Result},
 };
 
 use super::RecordValue;
+
+use crate::bridge::jni::JNI_BRIDGE;
 
 /// JNI parameter carrying one direct record value.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -58,17 +49,18 @@ impl RecordParameter {
         self.value.mutated()
     }
 
-    /// Creates a record parameter from one direct-record C ABI parameter.
-    pub fn from_c_parameter(parameter: &c::Parameter) -> Result<Option<Self>> {
-        let Some(value) = RecordValue::from_c_type(parameter.ty()) else {
-            return Ok(None);
-        };
-        let name = Identifier::escape(parameter.name())?;
-        Ok(Some(Self {
+    /// Creates the record parameter `name` for its direct-record C type.
+    pub fn new(name: &str, ty: &c::Type) -> Result<Self> {
+        let value = RecordValue::from_c_type(ty).ok_or(Error::BrokenBridgeContract {
+            bridge: JNI_BRIDGE,
+            invariant: "direct record parameter has no direct record type",
+        })?;
+        let name = Identifier::escape(name)?;
+        Ok(Self {
             local: Identifier::parse(format!("__boltffi_{}_value", name.as_str()))?,
             pointer: Identifier::parse(format!("__boltffi_{}_ptr", name.as_str()))?,
             name,
             value,
-        }))
+        })
     }
 }

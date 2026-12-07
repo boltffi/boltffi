@@ -1,19 +1,3 @@
-//! Direct-vector parameters passed from Java into Rust through JNI.
-//!
-//! The lower C bridge exposes direct vectors as pointer plus element count. JNI
-//! cannot pass that shape directly, so the Java side receives a primitive array
-//! and the generated native method borrows or copies its storage before calling
-//! the C bridge.
-//!
-//! This module records that whole JNI contract once: the Java array parameter,
-//! the local pointer and length variables, the C pointer cast, and the optional
-//! stack-copy path used for small primitive arrays. Templates consume this
-//! prepared contract. They do not decide which vectors are primitive, which ones
-//! are packed record bytes, or which JNI array function should be called.
-//!
-//! [`VectorArray`] is the one place that maps a span's element count to the
-//! length of the Java array holding the elements, in both directions.
-
 use crate::{
     bridge::{
         c::{self, Expression, Identifier, TypeFragment},
@@ -148,20 +132,17 @@ impl DirectVectorParameter {
         }]
     }
 
-    /// Creates a direct-vector JNI parameter from a C direct-vector span.
-    pub fn from_c_span(
-        vector: &c::DirectVectorSpanParameter,
-        function: &c::Function,
-    ) -> Result<Self> {
-        let access = match function.parameter(vector.span()).ty() {
+    /// Creates the direct-vector JNI parameter `name` for a C span of `element`s.
+    pub fn new(name: &str, span: &c::Type, element: &c::Type) -> Result<Self> {
+        let access = match span {
             c::Type::SpanMut => ArrayAccess::ReadWrite,
             _ => ArrayAccess::Read,
         };
-        let array = VectorArray::of(vector.element())?;
+        let array = VectorArray::of(element)?;
         let element = &array.c_element;
         Ok(Self {
-            pointer: Identifier::parse(format!("__boltffi_{}_ptr", vector.name()))?,
-            length: Identifier::parse(format!("__boltffi_{}_len", vector.name()))?,
+            pointer: Identifier::parse(format!("__boltffi_{name}_ptr"))?,
+            length: Identifier::parse(format!("__boltffi_{name}_len"))?,
             pointer_type: match access {
                 ArrayAccess::ReadWrite => TypeFragment::new(format!("{element} *")),
                 ArrayAccess::Read => TypeFragment::new(format!("const {element} *")),
@@ -172,7 +153,7 @@ impl DirectVectorParameter {
             },
             array,
             access,
-            name: Identifier::escape(vector.name())?,
+            name: Identifier::escape(name)?,
         })
     }
 }

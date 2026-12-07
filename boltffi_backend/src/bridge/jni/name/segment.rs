@@ -1,13 +1,3 @@
-//! Validated JVM binary-name segments.
-//!
-//! Package segments, class names, generated callback classes, and generated
-//! closure classes share the JVM's unqualified binary-name constraints. They
-//! may contain characters rejected by Java source identifiers, but cannot
-//! contain `.`, `;`, `[`, or `/`.
-//!
-//! This module owns that validation and the generated callback and closure
-//! names.
-
 use boltffi_binding::{CanonicalName, ClosureSignature};
 
 use crate::{

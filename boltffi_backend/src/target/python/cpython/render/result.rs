@@ -1,8 +1,4 @@
-use boltffi_binding::{
-    ClosureReturn, CustomTypeId, DirectValueType, DirectVectorElementType, HandlePresence,
-    HandleTarget, Native, OutOfRust, Primitive, ReadPlan, ReturnPlan, ReturnPlanRender, TypeRef,
-    native,
-};
+use boltffi_binding::{Crossing, DirectValueType, HandlePresence, HandleTarget, Native, native};
 
 use crate::{
     bridge::{c::Identifier, python_cext::PythonCExtBridgeContract},
@@ -26,11 +22,11 @@ pub struct Conversion {
 
 impl Conversion {
     pub fn from_plan(
-        plan: &ReturnPlan<Native, OutOfRust>,
+        plan: Option<&Crossing<Native>>,
         bridge: &PythonCExtBridgeContract,
         context: &RenderContext<Native>,
     ) -> Result<Self> {
-        plan.render_with(&mut Renderer { bridge, context })
+        Renderer { bridge, context }.crossing(plan)
     }
 
     pub fn primitive(&self) -> Option<primitive::Runtime> {
@@ -137,78 +133,56 @@ impl<'render> Renderer<'render> {
     }
 }
 
-impl<'plan, 'render> ReturnPlanRender<'plan, Native, OutOfRust> for Renderer<'render> {
-    type Output = Result<Conversion>;
-
-    fn void(&mut self) -> Self::Output {
-        Ok(Conversion {
-            void: true,
-            converter: None,
-            primitive: None,
-            owned_buffer: None,
-        })
-    }
-
-    fn direct(&mut self, ty: &DirectValueType) -> Self::Output {
-        self.direct_type(ty)
-    }
-
-    fn encoded(
-        &mut self,
-        _: &TypeRef,
-        codec: &ReadPlan,
-        shape: native::BufferShape,
-    ) -> Self::Output {
-        match shape {
-            native::BufferShape::Buffer => Conversion::from_owned_buffer(
-                match native_codec::NativeCodec::from_node(codec.root(), self.context)? {
-                    Some(native) => OwnedBuffer::Native(Box::new(native)),
-                    None => match EncodedCrossing::of(codec.root()) {
-                        EncodedCrossing::Utf8Text => OwnedBuffer::Utf8Text,
-                        EncodedCrossing::Bytes => OwnedBuffer::Bytes,
-                        EncodedCrossing::WireBytes => OwnedBuffer::RawWire,
-                    },
-                },
-            ),
-            _ => Err(Error::UnsupportedTarget {
+impl<'render> Renderer<'render> {
+    fn crossing(&self, crossing: Option<&Crossing<Native>>) -> Result<Conversion> {
+        let Some(crossing) = crossing else {
+            return Ok(Conversion {
+                void: true,
+                converter: None,
+                primitive: None,
+                owned_buffer: None,
+            });
+        };
+        match crossing {
+            Crossing::Direct(ty) => self.direct_type(ty),
+            Crossing::Encoded(encoded) => match encoded.shape() {
+                native::BufferShape::Buffer => {
+                    let codec = encoded.read();
+                    Conversion::from_owned_buffer(
+                        match native_codec::NativeCodec::from_node(codec.root(), self.context)? {
+                            Some(native) => OwnedBuffer::Native(Box::new(native)),
+                            None => match EncodedCrossing::of(codec.root()) {
+                                EncodedCrossing::Utf8Text => OwnedBuffer::Utf8Text,
+                                EncodedCrossing::Bytes => OwnedBuffer::Bytes,
+                                EncodedCrossing::WireBytes => OwnedBuffer::RawWire,
+                            },
+                        },
+                    )
+                }
+                _ => Err(Error::UnsupportedTarget {
+                    target: "python",
+                    shape: "non-primitive return",
+                }),
+            },
+            Crossing::Handle {
+                target,
+                carrier,
+                presence,
+            } => self.handle_type(target, *carrier, *presence),
+            Crossing::ScalarOption { primitive, .. } => {
+                Self::direct_slot(direct::NativeSlot::from_option(*primitive)?)
+            }
+            Crossing::DirectVec { element, .. } => {
+                Conversion::from_owned_buffer(OwnedBuffer::DirectVector(Box::new(
+                    direct_vector::Element::from_element(element, self.bridge, self.context)?,
+                )))
+            }
+            Crossing::Closure(_) => Err(Error::UnsupportedTarget {
                 target: "python",
-                shape: "non-primitive return",
+                shape: "closure return",
             }),
+            Crossing::Custom { representation, .. } => self.crossing(Some(representation)),
         }
-    }
-
-    fn handle(
-        &mut self,
-        target: &HandleTarget,
-        carrier: native::HandleCarrier,
-        presence: HandlePresence,
-    ) -> Self::Output {
-        self.handle_type(target, carrier, presence)
-    }
-
-    fn scalar_option(&mut self, primitive: Primitive) -> Self::Output {
-        Self::direct_slot(direct::NativeSlot::from_option(primitive)?)
-    }
-
-    fn direct_vector(&mut self, element: &DirectVectorElementType) -> Self::Output {
-        Conversion::from_owned_buffer(OwnedBuffer::DirectVector(Box::new(
-            direct_vector::Element::from_element(element, self.bridge, self.context)?,
-        )))
-    }
-
-    fn closure(&mut self, _: &ClosureReturn<Native, OutOfRust>) -> Self::Output {
-        Err(Error::UnsupportedTarget {
-            target: "python",
-            shape: "closure return",
-        })
-    }
-
-    fn custom(
-        &mut self,
-        _: CustomTypeId,
-        representation: &'plan ReturnPlan<Native, OutOfRust>,
-    ) -> Self::Output {
-        representation.render_with(self)
     }
 }
 

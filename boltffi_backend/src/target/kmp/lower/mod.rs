@@ -5,8 +5,8 @@ pub mod admission;
 use std::{collections::BTreeSet, fmt};
 
 use boltffi_binding::{
-    Bindings, Decl, DeclarationRef, DirectValueType, ErrorChannel, ExecutionDecl, FunctionDecl,
-    IncomingParam, Native, ParamPlan, Primitive, Receive, ReturnPlan,
+    Bindings, Crossing, Decl, DeclarationRef, DirectValueType, FunctionDecl, Native, Primitive,
+    Receive,
 };
 
 use crate::{
@@ -386,10 +386,7 @@ fn lower_native_function_plan_with_bridge(
     bridge: Option<&JniBridgeContract>,
 ) -> std::result::Result<KmpFunctionPlan, String> {
     let callable = function.callable();
-    if callable.receiver().is_some()
-        || !matches!(callable.execution(), ExecutionDecl::Synchronous(_))
-        || !matches!(callable.error().channel(), ErrorChannel::None)
-    {
+    if callable.receiver().is_some() || callable.is_async() || callable.error().is_some() {
         return Err(
             "KMP function body emission supports only infallible synchronous free functions"
                 .to_string(),
@@ -401,17 +398,13 @@ fn lower_native_function_plan_with_bridge(
         .params()
         .iter()
         .map(|param| {
-            let IncomingParam::Value(ParamPlan::Direct {
-                ty: DirectValueType::Primitive(primitive),
-                receive,
-            }) = param.payload()
-            else {
+            let Crossing::Direct(DirectValueType::Primitive(primitive)) = param.crossing() else {
                 return Err(
                     "KMP function body emission supports only direct primitive parameters"
                         .to_string(),
                 );
             };
-            if *receive == Receive::ByMutRef {
+            if param.receive() == Receive::ByMutRef {
                 return Err(
                     "mutable direct parameter writeback is not planned for KMP functions"
                         .to_string(),
@@ -436,16 +429,14 @@ fn lower_native_function_plan_with_bridge(
             })
         })
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let returns = match callable.returns().plan() {
-        ReturnPlan::Void => None,
-        ReturnPlan::DirectViaReturnSlot {
-            ty: DirectValueType::Primitive(primitive),
-        } if primitive_has_direct_jvm_carrier(*primitive) => {
+    let returns = match callable.returns() {
+        None => None,
+        Some(Crossing::Direct(DirectValueType::Primitive(primitive)))
+            if primitive_has_direct_jvm_carrier(*primitive) =>
+        {
             Some(KmpTypePlan::Primitive(*primitive))
         }
-        ReturnPlan::DirectViaReturnSlot {
-            ty: DirectValueType::Primitive(primitive),
-        } => {
+        Some(Crossing::Direct(DirectValueType::Primitive(primitive))) => {
             return Err(format!(
                 "unsigned primitive JNI carrier is not planned for KMP functions: {primitive:?}"
             ));

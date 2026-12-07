@@ -1,8 +1,7 @@
 use askama::Template;
 
 use boltffi_binding::{
-    ConstantValueDecl, DeclarationRef, ExportedCallable, IncomingParam, InitializerDecl,
-    MethodDecl, Native, RustBody,
+    ConstantValueDecl, DeclarationRef, InitializerDecl, MethodDecl, Native, Signature,
 };
 
 use crate::{
@@ -74,7 +73,7 @@ impl ModuleFeatures {
 
     fn associated_functions_need_closure_box<T>(
         initializers: &[InitializerDecl<Native>],
-        methods: &[MethodDecl<Native, RustBody, T>],
+        methods: &[MethodDecl<Native, T>],
     ) -> bool {
         initializers
             .iter()
@@ -83,11 +82,11 @@ impl ModuleFeatures {
             .any(Self::callable_needs_closure_box)
     }
 
-    fn callable_needs_closure_box(callable: &ExportedCallable<Native>) -> bool {
+    fn callable_needs_closure_box(callable: &Signature<Native>) -> bool {
         callable
             .params()
             .iter()
-            .any(|parameter| matches!(parameter.payload(), IncomingParam::Closure(_)))
+            .any(|parameter| parameter.crossing().as_closure().is_some())
     }
 }
 

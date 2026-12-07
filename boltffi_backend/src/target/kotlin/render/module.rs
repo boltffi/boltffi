@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use askama::Template as AskamaTemplate;
 
-use boltffi_binding::{BuiltinType, DeclarationRef, Native};
+use boltffi_binding::{BuiltinType, DeclarationRef, Native, Walk};
 
 use crate::{
     bridge::jni::JniBridgeContract,

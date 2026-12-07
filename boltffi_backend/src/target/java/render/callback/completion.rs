@@ -25,8 +25,9 @@ impl Completion {
         bridge: &JniBridgeContract,
         version: JavaVersion,
     ) -> Result<Self> {
-        let completion = match method.completions().as_slice() {
-            [completion] => completion.clone(),
+        let completions = method.completions();
+        let completion = match completions.as_slice() {
+            [completion] => *completion,
             [] => {
                 return Err(Error::BrokenBridgeContract {
                     bridge: "jni",
@@ -40,7 +41,7 @@ impl Completion {
                 });
             }
         };
-        Self::from_invoker(bridge.callback_completion(&completion)?, version)
+        Self::from_invoker(bridge.callback_completion(completion)?, version)
     }
 
     pub fn parameters(&self) -> [super::Parameter<super::ValueType>; 2] {

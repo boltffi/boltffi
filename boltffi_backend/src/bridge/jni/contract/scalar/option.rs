@@ -3,8 +3,10 @@ use crate::{
         c::{self, ArgumentList, Expression, Identifier, TypeFragment},
         jni::JniType,
     },
-    core::Result,
+    core::{Error, Result},
 };
+
+use crate::bridge::jni::JNI_BRIDGE;
 
 /// An `FfiOption_T` carried through JNI as a nullable one-element primitive array.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -28,17 +30,28 @@ pub struct OptionParameter {
 impl OptionArray {
     /// Creates the JNI carrier of a C option type, or `None` for any other type.
     pub fn from_c_type(ty: &c::Type) -> Result<Option<Self>> {
+        match ty {
+            c::Type::Option(_) => Self::of(ty).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    /// Creates the JNI carrier of a C option type.
+    pub fn of(ty: &c::Type) -> Result<Self> {
         let c::Type::Option(value) = ty else {
-            return Ok(None);
+            return Err(Error::BrokenBridgeContract {
+                bridge: JNI_BRIDGE,
+                invariant: "C option type has no JNI option carrier",
+            });
         };
         let c_type = TypeFragment::anonymous(ty)?;
-        Ok(Some(Self {
+        Ok(Self {
             from_java: Identifier::parse(format!("boltffi_jni_{c_type}_from_java"))?,
             to_java: Identifier::parse(format!("boltffi_jni_{c_type}_to_java"))?,
             value_type: TypeFragment::anonymous(value)?,
             element: JniType::from_c_type(value)?,
             c_type,
-        }))
+        })
     }
 
     /// Returns the JNI primitive held at index zero.
@@ -94,15 +107,12 @@ impl OptionArray {
 }
 
 impl OptionParameter {
-    /// Creates the parameter for a C parameter typed as an option, or `None` otherwise.
-    pub fn from_c_parameter(parameter: &c::Parameter) -> Result<Option<Self>> {
-        let Some(value) = OptionArray::from_c_type(parameter.ty())? else {
-            return Ok(None);
-        };
-        Ok(Some(Self {
-            name: Identifier::escape(parameter.name())?,
-            value,
-        }))
+    /// Creates the parameter named `name` for a C option type.
+    pub fn new(name: &str, ty: &c::Type) -> Result<Self> {
+        Ok(Self {
+            name: Identifier::escape(name)?,
+            value: OptionArray::of(ty)?,
+        })
     }
 
     /// Returns the generated JNI parameter name.

@@ -1,44 +1,21 @@
-use boltffi_binding::{
-    ClosureReturn, ErrorDecl, HandleTarget, Native, OutOfRust, ReturnDecl, ReturnPlan,
-    SurfaceLower, Wasm32, native,
-};
+use boltffi_binding::{Crossing, Encoded, HandleTarget};
 use proc_macro2::{Span, TokenStream};
 use quote::quote;
-use syn::{Ident, Type, parse_quote};
+use syn::{Ident, parse_quote};
 
 use crate::expansion::{
     contract::Expansion,
     error::Error,
     rust_api,
     wrapper::{
-        self,
-        closure::RustClosure,
-        names,
+        self, names,
         projection::{Slot, TypeCrossing},
+        target::Target,
     },
 };
 
 pub mod callback;
-pub mod direct_vec;
-pub mod encoded;
-pub mod scalar_option;
-
-pub trait ReturnSurface: SurfaceLower<BufferShape: encoded::ReturnedBuffer> {
-    fn callback(input: callback::Input<'_, '_, Self>) -> Result<TokenStream, Error>;
-
-    fn handle_carrier(
-        carrier: Self::HandleCarrier,
-    ) -> Result<wrapper::handle::CarrierTokens, Error>;
-
-    fn closure(
-        closure: &ClosureReturn<Self, OutOfRust>,
-        source: &rust_api::Closure,
-        value: &Ident,
-        owner: &Ident,
-    ) -> Result<(Vec<TokenStream>, TokenStream, TokenStream), Error>;
-
-    fn absent_closure() -> TokenStream;
-}
+pub mod incoming;
 
 pub struct ReturnCrossing {
     value: Ident,
@@ -60,46 +37,45 @@ enum Way {
     },
 }
 
-struct Handles<'expansion, 'lowered, 'owner, S: ReturnSurface> {
+pub struct InvokeReturn {
+    returned: Option<ReturnCrossing>,
+}
+
+struct Handles<'expansion, 'lowered, 'owner, S: Target> {
     owner: &'owner Ident,
     expansion: &'expansion Expansion<'lowered, S>,
 }
 
 impl ReturnCrossing {
-    pub fn new<S: ReturnSurface>(
-        returns: &ReturnDecl<S, OutOfRust>,
-        error: &ErrorDecl<S, OutOfRust>,
+    pub fn new<S: Target>(
+        returns: Option<&Crossing<S>>,
+        error: Option<&Encoded<S>>,
         source: rust_api::Return<'_>,
         owner: &Ident,
         expansion: &Expansion<'_, S>,
     ) -> Result<Option<Self>, Error> {
-        Self::crossing(
-            returns.plan(),
-            error,
-            source,
-            Some(Handles { owner, expansion }),
-        )
+        Self::crossing(returns, error, source, Some(Handles { owner, expansion }))
     }
 
-    pub fn of_value<S: ReturnSurface>(
-        returns: &ReturnDecl<S, OutOfRust>,
-        error: &ErrorDecl<S, OutOfRust>,
+    pub fn of_value<S: Target>(
+        returns: Option<&Crossing<S>>,
+        error: Option<&Encoded<S>>,
         source: rust_api::Return<'_>,
     ) -> Result<Option<Self>, Error> {
-        Self::crossing(returns.plan(), error, source, None)
+        Self::crossing(returns, error, source, None)
     }
 
-    fn crossing<S: ReturnSurface>(
-        plan: &ReturnPlan<S, OutOfRust>,
-        error: &ErrorDecl<S, OutOfRust>,
+    fn crossing<S: Target>(
+        plan: Option<&Crossing<S>>,
+        error: Option<&Encoded<S>>,
         source: rust_api::Return<'_>,
         handles: Option<Handles<'_, '_, '_, S>>,
     ) -> Result<Option<Self>, Error> {
         let local = |role| names::local(role, Span::call_site());
         match error {
-            ErrorDecl::None(_) => Self::returned(plan, source, local("result"), handles),
-            ErrorDecl::EncodedViaReturnSlot { shape, .. } => {
-                encoded::ReturnedBuffer::require_by_value(*shape)?;
+            None => Self::returned(plan, source, local("result"), handles),
+            Some(error) => {
+                S::require_returned_buffer(error.shape())?;
                 let success = local("success");
                 let success = match Self::returned(plan, source.ok()?, success.clone(), handles)? {
                     Some(crossing) => crossing,
@@ -190,42 +166,43 @@ impl ReturnCrossing {
         }
     }
 
-    fn returned<S: ReturnSurface>(
-        plan: &ReturnPlan<S, OutOfRust>,
+    fn returned<S: Target>(
+        plan: Option<&Crossing<S>>,
         source: rust_api::Return<'_>,
         value: Ident,
         handles: Option<Handles<'_, '_, '_, S>>,
     ) -> Result<Option<Self>, Error> {
-        let way = match plan.crossing() {
-            ReturnPlan::Void => return Ok(None),
-            ReturnPlan::EncodedViaReturnSlot { codec, shape, .. } => {
-                encoded::ReturnedBuffer::require_by_value(*shape)?;
-                wrapper::encoded::require_runtime_wire(codec.root())?;
-                match source.borrowed_value()? {
+        let Some(plan) = plan else {
+            return Ok(None);
+        };
+        let way = match plan.resolved() {
+            Crossing::Encoded(encoded) => {
+                S::require_returned_buffer(encoded.shape())?;
+                wrapper::encoded::require_runtime_wire(encoded.read().root())?;
+                match source.borrowed_value() {
                     true => Way::Borrowed,
-                    false => Way::Written(Box::new(TypeCrossing::new(Self::written(source)?))),
+                    false => {
+                        Way::Written(Box::new(TypeCrossing::new(source.value_written_type()?)))
+                    }
                 }
             }
-            ReturnPlan::ScalarOptionViaReturnSlot { primitive, .. } => {
-                source.scalar_option(*primitive)?;
-                Way::Written(Box::new(TypeCrossing::new(Self::written(source)?)))
-            }
-            ReturnPlan::DirectViaReturnSlot { .. }
-            | ReturnPlan::DirectVecViaReturnSlot { .. }
-            | ReturnPlan::Custom { .. }
-            | ReturnPlan::HandleViaReturnSlot {
+            Crossing::Direct(_)
+            | Crossing::ScalarOption { .. }
+            | Crossing::DirectVec { .. }
+            | Crossing::Custom { .. }
+            | Crossing::Handle {
                 target: HandleTarget::Class(_),
                 ..
-            } => Way::Written(Box::new(TypeCrossing::new(Self::written(source)?))),
-            ReturnPlan::HandleViaReturnSlot {
-                target: target @ HandleTarget::Callback(callback),
+            } => Way::Written(Box::new(TypeCrossing::new(source.value_written_type()?))),
+            Crossing::Handle {
+                target: HandleTarget::Callback(callback),
                 carrier,
                 presence,
             } => {
                 let handles = handles.ok_or(Error::UnsupportedExpansion(
                     "callback returned where only values cross",
                 ))?;
-                let carrier_tokens = S::handle_carrier(*carrier)?;
+                let carrier_tokens = S::handle_carrier(*carrier);
                 Way::Rendered {
                     items: Vec::new(),
                     carrier: carrier_tokens.ty().clone(),
@@ -234,25 +211,21 @@ impl ReturnCrossing {
                         *callback,
                         *carrier,
                         value.clone(),
-                        source.callback_return(target, *presence)?,
+                        source.callback_return(*presence)?,
                     ))?,
                     absent: carrier_tokens.zero().clone(),
                 }
             }
-            ReturnPlan::HandleViaReturnSlot {
+            Crossing::Handle {
                 target: HandleTarget::Stream(_),
                 ..
             } => return Err(Error::UnsupportedExpansion("stream handle return")),
-            ReturnPlan::ClosureViaReturnSlot(closure) => {
+            Crossing::Closure(closure) => {
                 let handles = handles.ok_or(Error::UnsupportedExpansion(
                     "closure returned where only values cross",
                 ))?;
-                let (items, carrier, sent) = S::closure(
-                    closure,
-                    &source.closure(closure.presence())?,
-                    &value,
-                    handles.owner,
-                )?;
+                let (items, carrier, sent) =
+                    S::closure(closure, &source.closure()?, &value, handles.owner)?;
                 Way::Rendered {
                     items,
                     carrier,
@@ -263,91 +236,48 @@ impl ReturnCrossing {
         };
         Ok(Some(Self { value, way }))
     }
-
-    fn written(source: rust_api::Return<'_>) -> Result<Type, Error> {
-        source.written_type()?.ok_or(Error::SourceSyntaxMismatch(
-            "returned value has no written type",
-        ))
-    }
 }
 
-impl ReturnSurface for Native {
-    fn callback(input: callback::Input<'_, '_, Self>) -> Result<TokenStream, Error> {
-        input.render()
+impl InvokeReturn {
+    pub fn new(returned: Option<ReturnCrossing>) -> Self {
+        Self { returned }
     }
 
-    fn handle_carrier(
-        carrier: Self::HandleCarrier,
-    ) -> Result<wrapper::handle::CarrierTokens, Error> {
-        wrapper::handle::CarrierTokens::native(carrier)
+    pub fn return_type(&self) -> TokenStream {
+        match &self.returned {
+            Some(returned) => {
+                let slot = returned.slot();
+                quote! { -> #slot }
+            }
+            None => TokenStream::new(),
+        }
     }
 
-    fn closure(
-        closure: &ClosureReturn<Self, OutOfRust>,
-        source: &rust_api::Closure,
-        value: &Ident,
-        owner: &Ident,
-    ) -> Result<(Vec<TokenStream>, TokenStream, TokenStream), Error> {
-        let native::ClosureRegistration::InvokeContextRelease = closure.registration().shape();
-        let rust_closure = RustClosure::new(source, closure.form(), closure.presence())?;
-        let call = names::derived(owner, "closure_call");
-        let release = names::derived(owner, "closure_release");
-        let (exports, carrier) = rust_closure.native_exports(closure.invoke(), &call, &release)?;
-        let context = names::local("closure_context", owner.span());
-        let context_value = rust_closure.context_value(value);
-        let call_type = carrier.call();
-        let sent = rust_closure.when_present(
-            value,
-            quote! {
-                {
-                    let #context = Box::into_raw(Box::new(#context_value)) as *mut ::core::ffi::c_void;
-                    ::boltffi::__private::FfiClosure::present(
-                        ::boltffi::__private::FfiClosure::new(#call as #call_type, #context, #release),
-                    )
+    pub fn items(&self) -> &[TokenStream] {
+        self.returned.as_ref().map_or(&[], ReturnCrossing::items)
+    }
+
+    pub fn body(&self, call: TokenStream) -> TokenStream {
+        match &self.returned {
+            Some(returned) => {
+                let bound = returned.bind(&call);
+                let sent = returned.sent();
+                quote! {
+                    #bound
+                    #sent
                 }
-            },
-            Self::absent_closure(),
-        );
-        Ok((vec![exports], carrier.nullable(), sent))
+            }
+            None => quote! { #call; },
+        }
     }
 
-    fn absent_closure() -> TokenStream {
-        quote! { ::boltffi::__private::FfiClosure::absent() }
-    }
-}
-
-impl ReturnSurface for Wasm32 {
-    fn callback(input: callback::Input<'_, '_, Self>) -> Result<TokenStream, Error> {
-        input.render()
-    }
-
-    fn handle_carrier(
-        carrier: Self::HandleCarrier,
-    ) -> Result<wrapper::handle::CarrierTokens, Error> {
-        wrapper::handle::CarrierTokens::wasm32(carrier)
-    }
-
-    fn closure(
-        closure: &ClosureReturn<Self, OutOfRust>,
-        source: &rust_api::Closure,
-        value: &Ident,
-        owner: &Ident,
-    ) -> Result<(Vec<TokenStream>, TokenStream, TokenStream), Error> {
-        let registration = closure.registration().shape();
-        let call = Ident::new(registration.call().name().as_str(), owner.span());
-        let release = Ident::new(registration.free().name().as_str(), owner.span());
-        let rust_closure = RustClosure::new(source, closure.form(), closure.presence())?;
-        let exports = rust_closure.wasm_exports(closure.invoke(), &call, &release)?;
-        let context_value = rust_closure.context_value(value);
-        let sent = rust_closure.when_present(
-            value,
-            quote! { Box::into_raw(Box::new(#context_value)) as usize as u32 },
-            Self::absent_closure(),
-        );
-        Ok((vec![exports], quote! { u32 }, sent))
-    }
-
-    fn absent_closure() -> TokenStream {
-        quote! { 0u32 }
+    pub fn failure(&self) -> TokenStream {
+        match &self.returned {
+            Some(returned) => {
+                let rejected = returned.rejected();
+                quote! { return #rejected; }
+            }
+            None => quote! { return; },
+        }
     }
 }

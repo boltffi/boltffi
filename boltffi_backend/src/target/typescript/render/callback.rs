@@ -1,5 +1,5 @@
 use askama::Template as AskamaTemplate;
-use boltffi_binding::{CallbackDecl, DirectValueType, ExecutionDecl, ReturnPlan, Wasm32, wasm32};
+use boltffi_binding::{CallbackDecl, Crossing, DirectValueType, Wasm32, wasm32};
 
 use crate::core::{Emitted, Error, RenderContext, Result};
 
@@ -85,21 +85,14 @@ impl Callback {
                 .protocol()
                 .methods()
                 .iter()
-                .filter(|method| {
-                    matches!(method.callable().execution(), ExecutionDecl::Synchronous(_))
-                })
+                .filter(|method| !method.callable().is_async())
                 .map(|method| Method::from_declaration(method, context))
                 .collect::<Result<Vec<_>>>()?,
             async_methods: declaration
                 .protocol()
                 .methods()
                 .iter()
-                .filter(|method| {
-                    matches!(
-                        method.callable().execution(),
-                        ExecutionDecl::Asynchronous(_)
-                    )
-                })
+                .filter(|method| method.callable().is_async())
                 .map(|method| AsyncMethod::from_declaration(method, context))
                 .collect::<Result<Vec<_>>>()?,
             local: declaration
@@ -152,14 +145,14 @@ impl Method {
     }
 
     fn from_declaration(
-        method: &boltffi_binding::ImportedMethodDecl<Wasm32, boltffi_binding::ImportSymbol>,
+        method: &boltffi_binding::MethodDecl<Wasm32, boltffi_binding::ImportSymbol>,
         context: &RenderContext<Wasm32>,
     ) -> Result<Self> {
-        if !matches!(method.callable().execution(), ExecutionDecl::Synchronous(_)) {
+        if method.callable().is_async() {
             return Err(Self::unsupported("callback method execution"));
         }
         let returns = ForeignReturn::new(
-            method.callable().returns().plan(),
+            method.callable().returns(),
             method.callable().error(),
             context,
         )?;
@@ -224,10 +217,10 @@ impl Method {
 
 impl AsyncMethod {
     fn from_declaration(
-        method: &boltffi_binding::ImportedMethodDecl<Wasm32, boltffi_binding::ImportSymbol>,
+        method: &boltffi_binding::MethodDecl<Wasm32, boltffi_binding::ImportSymbol>,
         context: &RenderContext<Wasm32>,
     ) -> Result<Self> {
-        let ExecutionDecl::Asynchronous(wasm32::AsyncProtocol::CallbackCompletion { complete }) =
+        let Some(wasm32::AsyncProtocol::CallbackCompletion { complete }) =
             method.callable().execution()
         else {
             return Err(Method::unsupported("callback async protocol"));
@@ -248,30 +241,26 @@ impl AsyncMethod {
         );
         let (public_return, success_setup, returns_void, fallible) = match method.callable().error()
         {
-            boltffi_binding::ErrorDecl::None(_) => {
+            None => {
                 let (public_return, success_setup, returns_void) = Self::completion_return(
-                    method.callable().returns().plan(),
+                    method.callable().returns(),
                     Expression::identifier(Identifier::known("result")),
                     context,
                 )?;
                 (public_return, success_setup, returns_void, None)
             }
-            boltffi_binding::ErrorDecl::EncodedViaReturnSlot {
-                ty: error_type,
-                codec: error_codec,
-                shape: wasm32::BufferShape::Buffer,
-            } => {
+            Some(error) if error.shape() == wasm32::BufferShape::Buffer => {
                 let (success, success_setup, returns_void) = Self::completion_return(
-                    method.callable().returns().plan(),
+                    method.callable().returns(),
                     Expression::identifier(Identifier::known("success")),
                     context,
                 )?;
-                let error = super::Type::from_ref(error_type, context)?;
+                let error_type = super::Type::from_ref(error.ty(), context)?;
                 (
                     TypeName::union(
                         success.clone(),
                         TypeName::union(
-                            TypeName::generic("WireResult", [success, error]),
+                            TypeName::generic("WireResult", [success, error_type]),
                             TypeName::named("Error"),
                         ),
                     ),
@@ -279,14 +268,14 @@ impl AsyncMethod {
                     returns_void,
                     Some(AsyncFallible {
                         error_setup: Self::encoding(
-                            error_codec,
+                            error.write(),
                             Expression::identifier(Identifier::known("error")),
                             context,
                         )?,
                     }),
                 )
             }
-            _ => return Err(Method::unsupported("callback async error")),
+            Some(_) => return Err(Method::unsupported("callback async error")),
         };
         Ok(Self {
             name: InterfaceMemberName::new(Name::new(method.name()).member()?),
@@ -302,15 +291,13 @@ impl AsyncMethod {
     }
 
     fn completion_return(
-        plan: &ReturnPlan<Wasm32, boltffi_binding::IntoRust>,
+        plan: Option<&Crossing<Wasm32>>,
         value: Expression,
         context: &RenderContext<Wasm32>,
     ) -> Result<(TypeName, Vec<Statement>, bool)> {
         match plan {
-            ReturnPlan::Void => Ok((TypeName::void(), Vec::new(), true)),
-            ReturnPlan::DirectViaReturnSlot {
-                ty: DirectValueType::Primitive(primitive),
-            } => {
+            None => Ok((TypeName::void(), Vec::new(), true)),
+            Some(Crossing::Direct(DirectValueType::Primitive(primitive))) => {
                 let scalar = Scalar::new(*primitive)?;
                 let writer = Identifier::known("resultWriter");
                 Ok((
@@ -335,18 +322,14 @@ impl AsyncMethod {
                     false,
                 ))
             }
-            ReturnPlan::EncodedViaReturnSlot {
-                ty,
-                codec,
-                shape: wasm32::BufferShape::Buffer,
-            } => Ok((
-                super::Type::from_ref(ty, context)?,
-                Self::encoding(codec, value, context)?,
-                false,
-            )),
-            ReturnPlan::DirectViaReturnSlot {
-                ty: DirectValueType::Record(id),
-            } => Ok((
+            Some(Crossing::Encoded(encoded)) if encoded.shape() == wasm32::BufferShape::Buffer => {
+                Ok((
+                    super::Type::from_ref(encoded.ty(), context)?,
+                    Self::encoding(encoded.write(), value, context)?,
+                    false,
+                ))
+            }
+            Some(Crossing::Direct(DirectValueType::Record(id))) => Ok((
                 context
                     .record(*id)
                     .map(|record| Name::new(record.name()).type_name())

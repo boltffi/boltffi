@@ -1,8 +1,8 @@
 use boltffi_binding::{
-    CallbackDecl, ClassDecl, ConstantDecl, ConstantValueDecl, CustomTypeDecl, DefaultValue,
-    DirectValueType, DirectVectorElementType, Direction, EnumDecl, ExecutionDecl, ExportedCallable,
-    FunctionDecl, HandlePresence, ImportedCallable, ParamDirection, ParamPlan, RecordDecl,
-    ReturnPlan, StreamDecl, StreamItemPlan, TypeRef, Wasm32,
+    Body, CallbackDecl, ClassDecl, Closure, ConstantDecl, ConstantValueDecl, Crossing,
+    CustomTypeDecl, DefaultValue, DirectValueType, DirectVectorElementType, Encoded, EnumDecl,
+    FunctionDecl, HandlePresence, Receive, RecordDecl, Signature, StreamDecl, StreamItemPlan,
+    TypeRef, Wasm32,
 };
 
 use crate::core::{
@@ -31,8 +31,8 @@ mod module;
 mod stream;
 
 use call::{
-    CallSignature, call_signature, callback_method_signature, direct_primitive, error_caught_value,
-    error_exception_type, error_throw_expression, web_default,
+    CallSignature, call_signature, direct_primitive, error_caught_value, error_exception_type,
+    error_throw_expression, web_default,
 };
 use model::field_dart_name;
 

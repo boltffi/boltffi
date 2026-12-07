@@ -6,12 +6,11 @@ use std::path::PathBuf;
 
 use boltffi_ast::{PackageInfo, SourceContract};
 use boltffi_backend::bridge::c::{
-    CBridge, CBridgeContract, Function, ParameterGroup, Record, Type,
+    CBridge, CBridgeContract, Function, Parameter, ParameterKind, Record, Type,
 };
 use boltffi_backend::core::{BridgeBackend, GeneratedOutput};
 use boltffi_binding::{
-    Bindings, Decl, EnumDecl, ExportedCallable, HandlePresence, IncomingParam, Native, RecordDecl,
-    lower,
+    Bindings, Decl, EnumDecl, HandlePresence, Native, RecordDecl, Signature, lower,
 };
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
@@ -196,12 +195,12 @@ impl<'paths> GeneratedContract<'paths> {
     fn signature_assert(&self, function: &Function) -> TokenStream {
         let symbol = format_ident!("{}", function.name());
         let params = function
-            .params()
+            .slots()
             .iter()
             .enumerate()
-            .map(|(index, parameter)| {
+            .map(|(index, slot)| {
                 self.signature_map
-                    .parameter_ty(function.name(), index, parameter.ty())
+                    .parameter_ty(function.name(), index, slot.ty())
             })
             .collect::<Vec<_>>();
         let returns = self
@@ -2450,16 +2449,12 @@ impl SignatureMap {
 
     fn span_elements(contract: &CBridgeContract) -> BTreeMap<(String, usize), Type> {
         let vectors = contract.functions().iter().flat_map(|function| {
-            function
-                .parameter_groups()
-                .iter()
-                .filter_map(|group| match group {
-                    ParameterGroup::DirectVectorSpan(vector) => Some((
-                        (function.name().to_owned(), vector.span().position()),
-                        vector.element().clone(),
-                    )),
-                    _ => None,
-                })
+            slot_positions(function).filter_map(|(position, parameter)| match parameter.kind() {
+                ParameterKind::DirectVector { element, .. } => {
+                    Some(((function.name().to_owned(), position), element.clone()))
+                }
+                _ => None,
+            })
         });
         let batches = contract
             .streams()
@@ -2469,7 +2464,7 @@ impl SignatureMap {
                 (
                     (
                         batch.function().name().to_owned(),
-                        batch.function().params().len() - 1,
+                        batch.function().slots().len() - 1,
                     ),
                     batch.item().clone(),
                 )
@@ -2621,48 +2616,23 @@ impl SignatureMap {
 
     fn nullable_closures_for_callable(
         function: &Function,
-        callable: &ExportedCallable<Native>,
+        callable: &Signature<Native>,
     ) -> BTreeSet<(String, usize)> {
-        let mut nullable = BTreeSet::new();
-        let mut source_index = 0usize;
-        let mut skip_receiver = callable.receiver().is_some();
-        function.parameter_groups().iter().for_each(|group| {
-            if skip_receiver {
-                skip_receiver = false;
-                return;
-            }
-            if let ParameterGroup::Closure(closure) = group {
-                if callable
-                    .params()
-                    .get(source_index)
-                    .and_then(|parameter| match parameter.payload() {
-                        IncomingParam::Closure(closure) => Some(closure.presence()),
-                        IncomingParam::Value(_) => None,
-                    })
-                    .is_some_and(|presence| presence == HandlePresence::Nullable)
-                {
-                    nullable.insert((function.name().to_owned(), closure.index().position()));
-                }
-                source_index += 1;
-            } else if Self::source_parameter_group(group) {
-                source_index += 1;
-            }
-        });
-        nullable
+        slot_positions(function)
+            .skip(usize::from(callable.receiver().is_some()))
+            .zip(callable.params())
+            .filter(|((_, parameter), source)| {
+                matches!(parameter.kind(), ParameterKind::Closure { .. })
+                    && source
+                        .crossing()
+                        .as_closure()
+                        .is_some_and(|closure| closure.presence() == HandlePresence::Nullable)
+            })
+            .map(|((position, _), _)| (function.name().to_owned(), position))
+            .collect()
     }
 
-    fn source_parameter_group(group: &ParameterGroup) -> bool {
-        matches!(
-            group,
-            ParameterGroup::Value(_)
-                | ParameterGroup::DirectVectorSpan(_)
-                | ParameterGroup::Closure(_)
-        )
-    }
-
-    fn exported_callables(
-        bindings: &Bindings<Native>,
-    ) -> BTreeMap<String, &ExportedCallable<Native>> {
+    fn exported_callables(bindings: &Bindings<Native>) -> BTreeMap<String, &Signature<Native>> {
         bindings
             .decls()
             .iter()
@@ -2769,9 +2739,9 @@ impl SignatureMap {
     }
 
     fn insert_callable<'bindings>(
-        callables: &mut BTreeMap<String, &'bindings ExportedCallable<Native>>,
+        callables: &mut BTreeMap<String, &'bindings Signature<Native>>,
         symbol: &boltffi_binding::NativeSymbol,
-        callable: &'bindings ExportedCallable<Native>,
+        callable: &'bindings Signature<Native>,
     ) {
         callables.insert(symbol.name().as_str().to_owned(), callable);
     }
@@ -2897,4 +2867,12 @@ fn rust_type_name(name: &boltffi_binding::CanonicalName) -> String {
             })
         })
         .collect()
+}
+
+fn slot_positions(function: &Function) -> impl Iterator<Item = (usize, &Parameter)> {
+    function.params().iter().scan(0, |position, parameter| {
+        let start = *position;
+        *position += parameter.slots().len();
+        Some((start, parameter))
+    })
 }

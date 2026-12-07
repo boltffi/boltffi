@@ -1,8 +1,7 @@
 use askama::Template as AskamaTemplate;
 use boltffi_binding::{
-    CanonicalName, DefaultValue, DirectFieldDecl, DirectRecordDecl, EncodedRecordDecl,
-    ExportedMethodDecl, FieldKey, InitializerDecl, Native, NativeSymbol, Primitive, RecordDecl,
-    RecordId,
+    CanonicalName, DefaultValue, DirectFieldDecl, DirectRecordDecl, EncodedRecordDecl, FieldKey,
+    InitializerDecl, MethodDecl, Native, NativeSymbol, Primitive, RecordDecl, RecordId,
 };
 
 use crate::{
@@ -340,7 +339,7 @@ impl Record {
     }
 
     fn method(
-        method: &ExportedMethodDecl<Native, NativeSymbol>,
+        method: &MethodDecl<Native, NativeSymbol>,
         symbols: &Symbols,
         receiver: Vec<argument::Conversion>,
         bridge: &PythonCExtBridgeContract,

@@ -1,13 +1,3 @@
-//! JVM handles for Rust-owned closures inside callbacks.
-//!
-//! A JVM callback method can receive a closure owned by Rust. Java cannot call
-//! the native call pointer directly, so the JNI bridge exposes a handle token
-//! plus generated native methods that invoke and release the underlying closure.
-//!
-//! This module builds those handle methods from the registered closure
-//! signature. It keeps callback-carried closures on the same registration path
-//! as normal inline closures.
-
 use crate::{
     bridge::{
         c::{self, Identifier, TypeFragment},

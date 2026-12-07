@@ -1,12 +1,10 @@
 use askama::Template;
 
 use boltffi_binding::{
-    CanonicalName, ClosureReturn, CustomTypeId, DefaultValue, DirectValueType,
-    DirectVectorElementType, Direction, DocComment, EnumId, ErrorChannel, ExecutionDecl,
-    ExportedCallable, ExportedMethodDecl, FunctionDecl, HandlePresence, HandleTarget,
-    IncomingParam, InitializerDecl, InitializerId, IntoRust, Native, NativeSymbol, OutOfRust,
-    ParamDecl, ParamPlan, ParamPlanRender, Primitive, ReadPlan, Receive, RecordId,
-    ReturnPlan as BindingReturnPlan, ReturnPlanRender, Surface, TypeRef, WritePlan, native,
+    CanonicalName, Closure, Crossing, DefaultValue, DirectValueType, DirectVectorElementType,
+    DocComment, Encoded, EnumId, FunctionDecl, HandlePresence, HandleTarget, InitializerDecl,
+    InitializerId, MethodDecl, Native, NativeSymbol, Param, Primitive, ReadPlan, Receive, RecordId,
+    Signature, TypeRef, WritePlan, native,
 };
 
 use crate::{
@@ -23,7 +21,7 @@ use crate::{
         lexical::ScopeForm,
         name_style::{GeneratedLocal, Name},
         render::callback::CallbackHandle,
-        render::class::{ClassHandle, OwnedCallTemplate, OwnedClassArgument},
+        render::class::ClassHandle,
         render::closure::ClosureArgument,
         render::{Documentation, SwiftType},
         syntax::{
@@ -139,7 +137,6 @@ pub struct Parameter {
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Argument {
     Direct(Expression),
-    OwnedClass(OwnedClassArgument),
     BorrowedDirect(BorrowedDirectArgument),
     Encoded(EncodedArgument),
     MutableDirect(MutableDirectArgument),
@@ -184,6 +181,78 @@ enum BodyExit {
     ThrowingReturnValue,
     ThrowingEffect,
     CompleteEffect,
+}
+
+enum Innermost<'a, 'plan> {
+    Body(BodyExit),
+    Factory(BodyExit),
+    Initializer,
+    ValueInitializer {
+        lexical: &'a mut LexicalPlan<'plan, Syntax>,
+        scope: Scope<'plan, Syntax>,
+    },
+    InitializerHandle(&'a Identifier),
+    InitializerHandleValue,
+    AsyncStart(&'a Identifier),
+    AsyncStartValue,
+}
+
+enum Nesting<'a> {
+    Exit(BodyExit),
+    Binding {
+        binding: &'a Identifier,
+        throwing: bool,
+    },
+}
+
+impl<'a, 'plan> Innermost<'a, 'plan> {
+    fn nesting(&self, returns: &Return, error: &ErrorConversion) -> Nesting<'a> {
+        match self {
+            Self::Body(exit) | Self::Factory(exit) => Nesting::Exit(*exit),
+            Self::Initializer | Self::ValueInitializer { .. } => {
+                Nesting::Exit(BodyExit::CompleteEffect)
+            }
+            Self::InitializerHandle(handle) => Nesting::Binding {
+                binding: handle,
+                throwing: error.fallible(),
+            },
+            Self::InitializerHandleValue => Nesting::Exit(returns.exit(error.fallible())),
+            Self::AsyncStart(future) => Nesting::Binding {
+                binding: future,
+                throwing: false,
+            },
+            Self::AsyncStartValue => Nesting::Exit(BodyExit::ReturnValue),
+        }
+    }
+
+    fn entered(self) -> Self {
+        match self {
+            Self::InitializerHandle(_) => Self::InitializerHandleValue,
+            Self::AsyncStart(_) => Self::AsyncStartValue,
+            other => other,
+        }
+    }
+
+    fn render(
+        self,
+        returns: &Return,
+        error: &ErrorConversion,
+        call: Expression,
+        indent: &str,
+    ) -> Result<String> {
+        match self {
+            Self::Body(_) => returns.body(call, error, indent),
+            Self::Factory(_) => returns.factory_body(call, error, indent),
+            Self::Initializer => returns.initializer_body(call, error, indent),
+            Self::ValueInitializer { lexical, scope } => {
+                returns.value_initializer_body(call, error, indent, lexical, scope)
+            }
+            Self::InitializerHandle(_) => Err(SwiftHost::unsupported("initializer argument scope")),
+            Self::InitializerHandleValue => returns.initializer_value_body(call, error, indent),
+            Self::AsyncStart(future) => Ok(Statement::let_value(future, call).indented(indent)),
+            Self::AsyncStartValue => Ok(Statement::returns(call).indented(indent)),
+        }
+    }
 }
 
 enum ScopedInitializerValue<'plan> {
@@ -420,7 +489,7 @@ impl Function {
 
 impl AssociatedFunction {
     pub fn from_methods(
-        methods: &[ExportedMethodDecl<Native, NativeSymbol>],
+        methods: &[MethodDecl<Native, NativeSymbol>],
         receiver: Option<Receiver>,
         bridge: &CBridgeContract,
         context: &RenderContext<Native>,
@@ -443,7 +512,7 @@ impl AssociatedFunction {
     }
 
     pub fn from_value_methods(
-        methods: &[ExportedMethodDecl<Native, NativeSymbol>],
+        methods: &[MethodDecl<Native, NativeSymbol>],
         value_type: ValueType,
         has_empty_initializer: bool,
         bridge: &CBridgeContract,
@@ -454,7 +523,7 @@ impl AssociatedFunction {
             .filter(|method| method.callable().receiver().is_none())
             .try_fold(ValueFunctions::default(), |functions, method| {
                 let invocation = Self::method_invocation(method, None, bridge, context)?;
-                if value_type.accepts_return(method.callable().returns().plan()) {
+                if value_type.accepts_return(method.callable().returns()) {
                     let has_empty_initializer = has_empty_initializer
                         || functions
                             .initializers
@@ -484,7 +553,7 @@ impl AssociatedFunction {
     }
 
     pub fn from_method(
-        method: &ExportedMethodDecl<Native, NativeSymbol>,
+        method: &MethodDecl<Native, NativeSymbol>,
         receiver: Option<Receiver>,
         bridge: &CBridgeContract,
         context: &RenderContext<Native>,
@@ -583,7 +652,7 @@ impl AssociatedFunction {
     }
 
     fn method_invocation(
-        method: &ExportedMethodDecl<Native, NativeSymbol>,
+        method: &MethodDecl<Native, NativeSymbol>,
         receiver: Option<Receiver>,
         bridge: &CBridgeContract,
         context: &RenderContext<Native>,
@@ -610,7 +679,7 @@ impl AssociatedFunctions {
 
     fn with_unsupported_method(
         mut self,
-        method: &ExportedMethodDecl<Native, NativeSymbol>,
+        method: &MethodDecl<Native, NativeSymbol>,
         error: Error,
     ) -> Result<Self> {
         match error {
@@ -644,7 +713,7 @@ impl ValueFunctions {
 
     fn with_unsupported_method(
         mut self,
-        method: &ExportedMethodDecl<Native, NativeSymbol>,
+        method: &MethodDecl<Native, NativeSymbol>,
         error: Error,
     ) -> Result<Self> {
         match error {
@@ -677,12 +746,10 @@ impl ValueType {
         }
     }
 
-    fn accepts_return(self, plan: &boltffi_binding::ReturnPlan<Native, OutOfRust>) -> bool {
-        match plan {
-            boltffi_binding::ReturnPlan::DirectViaReturnSlot { ty } => self.accepts_direct(ty),
-            boltffi_binding::ReturnPlan::EncodedViaReturnSlot { ty, .. } => {
-                self.accepts_type_ref(ty)
-            }
+    fn accepts_return(self, returns: Option<&Crossing<Native>>) -> bool {
+        match returns {
+            Some(Crossing::Direct(ty)) => self.accepts_direct(ty),
+            Some(Crossing::Encoded(encoded)) => self.accepts_type_ref(encoded.ty()),
             _ => false,
         }
     }
@@ -795,7 +862,7 @@ impl Initializer {
         initializers
             .iter()
             .filter(|initializer| {
-                !initializer.callable().execution().uses_async_execution()
+                !initializer.callable().is_async()
                     && initializer
                         .callable()
                         .params()
@@ -814,7 +881,7 @@ impl Initializer {
     }
 
     fn from_value_method(
-        method: &ExportedMethodDecl<Native, NativeSymbol>,
+        method: &MethodDecl<Native, NativeSymbol>,
         value_type: ValueType,
         has_empty_initializer: bool,
         invocation: Invocation,
@@ -1226,7 +1293,7 @@ impl Receiver {
 impl Invocation {
     pub fn from_callable(
         symbol: &NativeSymbol,
-        callable: &ExportedCallable<Native>,
+        callable: &Signature<Native>,
         receiver: Option<Receiver>,
         bridge: &CBridgeContract,
         context: &RenderContext<Native>,
@@ -1234,8 +1301,8 @@ impl Invocation {
         Self::check_receiver(callable, receiver.as_ref())?;
         let c_function = Self::c_function(symbol, bridge)?;
         let (return_function, asynchronous) = match callable.execution() {
-            ExecutionDecl::Synchronous(_) => (c_function, None),
-            ExecutionDecl::Asynchronous(native::AsyncProtocol::PollHandle {
+            None => (c_function, None),
+            Some(native::AsyncProtocol::PollHandle {
                 poll,
                 complete,
                 cancel,
@@ -1245,16 +1312,12 @@ impl Invocation {
                 Self::c_function(complete, bridge)?,
                 Some(AsyncCall::new(poll, complete, cancel, free)?),
             ),
-            ExecutionDecl::Asynchronous(_) => {
+            Some(_) => {
                 return Err(SwiftHost::unsupported("async function protocol"));
             }
         };
-        let error = ErrorConversion::from_channel(
-            callable.error().channel(),
-            return_function,
-            bridge,
-            context,
-        )?;
+        ErrorConversion::check_outcome(callable.error(), return_function)?;
+        let error = ErrorConversion::from_error(callable.error(), bridge, context)?;
         let parameters = callable
             .params()
             .iter()
@@ -1273,10 +1336,7 @@ impl Invocation {
             .into_iter()
             .chain(parameters.iter().map(Parameter::argument))
             .collect::<Vec<_>>();
-        let returns = callable
-            .returns()
-            .plan()
-            .render_with(&mut ReturnPlan { bridge, context })?;
+        let returns = ReturnPlan { bridge, context }.returns(callable.returns())?;
         Self::check_mutable_value_arguments(&arguments, &returns, &error, asynchronous.as_ref())?;
         Ok(Self {
             symbol: c_function.name().to_owned(),
@@ -1286,6 +1346,33 @@ impl Invocation {
             error,
             asynchronous,
         })
+    }
+
+    pub fn proxy(
+        callable: &Signature<Native>,
+        bridge: &CBridgeContract,
+        context: &RenderContext<Native>,
+    ) -> Result<String> {
+        let parameters = callable
+            .params()
+            .iter()
+            .map(|parameter| Parameter::from_decl(parameter, bridge, context))
+            .collect::<Result<Vec<_>>>()?;
+        let arguments = std::iter::once(Argument::Direct(Expression::member(
+            "self.handle",
+            "handle",
+        )))
+        .chain(parameters.iter().map(Parameter::argument))
+        .collect();
+        Self {
+            symbol: "invoke".to_owned(),
+            parameters,
+            arguments,
+            returns: ReturnPlan { bridge, context }.returns(callable.returns())?,
+            error: ErrorConversion::None,
+            asynchronous: None,
+        }
+        .render_body("        ", false)
     }
 
     pub fn into_rendered(self, indent: &str) -> Result<(Vec<Parameter>, String, ReturnSignature)> {
@@ -1323,13 +1410,13 @@ impl Invocation {
     fn render_body(&self, indent: &str, fallible: bool) -> Result<String> {
         let body = match &self.asynchronous {
             Some(asynchronous) => self.render_async_body(asynchronous, indent)?,
-            None => Self::render_scoped_body(
+            None => Self::render_scoped(
                 &self.arguments,
                 &self.returns,
                 &self.error,
-                self.call()?,
+                self.call(),
                 indent,
-                self.returns.exit(fallible),
+                Innermost::Body(self.returns.exit(fallible)),
             )?,
         };
         Ok(body)
@@ -1338,13 +1425,13 @@ impl Invocation {
     fn render_initializer_body(&self, indent: &str) -> Result<String> {
         if Self::has_scoped_arguments(&self.arguments) {
             let handle = GeneratedLocal::ReturnHandle.identifier()?;
-            let setup = Self::render_scoped_initializer_handle(
+            let setup = Self::render_scoped(
                 &self.arguments,
                 &self.returns,
                 &self.error,
-                self.call()?,
+                self.call(),
                 indent,
-                &handle,
+                Innermost::InitializerHandle(&handle),
             )?;
             let assign = Statement::assign(
                 Expression::member("self", "handle"),
@@ -1353,12 +1440,13 @@ impl Invocation {
             .indented(indent);
             return Ok([setup, assign].join("\n"));
         }
-        Self::render_scoped_initializer_body(
+        Self::render_scoped(
             &self.arguments,
             &self.returns,
             &self.error,
-            self.call()?,
+            self.call(),
             indent,
+            Innermost::Initializer,
         )
     }
 
@@ -1379,7 +1467,7 @@ impl Invocation {
                 &self.arguments,
                 &self.returns,
                 &self.error,
-                self.call()?,
+                self.call(),
                 indent,
                 lexical,
                 scope,
@@ -1394,14 +1482,13 @@ impl Invocation {
             )?;
             return Ok([setup, assign].join("\n"));
         }
-        Self::render_scoped_value_initializer_body(
+        Self::render_scoped(
             &self.arguments,
             &self.returns,
             &self.error,
-            self.call()?,
+            self.call(),
             indent,
-            lexical,
-            scope,
+            Innermost::ValueInitializer { lexical, scope },
         )
     }
 
@@ -1423,13 +1510,13 @@ impl Invocation {
     }
 
     fn render_factory_body(&self, indent: &str, fallible: bool) -> Result<String> {
-        Self::render_scoped_factory_body(
+        Self::render_scoped(
             &self.arguments,
             &self.returns,
             &self.error,
-            self.call()?,
+            self.call(),
             indent,
-            self.returns.exit(fallible),
+            Innermost::Factory(self.returns.exit(fallible)),
         )
     }
 
@@ -1437,220 +1524,62 @@ impl Invocation {
         arguments.iter().any(Argument::uses_scope)
     }
 
-    fn render_scoped_body(
+    fn render_scoped(
         arguments: &[Argument],
         returns: &Return,
         error: &ErrorConversion,
         call: Expression,
         indent: &str,
-        exit: BodyExit,
+        innermost: Innermost<'_, '_>,
     ) -> Result<String> {
-        match arguments.split_first() {
-            Some((Argument::BorrowedDirect(argument), rest)) => Ok(argument.wrap(
-                Self::render_scoped_body(rest, returns, error, call, indent, exit)?,
+        let Some((argument, rest)) = arguments.split_first() else {
+            return innermost.render(returns, error, call, indent);
+        };
+        let nested = format!("{indent}    ");
+        match argument {
+            Argument::BorrowedDirect(argument) => Ok(argument.wrap(
+                Self::render_scoped(rest, returns, error, call, indent, innermost)?,
                 indent,
             )),
-            Some((Argument::Encoded(argument), rest)) => Ok(argument.wrap(
-                Self::render_scoped_body(
-                    rest,
-                    returns,
-                    error,
-                    call,
-                    &format!("{indent}    "),
-                    exit,
-                )?,
-                indent,
-                exit,
-            )),
-            Some((Argument::MutableDirect(argument), rest)) => argument.wrap(
-                Self::render_scoped_body(
-                    rest,
-                    returns,
-                    error,
-                    call,
-                    &format!("{indent}    "),
-                    exit,
-                )?,
-                indent,
-            ),
-            Some((Argument::MutableEncoded(argument), rest)) => argument.wrap(
-                Self::render_scoped_body(
-                    rest,
-                    returns,
-                    error,
-                    call,
-                    &format!("{indent}    "),
-                    exit,
-                )?,
-                indent,
-            ),
-            Some((Argument::DirectVector(argument), rest)) => Ok(argument.wrap_result(
-                Self::render_scoped_body(
-                    rest,
-                    returns,
-                    error,
-                    call,
-                    &format!("{indent}    "),
-                    exit,
-                )?,
-                indent,
-                exit.returns_value(),
-                exit.throws(),
-            )),
-            Some((Argument::Closure(argument), rest)) => Ok(argument.wrap(
-                Self::render_scoped_body(rest, returns, error, call, indent, exit)?,
+            Argument::Closure(argument) => Ok(argument.wrap(
+                Self::render_scoped(rest, returns, error, call, indent, innermost)?,
                 indent,
             )),
-            Some((Argument::Direct(_) | Argument::OwnedClass(_), rest)) => {
-                Self::render_scoped_body(rest, returns, error, call, indent, exit)
+            Argument::Direct(_) => {
+                Self::render_scoped(rest, returns, error, call, indent, innermost)
             }
-            None => returns.body(call, error, indent),
-        }
-    }
-
-    fn render_scoped_initializer_body(
-        arguments: &[Argument],
-        returns: &Return,
-        error: &ErrorConversion,
-        call: Expression,
-        indent: &str,
-    ) -> Result<String> {
-        match arguments.split_first() {
-            Some((Argument::BorrowedDirect(argument), rest)) => Ok(argument.wrap(
-                Self::render_scoped_initializer_body(rest, returns, error, call, indent)?,
-                indent,
-            )),
-            Some((Argument::Encoded(argument), rest)) => Ok(argument.wrap(
-                Self::render_scoped_initializer_body(
-                    rest,
-                    returns,
-                    error,
-                    call,
-                    &format!("{indent}    "),
-                )?,
-                indent,
-                BodyExit::CompleteEffect,
-            )),
-            Some((Argument::MutableDirect(argument), rest)) => argument.wrap(
-                Self::render_scoped_initializer_body(
-                    rest,
-                    returns,
-                    error,
-                    call,
-                    &format!("{indent}    "),
-                )?,
+            Argument::MutableDirect(argument) => argument.wrap(
+                Self::render_scoped(rest, returns, error, call, &nested, innermost)?,
                 indent,
             ),
-            Some((Argument::MutableEncoded(argument), rest)) => argument.wrap(
-                Self::render_scoped_initializer_body(
-                    rest,
-                    returns,
-                    error,
-                    call,
-                    &format!("{indent}    "),
-                )?,
+            Argument::MutableEncoded(argument) => argument.wrap(
+                Self::render_scoped(rest, returns, error, call, &nested, innermost)?,
                 indent,
             ),
-            Some((Argument::DirectVector(argument), rest)) => Ok(argument.wrap(
-                Self::render_scoped_initializer_body(
-                    rest,
-                    returns,
-                    error,
-                    call,
-                    &format!("{indent}    "),
-                )?,
-                indent,
-                false,
-            )),
-            Some((Argument::Closure(argument), rest)) => Ok(argument.wrap(
-                Self::render_scoped_initializer_body(rest, returns, error, call, indent)?,
-                indent,
-            )),
-            Some((Argument::Direct(_) | Argument::OwnedClass(_), rest)) => {
-                Self::render_scoped_initializer_body(rest, returns, error, call, indent)
+            Argument::Encoded(argument) => {
+                let nesting = innermost.nesting(returns, error);
+                let body =
+                    Self::render_scoped(rest, returns, error, call, &nested, innermost.entered())?;
+                Ok(match nesting {
+                    Nesting::Exit(exit) => argument.wrap(body, indent, exit),
+                    Nesting::Binding { binding, throwing } => {
+                        argument.bind(binding, body, indent, throwing)
+                    }
+                })
             }
-            None => returns.initializer_body(call, error, indent),
-        }
-    }
-
-    fn render_scoped_value_initializer_body<'plan>(
-        arguments: &[Argument],
-        returns: &Return,
-        error: &ErrorConversion,
-        call: Expression,
-        indent: &str,
-        lexical: &mut LexicalPlan<'plan, Syntax>,
-        scope: Scope<'plan, Syntax>,
-    ) -> Result<String> {
-        match arguments.split_first() {
-            Some((Argument::BorrowedDirect(argument), rest)) => Ok(argument.wrap(
-                Self::render_scoped_value_initializer_body(
-                    rest, returns, error, call, indent, lexical, scope,
-                )?,
-                indent,
-            )),
-            Some((Argument::Encoded(argument), rest)) => Ok(argument.wrap(
-                Self::render_scoped_value_initializer_body(
-                    rest,
-                    returns,
-                    error,
-                    call,
-                    &format!("{indent}    "),
-                    lexical,
-                    scope,
-                )?,
-                indent,
-                BodyExit::CompleteEffect,
-            )),
-            Some((Argument::MutableDirect(argument), rest)) => argument.wrap(
-                Self::render_scoped_value_initializer_body(
-                    rest,
-                    returns,
-                    error,
-                    call,
-                    &format!("{indent}    "),
-                    lexical,
-                    scope,
-                )?,
-                indent,
-            ),
-            Some((Argument::MutableEncoded(argument), rest)) => argument.wrap(
-                Self::render_scoped_value_initializer_body(
-                    rest,
-                    returns,
-                    error,
-                    call,
-                    &format!("{indent}    "),
-                    lexical,
-                    scope,
-                )?,
-                indent,
-            ),
-            Some((Argument::DirectVector(argument), rest)) => Ok(argument.wrap(
-                Self::render_scoped_value_initializer_body(
-                    rest,
-                    returns,
-                    error,
-                    call,
-                    &format!("{indent}    "),
-                    lexical,
-                    scope,
-                )?,
-                indent,
-                false,
-            )),
-            Some((Argument::Closure(argument), rest)) => Ok(argument.wrap(
-                Self::render_scoped_value_initializer_body(
-                    rest, returns, error, call, indent, lexical, scope,
-                )?,
-                indent,
-            )),
-            Some((Argument::Direct(_) | Argument::OwnedClass(_), rest)) => {
-                Self::render_scoped_value_initializer_body(
-                    rest, returns, error, call, indent, lexical, scope,
-                )
+            Argument::DirectVector(argument) => {
+                let nesting = innermost.nesting(returns, error);
+                let body =
+                    Self::render_scoped(rest, returns, error, call, &nested, innermost.entered())?;
+                Ok(match nesting {
+                    Nesting::Exit(exit) => {
+                        argument.wrap_result(body, indent, exit.returns_value(), exit.throws())
+                    }
+                    Nesting::Binding { binding, throwing } => {
+                        argument.wrap_binding(binding, body, indent, throwing)
+                    }
+                })
             }
-            None => returns.value_initializer_body(call, error, indent, lexical, scope),
         }
     }
 
@@ -1723,221 +1652,25 @@ impl Invocation {
                 )?
                 .wrap(|source| Ok(argument.wrap(source, indent)))
             }
-            Some((Argument::Direct(_) | Argument::OwnedClass(_), rest)) => {
-                Self::render_scoped_value_initializer_value(
-                    rest, returns, error, call, indent, lexical, scope,
-                )
-            }
+            Some((Argument::Direct(_), rest)) => Self::render_scoped_value_initializer_value(
+                rest, returns, error, call, indent, lexical, scope,
+            ),
             None => returns
                 .body(call, error, indent)
                 .map(ScopedInitializerValue::Terminal),
         }
     }
 
-    fn render_scoped_initializer_handle(
-        arguments: &[Argument],
-        returns: &Return,
-        error: &ErrorConversion,
-        call: Expression,
-        indent: &str,
-        handle: &Identifier,
-    ) -> Result<String> {
-        match arguments.split_first() {
-            Some((Argument::BorrowedDirect(argument), rest)) => Ok(argument.wrap(
-                Self::render_scoped_initializer_handle(rest, returns, error, call, indent, handle)?,
-                indent,
-            )),
-            Some((Argument::Encoded(argument), rest)) => Ok(argument.bind(
-                handle,
-                Self::render_scoped_initializer_handle_value(
-                    rest,
-                    returns,
-                    error,
-                    call,
-                    &format!("{indent}    "),
-                )?,
-                indent,
-                error.fallible(),
-            )),
-            Some((Argument::MutableDirect(argument), rest)) => argument.wrap(
-                Self::render_scoped_initializer_handle(
-                    rest,
-                    returns,
-                    error,
-                    call,
-                    &format!("{indent}    "),
-                    handle,
-                )?,
-                indent,
-            ),
-            Some((Argument::MutableEncoded(argument), rest)) => argument.wrap(
-                Self::render_scoped_initializer_handle(rest, returns, error, call, indent, handle)?,
-                indent,
-            ),
-            Some((Argument::DirectVector(argument), rest)) => Ok(argument.wrap_binding(
-                handle,
-                Self::render_scoped_initializer_handle_value(
-                    rest,
-                    returns,
-                    error,
-                    call,
-                    &format!("{indent}    "),
-                )?,
-                indent,
-                error.fallible(),
-            )),
-            Some((Argument::Closure(argument), rest)) => Ok(argument.wrap(
-                Self::render_scoped_initializer_handle(rest, returns, error, call, indent, handle)?,
-                indent,
-            )),
-            Some((Argument::Direct(_) | Argument::OwnedClass(_), rest)) => {
-                Self::render_scoped_initializer_handle(rest, returns, error, call, indent, handle)
-            }
-            None => Err(SwiftHost::unsupported("initializer argument scope")),
-        }
-    }
-
-    fn render_scoped_initializer_handle_value(
-        arguments: &[Argument],
-        returns: &Return,
-        error: &ErrorConversion,
-        call: Expression,
-        indent: &str,
-    ) -> Result<String> {
-        match arguments.split_first() {
-            Some((Argument::BorrowedDirect(argument), rest)) => Ok(argument.wrap(
-                Self::render_scoped_initializer_handle_value(rest, returns, error, call, indent)?,
-                indent,
-            )),
-            Some((Argument::Encoded(argument), rest)) => Ok(argument.wrap(
-                Self::render_scoped_initializer_handle_value(
-                    rest,
-                    returns,
-                    error,
-                    call,
-                    &format!("{indent}    "),
-                )?,
-                indent,
-                returns.exit(error.fallible()),
-            )),
-            Some((Argument::MutableDirect(argument), rest)) => argument.wrap(
-                Self::render_scoped_initializer_handle_value(
-                    rest,
-                    returns,
-                    error,
-                    call,
-                    &format!("{indent}    "),
-                )?,
-                indent,
-            ),
-            Some((Argument::MutableEncoded(argument), rest)) => argument.wrap(
-                Self::render_scoped_initializer_handle_value(
-                    rest,
-                    returns,
-                    error,
-                    call,
-                    &format!("{indent}    "),
-                )?,
-                indent,
-            ),
-            Some((Argument::DirectVector(argument), rest)) => Ok(argument.wrap_result(
-                Self::render_scoped_initializer_handle_value(
-                    rest,
-                    returns,
-                    error,
-                    call,
-                    &format!("{indent}    "),
-                )?,
-                indent,
-                true,
-                error.fallible(),
-            )),
-            Some((Argument::Closure(argument), rest)) => Ok(argument.wrap(
-                Self::render_scoped_initializer_handle_value(rest, returns, error, call, indent)?,
-                indent,
-            )),
-            Some((Argument::Direct(_) | Argument::OwnedClass(_), rest)) => {
-                Self::render_scoped_initializer_handle_value(rest, returns, error, call, indent)
-            }
-            None => returns.initializer_value_body(call, error, indent),
-        }
-    }
-
-    fn render_scoped_factory_body(
-        arguments: &[Argument],
-        returns: &Return,
-        error: &ErrorConversion,
-        call: Expression,
-        indent: &str,
-        exit: BodyExit,
-    ) -> Result<String> {
-        match arguments.split_first() {
-            Some((Argument::BorrowedDirect(argument), rest)) => Ok(argument.wrap(
-                Self::render_scoped_factory_body(rest, returns, error, call, indent, exit)?,
-                indent,
-            )),
-            Some((Argument::Encoded(argument), rest)) => Ok(argument.wrap(
-                Self::render_scoped_factory_body(
-                    rest,
-                    returns,
-                    error,
-                    call,
-                    &format!("{indent}    "),
-                    exit,
-                )?,
-                indent,
-                exit,
-            )),
-            Some((Argument::MutableDirect(argument), rest)) => argument.wrap(
-                Self::render_scoped_factory_body(
-                    rest,
-                    returns,
-                    error,
-                    call,
-                    &format!("{indent}    "),
-                    exit,
-                )?,
-                indent,
-            ),
-            Some((Argument::MutableEncoded(argument), rest)) => argument.wrap(
-                Self::render_scoped_factory_body(
-                    rest,
-                    returns,
-                    error,
-                    call,
-                    &format!("{indent}    "),
-                    exit,
-                )?,
-                indent,
-            ),
-            Some((Argument::DirectVector(argument), rest)) => Ok(argument.wrap_result(
-                Self::render_scoped_factory_body(
-                    rest,
-                    returns,
-                    error,
-                    call,
-                    &format!("{indent}    "),
-                    exit,
-                )?,
-                indent,
-                exit.returns_value(),
-                exit.throws(),
-            )),
-            Some((Argument::Closure(argument), rest)) => Ok(argument.wrap(
-                Self::render_scoped_factory_body(rest, returns, error, call, indent, exit)?,
-                indent,
-            )),
-            Some((Argument::Direct(_) | Argument::OwnedClass(_), rest)) => {
-                Self::render_scoped_factory_body(rest, returns, error, call, indent, exit)
-            }
-            None => returns.factory_body(call, error, indent),
-        }
-    }
-
     fn render_async_body(&self, asynchronous: &AsyncCall, indent: &str) -> Result<String> {
         let future = GeneratedLocal::FutureHandle.identifier()?;
-        let start =
-            Self::render_scoped_async_start(&self.arguments, self.start_call()?, indent, &future)?;
+        let start = Self::render_scoped(
+            &self.arguments,
+            &self.returns,
+            &self.error,
+            self.call(),
+            indent,
+            Innermost::AsyncStart(&future),
+        )?;
         let complete =
             asynchronous.body_from_future(&future, &self.returns, &self.error, indent)?;
         Ok([start, complete]
@@ -1947,94 +1680,8 @@ impl Invocation {
             .join("\n"))
     }
 
-    fn render_scoped_async_start(
-        arguments: &[Argument],
-        start_call: Expression,
-        indent: &str,
-        future: &Identifier,
-    ) -> Result<String> {
-        match arguments.split_first() {
-            Some((Argument::BorrowedDirect(argument), rest)) => Ok(argument.wrap(
-                Self::render_scoped_async_start(rest, start_call, indent, future)?,
-                indent,
-            )),
-            Some((Argument::Encoded(argument), rest)) => Ok(argument.bind(
-                future,
-                Self::render_scoped_async_start_value(rest, start_call, &format!("{indent}    "))?,
-                indent,
-                false,
-            )),
-            Some((Argument::MutableDirect(argument), rest)) => argument.wrap(
-                Self::render_scoped_async_start(
-                    rest,
-                    start_call,
-                    &format!("{indent}    "),
-                    future,
-                )?,
-                indent,
-            ),
-            Some((Argument::MutableEncoded(argument), rest)) => argument.wrap(
-                Self::render_scoped_async_start(rest, start_call, indent, future)?,
-                indent,
-            ),
-            Some((Argument::DirectVector(argument), rest)) => Ok(argument.wrap_binding(
-                future,
-                Self::render_scoped_async_start_value(rest, start_call, &format!("{indent}    "))?,
-                indent,
-                false,
-            )),
-            Some((Argument::Closure(argument), rest)) => Ok(argument.wrap(
-                Self::render_scoped_async_start(rest, start_call, indent, future)?,
-                indent,
-            )),
-            Some((Argument::Direct(_) | Argument::OwnedClass(_), rest)) => {
-                Self::render_scoped_async_start(rest, start_call, indent, future)
-            }
-            None => Ok(Statement::let_value(future, start_call).indented(indent)),
-        }
-    }
-
-    fn render_scoped_async_start_value(
-        arguments: &[Argument],
-        start_call: Expression,
-        indent: &str,
-    ) -> Result<String> {
-        match arguments.split_first() {
-            Some((Argument::BorrowedDirect(argument), rest)) => Ok(argument.wrap(
-                Self::render_scoped_async_start_value(rest, start_call, indent)?,
-                indent,
-            )),
-            Some((Argument::Encoded(argument), rest)) => Ok(argument.wrap(
-                Self::render_scoped_async_start_value(rest, start_call, &format!("{indent}    "))?,
-                indent,
-                BodyExit::ReturnValue,
-            )),
-            Some((Argument::MutableDirect(argument), rest)) => argument.wrap(
-                Self::render_scoped_async_start_value(rest, start_call, &format!("{indent}    "))?,
-                indent,
-            ),
-            Some((Argument::MutableEncoded(argument), rest)) => argument.wrap(
-                Self::render_scoped_async_start_value(rest, start_call, &format!("{indent}    "))?,
-                indent,
-            ),
-            Some((Argument::DirectVector(argument), rest)) => Ok(argument.wrap(
-                Self::render_scoped_async_start_value(rest, start_call, &format!("{indent}    "))?,
-                indent,
-                true,
-            )),
-            Some((Argument::Closure(argument), rest)) => Ok(argument.wrap(
-                Self::render_scoped_async_start_value(rest, start_call, indent)?,
-                indent,
-            )),
-            Some((Argument::Direct(_) | Argument::OwnedClass(_), rest)) => {
-                Self::render_scoped_async_start_value(rest, start_call, indent)
-            }
-            None => Ok(Statement::returns(start_call).indented(indent)),
-        }
-    }
-
-    fn call(&self) -> Result<Expression> {
-        self.transfer_owned_arguments(Expression::call_with_layout(
+    fn call(&self) -> Expression {
+        Expression::call_with_layout(
             &self.symbol,
             self.arguments
                 .iter()
@@ -2042,40 +1689,7 @@ impl Invocation {
                 .collect::<ArgumentList>(),
             "    ",
             "",
-        ))
-    }
-
-    fn start_call(&self) -> Result<Expression> {
-        self.transfer_owned_arguments(Expression::call_with_layout(
-            &self.symbol,
-            self.arguments
-                .iter()
-                .flat_map(Argument::arguments)
-                .collect::<ArgumentList>(),
-            "    ",
-            "",
-        ))
-    }
-
-    fn transfer_owned_arguments(&self, invocation: Expression) -> Result<Expression> {
-        let arguments = self
-            .arguments
-            .iter()
-            .filter_map(|argument| match argument {
-                Argument::OwnedClass(argument) => Some(argument),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        if arguments.is_empty() {
-            return Ok(invocation);
-        }
-        Ok(Expression::new(
-            OwnedCallTemplate {
-                arguments,
-                invocation,
-            }
-            .render()?,
-        ))
+        )
     }
 
     fn c_function<'bridge>(
@@ -2092,10 +1706,7 @@ impl Invocation {
             })
     }
 
-    fn check_receiver(
-        callable: &ExportedCallable<Native>,
-        receiver: Option<&Receiver>,
-    ) -> Result<()> {
+    fn check_receiver(callable: &Signature<Native>, receiver: Option<&Receiver>) -> Result<()> {
         match (callable.receiver(), receiver) {
             (None, None) => Ok(()),
             (Some(receive), Some(receiver)) if receiver.accepts(receive) => Ok(()),
@@ -2130,7 +1741,7 @@ impl Invocation {
 
 impl Parameter {
     fn from_decl(
-        decl: &ParamDecl<Native, IntoRust>,
+        decl: &Param<Native>,
         bridge: &CBridgeContract,
         context: &RenderContext<Native>,
     ) -> Result<Self> {
@@ -2139,35 +1750,30 @@ impl Parameter {
         let default = decl
             .meta()
             .default()
-            .map(|default| match decl.payload() {
-                IncomingParam::Value(plan) => {
-                    let ty = plan.value_type().ok_or_else(|| {
+            .map(|default| match decl.crossing().as_closure() {
+                None => {
+                    let ty = decl.crossing().value_type().ok_or_else(|| {
                         SwiftHost::unsupported("default value for this parameter type")
                     })?;
                     DefaultExpression::render(&ty, default, context)
                 }
-                IncomingParam::Closure(closure)
+                Some(closure)
                     if closure.presence() == HandlePresence::Nullable
                         && matches!(default, DefaultValue::Null) =>
                 {
                     Ok(Expression::nil())
                 }
-                IncomingParam::Closure(_) => {
-                    Err(SwiftHost::unsupported("non-null closure default"))
-                }
+                Some(_) => Err(SwiftHost::unsupported("non-null closure default")),
             })
             .transpose()?;
-        let mut plan = ParameterPlan {
+        let plan = ParameterPlan {
             source_name,
             name,
             default,
             bridge,
             context,
         };
-        let (ty, argument) = match decl.payload() {
-            IncomingParam::Value(value) => value.render_with(&mut plan),
-            IncomingParam::Closure(closure) => plan.closure(closure),
-        }?;
+        let (ty, argument) = plan.crossing(decl.crossing(), decl.receive())?;
         Ok(Self {
             name: plan.name,
             ty,
@@ -2192,7 +1798,6 @@ impl Argument {
     fn arguments(&self) -> Vec<Expression> {
         match self {
             Self::Direct(argument) => vec![argument.clone()],
-            Self::OwnedClass(argument) => vec![Expression::identifier(argument.local.clone())],
             Self::BorrowedDirect(argument) => argument.arguments(),
             Self::Encoded(argument) => argument.arguments(),
             Self::MutableDirect(argument) => argument.arguments(),
@@ -2246,7 +1851,7 @@ impl BorrowedDirectArgument {
 }
 
 impl EncodedArgument {
-    fn new(
+    pub fn new(
         source_name: &Name,
         plan: &WritePlan,
         current: Expression,
@@ -2265,11 +1870,11 @@ impl EncodedArgument {
         })
     }
 
-    fn arguments(&self) -> Vec<Expression> {
+    pub fn arguments(&self) -> Vec<Expression> {
         vec![self.buffer.span_argument()]
     }
 
-    fn wrap(&self, body: String, indent: &str, exit: BodyExit) -> String {
+    pub fn wrap(&self, body: String, indent: &str, exit: BodyExit) -> String {
         let body = Statement::new(body);
         format!(
             "{}\n{}",
@@ -2481,10 +2086,7 @@ impl ParameterPlan<'_, '_> {
         Ok(TypeName::new(format!("inout {ty}")))
     }
 
-    fn closure(
-        &mut self,
-        closure: &boltffi_binding::ClosureParameter<Native, IntoRust>,
-    ) -> Result<(TypeName, Argument)> {
+    fn closure(&self, closure: &Closure<Native>) -> Result<(TypeName, Argument)> {
         let argument = ClosureArgument::new(
             &self.source_name,
             self.name.clone(),
@@ -2497,12 +2099,32 @@ impl ParameterPlan<'_, '_> {
             Argument::Closure(Box::new(argument)),
         ))
     }
-}
 
-impl<'plan> ParamPlanRender<'plan, Native, IntoRust> for ParameterPlan<'_, '_> {
-    type Output = Result<(TypeName, Argument)>;
+    fn crossing(
+        &self,
+        crossing: &Crossing<Native>,
+        receive: Receive,
+    ) -> Result<(TypeName, Argument)> {
+        match crossing {
+            Crossing::Direct(ty) => self.direct(ty, receive),
+            Crossing::Encoded(encoded) => self.encoded(encoded, receive),
+            Crossing::Handle {
+                target, presence, ..
+            } => self.handle(target, *presence, receive),
+            Crossing::ScalarOption { primitive, .. } => self.scalar_option(*primitive),
+            Crossing::DirectVec { element, shape } => self.direct_vector(element, *shape, receive),
+            Crossing::Closure(closure) => self.closure(closure),
+            Crossing::Custom { id, representation } => {
+                let (_, argument) = self.crossing(representation, receive)?;
+                Ok((
+                    SwiftType::type_ref(&TypeRef::Custom(*id), self.context)?,
+                    argument,
+                ))
+            }
+        }
+    }
 
-    fn direct(&mut self, ty: &'plan DirectValueType, receive: Receive) -> Self::Output {
+    fn direct(&self, ty: &DirectValueType, receive: Receive) -> Result<(TypeName, Argument)> {
         if receive == Receive::ByMutRef {
             return Err(SwiftHost::unsupported("mutable direct parameter"));
         }
@@ -2517,24 +2139,18 @@ impl<'plan> ParamPlanRender<'plan, Native, IntoRust> for ParameterPlan<'_, '_> {
         Ok((direct.api_type().clone(), argument))
     }
 
-    fn encoded(
-        &mut self,
-        ty: &'plan TypeRef,
-        codec: &'plan <IntoRust as Direction>::Codec,
-        shape: <Native as Surface>::BufferShape,
-        receive: Receive,
-    ) -> Self::Output {
+    fn encoded(&self, encoded: &Encoded<Native>, receive: Receive) -> Result<(TypeName, Argument)> {
+        let shape = encoded.shape();
         if receive == Receive::ByMutRef {
             if shape != native::BufferShape::Writeback {
                 return Err(SwiftHost::unsupported("mutable encoded parameter shape"));
             }
-            let read = codec.read_plan();
             return Ok((
-                self.inout_type(SwiftType::type_ref(ty, self.context)?)?,
+                self.inout_type(SwiftType::type_ref(encoded.ty(), self.context)?)?,
                 Argument::MutableEncoded(MutableEncodedArgument::new(
                     &self.source_name,
-                    codec,
-                    &read,
+                    encoded.write(),
+                    encoded.read(),
                     Expression::identifier(self.name.clone()),
                     Expression::identifier(self.name.clone()),
                     self.bridge,
@@ -2546,10 +2162,10 @@ impl<'plan> ParamPlanRender<'plan, Native, IntoRust> for ParameterPlan<'_, '_> {
             return Err(SwiftHost::unsupported("encoded parameter shape"));
         }
         Ok((
-            SwiftType::type_ref(ty, self.context)?,
+            SwiftType::type_ref(encoded.ty(), self.context)?,
             Argument::Encoded(EncodedArgument::new(
                 &self.source_name,
-                codec,
+                encoded.write(),
                 Expression::identifier(self.name.clone()),
                 self.context,
             )?),
@@ -2557,36 +2173,20 @@ impl<'plan> ParamPlanRender<'plan, Native, IntoRust> for ParameterPlan<'_, '_> {
     }
 
     fn handle(
-        &mut self,
-        target: &'plan HandleTarget,
-        _carrier: <Native as Surface>::HandleCarrier,
+        &self,
+        target: &HandleTarget,
         presence: HandlePresence,
         receive: Receive,
-    ) -> Self::Output {
+    ) -> Result<(TypeName, Argument)> {
         match target {
             HandleTarget::Class(class) => {
                 let handle = ClassHandle::new(*class, presence, self.context)?;
-                let argument = if receive == Receive::ByValue {
-                    let release = self
-                        .context
-                        .class(*class)
-                        .ok_or(Error::BrokenBridgeContract {
-                            bridge: SwiftHost::TARGET,
-                            invariant: "missing class declaration for ownership transfer",
-                        })?
-                        .release();
-                    Argument::OwnedClass(OwnedClassArgument {
-                        parameter: self.name.clone(),
-                        local: Identifier::parse(format!("__boltffiOwnedHandle{}", self.name))?,
-                        release: Identifier::parse(release.name().as_str())?,
-                        presence,
-                    })
-                } else {
-                    Argument::Direct(
-                        handle.parameter_argument(Expression::identifier(self.name.clone())),
-                    )
+                let value = Expression::identifier(self.name.clone());
+                let argument = match receive {
+                    Receive::ByValue => handle.taken(value),
+                    Receive::ByRef | Receive::ByMutRef => handle.parameter_argument(value),
                 };
-                Ok((handle.api_type(), argument))
+                Ok((handle.api_type(), Argument::Direct(argument)))
             }
             HandleTarget::Callback(callback) => {
                 let handle = CallbackHandle::new(*callback, presence, self.context)?;
@@ -2599,7 +2199,7 @@ impl<'plan> ParamPlanRender<'plan, Native, IntoRust> for ParameterPlan<'_, '_> {
         }
     }
 
-    fn scalar_option(&mut self, primitive: Primitive) -> Self::Output {
+    fn scalar_option(&self, primitive: Primitive) -> Result<(TypeName, Argument)> {
         let option = DirectValue::scalar_option(primitive)?;
         Ok((
             option.api_type().clone(),
@@ -2608,11 +2208,11 @@ impl<'plan> ParamPlanRender<'plan, Native, IntoRust> for ParameterPlan<'_, '_> {
     }
 
     fn direct_vector(
-        &mut self,
-        element: &'plan DirectVectorElementType,
-        shape: <Native as Surface>::BufferShape,
+        &self,
+        element: &DirectVectorElementType,
+        shape: native::BufferShape,
         receive: Receive,
-    ) -> Self::Output {
+    ) -> Result<(TypeName, Argument)> {
         let vector = DirectVector::from_element(element, self.bridge, self.context)?;
         let ty = match receive {
             Receive::ByMutRef => self.inout_type(vector.ty().clone())?,
@@ -2625,18 +2225,6 @@ impl<'plan> ParamPlanRender<'plan, Native, IntoRust> for ParameterPlan<'_, '_> {
                 native::BufferShape::Span | native::BufferShape::SpanMut => borrowed.spanned(),
                 _ => borrowed,
             }),
-        ))
-    }
-
-    fn custom(
-        &mut self,
-        id: CustomTypeId,
-        representation: &'plan ParamPlan<Native, IntoRust>,
-    ) -> Self::Output {
-        let (_, argument) = representation.render_with(self)?;
-        Ok((
-            SwiftType::type_ref(&TypeRef::Custom(id), self.context)?,
-            argument,
         ))
     }
 }
@@ -3033,16 +2621,25 @@ impl Return {
 }
 
 impl EncodedReturn {
-    fn new(decode: Expression, bridge: &CBridgeContract) -> Result<Self> {
+    pub fn new(
+        binding: Identifier,
+        read: &ReadPlan,
+        bridge: &CBridgeContract,
+        context: &RenderContext<Native>,
+    ) -> Result<Self> {
+        let reader = GeneratedLocal::WireReader.identifier()?;
+        let decode = read
+            .render_with(&mut Reader::new(reader.clone(), context))
+            .map(ReadExpression::into_expression)?;
         Ok(Self {
-            buffer: OwnedBuffer::new(GeneratedLocal::ReturnBuffer.identifier()?),
-            reader: GeneratedLocal::WireReader.identifier()?,
+            buffer: OwnedBuffer::new(binding),
+            reader,
             decode,
             free: Identifier::parse(bridge.support().buffer_free()?.name())?,
         })
     }
 
-    fn body(&self, call: Expression, indent: &str) -> Result<String> {
+    pub fn body(&self, call: Expression, indent: &str) -> Result<String> {
         Ok([
             Statement::let_value(self.buffer.binding(), call).indented(indent),
             self.body_from_buffer(indent)?,
@@ -3104,7 +2701,7 @@ impl EncodedReturn {
 
 impl ReturnedClosure {
     fn new(
-        closure: &ClosureReturn<Native, OutOfRust>,
+        closure: &Closure<Native>,
         call: &ClosureCall,
         bridge: &CBridgeContract,
         context: &RenderContext<Native>,
@@ -3115,16 +2712,8 @@ impl ReturnedClosure {
             .iter()
             .map(|parameter| Parameter::from_decl(parameter, bridge, context))
             .collect::<Result<Vec<_>>>()?;
-        let error = ErrorConversion::from_closure_channel(
-            closure.invoke().error().channel(),
-            bridge,
-            context,
-        )?;
-        let returns = closure
-            .invoke()
-            .returns()
-            .plan()
-            .render_with(&mut ReturnPlan { bridge, context })?;
+        let error = ErrorConversion::from_error(closure.invoke().error(), bridge, context)?;
+        let returns = ReturnPlan { bridge, context }.returns(closure.invoke().returns())?;
         let public_ty = Self::public_type(closure.presence(), &parameters, &returns, &error);
         Ok(Self {
             carrier: SwiftType::c_type(call.carrier())?,
@@ -3265,13 +2854,13 @@ impl ReturnedClosure {
                 ))],
             )
             .indented(indent),
-            Invocation::render_scoped_body(
+            Invocation::render_scoped(
                 &self.arguments(),
                 &self.returns,
                 &self.error,
                 call,
                 indent,
-                self.returns.exit(self.error.fallible()),
+                Innermost::Body(self.returns.exit(self.error.fallible())),
             )?,
         ]
         .join("\n"))
@@ -3323,63 +2912,51 @@ impl ReturnSignature {
 }
 
 impl ErrorConversion {
-    fn from_channel(
-        channel: ErrorChannel<'_, Native, OutOfRust>,
-        function: &CFunction,
-        bridge: &CBridgeContract,
-        context: &RenderContext<Native>,
-    ) -> Result<Self> {
-        match channel {
-            ErrorChannel::None => match function.returns() {
-                CBridgeType::Fallible(_) => Err(Error::BrokenBridgeContract {
+    fn check_outcome(error: Option<&Encoded<Native>>, function: &CFunction) -> Result<()> {
+        match (error, function.returns()) {
+            (None, CBridgeType::Fallible(_)) => Err(Error::BrokenBridgeContract {
+                bridge: SwiftHost::TARGET,
+                invariant: "C function returns an outcome for an infallible callable",
+            }),
+            (Some(_), returns) if !matches!(returns, CBridgeType::Fallible(_)) => {
+                Err(Error::BrokenBridgeContract {
                     bridge: SwiftHost::TARGET,
-                    invariant: "C function returns an outcome for an infallible callable",
-                }),
-                _ => Ok(Self::None),
-            },
-            ErrorChannel::Encoded { ty, codec, shape } => {
-                if !matches!(function.returns(), CBridgeType::Fallible(_)) {
-                    return Err(Error::BrokenBridgeContract {
-                        bridge: SwiftHost::TARGET,
-                        invariant: "encoded error does not return an outcome",
-                    });
-                }
-                let reader = GeneratedLocal::ErrorReader.identifier()?;
-                Self::encoded(ty, codec, shape, reader, bridge, context)
+                    invariant: "encoded error does not return an outcome",
+                })
             }
+            _ => Ok(()),
         }
     }
 
-    fn from_closure_channel(
-        channel: ErrorChannel<'_, Native, OutOfRust>,
+    fn from_error(
+        error: Option<&Encoded<Native>>,
         bridge: &CBridgeContract,
         context: &RenderContext<Native>,
     ) -> Result<Self> {
-        match channel {
-            ErrorChannel::None => Ok(Self::None),
-            ErrorChannel::Encoded { ty, codec, shape } => {
-                let reader = GeneratedLocal::ErrorReader.identifier()?;
-                Self::encoded(ty, codec, shape, reader, bridge, context)
-            }
-        }
+        error.map_or(Ok(Self::None), |encoded| {
+            let reader = GeneratedLocal::ErrorReader.identifier()?;
+            Self::encoded(encoded, reader, bridge, context)
+        })
     }
 
     fn encoded(
-        ty: &TypeRef,
-        codec: &ReadPlan,
-        shape: native::BufferShape,
+        encoded: &Encoded<Native>,
         reader: Identifier,
         bridge: &CBridgeContract,
         context: &RenderContext<Native>,
     ) -> Result<Self> {
-        if shape != native::BufferShape::Buffer {
+        if encoded.shape() != native::BufferShape::Buffer {
             return Err(SwiftHost::unsupported("encoded error shape"));
         }
-        let decode = codec
+        let decode = encoded
+            .read()
             .render_with(&mut Reader::new(reader.clone(), context))
             .map(ReadExpression::into_expression)?;
         Ok(Self::Encoded(EncodedError::new(
-            ty, decode, reader, bridge,
+            encoded.ty(),
+            decode,
+            reader,
+            bridge,
         )?))
     }
 
@@ -3472,18 +3049,46 @@ struct ReturnPlan<'context, 'bindings> {
     context: &'context RenderContext<'bindings, Native>,
 }
 
-impl<'plan> ReturnPlanRender<'plan, Native, OutOfRust> for ReturnPlan<'_, '_> {
-    type Output = Result<Return>;
-
-    fn void(&mut self) -> Self::Output {
-        Ok(Return {
-            ty: None,
-            optional: false,
-            conversion: ReturnConversion::Direct,
-        })
+impl ReturnPlan<'_, '_> {
+    fn returns(&self, returns: Option<&Crossing<Native>>) -> Result<Return> {
+        returns.map_or_else(
+            || {
+                Ok(Return {
+                    ty: None,
+                    optional: false,
+                    conversion: ReturnConversion::Direct,
+                })
+            },
+            |crossing| self.crossing(crossing),
+        )
     }
 
-    fn direct(&mut self, ty: &'plan DirectValueType) -> Self::Output {
+    fn crossing(&self, crossing: &Crossing<Native>) -> Result<Return> {
+        match crossing {
+            Crossing::Direct(ty) => self.direct(ty),
+            Crossing::Encoded(encoded) => self.encoded(encoded),
+            Crossing::Handle {
+                target, presence, ..
+            } => self.handle(target, *presence),
+            Crossing::ScalarOption { primitive, .. } => self.scalar_option(*primitive),
+            Crossing::DirectVec { element, .. } => self.direct_vector(element),
+            Crossing::Closure(closure) => self.closure(closure),
+            Crossing::Custom { id, representation } => {
+                let Return {
+                    optional,
+                    conversion,
+                    ..
+                } = self.crossing(representation)?;
+                Ok(Return {
+                    ty: Some(SwiftType::type_ref(&TypeRef::Custom(*id), self.context)?),
+                    optional,
+                    conversion,
+                })
+            }
+        }
+    }
+
+    fn direct(&self, ty: &DirectValueType) -> Result<Return> {
         let direct = DirectValue::new(ty, self.bridge, self.context)?;
         let conversion = match direct.converts_from_c() {
             true => ReturnConversion::FromC(direct.api_type().clone()),
@@ -3496,32 +3101,23 @@ impl<'plan> ReturnPlanRender<'plan, Native, OutOfRust> for ReturnPlan<'_, '_> {
         })
     }
 
-    fn encoded(
-        &mut self,
-        ty: &'plan TypeRef,
-        codec: &'plan <OutOfRust as Direction>::Codec,
-        shape: <Native as Surface>::BufferShape,
-    ) -> Self::Output {
-        if shape != native::BufferShape::Buffer {
+    fn encoded(&self, encoded: &Encoded<Native>) -> Result<Return> {
+        if encoded.shape() != native::BufferShape::Buffer {
             return Err(SwiftHost::unsupported("encoded return shape"));
         }
-        let reader = GeneratedLocal::WireReader.identifier()?;
-        let decode = codec
-            .render_with(&mut Reader::new(reader.clone(), self.context))
-            .map(ReadExpression::into_expression)?;
         Ok(Return {
-            ty: Some(SwiftType::type_ref(ty, self.context)?),
-            optional: matches!(ty, TypeRef::Optional(_)),
-            conversion: ReturnConversion::Encoded(EncodedReturn::new(decode, self.bridge)?),
+            ty: Some(SwiftType::type_ref(encoded.ty(), self.context)?),
+            optional: matches!(encoded.ty(), TypeRef::Optional(_)),
+            conversion: ReturnConversion::Encoded(EncodedReturn::new(
+                GeneratedLocal::ReturnBuffer.identifier()?,
+                encoded.read(),
+                self.bridge,
+                self.context,
+            )?),
         })
     }
 
-    fn handle(
-        &mut self,
-        target: &'plan HandleTarget,
-        _: <Native as Surface>::HandleCarrier,
-        presence: HandlePresence,
-    ) -> Self::Output {
+    fn handle(&self, target: &HandleTarget, presence: HandlePresence) -> Result<Return> {
         match target {
             HandleTarget::Class(class) => {
                 let handle = ClassHandle::new(*class, presence, self.context)?;
@@ -3543,7 +3139,7 @@ impl<'plan> ReturnPlanRender<'plan, Native, OutOfRust> for ReturnPlan<'_, '_> {
         }
     }
 
-    fn scalar_option(&mut self, primitive: Primitive) -> Self::Output {
+    fn scalar_option(&self, primitive: Primitive) -> Result<Return> {
         let option = DirectValue::scalar_option(primitive)?;
         Ok(Return {
             ty: Some(option.api_type().clone()),
@@ -3552,7 +3148,7 @@ impl<'plan> ReturnPlanRender<'plan, Native, OutOfRust> for ReturnPlan<'_, '_> {
         })
     }
 
-    fn direct_vector(&mut self, element: &'plan DirectVectorElementType) -> Self::Output {
+    fn direct_vector(&self, element: &DirectVectorElementType) -> Result<Return> {
         let vector = DirectVector::from_element(element, self.bridge, self.context)?.returned();
         Ok(Return {
             ty: Some(vector.ty()),
@@ -3564,7 +3160,7 @@ impl<'plan> ReturnPlanRender<'plan, Native, OutOfRust> for ReturnPlan<'_, '_> {
         })
     }
 
-    fn closure(&mut self, closure: &'plan ClosureReturn<Native, OutOfRust>) -> Self::Output {
+    fn closure(&self, closure: &Closure<Native>) -> Result<Return> {
         let call = self
             .bridge
             .closure(closure.signature())
@@ -3577,23 +3173,6 @@ impl<'plan> ReturnPlanRender<'plan, Native, OutOfRust> for ReturnPlan<'_, '_> {
             ty: Some(closure.public_ty.clone()),
             optional: closure.presence == HandlePresence::Nullable,
             conversion: ReturnConversion::Closure(Box::new(closure)),
-        })
-    }
-
-    fn custom(
-        &mut self,
-        id: CustomTypeId,
-        representation: &'plan BindingReturnPlan<Native, OutOfRust>,
-    ) -> Self::Output {
-        let Return {
-            optional,
-            conversion,
-            ..
-        } = representation.render_with(self)?;
-        Ok(Return {
-            ty: Some(SwiftType::type_ref(&TypeRef::Custom(id), self.context)?),
-            optional,
-            conversion,
         })
     }
 }

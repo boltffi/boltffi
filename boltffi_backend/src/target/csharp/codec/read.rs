@@ -1,6 +1,6 @@
 use boltffi_binding::{
-    BuiltinType, CallbackId, ClassId, CodecRead, CustomTypeId, ElementCount, EnumDecl, EnumId,
-    MapKind, Native, Op, Primitive, RecordId,
+    BuiltinType, CallbackId, ClassId, CodecRead, CustomTypeId, EnumDecl, EnumId, MapKind, Native,
+    Primitive, RecordId,
 };
 
 use crate::{
@@ -177,7 +177,7 @@ impl CodecRead for Reader<'_, '_> {
         ))
     }
 
-    fn sequence(&mut self, _: &Op<ElementCount>, element: Self::Expr) -> Self::Expr {
+    fn sequence(&mut self, element: Self::Expr) -> Self::Expr {
         let element = element?;
         let ty = TypeFragment::new(format!("{}[]", element.ty));
         Ok(ReadExpression::new(

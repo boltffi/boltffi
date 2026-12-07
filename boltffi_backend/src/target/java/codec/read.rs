@@ -1,6 +1,6 @@
 use boltffi_binding::{
-    BuiltinType, CallbackId, ClassId, CodecRead, CustomTypeId, ElementCount, EnumId, MapKind,
-    Native, Op, Primitive as BindingPrimitive, RecordId,
+    BuiltinType, CallbackId, ClassId, CodecRead, CustomTypeId, EnumId, MapKind, Native,
+    Primitive as BindingPrimitive, RecordId,
 };
 
 use crate::{
@@ -194,7 +194,7 @@ impl CodecRead for Reader<'_> {
         ))
     }
 
-    fn sequence(&mut self, _len: &Op<ElementCount>, element: Self::Expr) -> Self::Expr {
+    fn sequence(&mut self, element: Self::Expr) -> Self::Expr {
         let element = element?;
         match element.sequence_element {
             SequenceElement::Primitive(primitive) => {

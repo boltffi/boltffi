@@ -13,6 +13,7 @@ mod projection;
 pub mod record;
 pub mod returns;
 pub mod stream;
+pub mod target;
 pub mod type_ref;
 
 mod closure;

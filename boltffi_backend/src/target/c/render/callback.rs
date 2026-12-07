@@ -8,7 +8,7 @@
 use boltffi_binding::{CallbackDecl, CallbackId, Native};
 
 use crate::{
-    bridge::c::{self, ParameterGroup},
+    bridge::c,
     core::{Emitted, Error, RenderContext, Result},
     target::c::name_style::Name,
 };
@@ -39,12 +39,7 @@ pub fn render(
             invariant: "missing callback protocol",
         })?;
 
-    let has_async = callback.methods().iter().any(|slot| {
-        slot.parameter_groups()
-            .iter()
-            .any(|group| matches!(group, ParameterGroup::CallbackCompletion(_)))
-    });
-    if has_async {
+    if callback.methods().iter().any(|slot| slot.is_asynchronous()) {
         return Err(Error::UnsupportedTarget {
             target: "c",
             shape: "async callback methods are out of scope",

@@ -1,6 +1,4 @@
-use boltffi_binding::{
-    HandlePresence, HandleTarget, IncomingParam, IntoRust, ParamDecl, ParamPlan, Receive,
-};
+use boltffi_binding::{Crossing, HandlePresence, HandleTarget, Param, Receive};
 use proc_macro2::TokenStream;
 use quote::quote;
 use syn::Ident;
@@ -9,10 +7,9 @@ use crate::expansion::{
     error::Error,
     rust_api,
     wrapper::{
-        encoded,
-        export::ExportSurface,
-        names,
+        encoded, names,
         projection::{Slot, TypeCrossing},
+        target::Target,
     },
 };
 
@@ -33,25 +30,52 @@ pub struct Parameters {
     pub received: Vec<TokenStream>,
     pub checked: Vec<TokenStream>,
     pub writebacks: Vec<TokenStream>,
+    pub setup: Vec<TokenStream>,
     pub arguments: Vec<TokenStream>,
 }
 
 impl Parameters {
-    pub fn incoming<S: ExportSurface>(
-        param: &ParamDecl<S, IntoRust>,
+    pub fn lent(ident: &Ident, crossing: &TypeCrossing, receive: Receive) -> Result<Self, Error> {
+        let (crosses, slot) = match receive {
+            Receive::ByValue => (crossing.by_value(), crossing.slot(Slot::OutOfRustParam)),
+            Receive::ByRef => (crossing.by_ref(), crossing.slot(Slot::OutOfRustRefParam)),
+            Receive::ByMutRef => {
+                return Err(Error::UnsupportedExpansion(
+                    "mutable borrowed argument lent to a foreign function",
+                ));
+            }
+        };
+        let lent = names::parameter(ident, "lent");
+        Ok(Self {
+            ffi_types: vec![slot],
+            setup: vec![quote! { let #lent = #crosses::lend(#ident); }],
+            arguments: vec![quote! { #crosses::lent_param(&#lent) }],
+            ..Self::default()
+        })
+    }
+
+    pub fn incoming<S: Target>(
+        param: &Param<S>,
         source: rust_api::Parameter<'_>,
         rejection: &TokenStream,
         retention: Retention,
     ) -> Result<Self, Error> {
         let ident = source.ident()?;
-        match param.payload() {
-            IncomingParam::Value(plan) => Self::value(plan, ident, source, rejection, retention),
-            IncomingParam::Closure(closure) => S::closure_param(closure::Input::new(
+        match param.crossing() {
+            Crossing::Closure(closure) => S::closure_param(closure::Input::new(
                 closure,
-                source.closure(closure.presence())?,
+                source.closure()?,
                 ident,
                 rejection.clone(),
             )),
+            crossing => Self::value(
+                crossing,
+                param.receive(),
+                ident,
+                source,
+                rejection,
+                retention,
+            ),
         }
     }
 
@@ -114,59 +138,58 @@ impl Parameters {
         }
     }
 
-    fn value<S: ExportSurface>(
-        plan: &ParamPlan<S, IntoRust>,
+    fn value<S: Target>(
+        crossing: &Crossing<S>,
+        receive: Receive,
         ident: Ident,
         source: rust_api::Parameter<'_>,
         rejection: &TokenStream,
         retention: Retention,
     ) -> Result<Self, Error> {
-        let receive = match plan {
-            ParamPlan::Direct { receive, .. } | ParamPlan::DirectVec { receive, .. } => *receive,
-            ParamPlan::Encoded { codec, receive, .. } => {
-                encoded::require_runtime_wire(codec.root())?;
+        let receive = match crossing {
+            Crossing::Direct(_) | Crossing::DirectVec { .. } => receive,
+            Crossing::Encoded(encoded) => {
+                encoded::require_runtime_wire(encoded.write().root())?;
                 source.incoming_encoded_type().require_supported()?;
-                *receive
+                receive
             }
-            ParamPlan::ScalarOption { primitive } => {
-                source.scalar_option(*primitive)?;
-                Receive::ByValue
+            Crossing::ScalarOption { .. } => Receive::ByValue,
+            Crossing::Custom { representation, .. } => {
+                return Self::value(representation, receive, ident, source, rejection, retention);
             }
-            ParamPlan::Custom { representation, .. } => {
-                return Self::value(representation, ident, source, rejection, retention);
-            }
-            ParamPlan::Handle {
+            Crossing::Handle {
                 target: HandleTarget::Class(_),
                 presence: HandlePresence::Nullable,
-                receive: Receive::ByRef | Receive::ByMutRef,
                 ..
-            } => {
+            } if matches!(receive, Receive::ByRef | Receive::ByMutRef) => {
                 return Err(Error::UnsupportedExpansion(
                     "nullable borrowed class handle",
                 ));
             }
-            ParamPlan::Handle {
+            Crossing::Handle {
                 target: HandleTarget::Class(_),
-                receive,
                 ..
-            } => *receive,
-            ParamPlan::Handle {
-                target: target @ HandleTarget::Callback(_),
+            } => receive,
+            Crossing::Handle {
+                target: HandleTarget::Callback(_),
                 carrier,
                 presence,
                 ..
             } => {
                 return S::handle_param(handle::Input::new(
-                    handle::Plan::new(target, *carrier, *presence),
+                    handle::Plan::new(*carrier, *presence),
                     source,
                     ident,
                     rejection.clone(),
                 ));
             }
-            ParamPlan::Handle {
+            Crossing::Handle {
                 target: HandleTarget::Stream(_),
                 ..
             } => return Err(Error::UnsupportedExpansion("stream handle parameter")),
+            Crossing::Closure(_) => {
+                return Err(Error::UnsupportedExpansion("nested closure parameter"));
+            }
         };
         let crossing = TypeCrossing::new(source.written_type()?);
         Ok(Self::projected(
@@ -184,6 +207,7 @@ impl Extend<Parameters> for Parameters {
             self.received.extend(parameter.received);
             self.checked.extend(parameter.checked);
             self.writebacks.extend(parameter.writebacks);
+            self.setup.extend(parameter.setup);
             self.arguments.extend(parameter.arguments);
         });
     }

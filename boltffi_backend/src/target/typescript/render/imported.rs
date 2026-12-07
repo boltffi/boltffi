@@ -1,6 +1,6 @@
 use boltffi_binding::{
-    CustomTypeId, DirectValueType, DirectVectorElementType, EnumDecl, HandlePresence, HandleTarget,
-    OutOfRust, ParamPlan, ParamPlanRender, Primitive, TypeRef, Wasm32, wasm32,
+    Crossing, DirectValueType, DirectVectorElementType, EnumDecl, HandlePresence, HandleTarget,
+    Primitive, TypeRef, Wasm32, wasm32,
 };
 
 use crate::core::{Error, RenderContext, Result};
@@ -29,26 +29,47 @@ pub struct Binding {
     pub carrier_type: TypeName,
 }
 
-struct Renderer<'context> {
-    name: Identifier,
-    context: &'context RenderContext<'context, Wasm32>,
-}
-
 impl Parameter {
     pub fn from_declaration(
-        parameter: &boltffi_binding::ParamDecl<Wasm32, OutOfRust>,
+        parameter: &boltffi_binding::Param<Wasm32>,
         context: &RenderContext<Wasm32>,
     ) -> Result<Self> {
         let name = Name::new(parameter.name()).identifier()?;
-        let parameter = parameter
-            .payload()
-            .as_value()
-            .ok_or_else(|| Self::unsupported("outgoing closure parameter"))?
-            .render_with(&mut Renderer {
-                name: Identifier::parse(format!("__boltffi_arg_{name}"))?,
-                context,
-            })?;
+        let parameter = Self::crossing(
+            Identifier::parse(format!("__boltffi_arg_{name}"))?,
+            parameter.crossing(),
+            context,
+        )?;
         Ok(Self { name, ..parameter })
+    }
+
+    fn crossing(
+        name: Identifier,
+        crossing: &Crossing<Wasm32>,
+        context: &RenderContext<Wasm32>,
+    ) -> Result<Self> {
+        match crossing {
+            Crossing::Direct(ty) => Self::direct(name, ty, context),
+            Crossing::Encoded(encoded) => match encoded.shape() {
+                wasm32::BufferShape::Span => {
+                    Self::encoded(name, encoded.ty(), encoded.read(), context)
+                }
+                _ => Err(Self::unsupported("imported encoded parameter shape")),
+            },
+            Crossing::Handle {
+                target, presence, ..
+            } => Self::handle(name, target, *presence, context),
+            Crossing::ScalarOption { primitive, .. } => Self::scalar_option(name, *primitive),
+            Crossing::DirectVec { element, .. } => Self::direct_vector(name, element, context),
+            Crossing::Custom { id, representation } => {
+                let parameter = Self::crossing(name, representation, context)?;
+                Ok(Self {
+                    public_type: Type::from_ref(&TypeRef::Custom(*id), context)?,
+                    ..parameter
+                })
+            }
+            Crossing::Closure(_) => Err(Self::unsupported("outgoing closure parameter")),
+        }
     }
 
     pub fn primitive(name: Identifier, primitive: Primitive) -> Result<Self> {
@@ -223,52 +244,20 @@ impl Parameter {
         })
     }
 
-    fn unsupported(shape: &'static str) -> Error {
-        Error::UnsupportedTarget {
-            target: "typescript",
-            shape,
-        }
-    }
-}
-
-impl<'plan> ParamPlanRender<'plan, Wasm32, OutOfRust> for Renderer<'_> {
-    type Output = Result<Parameter>;
-
-    fn direct(&mut self, ty: &'plan DirectValueType, _receive: ()) -> Self::Output {
-        Parameter::direct(self.name.clone(), ty, self.context)
-    }
-
-    fn encoded(
-        &mut self,
-        ty: &'plan TypeRef,
-        codec: &'plan boltffi_binding::ReadPlan,
-        shape: wasm32::BufferShape,
-        _receive: (),
-    ) -> Self::Output {
-        match shape {
-            wasm32::BufferShape::Span => {
-                Parameter::encoded(self.name.clone(), ty, codec, self.context)
-            }
-            _ => Err(Parameter::unsupported("imported encoded parameter shape")),
-        }
-    }
-
     fn handle(
-        &mut self,
-        target: &'plan HandleTarget,
-        _carrier: wasm32::HandleCarrier,
+        name: Identifier,
+        target: &HandleTarget,
         presence: HandlePresence,
-        _receive: (),
-    ) -> Self::Output {
+        context: &RenderContext<Wasm32>,
+    ) -> Result<Self> {
         let HandleTarget::Class(class) = target else {
-            return Err(Parameter::unsupported("imported handle parameter"));
+            return Err(Self::unsupported("imported handle parameter"));
         };
-        let declaration = self
-            .context
+        let declaration = context
             .class(*class)
-            .ok_or_else(|| Parameter::unsupported("imported class without declaration"))?;
+            .ok_or_else(|| Self::unsupported("imported class without declaration"))?;
         let class = Name::new(declaration.name()).type_name();
-        let binding = self.name.clone();
+        let binding = name.clone();
         let local = Identifier::parse(format!("{binding}_value"))?;
         let value = Expression::identifier(binding.clone());
         let wrap = Expression::static_call(
@@ -285,9 +274,9 @@ impl<'plan> ParamPlanRender<'plan, Wasm32, OutOfRust> for Renderer<'_> {
                     .conditional(Expression::null(), wrap),
             ),
         };
-        Ok(Parameter {
+        Ok(Self {
             class_release: Some(Identifier::parse(declaration.release().name().as_str())?),
-            name: self.name.clone(),
+            name,
             public_type,
             bindings: vec![Binding {
                 name: binding,
@@ -298,28 +287,10 @@ impl<'plan> ParamPlanRender<'plan, Wasm32, OutOfRust> for Renderer<'_> {
         })
     }
 
-    fn scalar_option(&mut self, primitive: Primitive) -> Self::Output {
-        Parameter::scalar_option(self.name.clone(), primitive)
-    }
-
-    fn direct_vector(
-        &mut self,
-        element: &'plan DirectVectorElementType,
-        _: wasm32::BufferShape,
-        _receive: (),
-    ) -> Self::Output {
-        Parameter::direct_vector(self.name.clone(), element, self.context)
-    }
-
-    fn custom(
-        &mut self,
-        id: CustomTypeId,
-        representation: &'plan ParamPlan<Wasm32, OutOfRust>,
-    ) -> Self::Output {
-        let parameter = representation.render_with(self)?;
-        Ok(Parameter {
-            public_type: Type::from_ref(&TypeRef::Custom(id), self.context)?,
-            ..parameter
-        })
+    fn unsupported(shape: &'static str) -> Error {
+        Error::UnsupportedTarget {
+            target: "typescript",
+            shape,
+        }
     }
 }

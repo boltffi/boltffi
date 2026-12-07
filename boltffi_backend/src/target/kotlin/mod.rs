@@ -35,6 +35,8 @@ use name_style::Name;
 pub use name_style::{KotlinFile, KotlinPackage};
 use syntax::{ArgumentList, Expression, Identifier, Syntax, TypeName};
 
+const JNI_SOURCE: &str = "jni/jni_glue.c";
+
 /// Public API layout for generated Kotlin declarations.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 #[non_exhaustive]
@@ -64,7 +66,6 @@ pub struct KotlinHost {
     package: KotlinPackage,
     file: KotlinFile,
     c_header: PathBuf,
-    jni_source: PathBuf,
     native_libraries: NativeLibraries,
     api_style: KotlinApiStyle,
     factory_style: KotlinFactoryStyle,
@@ -80,7 +81,6 @@ impl KotlinHost {
             package: KotlinPackage::parse(package)?,
             file: KotlinFile::parse(file)?,
             c_header: PathBuf::from("jni/boltffi.h"),
-            jni_source: PathBuf::from("jni/jni_glue.c"),
             native_libraries: NativeLibraries::boltffi()?,
             api_style: KotlinApiStyle::default(),
             factory_style: KotlinFactoryStyle::default(),
@@ -91,12 +91,6 @@ impl KotlinHost {
     /// Selects the generated C header path.
     pub fn c_header(mut self, path: impl Into<PathBuf>) -> Self {
         self.c_header = path.into();
-        self
-    }
-
-    /// Selects the generated JNI source path.
-    pub fn jni_source(mut self, path: impl Into<PathBuf>) -> Self {
-        self.jni_source = path.into();
         self
     }
 
@@ -158,7 +152,7 @@ impl KotlinHost {
             self.clone(),
             BridgeLayer::new(
                 CBridge::new(self.c_header.clone())?,
-                JniBridge::new(self.package.as_str(), "Native", self.jni_source.clone())?,
+                JniBridge::new(self.package.as_str(), "Native", JNI_SOURCE)?,
             ),
         ))
     }

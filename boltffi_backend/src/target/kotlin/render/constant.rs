@@ -1,7 +1,7 @@
 use askama::Template as AskamaTemplate;
 use boltffi_binding::{
-    CStyleEnumDecl, ConstantDecl, ConstantOwner, ConstantValueDecl, DefaultValue, ExportedCallable,
-    Native, NativeSymbol, TypeRef,
+    CStyleEnumDecl, ConstantDecl, ConstantOwner, ConstantValueDecl, DefaultValue, Native,
+    NativeSymbol, Signature, TypeRef,
 };
 
 use crate::{
@@ -133,7 +133,7 @@ impl Constant {
     fn build_accessor(
         name: Identifier,
         symbol: &NativeSymbol,
-        callable: &ExportedCallable<Native>,
+        callable: &Signature<Native>,
         host: &KotlinHost,
         bridge: &JniBridgeContract,
         context: &RenderContext<Native>,

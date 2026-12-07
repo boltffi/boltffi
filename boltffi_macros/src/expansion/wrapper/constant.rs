@@ -9,8 +9,9 @@ use crate::expansion::{
     error::Error,
     rust_api,
     wrapper::{
-        export::{Callee, Export, ExportSurface},
+        export::{Callee, Export},
         names,
+        target::Target,
     },
 };
 
@@ -53,7 +54,7 @@ impl<'expansion, 'lowered, S: boltffi_binding::SurfaceLower> Constant<'expansion
     }
 }
 
-impl<'expansion, 'lowered, S: ExportSurface> Constant<'expansion, 'lowered, S> {
+impl<'expansion, 'lowered, S: Target> Constant<'expansion, 'lowered, S> {
     pub fn render(self) -> Result<TokenStream, Error> {
         match self.pair.binding().value() {
             ConstantValueDecl::Inline { .. } => Ok(TokenStream::new()),
@@ -80,7 +81,7 @@ impl<'expansion, 'lowered, S: ExportSurface> Constant<'expansion, 'lowered, S> {
                     callable,
                     source_callable,
                     callee,
-                    rust_api::VisibilityTokens::new(&source.source.visibility).into_tokens()?,
+                    rust_api::visibility(&source.source.visibility)?,
                     self.expansion,
                 )
                 .render()

@@ -2,8 +2,8 @@ use std::{collections::BTreeSet, fmt};
 
 use askama::Template as AskamaTemplate;
 use boltffi_binding::{
-    CanonicalName, ClassDecl, ClassId, ConstantOwner, ExportedMethodDecl, HandlePresence,
-    InitializerDecl, Native, NativeSymbol, Receive,
+    CanonicalName, ClassDecl, ClassId, ConstantOwner, HandlePresence, InitializerDecl, MethodDecl,
+    Native, NativeSymbol, Receive,
 };
 
 use crate::{
@@ -162,7 +162,7 @@ impl Class {
     }
 
     fn methods(
-        methods: &[ExportedMethodDecl<Native, NativeSymbol>],
+        methods: &[MethodDecl<Native, NativeSymbol>],
         receiver: Option<Expression>,
         host: &KotlinHost,
         bridge: &JniBridgeContract,

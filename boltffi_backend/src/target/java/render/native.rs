@@ -112,13 +112,7 @@ impl Method {
         method: &CallbackHandleMethod,
         version: JavaVersion,
     ) -> Result<Self> {
-        let returns = match method.synchronous_return() {
-            Some(returns) => MethodReturn::from_contract(returns)?,
-            None if method.returns_closure() => {
-                MethodReturn::Value(Carrier::Primitive(Primitive::Long))
-            }
-            None => MethodReturn::Void,
-        };
+        let returns = MethodReturn::from_contract(method.returns())?;
         let completion = method
             .completion()
             .map(|completion| -> Result<_> {
@@ -359,7 +353,7 @@ impl Method {
 impl MethodReturn {
     fn from_contract(returns: &NativeReturn) -> Result<Self> {
         match returns {
-            NativeReturn::Void => Ok(Self::Void),
+            NativeReturn::Void | NativeReturn::Deferred(_) => Ok(Self::Void),
             NativeReturn::Status => Ok(Self::CheckedVoid),
             NativeReturn::Value(scalar) => Ok(Self::Value(Carrier::Primitive(Primitive::from(
                 scalar.jni_type(),
@@ -367,7 +361,9 @@ impl MethodReturn {
             NativeReturn::Option(option) => Ok(Self::Value(Carrier::PrimitiveArray(
                 Primitive::from(option.element()),
             ))),
-            NativeReturn::Callback(_) => Ok(Self::Value(Carrier::Primitive(Primitive::Long))),
+            NativeReturn::Callback(_) | NativeReturn::Closure(_) => {
+                Ok(Self::Value(Carrier::Primitive(Primitive::Long)))
+            }
             NativeReturn::Bytes | NativeReturn::Record(_) | NativeReturn::StatusWriteback(_) => {
                 Ok(Self::Value(Carrier::ByteArray))
             }

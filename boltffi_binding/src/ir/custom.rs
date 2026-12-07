@@ -1,11 +1,9 @@
 use std::num::NonZeroUsize;
 
-use serde::{Deserialize, Serialize};
-
 use crate::NamePart;
 
 /// Rust conversion expressions for one custom type declaration.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct CustomTypeConverters {
     into_ffi: CustomTypeConverter,
     try_from_ffi: CustomTypeConverter,
@@ -32,7 +30,7 @@ impl CustomTypeConverters {
 }
 
 /// A Rust expression used as a custom type converter.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum CustomTypeConverter {
     /// A converter named by a Rust path.
     Path(CustomConverterPath),
@@ -60,7 +58,7 @@ impl CustomTypeConverter {
 }
 
 /// A converter method selected from `CustomFfiConvertible`.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct CustomTraitMethodConverter {
     receiver: CustomConverterPath,
     method: NamePart,
@@ -87,7 +85,7 @@ impl CustomTraitMethodConverter {
 }
 
 /// A Rust path used as a custom type converter.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct CustomConverterPath {
     root: CustomConverterPathRoot,
     segments: Vec<NamePart>,
@@ -111,7 +109,7 @@ impl CustomConverterPath {
 }
 
 /// The root qualifier of a custom converter path.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum CustomConverterPathRoot {
     /// A relative path.
     Relative,
@@ -126,7 +124,7 @@ pub enum CustomConverterPathRoot {
 }
 
 /// Source text for an inline custom converter expression.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct CustomConverterExpression {
     source: String,
 }

@@ -1,10 +1,7 @@
 use std::collections::{BTreeMap, btree_map::Entry};
 
 use askama::Template as AskamaTemplate;
-use boltffi_binding::{
-    ClosureParameter, DeclarationRef, ExportedCallable, HandlePresence, IncomingParam, IntoRust,
-    Native,
-};
+use boltffi_binding::{Closure as IrClosure, DeclarationRef, HandlePresence, Native, Signature};
 
 use crate::{
     bridge::jni::{ClosureRegistration, JniBridgeContract},
@@ -42,7 +39,7 @@ pub struct Closures {
 
 impl Closure {
     pub fn from_parameter(
-        closure: &ClosureParameter<Native, IntoRust>,
+        closure: &IrClosure<Native>,
         registration: &ClosureRegistration,
         version: JavaVersion,
         context: &RenderContext<Native>,
@@ -96,7 +93,7 @@ impl Closure {
     }
 
     fn type_identifier(
-        closure: &ClosureParameter<Native, IntoRust>,
+        closure: &IrClosure<Native>,
         version: JavaVersion,
     ) -> Result<TypeIdentifier> {
         TypeIdentifier::parse(format!("Closure{}", closure.signature().as_str()), version)
@@ -105,7 +102,7 @@ impl Closure {
 
 impl ClosureHandle {
     pub fn new(
-        closure: &ClosureParameter<Native, IntoRust>,
+        closure: &IrClosure<Native>,
         bridge: &JniBridgeContract,
         version: JavaVersion,
     ) -> Result<Self> {
@@ -126,7 +123,7 @@ impl ClosureHandle {
     }
 
     pub fn type_name(
-        closure: &ClosureParameter<Native, IntoRust>,
+        closure: &IrClosure<Native>,
         version: JavaVersion,
         package: Option<&JavaPackage>,
     ) -> Result<TypeName> {
@@ -213,7 +210,7 @@ struct ClosureSource;
 impl ClosureSource {
     fn from_declaration<'binding>(
         declaration: DeclarationRef<'binding, Native>,
-    ) -> Box<dyn Iterator<Item = &'binding ClosureParameter<Native, IntoRust>> + 'binding> {
+    ) -> Box<dyn Iterator<Item = &'binding IrClosure<Native>> + 'binding> {
         match declaration {
             DeclarationRef::Function(function) => Self::from_callable(function.callable()),
             DeclarationRef::Class(class) => Box::new(
@@ -233,13 +230,13 @@ impl ClosureSource {
     }
 
     fn from_callable<'binding>(
-        callable: &'binding ExportedCallable<Native>,
-    ) -> Box<dyn Iterator<Item = &'binding ClosureParameter<Native, IntoRust>> + 'binding> {
-        Box::new(callable.params().iter().filter_map(|parameter| {
-            let IncomingParam::Closure(closure) = parameter.payload() else {
-                return None;
-            };
-            Some(closure)
-        }))
+        callable: &'binding Signature<Native>,
+    ) -> Box<dyn Iterator<Item = &'binding IrClosure<Native>> + 'binding> {
+        Box::new(
+            callable
+                .params()
+                .iter()
+                .filter_map(|parameter| parameter.crossing().as_closure()),
+        )
     }
 }

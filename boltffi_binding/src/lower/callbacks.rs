@@ -21,8 +21,8 @@ use boltffi_ast::{
 
 use crate::{
     CallbackDecl, CallbackLocalFunction, CallbackLocalMethodDecl, CallbackLocalProtocol,
-    CanonicalName, ExecutionDecl, ImportModule, ImportSymbol, NamePart, Native, Surface,
-    SymbolName, VTableSlot, Wasm32, native, wasm32,
+    CanonicalName, ImportModule, ImportSymbol, NamePart, Native, Surface, SymbolName, VTableSlot,
+    Wasm32, native, wasm32,
 };
 
 use super::{
@@ -500,12 +500,10 @@ fn wasm_import(module: &ImportModule, name: String) -> Result<ImportSymbol, Lowe
     Ok(ImportSymbol::new(module.clone(), SymbolName::parse(name)?))
 }
 
-fn native_callback_execution(method: &MethodDef) -> ExecutionDecl<Native> {
+fn native_callback_execution(method: &MethodDef) -> Option<native::AsyncProtocol> {
     match method.execution {
-        ExecutionKind::Sync => ExecutionDecl::synchronous(),
-        ExecutionKind::Async => {
-            ExecutionDecl::asynchronous(native::AsyncProtocol::CallbackCompletion)
-        }
+        ExecutionKind::Sync => None,
+        ExecutionKind::Async => Some(native::AsyncProtocol::CallbackCompletion),
     }
 }
 
@@ -519,14 +517,14 @@ fn wasm_callback_method_surface(
     match method.execution {
         ExecutionKind::Sync => Ok(methods::CallbackMethodSurface::new(
             wasm_import(module, slot.wasm_import_method_name(callback_id))?,
-            ExecutionDecl::synchronous(),
+            None,
         )),
         ExecutionKind::Async => {
             let target = wasm_import(module, slot.wasm_import_start_name(callback_id))?;
             let complete = allocator.mint_callback_complete(callback_id, slot)?;
             Ok(methods::CallbackMethodSurface::new(
                 target,
-                ExecutionDecl::asynchronous(wasm32::AsyncProtocol::CallbackCompletion { complete }),
+                Some(wasm32::AsyncProtocol::CallbackCompletion { complete }),
             ))
         }
     }
@@ -545,9 +543,9 @@ mod tests {
     use crate::lower::lower;
     use crate::lower::{LowerErrorKind, UnsupportedType};
     use crate::{
-        Bindings, CallbackDecl, CodecNode, Decl, DirectValueType, ErrorDecl, ExecutionDecl,
-        HandlePresence, HandleTarget, Native, ParamPlan, Receive, ReturnPlan, SurfaceLower,
-        TypeRef, ValueRef, Wasm32, native, wasm32,
+        Bindings, CallbackDecl, Closure, ClosureRegistration, CodecNode, Crossing, Decl,
+        DirectValueType, HandlePresence, HandleTarget, Native, Param, Receive, Signature, Surface,
+        SurfaceLower, TypeRef, ValueRef, Wasm32, native, wasm32,
     };
 
     fn package() -> SourceContract {
@@ -698,9 +696,7 @@ mod tests {
         lower::<S>(&boltffi_testing::compiled(contract.clone()))
     }
 
-    fn record_first_method_lower_plan<S: SurfaceLower>(
-        bindings: &Bindings<S>,
-    ) -> &crate::ParamPlan<S, crate::IntoRust> {
+    fn record_first_method_lower_plan<S: SurfaceLower>(bindings: &Bindings<S>) -> &Param<S> {
         let methods = bindings
             .decls()
             .iter()
@@ -709,12 +705,26 @@ mod tests {
                 _ => None,
             })
             .expect("expected record");
-        methods[0].callable().params()[0].as_value().unwrap()
+        &methods[0].callable().params()[0]
+    }
+
+    fn incoming_registration<S: Surface>(closure: &Closure<S>) -> &S::IncomingClosureRegistration {
+        match closure.registration() {
+            ClosureRegistration::Incoming(registration) => registration,
+            ClosureRegistration::Outgoing(_) => panic!("expected an incoming closure registration"),
+        }
+    }
+
+    fn outgoing_registration<S: Surface>(closure: &Closure<S>) -> &S::OutgoingClosureRegistration {
+        match closure.registration() {
+            ClosureRegistration::Outgoing(registration) => registration,
+            ClosureRegistration::Incoming(_) => panic!("expected an outgoing closure registration"),
+        }
     }
 
     fn class_first_method_lift_plan<S: SurfaceLower>(
         bindings: &Bindings<S>,
-    ) -> &crate::ReturnPlan<S, crate::OutOfRust> {
+    ) -> Option<&Crossing<S>> {
         let methods = bindings
             .decls()
             .iter()
@@ -723,7 +733,7 @@ mod tests {
                 _ => None,
             })
             .expect("expected class");
-        methods[0].callable().returns().plan()
+        methods[0].callable().returns()
     }
 
     #[test]
@@ -977,13 +987,8 @@ mod tests {
 
         assert_eq!(params.len(), 1);
         assert!(matches!(
-            params[0].as_value().unwrap(),
-            ParamPlan::Direct {
-                ty: DirectValueType::Primitive(crate::Primitive::I32),
-                // direction is OutOfRust (Rust pushes args to foreign
-                // implementation), so the slot has no Rust-side receive mode
-                receive: (),
-            }
+            params[0].crossing(),
+            Crossing::Direct(DirectValueType::Primitive(crate::Primitive::I32))
         ));
     }
 
@@ -999,14 +1004,12 @@ mod tests {
         let params = methods[0].callable().params();
 
         assert_eq!(params.len(), 1);
-        match params[0].as_value().unwrap() {
-            ParamPlan::Encoded {
-                ty: TypeRef::String,
-                codec,
-                shape: native::BufferShape::Span,
-                receive: (),
-            } => {
-                assert_eq!(codec.root(), &CodecNode::String);
+        match params[0].crossing() {
+            Crossing::Encoded(encoded)
+                if encoded.ty() == &TypeRef::String
+                    && encoded.shape() == native::BufferShape::Span =>
+            {
+                assert_eq!(encoded.read().root(), &CodecNode::String);
             }
             other => panic!("expected encoded string callback param, got {other:?}"),
         }
@@ -1021,15 +1024,13 @@ mod tests {
         callback
     }
 
-    fn string_codec_roots<S: SurfaceLower>(
-        callable: &crate::ExportedCallable<S>,
-    ) -> (CodecNode, CodecNode) {
-        let param = match callable.params()[0].as_value().unwrap() {
-            ParamPlan::Encoded { codec, .. } => codec.root().clone(),
+    fn string_codec_roots<S: SurfaceLower>(callable: &Signature<S>) -> (CodecNode, CodecNode) {
+        let param = match callable.params()[0].crossing() {
+            Crossing::Encoded(encoded) => encoded.write().root().clone(),
             other => panic!("expected an encoded string parameter, got {other:?}"),
         };
-        let returned = match callable.returns().plan() {
-            ReturnPlan::EncodedViaReturnSlot { codec, .. } => codec.root().clone(),
+        let returned = match callable.returns() {
+            Some(Crossing::Encoded(encoded)) => encoded.read().root().clone(),
             other => panic!("expected an encoded string return, got {other:?}"),
         };
         (param, returned)
@@ -1053,13 +1054,13 @@ mod tests {
         let bindings = lower_callback::<Wasm32>(string_callback());
         let method = &first_callback(&bindings).protocol().methods()[0];
 
-        match method.callable().params()[0].as_value().unwrap() {
-            ParamPlan::Encoded { codec, .. } => assert_eq!(codec.root(), &CodecNode::String),
+        match method.callable().params()[0].crossing() {
+            Crossing::Encoded(encoded) => assert_eq!(encoded.read().root(), &CodecNode::String),
             other => panic!("expected an encoded string parameter, got {other:?}"),
         }
-        match method.callable().returns().plan() {
-            ReturnPlan::EncodedViaReturnSlot { codec, .. } => {
-                assert_eq!(codec.root(), &CodecNode::String)
+        match method.callable().returns() {
+            Some(Crossing::Encoded(encoded)) => {
+                assert_eq!(encoded.write().root(), &CodecNode::String)
             }
             other => panic!("expected an encoded string return, got {other:?}"),
         }
@@ -1091,22 +1092,18 @@ mod tests {
 
         assert_eq!(params.len(), 1);
         let outgoing = params[0]
+            .crossing()
             .as_closure()
             .expect("expected outgoing closure param");
         assert_eq!(outgoing.form(), crate::ClosureForm::Fn);
         assert_eq!(outgoing.presence(), HandlePresence::Required);
         assert_eq!(outgoing.invoke().params().len(), 1);
-        match outgoing.invoke().params()[0].as_value().unwrap() {
-            ParamPlan::Direct {
-                ty: DirectValueType::Primitive(crate::Primitive::U32),
-                receive: Receive::ByValue,
-            } => {}
+        match outgoing.invoke().params()[0].crossing() {
+            Crossing::Direct(DirectValueType::Primitive(crate::Primitive::U32)) => {}
             other => panic!("expected u32 direct param on invoke, got {other:?}"),
         }
-        assert!(matches!(
-            outgoing.invoke().returns().plan(),
-            ReturnPlan::Void
-        ));
+        assert_eq!(outgoing.invoke().params()[0].receive(), Receive::ByValue);
+        assert_eq!(outgoing.invoke().returns(), None);
     }
 
     #[test]
@@ -1121,18 +1118,16 @@ mod tests {
         let params = methods[0].callable().params();
 
         let outgoing = params[0]
+            .crossing()
             .as_closure()
             .expect("expected nullable outgoing closure param");
         assert_eq!(outgoing.presence(), HandlePresence::Nullable);
         assert_eq!(outgoing.form(), crate::ClosureForm::Fn);
         assert!(matches!(
-            outgoing.registration().shape(),
+            outgoing_registration(outgoing),
             native::ClosureRegistration::InvokeContextRelease
         ));
-        assert!(matches!(
-            outgoing.invoke().returns().plan(),
-            ReturnPlan::Void
-        ));
+        assert_eq!(outgoing.invoke().returns(), None);
     }
 
     #[test]
@@ -1148,16 +1143,17 @@ mod tests {
 
         assert_eq!(params.len(), 1);
         let outgoing = params[0]
+            .crossing()
             .as_closure()
             .expect("expected outgoing closure param");
         assert_eq!(outgoing.form(), crate::ClosureForm::Fn);
         assert_eq!(outgoing.presence(), HandlePresence::Required);
         assert_eq!(
-            outgoing.registration().shape().call().name().as_str(),
+            outgoing_registration(outgoing).call().name().as_str(),
             "boltffi_closure_method_callback_4demo8Listener8on_event_0_call"
         );
         assert_eq!(
-            outgoing.registration().shape().free().name().as_str(),
+            outgoing_registration(outgoing).free().name().as_str(),
             "boltffi_closure_method_callback_4demo8Listener8on_event_0_free"
         );
         let symbol_names = bindings
@@ -1177,15 +1173,13 @@ mod tests {
 
         let invoke = outgoing.invoke();
         assert_eq!(invoke.params().len(), 1);
-        match invoke.params()[0].as_value().unwrap() {
-            ParamPlan::Direct {
-                ty: DirectValueType::Primitive(crate::Primitive::U32),
-                receive: Receive::ByValue,
-            } => {}
+        match invoke.params()[0].crossing() {
+            Crossing::Direct(DirectValueType::Primitive(crate::Primitive::U32)) => {}
             other => panic!("expected u32 direct param on wasm closure invoke, got {other:?}"),
         }
-        assert!(matches!(invoke.returns().plan(), ReturnPlan::Void));
-        assert!(matches!(invoke.error(), ErrorDecl::None(_)));
+        assert_eq!(invoke.params()[0].receive(), Receive::ByValue);
+        assert_eq!(invoke.returns(), None);
+        assert_eq!(invoke.error(), None);
     }
 
     #[test]
@@ -1199,40 +1193,29 @@ mod tests {
 
         let bindings = lower_callback::<Wasm32>(callback);
         let methods = first_callback(&bindings).protocol().methods();
-        let plan = methods[0].callable().returns().plan();
+        let plan = methods[0].callable().returns();
 
-        // Callback method's return direction is `IntoRust` (foreign-implemented
-        // body returns to Rust). The closure was created by foreign code, so
-        // the invoke contract is an `ImportedCallable` and the registration
-        // uses wasm32's `IncomingClosureRegistration` (import-side metadata).
         let closure_crossing = match plan {
-            ReturnPlan::ClosureViaReturnSlot(crossing) => crossing,
-            other => panic!("expected ClosureViaReturnSlot, got {other:?}"),
+            Some(Crossing::Closure(crossing)) => crossing,
+            other => panic!("expected a closure return, got {other:?}"),
         };
         assert_eq!(closure_crossing.form(), crate::ClosureForm::Fn);
         assert_eq!(closure_crossing.presence(), HandlePresence::Required);
         let invoke = closure_crossing.invoke();
         assert_eq!(invoke.params().len(), 1);
-        match invoke.params()[0].as_value().unwrap() {
-            ParamPlan::Direct {
-                ty: DirectValueType::Primitive(crate::Primitive::U32),
-                receive: (),
-            } => {}
-            other => panic!("expected u32 invoke param with OutOfRust direction, got {other:?}"),
+        match invoke.params()[0].crossing() {
+            Crossing::Direct(DirectValueType::Primitive(crate::Primitive::U32)) => {}
+            other => panic!("expected u32 invoke param, got {other:?}"),
         }
-        match invoke.returns().plan() {
-            ReturnPlan::DirectViaReturnSlot {
-                ty: DirectValueType::Primitive(crate::Primitive::U32),
-            } => {}
+        match invoke.returns() {
+            Some(Crossing::Direct(DirectValueType::Primitive(crate::Primitive::U32))) => {}
             other => panic!("expected u32 direct invoke return, got {other:?}"),
         }
 
         // Imports (call + free) live on the wasm import table, not the
         // native symbol table, so the contract's symbol-table check covers
         // them at link time rather than here.
-        let import_module = closure_crossing
-            .registration()
-            .shape()
+        let import_module = incoming_registration(closure_crossing)
             .call()
             .module()
             .as_str();
@@ -1251,12 +1234,12 @@ mod tests {
         let bindings = lower_callback::<Wasm32>(callback);
         let methods = first_callback(&bindings).protocol().methods();
 
-        match methods[0].callable().returns().plan() {
-            ReturnPlan::ClosureViaReturnSlot(closure) => {
+        match methods[0].callable().returns() {
+            Some(Crossing::Closure(closure)) => {
                 assert_eq!(closure.presence(), HandlePresence::Nullable);
                 assert_eq!(closure.form(), crate::ClosureForm::Fn);
                 assert_eq!(
-                    closure.registration().shape().call().module().as_str(),
+                    incoming_registration(closure).call().module().as_str(),
                     "env"
                 );
             }
@@ -1275,31 +1258,26 @@ mod tests {
 
         let bindings = lower_callback::<Native>(callback);
         let methods = first_callback(&bindings).protocol().vtable().methods();
-        let plan = methods[0].callable().returns().plan();
+        let plan = methods[0].callable().returns();
 
         let closure_crossing = match plan {
-            ReturnPlan::ClosureViaReturnSlot(crossing) => crossing,
-            other => panic!("expected ClosureViaReturnSlot, got {other:?}"),
+            Some(Crossing::Closure(crossing)) => crossing,
+            other => panic!("expected a closure return, got {other:?}"),
         };
         assert_eq!(closure_crossing.form(), crate::ClosureForm::Fn);
         assert_eq!(closure_crossing.presence(), HandlePresence::Required);
         assert_eq!(
-            closure_crossing.registration().shape(),
+            incoming_registration(closure_crossing),
             &native::ClosureRegistration::InvokeContextRelease
         );
         let invoke = closure_crossing.invoke();
         assert_eq!(invoke.params().len(), 1);
-        match invoke.params()[0].as_value().unwrap() {
-            ParamPlan::Direct {
-                ty: DirectValueType::Primitive(crate::Primitive::U32),
-                receive: (),
-            } => {}
-            other => panic!("expected u32 invoke param with OutOfRust direction, got {other:?}"),
+        match invoke.params()[0].crossing() {
+            Crossing::Direct(DirectValueType::Primitive(crate::Primitive::U32)) => {}
+            other => panic!("expected u32 invoke param, got {other:?}"),
         }
-        match invoke.returns().plan() {
-            ReturnPlan::DirectViaReturnSlot {
-                ty: DirectValueType::Primitive(crate::Primitive::U32),
-            } => {}
+        match invoke.returns() {
+            Some(Crossing::Direct(DirectValueType::Primitive(crate::Primitive::U32))) => {}
             other => panic!("expected u32 direct invoke return, got {other:?}"),
         }
     }
@@ -1314,14 +1292,13 @@ mod tests {
         let bindings = lower_callback::<Native>(callback);
         let methods = first_callback(&bindings).protocol().vtable().methods();
 
-        match methods[0].callable().returns().plan() {
-            ReturnPlan::EncodedViaReturnSlot {
-                ty: TypeRef::String,
-                codec,
-                shape: native::BufferShape::Buffer,
-            } => {
-                assert_eq!(codec.value(), &ValueRef::self_value());
-                assert_eq!(codec.root(), &CodecNode::String);
+        match methods[0].callable().returns() {
+            Some(Crossing::Encoded(encoded))
+                if encoded.ty() == &TypeRef::String
+                    && encoded.shape() == native::BufferShape::Buffer =>
+            {
+                assert_eq!(encoded.write().value(), &ValueRef::self_value());
+                assert_eq!(encoded.write().root(), &CodecNode::String);
             }
             other => panic!("expected encoded string return, got {other:?}"),
         }
@@ -1332,11 +1309,12 @@ mod tests {
         let bindings = lower_record_with_listener_param::<Native>(boxed_listener())
             .expect("contract should lower");
 
-        match record_first_method_lower_plan(&bindings) {
-            ParamPlan::Handle {
+        let param = record_first_method_lower_plan(&bindings);
+        assert_eq!(param.receive(), Receive::ByValue);
+        match param.crossing() {
+            Crossing::Handle {
                 target: HandleTarget::Callback(_),
                 carrier: native::HandleCarrier::CallbackHandle,
-                receive: Receive::ByValue,
                 presence: HandlePresence::Required,
             } => {}
             other => panic!("expected required boxed callback handle, got {other:?}"),
@@ -1348,11 +1326,12 @@ mod tests {
         let bindings = lower_record_with_listener_param::<Native>(impl_listener())
             .expect("impl Trait callback should lower");
 
-        match record_first_method_lower_plan(&bindings) {
-            ParamPlan::Handle {
+        let param = record_first_method_lower_plan(&bindings);
+        assert_eq!(param.receive(), Receive::ByValue);
+        match param.crossing() {
+            Crossing::Handle {
                 target: HandleTarget::Callback(_),
                 carrier: native::HandleCarrier::CallbackHandle,
-                receive: Receive::ByValue,
                 presence: HandlePresence::Required,
             } => {}
             other => panic!("expected required impl-trait callback handle, got {other:?}"),
@@ -1364,11 +1343,12 @@ mod tests {
         let bindings = lower_record_with_listener_param::<Native>(arc_listener())
             .expect("Arc<dyn> callback should lower");
 
-        match record_first_method_lower_plan(&bindings) {
-            ParamPlan::Handle {
+        let param = record_first_method_lower_plan(&bindings);
+        assert_eq!(param.receive(), Receive::ByValue);
+        match param.crossing() {
+            Crossing::Handle {
                 target: HandleTarget::Callback(_),
                 carrier: native::HandleCarrier::CallbackHandle,
-                receive: Receive::ByValue,
                 presence: HandlePresence::Required,
             } => {}
             other => panic!("expected required arc callback handle, got {other:?}"),
@@ -1380,11 +1360,12 @@ mod tests {
         let bindings = lower_record_with_listener_param::<Native>(nullable(boxed_listener()))
             .expect("Option<Box<dyn Listener>> param must lower as a nullable callback handle");
 
-        match record_first_method_lower_plan(&bindings) {
-            ParamPlan::Handle {
+        let param = record_first_method_lower_plan(&bindings);
+        assert_eq!(param.receive(), Receive::ByValue);
+        match param.crossing() {
+            Crossing::Handle {
                 target: HandleTarget::Callback(_),
                 carrier: native::HandleCarrier::CallbackHandle,
-                receive: Receive::ByValue,
                 presence: HandlePresence::Nullable,
             } => {}
             other => panic!("expected nullable boxed callback handle, got {other:?}"),
@@ -1396,11 +1377,12 @@ mod tests {
         let bindings = lower_record_with_listener_param::<Native>(nullable(arc_listener()))
             .expect("Option<Arc<dyn Listener>> should lower");
 
-        match record_first_method_lower_plan(&bindings) {
-            ParamPlan::Handle {
+        let param = record_first_method_lower_plan(&bindings);
+        assert_eq!(param.receive(), Receive::ByValue);
+        match param.crossing() {
+            Crossing::Handle {
                 target: HandleTarget::Callback(_),
                 carrier: native::HandleCarrier::CallbackHandle,
-                receive: Receive::ByValue,
                 presence: HandlePresence::Nullable,
             } => {}
             other => panic!("expected nullable arc callback handle, got {other:?}"),
@@ -1412,11 +1394,12 @@ mod tests {
         let bindings = lower_record_with_listener_param::<Native>(nullable(impl_listener()))
             .expect("Option<impl Listener> should lower");
 
-        match record_first_method_lower_plan(&bindings) {
-            ParamPlan::Handle {
+        let param = record_first_method_lower_plan(&bindings);
+        assert_eq!(param.receive(), Receive::ByValue);
+        match param.crossing() {
+            Crossing::Handle {
                 target: HandleTarget::Callback(_),
                 carrier: native::HandleCarrier::CallbackHandle,
-                receive: Receive::ByValue,
                 presence: HandlePresence::Nullable,
             } => {}
             other => panic!("expected nullable impl-trait callback handle, got {other:?}"),
@@ -1472,12 +1455,12 @@ mod tests {
         let nullable = lower_record_with_listener_param::<Native>(nullable(boxed_listener()))
             .expect("nullable should lower");
 
-        let required_carrier = match record_first_method_lower_plan(&required) {
-            ParamPlan::Handle { carrier, .. } => *carrier,
+        let required_carrier = match record_first_method_lower_plan(&required).crossing() {
+            Crossing::Handle { carrier, .. } => *carrier,
             other => panic!("expected handle plan, got {other:?}"),
         };
-        let nullable_carrier = match record_first_method_lower_plan(&nullable) {
-            ParamPlan::Handle { carrier, .. } => *carrier,
+        let nullable_carrier = match record_first_method_lower_plan(&nullable).crossing() {
+            Crossing::Handle { carrier, .. } => *carrier,
             other => panic!("expected handle plan, got {other:?}"),
         };
         assert_eq!(
@@ -1492,11 +1475,12 @@ mod tests {
         let bindings = lower_record_with_listener_param::<Wasm32>(nullable(boxed_listener()))
             .expect("wasm32 Option<Box<dyn Listener>> should lower");
 
-        match record_first_method_lower_plan(&bindings) {
-            ParamPlan::Handle {
+        let param = record_first_method_lower_plan(&bindings);
+        assert_eq!(param.receive(), Receive::ByValue);
+        match param.crossing() {
+            Crossing::Handle {
                 target: HandleTarget::Callback(_),
                 carrier: wasm32::HandleCarrier::U32,
-                receive: Receive::ByValue,
                 presence: HandlePresence::Nullable,
             } => {}
             other => panic!("expected wasm32 nullable callback handle, got {other:?}"),
@@ -1509,11 +1493,11 @@ mod tests {
             .expect("contract should lower");
 
         match class_first_method_lift_plan(&bindings) {
-            ReturnPlan::HandleViaReturnSlot {
+            Some(Crossing::Handle {
                 target: HandleTarget::Callback(_),
                 carrier: native::HandleCarrier::CallbackHandle,
                 presence: HandlePresence::Required,
-            } => {}
+            }) => {}
             other => panic!("expected required callback handle return, got {other:?}"),
         }
     }
@@ -1524,11 +1508,11 @@ mod tests {
             .expect("Arc<dyn Listener> return should lower");
 
         match class_first_method_lift_plan(&bindings) {
-            ReturnPlan::HandleViaReturnSlot {
+            Some(Crossing::Handle {
                 target: HandleTarget::Callback(_),
                 carrier: native::HandleCarrier::CallbackHandle,
                 presence: HandlePresence::Required,
-            } => {}
+            }) => {}
             other => panic!("expected required arc callback handle return, got {other:?}"),
         }
     }
@@ -1539,11 +1523,11 @@ mod tests {
             .expect("Option<Arc<dyn Listener>> return should lower");
 
         match class_first_method_lift_plan(&bindings) {
-            ReturnPlan::HandleViaReturnSlot {
+            Some(Crossing::Handle {
                 target: HandleTarget::Callback(_),
                 carrier: native::HandleCarrier::CallbackHandle,
                 presence: HandlePresence::Nullable,
-            } => {}
+            }) => {}
             other => panic!("expected nullable arc callback handle return, got {other:?}"),
         }
     }
@@ -1554,11 +1538,11 @@ mod tests {
             .expect("Option<Box<dyn Listener>> return should lower");
 
         match class_first_method_lift_plan(&bindings) {
-            ReturnPlan::HandleViaReturnSlot {
+            Some(Crossing::Handle {
                 target: HandleTarget::Callback(_),
                 carrier: native::HandleCarrier::CallbackHandle,
                 presence: HandlePresence::Nullable,
-            } => {}
+            }) => {}
             other => panic!("expected nullable callback handle return, got {other:?}"),
         }
     }
@@ -1568,11 +1552,12 @@ mod tests {
         let bindings = lower_record_with_listener_param::<Wasm32>(boxed_listener())
             .expect("contract should lower");
 
-        match record_first_method_lower_plan(&bindings) {
-            ParamPlan::Handle {
+        let param = record_first_method_lower_plan(&bindings);
+        assert_eq!(param.receive(), Receive::ByValue);
+        match param.crossing() {
+            Crossing::Handle {
                 target: HandleTarget::Callback(_),
                 carrier: wasm32::HandleCarrier::U32,
-                receive: Receive::ByValue,
                 presence: HandlePresence::Required,
             } => {}
             other => panic!("expected wasm32 callback handle param, got {other:?}"),
@@ -1787,9 +1772,9 @@ mod tests {
             })
             .expect("expected Observer callback");
 
-        let plan = record_first_method_lower_plan(&bindings);
-        match plan {
-            ParamPlan::Handle {
+        let param = record_first_method_lower_plan(&bindings);
+        match param.crossing() {
+            Crossing::Handle {
                 target: HandleTarget::Callback(id),
                 ..
             } => assert_eq!(id, &observer_id),
@@ -1904,11 +1889,14 @@ mod tests {
             })
             .expect("expected class");
 
-        match methods[0].callable().params()[0].as_value().unwrap() {
-            ParamPlan::Handle {
+        assert_eq!(
+            methods[0].callable().params()[0].receive(),
+            Receive::ByValue
+        );
+        match methods[0].callable().params()[0].crossing() {
+            Crossing::Handle {
                 target: HandleTarget::Callback(_),
                 carrier: native::HandleCarrier::CallbackHandle,
-                receive: Receive::ByValue,
                 presence: HandlePresence::Nullable,
             } => {}
             other => panic!("expected nullable callback handle param on class, got {other:?}"),
@@ -1927,15 +1915,12 @@ mod tests {
         let callable = methods[0].callable();
 
         assert!(
-            matches!(callable.returns().plan(), ReturnPlan::Void),
+            callable.returns().is_none(),
             "Result<(), E> must emit Void on the success channel, got {:?}",
-            callable.returns().plan()
+            callable.returns()
         );
         match callable.error() {
-            ErrorDecl::EncodedViaReturnSlot {
-                ty: TypeRef::String,
-                ..
-            } => {}
+            Some(encoded) if encoded.ty() == &TypeRef::String => {}
             other => panic!("expected encoded String error channel, got {other:?}"),
         }
     }
@@ -2065,11 +2050,8 @@ mod tests {
         let methods = first_callback(&bindings).protocol().vtable().methods();
         let callable = methods[0].callable();
 
-        assert!(matches!(
-            callable.execution(),
-            ExecutionDecl::Synchronous(_)
-        ));
-        assert!(matches!(callable.error(), ErrorDecl::None(_)));
+        assert!(!callable.is_async());
+        assert_eq!(callable.error(), None);
     }
 
     #[test]
@@ -2088,23 +2070,19 @@ mod tests {
         assert_eq!(method.target().as_str(), "on_event");
         assert!(matches!(
             callable.execution(),
-            ExecutionDecl::Asynchronous(native::AsyncProtocol::CallbackCompletion)
+            Some(native::AsyncProtocol::CallbackCompletion)
         ));
         assert!(matches!(
-            callable.params()[0].as_value().unwrap(),
-            ParamPlan::Direct {
-                ty: DirectValueType::Primitive(crate::Primitive::I32),
-                receive: (),
-            }
+            callable.params()[0].crossing(),
+            Crossing::Direct(DirectValueType::Primitive(crate::Primitive::I32))
         ));
-        match callable.returns().plan() {
-            ReturnPlan::EncodedViaReturnSlot {
-                ty: TypeRef::String,
-                codec,
-                shape: native::BufferShape::Buffer,
-            } => {
-                assert_eq!(codec.value(), &ValueRef::self_value());
-                assert_eq!(codec.root(), &CodecNode::String);
+        match callable.returns() {
+            Some(Crossing::Encoded(encoded))
+                if encoded.ty() == &TypeRef::String
+                    && encoded.shape() == native::BufferShape::Buffer =>
+            {
+                assert_eq!(encoded.write().value(), &ValueRef::self_value());
+                assert_eq!(encoded.write().root(), &CodecNode::String);
             }
             other => panic!("expected encoded async callback return, got {other:?}"),
         }
@@ -2129,7 +2107,7 @@ mod tests {
             "__boltffi_callback_async_start_4demo8Listener8on_event"
         );
         match method.callable().execution() {
-            ExecutionDecl::Asynchronous(wasm32::AsyncProtocol::CallbackCompletion { complete }) => {
+            Some(wasm32::AsyncProtocol::CallbackCompletion { complete }) => {
                 assert_eq!(
                     complete.name().as_str(),
                     "boltffi_callback_4demo8Listener8on_event_complete"

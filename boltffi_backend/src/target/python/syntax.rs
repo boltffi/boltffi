@@ -244,10 +244,6 @@ impl Expression {
         Self(format!("{then_value} if {condition} else {else_value}"))
     }
 
-    pub(crate) fn binary(left: Expression, operator: &'static str, right: Expression) -> Self {
-        Self(format!("({left} {operator} {right})"))
-    }
-
     pub(crate) fn lambda(argument: Identifier, body: Expression) -> Self {
         Self(format!("lambda {argument}: {body}"))
     }

@@ -1,4 +1,4 @@
-use boltffi_binding::{HandlePresence, HandleTarget, native, wasm32};
+use boltffi_binding::{HandlePresence, native, wasm32};
 use proc_macro2::TokenStream;
 use quote::quote;
 use syn::Ident;
@@ -12,7 +12,6 @@ use crate::expansion::{
 use super::Parameters;
 
 pub struct Plan<C> {
-    target: HandleTarget,
     carrier: C,
     presence: HandlePresence,
 }
@@ -25,12 +24,8 @@ pub struct Input<'lowered, C> {
 }
 
 impl<C> Plan<C> {
-    pub fn new(target: &HandleTarget, carrier: C, presence: HandlePresence) -> Self {
-        Self {
-            target: target.clone(),
-            carrier,
-            presence,
-        }
+    pub fn new(carrier: C, presence: HandlePresence) -> Self {
+        Self { carrier, presence }
     }
 }
 
@@ -52,37 +47,23 @@ impl<'lowered, C> Input<'lowered, C> {
 
 impl<'lowered> Input<'lowered, native::HandleCarrier> {
     pub fn render(self) -> Result<Parameters, Error> {
-        let carrier = wrapper::handle::CarrierTokens::native(self.plan.carrier)?;
-        match self.plan.target.clone() {
-            HandleTarget::Callback(_) => {
-                let handle_binding = {
-                    let ident = &self.ident;
-                    quote! { #ident }
-                };
-                self.callback_tokens(carrier, handle_binding)
-            }
-            HandleTarget::Class(_) | HandleTarget::Stream(_) => Err(Error::UnsupportedExpansion(
-                "unknown handle parameter target",
-            )),
-        }
+        let carrier = wrapper::handle::CarrierTokens::native(self.plan.carrier);
+        let handle_binding = {
+            let ident = &self.ident;
+            quote! { #ident }
+        };
+        self.callback_tokens(carrier, handle_binding)
     }
 }
 
 impl<'lowered> Input<'lowered, wasm32::HandleCarrier> {
     pub fn render(self) -> Result<Parameters, Error> {
-        let carrier = wrapper::handle::CarrierTokens::wasm32(self.plan.carrier)?;
-        match self.plan.target.clone() {
-            HandleTarget::Callback(_) => {
-                let handle_binding = {
-                    let ident = &self.ident;
-                    quote! { ::boltffi::__private::CallbackHandle::from_wasm_handle(#ident) }
-                };
-                self.callback_tokens(carrier, handle_binding)
-            }
-            HandleTarget::Class(_) | HandleTarget::Stream(_) => Err(Error::UnsupportedExpansion(
-                "unknown handle parameter target",
-            )),
-        }
+        let carrier = wrapper::handle::CarrierTokens::wasm32(self.plan.carrier);
+        let handle_binding = {
+            let ident = &self.ident;
+            quote! { ::boltffi::__private::CallbackHandle::from_wasm_handle(#ident) }
+        };
+        self.callback_tokens(carrier, handle_binding)
     }
 }
 
@@ -94,10 +75,8 @@ impl<'lowered, C> Input<'lowered, C> {
     ) -> Result<Parameters, Error> {
         let ident = &self.ident;
         let ffi_type = carrier.ty();
-        let callback = self
-            .source
-            .callback_object(&self.plan.target, self.plan.presence)?;
-        let conversion = callback.conversion(ident, &self.failure, handle_binding)?;
+        let callback = self.source.callback_object(self.plan.presence)?;
+        let conversion = callback.conversion(ident, &self.failure, handle_binding);
 
         Ok(Parameters {
             ffi_parameters: vec![quote! { #ident: #ffi_type }],
@@ -115,12 +94,12 @@ impl rust_api::CallbackObject {
         ident: &Ident,
         failure: &TokenStream,
         handle_binding: TokenStream,
-    ) -> Result<TokenStream, Error> {
+    ) -> TokenStream {
         let handle = names::parameter(ident, "handle");
-        let value = self.value_from_handle(&quote! { #handle })?;
+        let value = self.value_from_handle(&quote! { #handle });
         let ty = self.value();
         match self.presence() {
-            HandlePresence::Required => Ok(quote! {
+            HandlePresence::Required => quote! {
                 let #handle = #handle_binding;
                 if #handle.is_null() {
                     ::boltffi::__private::set_last_error(concat!(stringify!(#ident), ": null callback handle"));
@@ -129,8 +108,8 @@ impl rust_api::CallbackObject {
                 let #ident: #ty = unsafe {
                     #value
                 };
-            }),
-            HandlePresence::Nullable => Ok(quote! {
+            },
+            HandlePresence::Nullable => quote! {
                 let #handle = #handle_binding;
                 let #ident: Option<#ty> = if #handle.is_null() {
                     None
@@ -139,13 +118,13 @@ impl rust_api::CallbackObject {
                         #value
                     })
                 };
-            }),
+            },
         }
     }
 
-    fn value_from_handle(&self, handle: &TokenStream) -> Result<TokenStream, Error> {
+    fn value_from_handle(&self, handle: &TokenStream) -> TokenStream {
         let proxy = self.proxy();
-        Ok(match self.form() {
+        match self.form() {
             rust_api::CallbackCarrier::BoxedDyn => {
                 quote! {
                     ::boltffi::__private::callback_box(#proxy, #handle) as _
@@ -161,6 +140,6 @@ impl rust_api::CallbackObject {
                     *::boltffi::__private::callback_box(#proxy, #handle)
                 }
             }
-        })
+        }
     }
 }

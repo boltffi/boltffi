@@ -20,14 +20,14 @@ use std::{collections::BTreeMap, fmt};
 
 use askama::Template;
 use boltffi_binding::{
-    CanonicalName, ClassId, DeclarationRef, DirectValueType, DirectVectorElementType, DocComment,
-    ErrorChannel, ExecutionDecl, ExportedCallable, ExportedMethodDecl, FunctionDecl,
-    HandlePresence, HandleTarget, IncomingParam, InitializerDecl, Native, NativeSymbol, OutOfRust,
-    ParamPlan, Primitive, ReadPlan, Receive, RecordDecl, ReturnPlan, TypeRef, WritePlan, native,
+    CanonicalName, ClassId, Crossing, DeclarationRef, DirectValueType, DirectVectorElementType,
+    DocComment, Encoded, FunctionDecl, HandlePresence, HandleTarget, InitializerDecl, MethodDecl,
+    Native, NativeSymbol, Primitive, ReadPlan, Receive, RecordDecl, Signature, TypeRef, WritePlan,
+    native,
 };
 
 use crate::{
-    bridge::c::{CBridgeContract, Function as CFunction, ParameterGroup, Type as CBridgeType},
+    bridge::c::{CBridgeContract, Function as CFunction, ParameterKind, Type as CBridgeType},
     core::{
         AuxChunk, Diagnostic, Emitted, Error, FilePath, GeneratedFile, GeneratedOutput, HelperId,
         RenderContext, RenderedDeclaration, Result,
@@ -282,7 +282,7 @@ impl Function {
     pub(super) fn from_constant_accessor(
         name: &CanonicalName,
         symbol: &NativeSymbol,
-        callable: &ExportedCallable<Native>,
+        callable: &Signature<Native>,
         bridge: &CBridgeContract,
         context: &RenderContext<Native>,
     ) -> Result<Self> {
@@ -362,11 +362,7 @@ impl Function {
         context: &RenderContext<Native>,
     ) -> Result<(Self, bool)> {
         let source_name = Name::new(declaration.name()).pascal()?;
-        let primary = source_name.as_str() == "New"
-            && matches!(
-                declaration.callable().execution(),
-                ExecutionDecl::Synchronous(_)
-            );
+        let primary = source_name.as_str() == "New" && !declaration.callable().is_async();
         let public_name = match primary {
             true => Identifier::parse("BoltFfiNew")?,
             false => source_name.clone(),
@@ -393,7 +389,7 @@ impl Function {
     }
 
     pub(super) fn from_class_method(
-        declaration: &ExportedMethodDecl<Native, NativeSymbol>,
+        declaration: &MethodDecl<Native, NativeSymbol>,
         _owner: ClassId,
         owner_name: &Identifier,
         carrier: native::HandleCarrier,
@@ -444,7 +440,7 @@ impl Function {
     }
 
     pub(super) fn from_method(
-        declaration: &ExportedMethodDecl<Native, NativeSymbol>,
+        declaration: &MethodDecl<Native, NativeSymbol>,
         owner: DirectValueType,
         owner_name: &Identifier,
         extension: bool,
@@ -469,7 +465,7 @@ impl Function {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn from_encoded_method(
-        declaration: &ExportedMethodDecl<Native, NativeSymbol>,
+        declaration: &MethodDecl<Native, NativeSymbol>,
         owner: DirectValueType,
         owner_name: &Identifier,
         read: &ReadPlan,
@@ -497,7 +493,7 @@ impl Function {
     fn from_associated(
         declaration_name: &CanonicalName,
         symbol: &NativeSymbol,
-        callable: &ExportedCallable<Native>,
+        callable: &Signature<Native>,
         owner: DirectValueType,
         owner_name: &Identifier,
         extension: bool,
@@ -537,7 +533,7 @@ impl Function {
         native_name: Identifier,
         helper_id: HelperId,
         symbol: &NativeSymbol,
-        callable: &ExportedCallable<Native>,
+        callable: &Signature<Native>,
         call_site: CallSite,
         type_namespace: Option<&Namespace>,
         encoded_receiver: Option<EncodedReceiverPlan<'_>>,
@@ -546,8 +542,8 @@ impl Function {
     ) -> Result<Self> {
         let c_function = bridge_function(symbol, bridge)?;
         let (return_function, async_symbols) = match callable.execution() {
-            ExecutionDecl::Synchronous(_) => (c_function, None),
-            ExecutionDecl::Asynchronous(native::AsyncProtocol::PollHandle {
+            None => (c_function, None),
+            Some(native::AsyncProtocol::PollHandle {
                 poll,
                 complete,
                 cancel,
@@ -562,13 +558,15 @@ impl Function {
                     free,
                 }),
             ),
-            ExecutionDecl::Asynchronous(_) => return unsupported("async function protocol"),
+            Some(_) => return unsupported("async function protocol"),
         };
         if async_symbols.is_some() && c_function.returns() != &CBridgeType::FutureHandle {
             return broken_contract("async start function does not return a future handle");
         }
-        let parameter_groups = c_function.parameter_groups();
-        let mut parameter_group_index = 0;
+        let mut c_parameters = c_function
+            .params()
+            .iter()
+            .skip(usize::from(callable.receiver().is_some()));
         let mut native_parameters = Vec::new();
         let mut invocation_arguments = Vec::new();
         let mut completion_native_parameters = Vec::new();
@@ -582,40 +580,21 @@ impl Function {
         let mut requires_callback_runtime = false;
         let mut requires_copy_buffer = false;
         let mut closure_helpers = Vec::new();
-        let mut encoded_error = lower_error(
-            callable.error().channel(),
-            type_namespace,
-            return_function,
-            context,
-        )?;
+        let mut encoded_error =
+            lower_error(callable.error(), type_namespace, return_function, context)?;
         requires_wire_runtime |= encoded_error.is_some();
 
         if let Some(receive) = callable.receiver() {
-            let group =
-                parameter_groups
-                    .get(parameter_group_index)
-                    .ok_or(Error::BrokenBridgeContract {
-                        bridge: "c",
-                        invariant: "method receiver is missing from the C bridge",
-                    })?;
-            parameter_group_index += 1;
             let receiver = match (&call_site, encoded_receiver) {
-                (CallSite::Class { carrier, name, .. }, None) => {
-                    lower_class_receiver(*carrier, name, receive, group, c_function)?
+                (CallSite::Class { carrier, .. }, None) => lower_class_receiver(*carrier)?,
+                (_, Some(receiver)) => {
+                    lower_encoded_receiver(receive, receiver, type_namespace, context)?
                 }
-                (_, Some(receiver)) => lower_encoded_receiver(
-                    receive,
-                    group,
-                    receiver,
-                    type_namespace,
-                    c_function,
-                    context,
-                )?,
                 (CallSite::Record { owner, name }, None) => {
-                    lower_receiver(owner, name, receive, false, group, c_function, bridge)?
+                    lower_receiver(owner, name, receive, false)?
                 }
                 (CallSite::Enumeration { owner, name }, None) => {
-                    lower_receiver(owner, name, receive, true, group, c_function, bridge)?
+                    lower_receiver(owner, name, receive, true)?
                 }
                 (CallSite::Free, _) => return unsupported("free function receiver"),
             };
@@ -629,28 +608,16 @@ impl Function {
 
         let mut parameters = Vec::new();
         for parameter in callable.params() {
-            let group =
-                parameter_groups
-                    .get(parameter_group_index)
-                    .ok_or(Error::BrokenBridgeContract {
-                        bridge: "c",
-                        invariant: "function parameter is missing from the C bridge",
-                    })?;
-            parameter_group_index += 1;
+            let c_parameter = c_parameters.next().ok_or(Error::BrokenBridgeContract {
+                bridge: "c",
+                invariant: "function parameter is missing from the C bridge",
+            })?;
             let name = Name::new(parameter.name()).camel()?;
             let default = Parameter::default_for(parameter, type_namespace, context)?;
-            let crossing = match parameter.payload() {
-                IncomingParam::Value(plan) => Some(plan.crossing()),
-                IncomingParam::Closure(_) => None,
-            };
-            match (crossing, parameter.payload()) {
-                (Some(ParamPlan::Direct { ty, receive }), _) => {
-                    let ParameterGroup::Value(index) = group else {
-                        return unsupported("mutable direct function parameters");
-                    };
-                    let c_parameter = c_function.parameter(*index);
-                    let modifier =
-                        direct_parameter_modifier(ty, *receive, c_parameter.ty(), bridge)?;
+            let receive = parameter.receive();
+            match parameter.crossing().resolved() {
+                Crossing::Direct(ty) => {
+                    let modifier = direct_parameter_modifier(receive, c_parameter.kind())?;
                     let rendered_type = direct_type_with(ty, type_namespace, context)?;
                     let marshal_i1 = matches!(ty, DirectValueType::Primitive(Primitive::Bool));
                     parameters.push(Parameter {
@@ -669,31 +636,8 @@ impl Function {
                     });
                     invocation_arguments.push(Expression::identifier(name));
                 }
-                (
-                    Some(ParamPlan::Encoded {
-                        ty, codec, shape, ..
-                    }),
-                    _,
-                ) => {
-                    let ParameterGroup::Value(index) = group else {
-                        return broken_contract(
-                            "encoded function parameter does not use one C slot",
-                        );
-                    };
-                    let slot = c_function.parameter(*index).ty();
-                    let slot_matches = match shape {
-                        native::BufferShape::Span => slot == &CBridgeType::Span,
-                        native::BufferShape::SpanMut => slot == &CBridgeType::SpanMut,
-                        native::BufferShape::Writeback => {
-                            slot == &CBridgeType::MutPointer(Box::new(CBridgeType::Writeback))
-                        }
-                        _ => return unsupported("encoded function parameter shape"),
-                    };
-                    if !slot_matches {
-                        return broken_contract(
-                            "encoded function parameter does not match the C bridge",
-                        );
-                    }
+                Crossing::Encoded(encoded) => {
+                    let (ty, codec, shape) = (encoded.ty(), encoded.write(), encoded.shape());
                     parameters.push(Parameter {
                         name: name.clone(),
                         ty: render_type_ref(ty, type_namespace, context)?,
@@ -765,23 +709,11 @@ impl Function {
                     invocation_arguments.push(argument);
                     requires_wire_runtime = true;
                 }
-                (
-                    Some(ParamPlan::Handle {
-                        target,
-                        carrier,
-                        presence,
-                        receive,
-                    }),
-                    _,
-                ) => {
-                    let ParameterGroup::Value(index) = group else {
-                        return broken_contract("handle parameter does not use one C value slot");
-                    };
-                    if c_function.parameter(*index).ty()
-                        != &CBridgeType::handle_target(target, *carrier)?
-                    {
-                        return broken_contract("handle parameter does not match the C bridge");
-                    }
+                Crossing::Handle {
+                    target,
+                    carrier,
+                    presence,
+                } => {
                     let (public_type, argument) = match target {
                         HandleTarget::Class(class) => {
                             let public_type = type_name::class(*class, context)?;
@@ -848,8 +780,8 @@ impl Function {
                     });
                     invocation_arguments.push(Expression::new(argument));
                 }
-                (Some(ParamPlan::ScalarOption { primitive }), _) => {
-                    let ParameterGroup::Value(index) = group else {
+                Crossing::ScalarOption { primitive, .. } => {
+                    let ParameterKind::Option(c_type) = c_parameter.kind() else {
                         return broken_contract("scalar option parameter does not use one C value");
                     };
                     parameters.push(Parameter {
@@ -859,7 +791,7 @@ impl Function {
                     });
                     native_parameters.push(NativeParameter {
                         name: name.clone(),
-                        ty: callback::c_type(c_function.parameter(*index).ty(), bridge, context)?,
+                        ty: callback::c_type(c_type, bridge, context)?,
                         modifier: "",
                         marshal_i1: false,
                         marshal_bool_array: false,
@@ -868,19 +800,7 @@ impl Function {
                     });
                     invocation_arguments.push(Expression::identifier(name.clone()));
                 }
-                (Some(ParamPlan::DirectVec { element, shape, .. }), _) => {
-                    let ParameterGroup::DirectVectorSpan(vector) = group else {
-                        return broken_contract("direct-vector parameter does not use one C span");
-                    };
-                    match (shape, c_function.parameter(vector.span()).ty()) {
-                        (native::BufferShape::Span, CBridgeType::Span)
-                        | (native::BufferShape::SpanMut, CBridgeType::SpanMut) => {}
-                        _ => {
-                            return broken_contract(
-                                "direct-vector parameter span does not match the C bridge",
-                            );
-                        }
-                    }
+                Crossing::DirectVec { element, .. } => {
                     let element_type =
                         direct_vector_element_type(element, type_namespace, context)?;
                     parameters.push(Parameter {
@@ -918,8 +838,8 @@ impl Function {
                     invocation_arguments.push(Expression::new(format!("{pinned}.Span")));
                     requires_wire_runtime = true;
                 }
-                (None, IncomingParam::Closure(declaration)) => {
-                    let ParameterGroup::Closure(closure_group) = group else {
+                Crossing::Closure(declaration) => {
+                    let ParameterKind::Closure { call, .. } = c_parameter.kind() else {
                         return broken_contract("closure parameter does not match the C bridge");
                     };
                     let helper_name = Identifier::parse(format!(
@@ -930,7 +850,7 @@ impl Function {
                         name.clone(),
                         helper_name,
                         declaration,
-                        closure_group,
+                        call,
                         bridge,
                         context,
                     )?;
@@ -943,52 +863,17 @@ impl Function {
                     requires_copy_buffer |= closure.requires_copy_buffer;
                     closure_helpers.push(closure.helper);
                 }
-                _ => return unsupported("function parameter crossing"),
+                Crossing::Custom { .. } => return unsupported("function parameter crossing"),
             }
         }
 
-        let return_groups = match async_symbols {
-            Some(_) => {
-                if parameter_group_index != parameter_groups.len() {
-                    return broken_contract(
-                        "async start parameter group count does not match the C bridge",
-                    );
-                }
-                let groups = return_function.parameter_groups();
-                let [
-                    ParameterGroup::Value(future),
-                    ParameterGroup::CompletionStatusOut(status),
-                    rest @ ..,
-                ] = groups
-                else {
-                    return broken_contract(
-                        "async completion is missing future and status parameters",
-                    );
-                };
-                if return_function.parameter(*future).ty() != &CBridgeType::FutureHandle
-                    || return_function.parameter(*status).ty()
-                        != &CBridgeType::MutPointer(Box::new(CBridgeType::Status))
-                {
-                    return broken_contract(
-                        "async completion future or status parameter does not match the C bridge",
-                    );
-                }
-                rest
-            }
-            None => &parameter_groups[parameter_group_index..],
-        };
-        let mut return_parameter_groups = return_groups.iter();
-
-        let return_plan = callable.returns().plan();
         if !parameter_writebacks.is_empty()
-            && (!matches!(return_plan, ReturnPlan::Void)
-                || encoded_error.is_some()
-                || async_symbols.is_some())
+            && (callable.returns().is_some() || encoded_error.is_some() || async_symbols.is_some())
         {
             return unsupported("mutable encoded parameter call shape");
         }
         if (return_after_status.is_some() || encoded_writeback.is_some())
-            && !matches!(return_plan, ReturnPlan::Void)
+            && callable.returns().is_some()
         {
             return unsupported("mutable value method returns");
         }
@@ -997,12 +882,12 @@ impl Function {
             (true, _) => return broken_contract("encoded error does not return an outcome"),
             (false, returns) => returns,
         };
-        let return_crossing = return_plan.crossing();
+        let return_crossing = callable.returns().map(Crossing::resolved);
         let mut encoded_return = None;
         let mut handle_return = None;
         let (public_return_type, native_return_type, return_marshal_i1, checks_status) =
             match return_crossing {
-                ReturnPlan::Void => {
+                None => {
                     let (native_return_type, checks_status) =
                         match (async_symbols.is_some(), c_return) {
                             (_, CBridgeType::Void) => (TypeFragment::void(), false),
@@ -1025,7 +910,7 @@ impl Function {
                     };
                     (public_return_type, native_return_type, false, checks_status)
                 }
-                ReturnPlan::DirectViaReturnSlot { ty } => {
+                Some(Crossing::Direct(ty)) => {
                     if return_after_status.is_some() || encoded_writeback.is_some() {
                         return unsupported("mutable value method returns");
                     }
@@ -1040,8 +925,9 @@ impl Function {
                         false,
                     )
                 }
-                ReturnPlan::EncodedViaReturnSlot { ty, codec, shape } => {
-                    if *shape != native::BufferShape::Buffer || c_return != &CBridgeType::Buffer {
+                Some(Crossing::Encoded(encoded)) => {
+                    let (ty, codec, shape) = (encoded.ty(), encoded.read(), encoded.shape());
+                    if shape != native::BufferShape::Buffer || c_return != &CBridgeType::Buffer {
                         return unsupported("encoded function return shape");
                     }
                     let reader = Identifier::parse("resultReader")?;
@@ -1061,11 +947,11 @@ impl Function {
                     requires_wire_runtime = true;
                     (public_type, TypeFragment::new("FfiBuf"), false, false)
                 }
-                ReturnPlan::HandleViaReturnSlot {
+                Some(Crossing::Handle {
                     target,
                     carrier,
                     presence,
-                } => {
+                }) => {
                     if c_return != &CBridgeType::handle_target(target, *carrier)? {
                         return broken_contract("handle return slot does not match the C bridge");
                     }
@@ -1079,13 +965,13 @@ impl Function {
                     requires_callback_runtime |= matches!(target, HandleTarget::Callback(_));
                     (public_type, handle_carrier_type(*carrier)?, false, false)
                 }
-                ReturnPlan::ScalarOptionViaReturnSlot { primitive, .. } => (
+                Some(Crossing::ScalarOption { primitive, .. }) => (
                     TypeFragment::new(format!("{}?", primitive_type(*primitive))),
                     callback::c_type(c_return, bridge, context)?,
                     false,
                     false,
                 ),
-                ReturnPlan::DirectVecViaReturnSlot { element } => {
+                Some(Crossing::DirectVec { element, .. }) => {
                     if c_return != &CBridgeType::Buffer {
                         return broken_contract("direct-vector return does not match the C bridge");
                     }
@@ -1130,10 +1016,6 @@ impl Function {
                 }
                 _ => return unsupported("non-primitive function returns"),
             };
-
-        if return_parameter_groups.next().is_some() {
-            return broken_contract("function parameter group count does not match the C bridge");
-        }
 
         let (native_return_type, return_marshal_i1) = match encoded_error.as_mut() {
             Some(error) => {
@@ -1559,22 +1441,20 @@ fn generated_identifier(source: &Identifier, suffix: &str) -> Result<Identifier>
 }
 
 fn lower_error(
-    channel: ErrorChannel<'_, Native, OutOfRust>,
+    error: Option<&Encoded<Native>>,
     type_namespace: Option<&Namespace>,
     c_function: &CFunction,
     context: &RenderContext<Native>,
 ) -> Result<Option<EncodedError>> {
-    let ErrorChannel::Encoded { ty, codec, shape } = channel else {
-        return match channel {
-            ErrorChannel::None if !matches!(c_function.returns(), CBridgeType::Fallible(_)) => {
-                Ok(None)
-            }
-            ErrorChannel::None => {
+    let Some(error) = error else {
+        return match c_function.returns() {
+            CBridgeType::Fallible(_) => {
                 broken_contract("infallible function unexpectedly returns a C outcome")
             }
-            _ => unsupported("unknown error channel"),
+            _ => Ok(None),
         };
     };
+    let (ty, codec, shape) = (error.ty(), error.read(), error.shape());
     if shape != native::BufferShape::Buffer
         || !matches!(c_function.returns(), CBridgeType::Fallible(_))
     {
@@ -1835,29 +1715,18 @@ struct LoweredReceiver {
     requires_wire_runtime: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn lower_receiver(
     owner: &DirectValueType,
     owner_name: &Identifier,
     receive: Receive,
     extension: bool,
-    group: &ParameterGroup,
-    c_function: &CFunction,
-    bridge: &CBridgeContract,
 ) -> Result<LoweredReceiver> {
     let receiver_expression = Expression::new(match extension {
         true => "self",
         false => "this",
     });
-    match (owner, receive, group) {
-        (DirectValueType::Record(_), Receive::ByMutRef, ParameterGroup::Value(index)) => {
-            let receiver_matches = match c_function.parameter(*index).ty() {
-                CBridgeType::MutPointer(inner) => c_direct_matches(owner, inner, bridge)?,
-                _ => false,
-            };
-            if !receiver_matches {
-                return broken_contract("mutable record receiver does not match the C bridge");
-            }
+    match (owner, receive) {
+        (DirectValueType::Record(_), Receive::ByMutRef) => {
             let ty = TypeFragment::new(owner_name.to_string());
             let receiver = Identifier::parse("boltffiReceiver")?;
             Ok(LoweredReceiver {
@@ -1879,45 +1748,29 @@ fn lower_receiver(
                 requires_wire_runtime: false,
             })
         }
-        (_, Receive::ByValue | Receive::ByRef, ParameterGroup::Value(index)) => {
-            if !c_direct_matches(owner, c_function.parameter(*index).ty(), bridge)? {
-                return broken_contract("value receiver does not match the C bridge");
-            }
-            Ok(LoweredReceiver {
-                native_parameters: vec![NativeParameter {
-                    name: Identifier::parse("receiver")?,
-                    ty: TypeFragment::new(owner_name.to_string()),
-                    modifier: "",
-                    marshal_i1: false,
-                    marshal_bool_array: false,
-                    array_out: false,
-                    byte_array: false,
-                }],
-                arguments: vec![receiver_expression],
-                return_after_status: None,
-                encoded_writeback: None,
-                setup: Vec::new(),
-                requires_wire_runtime: false,
-            })
+        (_, Receive::ByValue | Receive::ByRef) => Ok(LoweredReceiver {
+            native_parameters: vec![NativeParameter {
+                name: Identifier::parse("receiver")?,
+                ty: TypeFragment::new(owner_name.to_string()),
+                modifier: "",
+                marshal_i1: false,
+                marshal_bool_array: false,
+                array_out: false,
+                byte_array: false,
+            }],
+            arguments: vec![receiver_expression],
+            return_after_status: None,
+            encoded_writeback: None,
+            setup: Vec::new(),
+            requires_wire_runtime: false,
+        }),
+        (DirectValueType::Enum(_) | DirectValueType::Primitive(_), Receive::ByMutRef) => {
+            unsupported("mutable enum receiver")
         }
-        (DirectValueType::Enum(_), Receive::ByMutRef, _) => unsupported("mutable enum receiver"),
-        _ => broken_contract("method receiver does not match the C bridge"),
     }
 }
 
-fn lower_class_receiver(
-    carrier: native::HandleCarrier,
-    _: &Identifier,
-    _: Receive,
-    group: &ParameterGroup,
-    c_function: &CFunction,
-) -> Result<LoweredReceiver> {
-    let ParameterGroup::Value(index) = group else {
-        return broken_contract("class receiver does not use one C value slot");
-    };
-    if c_function.parameter(*index).ty() != &CBridgeType::handle_carrier(carrier)? {
-        return broken_contract("class receiver does not match the C bridge");
-    }
+fn lower_class_receiver(carrier: native::HandleCarrier) -> Result<LoweredReceiver> {
     Ok(LoweredReceiver {
         native_parameters: vec![NativeParameter {
             name: Identifier::parse("receiver")?,
@@ -1936,19 +1789,13 @@ fn lower_class_receiver(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn lower_encoded_receiver(
     receive: Receive,
-    group: &ParameterGroup,
     plan: EncodedReceiverPlan<'_>,
     type_namespace: Option<&Namespace>,
-    c_function: &CFunction,
     context: &RenderContext<Native>,
 ) -> Result<LoweredReceiver> {
-    if let (Receive::ByValue | Receive::ByRef, ParameterGroup::Value(index)) = (receive, group) {
-        if c_function.parameter(*index).ty() != &CBridgeType::Span {
-            return broken_contract("encoded receiver span does not match the C bridge");
-        }
+    if matches!(receive, Receive::ByValue | Receive::ByRef) {
         let receiver = Identifier::parse("boltffiReceiver")?;
         let mut setup = Vec::new();
         let bytes = encoded_bytes_of(
@@ -1978,15 +1825,6 @@ fn lower_encoded_receiver(
             setup,
             requires_wire_runtime: true,
         });
-    }
-    let ParameterGroup::Value(index) = group else {
-        return broken_contract("encoded receiver does not use one C slot");
-    };
-    if receive != Receive::ByMutRef
-        || c_function.parameter(*index).ty()
-            != &CBridgeType::MutPointer(Box::new(CBridgeType::Writeback))
-    {
-        return broken_contract("encoded receiver writeback does not match the C bridge");
     }
     let receiver = Identifier::parse("boltffiReceiver")?;
     let mut setup = Vec::new();
@@ -2219,22 +2057,31 @@ fn bridge_function<'bridge>(
         })
 }
 
-fn direct_parameter_modifier(
+fn direct_parameter_modifier(receive: Receive, kind: &ParameterKind) -> Result<&'static str> {
+    match (receive, kind) {
+        (Receive::ByMutRef, _) => unsupported("mutable direct function parameters"),
+        (_, ParameterKind::Record(CBridgeType::ConstPointer(_))) => Ok("in "),
+        _ => Ok(""),
+    }
+}
+
+fn c_direct_matches(
     ty: &DirectValueType,
-    receive: Receive,
     c_ty: &CBridgeType,
     bridge: &CBridgeContract,
-) -> Result<&'static str> {
-    match (ty, receive, c_ty) {
-        (DirectValueType::Record(_), Receive::ByRef, CBridgeType::ConstPointer(inner))
-            if c_direct_matches(ty, inner, bridge)? =>
-        {
-            Ok("in ")
+) -> Result<bool> {
+    Ok(match (ty, c_ty) {
+        (DirectValueType::Primitive(primitive), c_ty) => {
+            c_ty == &CBridgeType::primitive(*primitive)?
         }
-        (_, Receive::ByMutRef, _) => unsupported("mutable direct function parameters"),
-        (_, Receive::ByValue | Receive::ByRef, _) if c_direct_matches(ty, c_ty, bridge)? => Ok(""),
-        _ => broken_contract("function parameter type does not match the C bridge"),
-    }
+        (DirectValueType::Record(id), CBridgeType::DirectRecord(name)) => bridge
+            .source_direct_record(*id)
+            .is_some_and(|record| record.name() == name.as_str()),
+        (DirectValueType::Enum(id), CBridgeType::CStyleEnum { name, .. }) => bridge
+            .source_c_style_enum(*id)
+            .is_some_and(|enumeration| enumeration.name() == name.as_str()),
+        _ => false,
+    })
 }
 
 pub(in crate::target::csharp) fn primitive_type(primitive: Primitive) -> TypeFragment {
@@ -2376,25 +2223,6 @@ fn render_type_ref(
         Some(namespace) => type_name::type_ref_qualified(ty, namespace, context),
         None => type_name::type_ref(ty, context),
     }
-}
-
-fn c_direct_matches(
-    ty: &DirectValueType,
-    c_ty: &CBridgeType,
-    bridge: &CBridgeContract,
-) -> Result<bool> {
-    Ok(match (ty, c_ty) {
-        (DirectValueType::Primitive(primitive), c_ty) => {
-            c_ty == &CBridgeType::primitive(*primitive)?
-        }
-        (DirectValueType::Record(id), CBridgeType::DirectRecord(name)) => bridge
-            .source_direct_record(*id)
-            .is_some_and(|record| record.name() == name.as_str()),
-        (DirectValueType::Enum(id), CBridgeType::CStyleEnum { name, .. }) => bridge
-            .source_c_style_enum(*id)
-            .is_some_and(|enumeration| enumeration.name() == name.as_str()),
-        _ => false,
-    })
 }
 
 fn unsupported<T>(shape: &'static str) -> Result<T> {

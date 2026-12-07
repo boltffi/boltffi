@@ -5,7 +5,7 @@ use boltffi_binding::{
 
 use crate::core::Result;
 
-use super::{Function, Parameter, Type, function::Signature, names::Names};
+use super::{Function, Parameter, ParameterKind, Type, function::Signature, names::Names};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
@@ -58,7 +58,7 @@ impl Stream {
                 names
                     .class_handle(owner)
                     .and_then(Type::handle_carrier)
-                    .and_then(|ty| Parameter::new("receiver", ty))
+                    .and_then(|ty| Parameter::new("receiver", ParameterKind::Scalar(ty)))
             })
             .transpose()?
             .into_iter()
@@ -82,8 +82,8 @@ impl Stream {
                 declaration,
                 protocol.wait(),
                 vec![
-                    Parameter::new("subscription", subscription.clone())?,
-                    Parameter::new("timeout_milliseconds", Type::Uint32)?,
+                    Parameter::new("subscription", ParameterKind::Scalar(subscription.clone()))?,
+                    Parameter::new("timeout_milliseconds", ParameterKind::Scalar(Type::Uint32))?,
                 ],
                 Type::WaitResult,
             )?,
@@ -91,22 +91,32 @@ impl Stream {
                 declaration,
                 protocol.poll(),
                 vec![
-                    Parameter::new("subscription", subscription.clone())?,
-                    Parameter::continuation_data("callback")?,
-                    Parameter::continuation_callback("callback", Type::StreamPollResult)?,
+                    Parameter::new("subscription", ParameterKind::Scalar(subscription.clone()))?,
+                    Parameter::new(
+                        "callback",
+                        ParameterKind::Continuation {
+                            result: Type::StreamPollResult,
+                        },
+                    )?,
                 ],
                 Type::Void,
             )?,
             unsubscribe: Function::exported(
                 declaration,
                 protocol.unsubscribe(),
-                vec![Parameter::new("subscription", subscription.clone())?],
+                vec![Parameter::new(
+                    "subscription",
+                    ParameterKind::Scalar(subscription.clone()),
+                )?],
                 Type::Void,
             )?,
             free: Function::exported(
                 declaration,
                 protocol.free(),
-                vec![Parameter::new("subscription", subscription)?],
+                vec![Parameter::new(
+                    "subscription",
+                    ParameterKind::Scalar(subscription),
+                )?],
                 Type::Void,
             )?,
         })
@@ -214,8 +224,11 @@ impl<'plan> StreamItemPlanRender<'plan, Native> for StreamBatchBuilder<'_> {
             self.declaration,
             self.symbol,
             vec![
-                Parameter::new("subscription", self.subscription.clone())?,
-                Parameter::new("output", Type::SpanMut)?,
+                Parameter::new(
+                    "subscription",
+                    ParameterKind::Scalar(self.subscription.clone()),
+                )?,
+                Parameter::new("output", ParameterKind::Encoded(Type::SpanMut))?,
             ],
             Type::PointerWidth,
         )
@@ -238,8 +251,11 @@ impl<'plan> StreamItemPlanRender<'plan, Native> for StreamBatchBuilder<'_> {
             self.declaration,
             self.symbol,
             vec![
-                Parameter::new("subscription", self.subscription.clone())?,
-                Parameter::new("max_count", Type::PointerWidth)?,
+                Parameter::new(
+                    "subscription",
+                    ParameterKind::Scalar(self.subscription.clone()),
+                )?,
+                Parameter::new("max_count", ParameterKind::Scalar(Type::PointerWidth))?,
             ],
             Signature::new(self.names, Vec::new()).encoded_return(shape)?,
         )

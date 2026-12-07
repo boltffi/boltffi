@@ -11,21 +11,18 @@ pub fn symbol(symbol: &NativeSymbol) -> Ident {
 }
 
 pub fn source(name: &SourceName, mismatch: &'static str) -> Result<Ident, Error> {
-    parse_str(name.spelling()).map_err(|_| Error::SourceSyntaxMismatch(mismatch))
+    parse_str(name.spelling()).map_err(|_| Error::message(mismatch))
 }
 
 pub fn spelled(spelling: &str) -> Result<Ident, Error> {
-    parse_str(spelling)
-        .map_err(|_| Error::SourceSyntaxMismatch("generated identifier is not a Rust identifier"))
+    parse_str(spelling).map_err(|_| Error::message("generated identifier is not a Rust identifier"))
 }
 
 pub fn function(function: &CallbackLocalFunction) -> Result<Ident, Error> {
     function
         .segments()
         .last()
-        .ok_or(Error::SourceSyntaxMismatch(
-            "callback local function path is empty",
-        ))
+        .ok_or(Error::message("callback local function path is empty"))
         .and_then(|segment| spelled(segment.as_str()))
 }
 

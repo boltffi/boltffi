@@ -1,8 +1,8 @@
 use askama::Template as AskamaTemplate;
 use boltffi_binding::{
     CanonicalName, ConstantOwner, DirectFieldDecl, DirectRecordDecl, EncodedFieldDecl,
-    EncodedRecordDecl, ExportedMethodDecl, FieldKey, InitializerDecl, Native, NativeSymbol,
-    Receive, RecordDecl, RecordId, TypeRef,
+    EncodedRecordDecl, FieldKey, InitializerDecl, MethodDecl, Native, NativeSymbol, Receive,
+    RecordDecl, RecordId, TypeRef,
 };
 
 use crate::{
@@ -384,7 +384,7 @@ impl Record {
     }
 
     fn methods(
-        methods: &[ExportedMethodDecl<Native, NativeSymbol>],
+        methods: &[MethodDecl<Native, NativeSymbol>],
         receiver: Option<Receiver>,
         host: &KotlinHost,
         bridge: &JniBridgeContract,

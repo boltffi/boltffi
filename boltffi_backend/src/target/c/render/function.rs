@@ -20,7 +20,7 @@ pub fn render(
     bridge: &c::CBridgeContract,
     context: &RenderContext<Native>,
 ) -> Result<Emitted> {
-    if decl.callable().execution().uses_async_execution() {
+    if decl.callable().is_async() {
         return Err(Error::UnsupportedTarget {
             target: "c",
             shape: "async free functions are out of scope",

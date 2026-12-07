@@ -1,9 +1,7 @@
 use std::fmt;
 
 use boltffi_ast::{FnSig, Primitive as AstPrimitive, ReturnDef, TypeExpr};
-use serde::{Deserialize, Serialize};
-
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 /// A stable signature name for an inline closure crossing the boundary.
 ///
 /// The value is derived from the closure argument and return types during

@@ -153,15 +153,6 @@ impl DirectVector {
         }
     }
 
-    pub fn received(&self, source_name: &Name, span: Identifier) -> Result<ReceivedVector> {
-        self.received_with(
-            span,
-            source_name.generated("count")?,
-            source_name.generated("value")?,
-            source_name.generated("raw")?,
-        )
-    }
-
     /// Copies the elements a `FfiSpan` named `span` lends into a Swift array.
     pub fn received_with(
         &self,

@@ -1,8 +1,7 @@
 use boltffi_ast::FunctionDef;
 use boltffi_binding::{
-    ExecutionDecl, ExportedCallable, ExportedMethodDecl, FunctionDecl, HandlePresence,
-    HandleTarget, IncomingParam, InitializerDecl, IntoRust, Native, NativeSymbol, ParamPlan,
-    Receive, SourcePosition, Wasm32,
+    Crossing, FunctionDecl, HandlePresence, HandleTarget, InitializerDecl, MethodDecl,
+    NativeSymbol, Receive, Signature, SourcePosition,
 };
 use proc_macro2::{Span, TokenStream};
 use quote::quote;
@@ -13,27 +12,17 @@ use crate::expansion::{
     error::Error,
     rust_api,
     wrapper::{
-        async_call::AsyncSurface,
         names,
-        param::{self, Parameters, Retention},
+        param::{Parameters, Retention},
         projection::TypeCrossing,
-        returns::{ReturnCrossing, ReturnSurface},
+        returns::ReturnCrossing,
+        target::Target,
     },
 };
 
-pub trait ExportSurface: ReturnSurface + AsyncSurface {
-    fn call_scope() -> TokenStream;
-
-    fn handle_param(
-        input: param::handle::Input<'_, Self::HandleCarrier>,
-    ) -> Result<Parameters, Error>;
-
-    fn closure_param(input: param::closure::Input<'_, Self>) -> Result<Parameters, Error>;
-}
-
-pub struct Export<'expansion, 'lowered, S: ExportSurface> {
+pub struct Export<'expansion, 'lowered, S: Target> {
     symbol: &'lowered NativeSymbol,
-    callable: &'lowered ExportedCallable<S>,
+    callable: &'lowered Signature<S>,
     source: rust_api::Callable<'lowered>,
     callee: Callee,
     visibility: TokenStream,
@@ -62,10 +51,10 @@ pub enum ReceiverCrossing {
     Copied,
 }
 
-impl<'expansion, 'lowered, S: ExportSurface> Export<'expansion, 'lowered, S> {
+impl<'expansion, 'lowered, S: Target> Export<'expansion, 'lowered, S> {
     pub fn new(
         symbol: &'lowered NativeSymbol,
-        callable: &'lowered ExportedCallable<S>,
+        callable: &'lowered Signature<S>,
         source: rust_api::Callable<'lowered>,
         callee: Callee,
         visibility: TokenStream,
@@ -98,7 +87,7 @@ impl<'expansion, 'lowered, S: ExportSurface> Export<'expansion, 'lowered, S> {
                 path: quote! { self::#name },
                 name,
             },
-            rust_api::VisibilityTokens::new(&source.source.visibility).into_tokens()?,
+            rust_api::visibility(&source.source.visibility)?,
             expansion,
         )
         .render()
@@ -108,7 +97,7 @@ impl<'expansion, 'lowered, S: ExportSurface> Export<'expansion, 'lowered, S> {
         owner: rust_api::CallableOwner<'lowered>,
         rust_type: Type,
         initializers: &'lowered [InitializerDecl<S>],
-        methods: &'lowered [ExportedMethodDecl<S, NativeSymbol>],
+        methods: &'lowered [MethodDecl<S, NativeSymbol>],
         expansion: &'expansion Expansion<'lowered, S>,
     ) -> Result<TokenStream, Error> {
         let declarations = rust_api::MethodDeclarations::of(owner);
@@ -119,23 +108,14 @@ impl<'expansion, 'lowered, S: ExportSurface> Export<'expansion, 'lowered, S> {
             }
         };
         let initializers = initializers.iter().map(|initializer| {
-            if initializer.callable().receiver().is_some() {
-                return Err(Error::SourceSyntaxMismatch(
-                    "initializer binding unexpectedly has a receiver",
-                ));
-            }
-            Ok((
-                initializer.symbol(),
-                initializer.callable(),
-                declarations.resolve(initializer.name())?,
-            ))
+            declarations
+                .resolve(initializer.name())
+                .map(|source| (initializer.symbol(), initializer.callable(), source))
         });
         let methods = methods.iter().map(|method| {
-            Ok((
-                method.target(),
-                method.callable(),
-                declarations.resolve(method.name())?,
-            ))
+            declarations
+                .resolve(method.name())
+                .map(|source| (method.target(), method.callable(), source))
         });
         initializers
             .chain(methods)
@@ -159,7 +139,7 @@ impl<'expansion, 'lowered, S: ExportSurface> Export<'expansion, 'lowered, S> {
                     callable,
                     rust_api::Callable::method(source, owner),
                     callee,
-                    rust_api::VisibilityTokens::new(&source.source.visibility).into_tokens()?,
+                    rust_api::visibility(&source.source.visibility)?,
                     expansion,
                 )
                 .render()
@@ -169,11 +149,6 @@ impl<'expansion, 'lowered, S: ExportSurface> Export<'expansion, 'lowered, S> {
     }
 
     pub fn render(self) -> Result<TokenStream, Error> {
-        if self.callable.params().len() != self.source.parameter_count() {
-            return Err(Error::SourceSyntaxMismatch(
-                "source parameter count does not match binding parameter count",
-            ));
-        }
         let returned = ReturnCrossing::new(
             self.callable.returns(),
             self.callable.error(),
@@ -182,9 +157,9 @@ impl<'expansion, 'lowered, S: ExportSurface> Export<'expansion, 'lowered, S> {
             self.expansion,
         )
         .map_err(|error| error.at(SourcePosition::Return))?;
-        match self.callable.execution() {
-            ExecutionDecl::Synchronous(_) => self.synchronous(returned),
-            ExecutionDecl::Asynchronous(_) => self.asynchronous(returned),
+        match self.callable.is_async() {
+            false => self.synchronous(returned),
+            true => self.asynchronous(returned),
         }
     }
 
@@ -255,11 +230,9 @@ impl<'expansion, 'lowered, S: ExportSurface> Export<'expansion, 'lowered, S> {
         self.callable
             .params()
             .iter()
-            .try_for_each(|param| match param.payload() {
-                IncomingParam::Value(plan) => Self::require_capturable(plan),
-                IncomingParam::Closure(_) => {
-                    Err(Error::UnsupportedExpansion("async closure parameter"))
-                }
+            .try_for_each(|param| match param.crossing() {
+                Crossing::Closure(_) => Err(Error::UnsupportedExpansion("async closure parameter")),
+                crossing => Self::require_capturable(crossing, param.receive()),
             })?;
         let rust_return_type = self
             .source
@@ -383,7 +356,7 @@ impl<'expansion, 'lowered, S: ExportSurface> Export<'expansion, 'lowered, S> {
     ) -> Result<Parameters, Error> {
         let receiver = self
             .callee
-            .receiver(self.callable.receiver(), retention, rejection)?;
+            .receiver(self.callable.receiver(), retention, rejection);
         let params = self
             .callable
             .params()
@@ -397,18 +370,14 @@ impl<'expansion, 'lowered, S: ExportSurface> Export<'expansion, 'lowered, S> {
         receiver.into_iter().map(Ok).chain(params).collect()
     }
 
-    fn require_capturable(plan: &ParamPlan<S, IntoRust>) -> Result<(), Error> {
-        match plan {
-            ParamPlan::Direct { receive, .. } | ParamPlan::Encoded { receive, .. } => match receive
-            {
+    fn require_capturable(crossing: &Crossing<S>, receive: Receive) -> Result<(), Error> {
+        match crossing {
+            Crossing::Direct(_) | Crossing::Encoded(_) => match receive {
                 Receive::ByValue | Receive::ByRef => Ok(()),
                 Receive::ByMutRef => Err(Error::UnsupportedExpansion("async reference parameter")),
             },
-            ParamPlan::Handle {
-                target,
-                receive,
-                presence,
-                ..
+            Crossing::Handle {
+                target, presence, ..
             } => match (target, receive, presence) {
                 (HandleTarget::Stream(_), _, _) => {
                     Err(Error::UnsupportedExpansion("async handle parameter"))
@@ -421,8 +390,11 @@ impl<'expansion, 'lowered, S: ExportSurface> Export<'expansion, 'lowered, S> {
                     _,
                 ) => Err(Error::UnsupportedExpansion("async reference parameter")),
             },
-            ParamPlan::Custom { representation, .. } => Self::require_capturable(representation),
-            ParamPlan::ScalarOption { .. } | ParamPlan::DirectVec { .. } => Ok(()),
+            Crossing::Custom { representation, .. } => {
+                Self::require_capturable(representation, receive)
+            }
+            Crossing::ScalarOption { .. } | Crossing::DirectVec { .. } => Ok(()),
+            Crossing::Closure(_) => Err(Error::UnsupportedExpansion("async closure parameter")),
         }
     }
 }
@@ -441,23 +413,15 @@ impl Callee {
         receive: Option<Receive>,
         retention: Retention,
         rejection: &TokenStream,
-    ) -> Result<Option<Parameters>, Error> {
+    ) -> Option<Parameters> {
         match (self, receive) {
             (
                 Self::Method {
                     owner, receiver, ..
                 },
                 Some(receive),
-            ) => Ok(Some(
-                receiver.projected(owner, receive, retention, rejection),
-            )),
-            (Self::Method { .. }, None) => Err(Error::SourceSyntaxMismatch(
-                "method binding has no receiver",
-            )),
-            (Self::Constant { .. } | Self::Function { .. }, Some(_)) => Err(
-                Error::SourceSyntaxMismatch("binding receiver has no source method"),
-            ),
-            (Self::Constant { .. } | Self::Function { .. }, None) => Ok(None),
+            ) => Some(receiver.projected(owner, receive, retention, rejection)),
+            _ => None,
         }
     }
 
@@ -467,9 +431,7 @@ impl Callee {
             Self::Function { path, .. } => Ok(quote! { #path(#(#arguments),*) }),
             Self::Method { name, .. } => {
                 let [receiver, arguments @ ..] = arguments else {
-                    return Err(Error::SourceSyntaxMismatch(
-                        "method binding has no receiver",
-                    ));
+                    return Err(Error::message("method binding has no receiver"));
                 };
                 Ok(quote! { #receiver.#name(#(#arguments),*) })
             }
@@ -497,43 +459,5 @@ impl ReceiverCrossing {
             retention,
             rejection,
         )
-    }
-}
-
-impl ExportSurface for Native {
-    fn call_scope() -> TokenStream {
-        quote! {
-            #[allow(unexpected_cfgs)]
-            let _boltffi_dart_sync_ffi = (
-                #[cfg(boltffi_dart)]
-                ::boltffi::__dart_runtime::SyncFfiScope::enter(),
-            );
-        }
-    }
-
-    fn handle_param(
-        input: param::handle::Input<'_, Self::HandleCarrier>,
-    ) -> Result<Parameters, Error> {
-        input.render()
-    }
-
-    fn closure_param(input: param::closure::Input<'_, Self>) -> Result<Parameters, Error> {
-        input.render()
-    }
-}
-
-impl ExportSurface for Wasm32 {
-    fn call_scope() -> TokenStream {
-        TokenStream::new()
-    }
-
-    fn handle_param(
-        input: param::handle::Input<'_, Self::HandleCarrier>,
-    ) -> Result<Parameters, Error> {
-        input.render()
-    }
-
-    fn closure_param(input: param::closure::Input<'_, Self>) -> Result<Parameters, Error> {
-        input.render()
     }
 }

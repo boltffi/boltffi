@@ -1,13 +1,3 @@
-//! JVM class paths used by generated JNI glue.
-//!
-//! The generated bridge talks about the same class in several languages. Java
-//! binary names use dotted package names, JNI lookup uses slash-separated paths,
-//! and exported native methods use the class inside an escaped `Java_*` symbol.
-//!
-//! This module stores one validated class path and exposes those spellings from
-//! that single value. Callers do not split package strings or hand-roll JNI
-//! lookup paths.
-
 use std::fmt;
 
 use boltffi_binding::{CanonicalName, ClosureSignature};

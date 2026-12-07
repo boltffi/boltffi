@@ -1,20 +1,10 @@
-//! Return values from generated `Java_*` native methods.
-//!
-//! Java rarely receives the raw C bridge return unchanged. Encoded payloads and
-//! direct records become `jbyteArray`, callback handles become opaque numeric
-//! tokens, fallible void calls become status checks, and async starts return a
-//! future handle that is completed by separate protocol methods.
-//!
-//! This module owns the native-method return contract. It answers the questions
-//! the method template actually needs: which JNI type to declare, which C result
-//! local to allocate, whether direct-record bytes must be copied out, and which
-//! expression leaves the `Java_*` method. Those answers come from the C bridge
-//! return shape, not from reinterpreting the original Rust return type.
-
 use crate::{
     bridge::{
         c::{self, Expression, TypeFragment},
-        jni::{BytesWriteback, CallbackReturn, OptionArray, RecordValue, ScalarReturn},
+        jni::{
+            BytesWriteback, CallbackHandleClosureReturn, CallbackHandleCompletion, CallbackReturn,
+            OptionArray, RecordValue, ScalarReturn,
+        },
     },
     core::{Error, Result},
 };
@@ -44,6 +34,12 @@ pub enum NativeReturn {
     /// The C function returns `FfiFallible_T`, and the JNI method throws unless the call
     /// succeeded.
     Fallible(FallibleReturn),
+    /// A callback vtable slot returns an `FfiClosure`, which the JNI function stores behind a
+    /// handle and returns as a `jlong`.
+    Closure(CallbackHandleClosureReturn),
+    /// A callback vtable slot completes later through a completion function, so the JNI
+    /// function itself returns `void`.
+    Deferred(Box<CallbackHandleCompletion>),
 }
 
 /// A native-method return carried in one `FfiFallible_T`.
@@ -58,7 +54,8 @@ impl NativeReturn {
     /// Returns the JNI method return type as C syntax.
     pub fn jni_type(&self) -> TypeFragment {
         match self {
-            Self::Void | Self::Status => TypeFragment::new("void"),
+            Self::Void | Self::Status | Self::Deferred(_) => TypeFragment::new("void"),
+            Self::Closure(_) => TypeFragment::new("jlong"),
             Self::StatusWriteback(_) => TypeFragment::new("jbyteArray"),
             Self::Value(scalar) => scalar.jni_type().as_type_fragment(),
             Self::Option(option) => option.jni_type(),
@@ -71,7 +68,8 @@ impl NativeReturn {
     /// Returns the temporary C result type used inside the JNI body.
     pub fn c_result_type(&self) -> Result<TypeFragment> {
         match self {
-            Self::Void => Ok(TypeFragment::new("void")),
+            Self::Void | Self::Deferred(_) => Ok(TypeFragment::new("void")),
+            Self::Closure(returned) => Ok(returned.carrier().clone()),
             Self::Status | Self::StatusWriteback(_) => TypeFragment::anonymous(&c::Type::Status),
             Self::Value(scalar) => scalar.c_result_type(),
             Self::Option(option) => Ok(option.c_type().clone()),
@@ -89,88 +87,27 @@ impl NativeReturn {
             Self::Option(option) => Ok(option.sent(value)),
             Self::Callback(callback) => callback.return_expression(value),
             Self::StatusWriteback(writeback) => Ok(writeback.output()),
-            Self::Void | Self::Bytes | Self::Record(_) | Self::Status => Ok(value),
+            Self::Closure(returned) => Ok(returned.handle_expression()),
+            Self::Void | Self::Bytes | Self::Record(_) | Self::Status | Self::Deferred(_) => {
+                Ok(value)
+            }
             Self::Fallible(fallible) => fallible.success.return_expression(value),
         }
     }
 
-    /// Returns direct-record return details when this return carries a record.
-    pub fn record(&self) -> Option<&RecordValue> {
+    /// The value that reaches the JVM: this return, or the inner success value when the C
+    /// function wraps it in an `FfiFallible_T`.
+    pub fn success(&self) -> &Self {
         match self {
-            Self::Void
-            | Self::Value(_)
-            | Self::Option(_)
-            | Self::Bytes
-            | Self::Callback(_)
-            | Self::Status
-            | Self::StatusWriteback(_) => None,
-            Self::Record(record) => Some(record),
-            Self::Fallible(fallible) => fallible.success.record(),
+            Self::Fallible(fallible) => &fallible.success,
+            other => other,
         }
     }
 
-    /// Returns whether the JVM method returns an owned byte array.
-    pub fn is_bytes(&self) -> bool {
-        match self {
-            Self::Bytes | Self::StatusWriteback(_) => true,
-            Self::Fallible(fallible) => fallible.success.is_bytes(),
-            Self::Void
-            | Self::Value(_)
-            | Self::Option(_)
-            | Self::Record(_)
-            | Self::Callback(_)
-            | Self::Status => false,
-        }
-    }
-
-    /// Returns whether the JVM method returns a direct-record byte array.
-    pub fn is_record(&self) -> bool {
-        self.record().is_some()
-    }
-
-    /// Returns whether the JVM method return needs a boolean cast.
-    pub fn is_boolean(&self) -> bool {
-        match self {
-            Self::Value(scalar) => scalar.jni_type().is_boolean(),
-            Self::Fallible(fallible) => fallible.success.is_boolean(),
-            Self::Void
-            | Self::Option(_)
-            | Self::Bytes
-            | Self::Record(_)
-            | Self::Callback(_)
-            | Self::Status
-            | Self::StatusWriteback(_) => false,
-        }
-    }
-
-    /// Returns whether this return carries a callback handle.
-    pub fn is_callback(&self) -> bool {
-        match self {
-            Self::Callback(_) => true,
-            Self::Fallible(fallible) => fallible.success.is_callback(),
-            Self::Void
-            | Self::Value(_)
-            | Self::Option(_)
-            | Self::Bytes
-            | Self::Record(_)
-            | Self::Status
-            | Self::StatusWriteback(_) => false,
-        }
-    }
-
-    /// Returns whether the JNI method returns no value.
-    pub fn is_void(&self) -> bool {
-        match self {
-            Self::Void => true,
-            Self::Fallible(fallible) => fallible.success.is_void(),
-            Self::Value(_)
-            | Self::Option(_)
-            | Self::Bytes
-            | Self::Record(_)
-            | Self::Callback(_)
-            | Self::Status
-            | Self::StatusWriteback(_) => false,
-        }
+    /// Whether the C function returns an `FfiStatus` that the JNI function must check and turn
+    /// into an exception.
+    pub fn checks_status(&self) -> bool {
+        matches!(self, Self::Status | Self::StatusWriteback(_))
     }
 
     /// Returns the outcome check when the C function returns `FfiFallible_T`.
@@ -245,16 +182,15 @@ impl NativeReturn {
     pub fn from_c_function(function: &c::Function) -> Result<Self> {
         let status = Self::from_c_type(function.returns())?;
         let writeback = function
-            .parameter_groups()
+            .params()
             .iter()
-            .filter_map(|group| match group {
-                c::ParameterGroup::Value(index) => Some(function.parameter(*index)),
-                _ => None,
-            })
             .filter(|parameter| {
-                matches!(parameter.ty(), c::Type::MutPointer(target) if target.as_ref() == &c::Type::Writeback)
+                matches!(
+                    parameter.kind(),
+                    c::ParameterKind::Encoded(c::Type::MutPointer(_))
+                )
             })
-            .map(BytesWriteback::from_c_writeback)
+            .map(|parameter| BytesWriteback::of(parameter.name()))
             .collect::<Result<Vec<_>>>()?;
         if !writeback.is_empty() {
             if writeback.len() != 1 {

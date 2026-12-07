@@ -1,9 +1,6 @@
 use askama::Template as AskamaTemplate;
 use boltffi_binding::{
-    CustomTypeId, DirectValueType, DirectVectorElementType, ErrorChannel, ExecutionDecl,
-    ExportedCallable, FunctionDecl, HandlePresence, HandleTarget, IncomingParam, IntoRust, Native,
-    NativeSymbol, ParamPlan, ParamPlanRender, Primitive, Receive, ReturnPlan, TypeRef, WritePlan,
-    native,
+    Crossing, FunctionDecl, Native, NativeSymbol, Param, Receive, Signature, native,
 };
 
 use crate::{
@@ -189,7 +186,7 @@ impl Function {
     pub fn from_export(
         python_name: PythonIdentifier,
         symbol: &NativeSymbol,
-        callable: &ExportedCallable<Native>,
+        callable: &Signature<Native>,
         receiver_args: Vec<argument::Conversion>,
         bridge: &PythonCExtBridgeContract,
         context: &RenderContext<Native>,
@@ -200,7 +197,7 @@ impl Function {
             });
         }
         match callable.execution() {
-            ExecutionDecl::Synchronous(_) => SyncFunction::from_export(
+            None => SyncFunction::from_export(
                 python_name,
                 symbol,
                 callable,
@@ -211,7 +208,7 @@ impl Function {
             .map(Box::new)
             .map(Body::Sync)
             .map(|body| Self { body }),
-            ExecutionDecl::Asynchronous(native::AsyncProtocol::PollHandle {
+            Some(native::AsyncProtocol::PollHandle {
                 poll,
                 complete,
                 cancel,
@@ -236,7 +233,7 @@ impl Function {
             .map(Box::new)
             .map(Body::Async)
             .map(|body| Self { body }),
-            _ => Err(Error::UnsupportedTarget {
+            Some(_) => Err(Error::UnsupportedTarget {
                 target: "python",
                 shape: "unknown function execution",
             }),
@@ -322,7 +319,7 @@ impl Function {
         matches!(self.body, Body::Async(_))
     }
 
-    pub fn can_render(callable: &ExportedCallable<Native>) -> bool {
+    pub fn can_render(callable: &Signature<Native>) -> bool {
         UnsupportedCallable::from_callable(callable).is_none()
     }
 
@@ -374,18 +371,16 @@ struct UnsupportedCallable {
 
 impl UnsupportedCallable {
     fn from_parts(
-        callable: &ExportedCallable<Native>,
+        callable: &Signature<Native>,
         receiver_args: &[argument::Conversion],
     ) -> Option<Self> {
         if receiver_args.iter().any(argument::Conversion::has_mutation) {
-            if matches!(callable.execution(), ExecutionDecl::Asynchronous(_)) {
+            if callable.is_async() {
                 return Some(Self {
                     shape: "async mutable receiver",
                 });
             }
-            if !matches!(callable.error().channel(), ErrorChannel::None)
-                || !matches!(callable.returns().plan(), ReturnPlan::Void)
-            {
+            if callable.error().is_some() || callable.returns().is_some() {
                 return Some(Self {
                     shape: "mutable receiver with non-void return",
                 });
@@ -395,19 +390,16 @@ impl UnsupportedCallable {
         Self::from_callable(callable)
     }
 
-    fn from_callable(callable: &ExportedCallable<Native>) -> Option<Self> {
+    fn from_callable(callable: &Signature<Native>) -> Option<Self> {
         let mutation_count = callable
             .params()
             .iter()
-            .filter(|parameter| match parameter.payload() {
-                IncomingParam::Value(plan) => plan.render_with(&mut MutableEncodedParameter),
-                IncomingParam::Closure(_) => false,
-            })
+            .filter(|parameter| Self::is_mutable_encoded(parameter))
             .count();
         if mutation_count == 0 {
             return None;
         }
-        if matches!(callable.execution(), ExecutionDecl::Asynchronous(_)) {
+        if callable.is_async() {
             return Some(Self {
                 shape: "async mutable encoded parameter",
             });
@@ -417,9 +409,7 @@ impl UnsupportedCallable {
                 shape: "multiple mutable encoded parameters",
             });
         }
-        if !matches!(callable.error().channel(), ErrorChannel::None)
-            || !matches!(callable.returns().plan(), ReturnPlan::Void)
-        {
+        if callable.error().is_some() || callable.returns().is_some() {
             return Some(Self {
                 shape: "mutable encoded parameter with non-void return",
             });
@@ -427,59 +417,13 @@ impl UnsupportedCallable {
         None
     }
 
+    fn is_mutable_encoded(parameter: &Param<Native>) -> bool {
+        matches!(parameter.crossing().resolved(), Crossing::Encoded(_))
+            && parameter.receive() == Receive::ByMutRef
+    }
+
     fn shape(self) -> &'static str {
         self.shape
-    }
-}
-
-struct MutableEncodedParameter;
-
-impl<'plan> ParamPlanRender<'plan, Native, IntoRust> for MutableEncodedParameter {
-    type Output = bool;
-
-    fn direct(&mut self, _: &DirectValueType, _: Receive) -> Self::Output {
-        false
-    }
-
-    fn encoded(
-        &mut self,
-        _: &TypeRef,
-        _: &WritePlan,
-        _: native::BufferShape,
-        receive: Receive,
-    ) -> Self::Output {
-        receive == Receive::ByMutRef
-    }
-
-    fn handle(
-        &mut self,
-        _: &HandleTarget,
-        _: native::HandleCarrier,
-        _: HandlePresence,
-        _: Receive,
-    ) -> Self::Output {
-        false
-    }
-
-    fn scalar_option(&mut self, _: Primitive) -> Self::Output {
-        false
-    }
-
-    fn direct_vector(
-        &mut self,
-        _: &DirectVectorElementType,
-        _: native::BufferShape,
-        _: Receive,
-    ) -> Self::Output {
-        false
-    }
-
-    fn custom(
-        &mut self,
-        _: CustomTypeId,
-        representation: &'plan ParamPlan<Native, IntoRust>,
-    ) -> Self::Output {
-        representation.render_with(self)
     }
 }
 
@@ -487,7 +431,7 @@ impl SyncFunction {
     fn from_export(
         python_name: PythonIdentifier,
         symbol: &NativeSymbol,
-        callable: &ExportedCallable<Native>,
+        callable: &Signature<Native>,
         receiver_args: Vec<argument::Conversion>,
         bridge: &PythonCExtBridgeContract,
         context: &RenderContext<Native>,
@@ -526,7 +470,7 @@ impl SyncFunction {
             .collect::<Vec<_>>();
         let call_args = Self::call_args(&params)?;
         let fallible = FallibleResult::new(callable, loaded)?;
-        let returns = result::Conversion::from_plan(callable.returns().plan(), bridge, context)?;
+        let returns = result::Conversion::from_plan(callable.returns(), bridge, context)?;
         let mutation = Self::mutation(&params, &returns, fallible.is_some())?;
         Ok(Self {
             python_name,
@@ -680,7 +624,7 @@ impl AsyncFunction {
     fn from_export(
         python_name: PythonIdentifier,
         symbols: AsyncSymbols,
-        callable: &ExportedCallable<Native>,
+        callable: &Signature<Native>,
         receiver_args: Vec<argument::Conversion>,
         bridge: &PythonCExtBridgeContract,
         context: &RenderContext<Native>,
@@ -720,7 +664,7 @@ impl AsyncFunction {
             .collect::<Vec<_>>();
         let call_args = SyncFunction::call_args(&params)?;
         let fallible = FallibleResult::new(callable, complete)?;
-        let returns = result::Conversion::from_plan(callable.returns().plan(), bridge, context)?;
+        let returns = result::Conversion::from_plan(callable.returns(), bridge, context)?;
         let methods = FutureExtensionMethods::new(
             start_wrapper.clone(),
             poll_wrapper.clone(),
@@ -873,14 +817,13 @@ struct FallibleResult {
 }
 
 impl FallibleResult {
-    fn new(callable: &ExportedCallable<Native>, loaded: &LoadedFunction) -> Result<Option<Self>> {
-        match callable.error().channel() {
-            ErrorChannel::None => Ok(None),
-            ErrorChannel::Encoded {
-                shape: native::BufferShape::Buffer,
-                ..
-            } => Self::encoded(loaded).map(Some),
-            ErrorChannel::Encoded { .. } => Err(Error::UnsupportedTarget {
+    fn new(callable: &Signature<Native>, loaded: &LoadedFunction) -> Result<Option<Self>> {
+        match callable.error() {
+            None => Ok(None),
+            Some(encoded) if encoded.shape() == native::BufferShape::Buffer => {
+                Self::encoded(loaded).map(Some)
+            }
+            Some(_) => Err(Error::UnsupportedTarget {
                 target: "python",
                 shape: "fallible error buffer shape",
             }),

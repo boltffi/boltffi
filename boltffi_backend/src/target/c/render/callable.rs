@@ -7,8 +7,8 @@ use crate::{
     target::c::name_style::Name,
 };
 use boltffi_binding::{
-    ErrorChannel, ExportedCallable, HandlePresence, HandleTarget, Native, ParamPlan, Primitive,
-    Receive, ReturnPlan, SurfaceLower, TypeRef, native,
+    Crossing, HandlePresence, HandleTarget, Native, Param, Primitive, Receive, Signature,
+    SurfaceLower, TypeRef, native,
 };
 
 pub enum Receiver<'a> {
@@ -30,13 +30,13 @@ pub enum Receiver<'a> {
 
 pub fn render(
     abi: &c::Function,
-    callable: &ExportedCallable<Native>,
+    callable: &Signature<Native>,
     wrapper_name: &str,
     result_stem: &str,
     receiver: Receiver<'_>,
     context: &RenderContext<Native>,
 ) -> Result<Emitted> {
-    if callable.execution().uses_async_execution() {
+    if callable.is_async() {
         return unsupported("async callable");
     }
     let parameters = callable
@@ -44,14 +44,13 @@ pub fn render(
         .iter()
         .map(|parameter| {
             let name = c::Identifier::escape(Name::new(parameter.name()).member())?.to_string();
-            let plan = parameter
-                .payload()
-                .as_value()
-                .ok_or(Error::UnsupportedTarget {
+            match parameter.crossing() {
+                Crossing::Closure(_) => Err(Error::UnsupportedTarget {
                     target: "c",
                     shape: "closure callable parameter",
-                })?;
-            Ok((name, plan))
+                }),
+                _ => Ok((name, parameter)),
+            }
         })
         .collect::<Result<Vec<_>>>()?;
     let mut state = State::new(
@@ -62,24 +61,21 @@ pub fn render(
     state.receiver(receiver)?;
     parameters
         .into_iter()
-        .try_for_each(|(name, plan)| state.param(name, plan))?;
+        .try_for_each(|(name, parameter)| state.param(name, parameter))?;
     let params = if state.params.is_empty() {
         "void".to_owned()
     } else {
         state.params.join(", ")
     };
     let args = state.args.join(", ");
-    let error = callable.error().channel();
-    let output = match error {
-        ErrorChannel::None => {
-            state.render_infallible(callable.returns().plan(), wrapper_name, &params, &args)?
-        }
-        ErrorChannel::Encoded { ty, codec, .. } => state.render_result(
-            callable.returns().plan(),
+    let output = match callable.error() {
+        None => state.render_infallible(callable.returns(), wrapper_name, &params, &args)?,
+        Some(error) => state.render_result(
+            callable.returns(),
             wrapper_name,
             result_stem,
-            ty,
-            codec,
+            error.ty(),
+            error.read(),
         )?,
     };
     Ok(Emitted::primary(output))
@@ -188,13 +184,10 @@ impl<'a> State<'a> {
         }
         Ok(())
     }
-    fn param(
-        &mut self,
-        name: String,
-        plan: &ParamPlan<Native, boltffi_binding::IntoRust>,
-    ) -> Result<()> {
-        match plan {
-            ParamPlan::Direct { ty, receive } => {
+    fn param(&mut self, name: String, parameter: &Param<Native>) -> Result<()> {
+        let receive = parameter.receive();
+        match parameter.crossing() {
+            Crossing::Direct(ty) => {
                 let c = surface::direct_value_type(ty, self.context)?;
                 match (ty, receive) {
                     (boltffi_binding::DirectValueType::Record(_), Receive::ByRef) => {
@@ -211,18 +204,13 @@ impl<'a> State<'a> {
                     }
                 }
             }
-            ParamPlan::Encoded {
-                ty,
-                codec,
-                receive,
-                shape,
-            } => {
-                if *receive == Receive::ByMutRef {
-                    return self.mutable_encoded(&name, ty, codec, *shape);
+            Crossing::Encoded(encoded) => {
+                let (ty, codec) = (encoded.ty(), encoded.write());
+                if receive == Receive::ByMutRef {
+                    return self.mutable_encoded(&name, ty, codec, encoded.shape());
                 }
                 let c_type = surface::value_type(ty, self.context, surface::ValueUse::Param)?;
-                let borrowed_record =
-                    *receive == Receive::ByRef && matches!(ty, TypeRef::Record(_));
+                let borrowed_record = receive == Receive::ByRef && matches!(ty, TypeRef::Record(_));
                 let value = if borrowed_record {
                     self.params.push(format!("const {c_type} *{name}"));
                     format!("(*{name})")
@@ -234,7 +222,7 @@ impl<'a> State<'a> {
                     self.pack_encoded(&value, codec, surface::ValueUse::Param)?;
                 self.args.push(Self::span(&pointer, &length));
             }
-            ParamPlan::ScalarOption { primitive } => {
+            Crossing::ScalarOption { primitive, .. } => {
                 let c = surface::value_type(
                     &TypeRef::Optional(Box::new(TypeRef::Primitive(*primitive))),
                     self.context,
@@ -243,12 +231,8 @@ impl<'a> State<'a> {
                 self.params.push(format!("{c} {name}"));
                 self.pack_scalar_option(&name, *primitive)?;
             }
-            ParamPlan::DirectVec {
-                element,
-                receive,
-                shape,
-            } => {
-                let mutable = *receive == Receive::ByMutRef;
+            Crossing::DirectVec { element, shape } => {
+                let mutable = receive == Receive::ByMutRef;
                 let use_ = if mutable {
                     surface::ValueUse::ParamMut
                 } else {
@@ -267,14 +251,13 @@ impl<'a> State<'a> {
                     _ => return unsupported("direct-vector parameter shape"),
                 }
             }
-            ParamPlan::Handle {
+            Crossing::Handle {
                 target: HandleTarget::Callback(id),
-                receive,
                 presence,
                 ..
             } => {
                 let c_type = super::callback::handle_type_name(*id, self.context)?;
-                let qualifier = if *receive == Receive::ByValue {
+                let qualifier = if receive == Receive::ByValue {
                     ""
                 } else {
                     "const "
@@ -285,15 +268,14 @@ impl<'a> State<'a> {
                 } else {
                     format!("{name}->raw")
                 });
-                if *receive == Receive::ByValue {
+                if receive == Receive::ByValue {
                     self.cleanup.push(format!(
                         "if ({name} != NULL) memset(&{name}->raw, 0, sizeof({name}->raw));"
                     ));
                 }
             }
-            ParamPlan::Handle {
+            Crossing::Handle {
                 target: HandleTarget::Class(id),
-                receive,
                 presence,
                 ..
             } => {
@@ -309,7 +291,7 @@ impl<'a> State<'a> {
                 } else {
                     self.args.push(format!("{name}->_boltffi_handle"));
                 }
-                if *receive == Receive::ByValue {
+                if receive == Receive::ByValue {
                     self.params.push(format!("{c} *{name}"));
                     self.cleanup.push(if nullable {
                         format!("    if ({name} != NULL) {name}->_boltffi_handle = 0;")
@@ -320,7 +302,7 @@ impl<'a> State<'a> {
                     self.params.push(format!("const {c} *{name}"));
                 }
             }
-            ParamPlan::Custom { id, .. } => {
+            Crossing::Custom { id, .. } => {
                 let c = surface::value_type(
                     &TypeRef::Custom(*id),
                     self.context,
@@ -442,7 +424,7 @@ impl<'a> State<'a> {
     }
     fn render_infallible(
         &mut self,
-        plan: &ReturnPlan<Native, boltffi_binding::OutOfRust>,
+        plan: Option<&Crossing<Native>>,
         name: &str,
         params: &str,
         args: &str,
@@ -454,14 +436,14 @@ impl<'a> State<'a> {
             b.push('\n')
         }
         match plan {
-            ReturnPlan::Void => {
+            None => {
                 b.push_str(&format!("    {}({args});\n", self.abi.name()));
                 for l in &self.cleanup {
                     b.push_str(l);
                     b.push('\n')
                 }
             }
-            ReturnPlan::DirectViaReturnSlot { .. } | ReturnPlan::Custom { .. } => {
+            Some(Crossing::Direct(_) | Crossing::Custom { .. }) => {
                 let result = self.reserved_local("result");
                 b.push_str(&format!(
                     "    {semantic} {result} = {}({args});\n",
@@ -473,7 +455,7 @@ impl<'a> State<'a> {
                 }
                 b.push_str(&format!("    return {result};\n"))
             }
-            ReturnPlan::HandleViaReturnSlot { carrier, .. } => {
+            Some(Crossing::Handle { carrier, .. }) => {
                 let result = self.reserved_local("result");
                 let field = match carrier {
                     native::HandleCarrier::U64 | native::HandleCarrier::USize => "_boltffi_handle",
@@ -489,7 +471,7 @@ impl<'a> State<'a> {
                 }
                 b.push_str(&format!("    return {result};\n"))
             }
-            ReturnPlan::EncodedViaReturnSlot { ty, codec, .. } => {
+            Some(Crossing::Encoded(encoded)) => {
                 let raw = self.reserved_local("raw");
                 let result = self.reserved_local("result");
                 b.push_str(&format!(
@@ -500,13 +482,18 @@ impl<'a> State<'a> {
                     b.push_str(l);
                     b.push('\n')
                 }
-                b.push_str(&self.decode_owned(ty, codec, &raw, &result, true)?);
+                b.push_str(&self.decode_owned(
+                    encoded.ty(),
+                    encoded.read(),
+                    &raw,
+                    &result,
+                    true,
+                )?);
                 b.push_str(&format!("    return {result};\n"))
             }
-            ReturnPlan::ScalarOptionViaReturnSlot {
-                primitive: scalar,
-                enum_target,
-            } => {
+            Some(Crossing::ScalarOption {
+                primitive: scalar, ..
+            }) => {
                 let carrier = c::TypeFragment::anonymous(&c::Type::option(*scalar)?)?;
                 let raw = self.reserved_local("raw");
                 let result = self.reserved_local("result");
@@ -519,17 +506,10 @@ impl<'a> State<'a> {
                     b.push('\n');
                 }
                 b.push_str(&format!("    {semantic} {result};\n"));
-                b.push_str(&self.decode_success(
-                    &ReturnPlan::ScalarOptionViaReturnSlot {
-                        primitive: *scalar,
-                        enum_target: enum_target.clone(),
-                    },
-                    &raw,
-                    &result,
-                )?);
+                b.push_str(&self.decode_success(plan, &raw, &result)?);
                 b.push_str(&format!("    return {result};\n"));
             }
-            ReturnPlan::DirectVecViaReturnSlot { .. } => {
+            Some(Crossing::DirectVec { .. }) => {
                 let raw = self.reserved_local("raw");
                 let result = self.reserved_local("result");
                 b.push_str(&format!(
@@ -544,14 +524,14 @@ impl<'a> State<'a> {
                 b.push_str(&self.decode_success(plan, &raw, &result)?);
                 b.push_str(&format!("    return {result};\n"));
             }
-            _ => return unsupported("callable return plan"),
+            Some(Crossing::Closure(_)) => return unsupported("callable return plan"),
         }
         b.push_str("}\n");
         Ok(b)
     }
     fn render_result(
         &mut self,
-        plan: &ReturnPlan<Native, boltffi_binding::OutOfRust>,
+        plan: Option<&Crossing<Native>>,
         name: &str,
         stem: &str,
         error_type: &TypeRef,
@@ -571,7 +551,7 @@ impl<'a> State<'a> {
         let fallible = self.reserved_local("fallible");
         let result = self.reserved_local("result");
         let success_field = match plan {
-            ReturnPlan::Void => String::new(),
+            None => String::new(),
             _ => format!("{ok} value;"),
         };
         let mut b = format!(
@@ -613,30 +593,34 @@ impl<'a> State<'a> {
     }
     fn decode_success(
         &mut self,
-        plan: &ReturnPlan<Native, boltffi_binding::OutOfRust>,
+        plan: Option<&Crossing<Native>>,
         raw: &str,
         out: &str,
     ) -> Result<String> {
         match plan {
-            ReturnPlan::Void => Ok(String::new()),
-            ReturnPlan::DirectViaReturnSlot { .. } | ReturnPlan::Custom { .. } => {
+            None => Ok(String::new()),
+            Some(Crossing::Direct(_) | Crossing::Custom { .. }) => {
                 Ok(format!("        {out}={raw};\n"))
             }
-            ReturnPlan::HandleViaReturnSlot { carrier, .. } => {
+            Some(Crossing::Handle { carrier, .. }) => {
                 let field = match carrier {
                     native::HandleCarrier::U64 | native::HandleCarrier::USize => "_boltffi_handle",
                     native::HandleCarrier::CallbackHandle => "raw",
                 };
                 Ok(format!("        {out}.{field}={raw};\n"))
             }
-            ReturnPlan::EncodedViaReturnSlot { ty, codec, .. } => {
-                self.decode_owned(ty, codec, raw, out, false)
+            Some(Crossing::Encoded(encoded)) => {
+                self.decode_owned(encoded.ty(), encoded.read(), raw, out, false)
             }
-            ReturnPlan::ScalarOptionViaReturnSlot { enum_target, .. } => {
-                let value = match enum_target {
-                    Some(target) => format!(
+            Some(Crossing::ScalarOption { enumeration, .. }) => {
+                let value = match enumeration {
+                    Some(enumeration) => format!(
                         "({}){raw}.value",
-                        surface::value_type(target, self.context, surface::ValueUse::Return)?
+                        surface::value_type(
+                            &TypeRef::Enum(*enumeration),
+                            self.context,
+                            surface::ValueUse::Return
+                        )?
                     ),
                     None => format!("{raw}.value"),
                 };
@@ -644,7 +628,7 @@ impl<'a> State<'a> {
                     "        memset(&{out},0,sizeof({out})); if ({raw}.is_some) {{ {out}.has_value=true; {out}.value={value}; }}\n"
                 ))
             }
-            ReturnPlan::DirectVecViaReturnSlot { element } => {
+            Some(Crossing::DirectVec { element, .. }) => {
                 let elem = surface::direct_vector_element_type(element, self.context)?;
                 Ok(format!(
                     "    memset(&{out},0,sizeof({out}));\n\
@@ -656,7 +640,7 @@ impl<'a> State<'a> {
                         }}\n}}\nboltffi_free_buf({raw});\n"
                 ))
             }
-            _ => unsupported("fallible success decode"),
+            Some(Crossing::Closure(_)) => unsupported("fallible success decode"),
         }
     }
     fn decode_owned(
@@ -689,74 +673,71 @@ impl<'a> State<'a> {
     }
 }
 
-fn return_type(
-    plan: &ReturnPlan<Native, boltffi_binding::OutOfRust>,
-    context: &RenderContext<Native>,
-) -> Result<String> {
+fn return_type(plan: Option<&Crossing<Native>>, context: &RenderContext<Native>) -> Result<String> {
     match plan {
-        ReturnPlan::Void => Ok("void".into()),
-        ReturnPlan::DirectViaReturnSlot { ty } => surface::direct_value_type(ty, context),
-        ReturnPlan::Custom { id, .. } => {
+        None => Ok("void".into()),
+        Some(Crossing::Direct(ty)) => surface::direct_value_type(ty, context),
+        Some(Crossing::Custom { id, .. }) => {
             surface::value_type(&TypeRef::Custom(*id), context, surface::ValueUse::Return)
         }
-        ReturnPlan::EncodedViaReturnSlot { ty, .. } => {
-            surface::value_type(ty, context, surface::ValueUse::Return)
+        Some(Crossing::Encoded(encoded)) => {
+            surface::value_type(encoded.ty(), context, surface::ValueUse::Return)
         }
-        ReturnPlan::HandleViaReturnSlot {
+        Some(Crossing::Handle {
             target: HandleTarget::Class(id),
             ..
-        } => {
+        }) => {
             let c = context.class(*id).ok_or(Error::BrokenBridgeContract {
                 bridge: "c",
                 invariant: "missing returned class",
             })?;
             Ok(PackagePrefix::from_context(context).type_name(c.name()))
         }
-        ReturnPlan::HandleViaReturnSlot {
+        Some(Crossing::Handle {
             target: HandleTarget::Callback(id),
             ..
-        } => super::callback::handle_type_name(*id, context),
-        ReturnPlan::ScalarOptionViaReturnSlot {
+        }) => super::callback::handle_type_name(*id, context),
+        Some(Crossing::ScalarOption {
             primitive,
-            enum_target,
-        } => surface::value_type(
+            enumeration,
+        }) => surface::value_type(
             &TypeRef::Optional(Box::new(
-                enum_target
-                    .clone()
+                enumeration
+                    .map(TypeRef::Enum)
                     .unwrap_or(TypeRef::Primitive(*primitive)),
             )),
             context,
             surface::ValueUse::Return,
         ),
-        ReturnPlan::DirectVecViaReturnSlot { element } => {
+        Some(Crossing::DirectVec { element, .. }) => {
             surface::direct_vector_type(element, context, surface::ValueUse::Return)
         }
-        _ => unsupported("semantic return type"),
+        Some(Crossing::Handle { .. } | Crossing::Closure(_)) => unsupported("semantic return type"),
     }
 }
 fn free_success_stmt(
-    plan: &ReturnPlan<Native, boltffi_binding::OutOfRust>,
+    plan: Option<&Crossing<Native>>,
     field: &str,
     context: &RenderContext<Native>,
 ) -> Result<String> {
     match plan {
-        ReturnPlan::EncodedViaReturnSlot { ty, .. } => {
-            surface::free_owned(ty, &format!("value->data.{field}"), context)
+        Some(Crossing::Encoded(encoded)) => {
+            surface::free_owned(encoded.ty(), &format!("value->data.{field}"), context)
         }
-        ReturnPlan::HandleViaReturnSlot {
+        Some(Crossing::Handle {
             target: HandleTarget::Class(id),
             ..
-        } => {
+        }) => {
             let class = context.class(*id).expect("class");
             Ok(format!(
                 "if (value->data.{field}._boltffi_handle) {}(value->data.{field}._boltffi_handle);",
                 class.release().name().as_str()
             ))
         }
-        ReturnPlan::HandleViaReturnSlot {
+        Some(Crossing::Handle {
             target: HandleTarget::Callback(id),
             ..
-        } => {
+        }) => {
             let callback = context.callback(*id).ok_or(Error::BrokenBridgeContract {
                 bridge: "c",
                 invariant: "missing returned callback",
@@ -765,13 +746,11 @@ fn free_success_stmt(
                 .member(&format!("{}_free", Name::new(callback.name()).member()));
             Ok(format!("{free}(&value->data.{field});"))
         }
-        ReturnPlan::DirectVecViaReturnSlot { .. } => {
-            Ok(format!("free((void *)value->data.{field}.ptr);"))
+        Some(Crossing::DirectVec { .. }) => Ok(format!("free((void *)value->data.{field}.ptr);")),
+        None | Some(Crossing::Direct(_) | Crossing::ScalarOption { .. }) => Ok(String::new()),
+        Some(Crossing::Handle { .. } | Crossing::Closure(_) | Crossing::Custom { .. }) => {
+            unsupported("result success free")
         }
-        ReturnPlan::Void
-        | ReturnPlan::DirectViaReturnSlot { .. }
-        | ReturnPlan::ScalarOptionViaReturnSlot { .. } => Ok(String::new()),
-        _ => unsupported("result success free"),
     }
 }
 fn unsupported<T>(shape: &'static str) -> Result<T> {

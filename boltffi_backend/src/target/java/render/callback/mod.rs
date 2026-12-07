@@ -7,11 +7,10 @@ pub use method::Method;
 
 use askama::Template as AskamaTemplate;
 use boltffi_binding::{
-    CallableDecl, CallbackDecl, CallbackId, CanonicalName, ClosureParameter as IrClosureParameter,
-    CustomTypeId, DataVariantPayload, DirectValueType, Direction, ErrorChannel, ExecutionDecl,
-    ForeignBody, HandlePresence, HandleTarget, ImportedMethodDecl, IntoRust, Native, OutOfRust,
-    ParamDecl, ParamPlan, ParamPlanRender, Primitive as BindingPrimitive, ReturnPlan,
-    ReturnPlanRender, TypeRef, VTableSlot, WritePlan, native,
+    CallbackDecl, CallbackId, CanonicalName, Closure as IrClosure, Crossing, DataVariantPayload,
+    DirectValueType, DirectVectorElementType, Encoded, HandlePresence, HandleTarget, MethodDecl,
+    Native, Param, Primitive as BindingPrimitive, ReadPlan, Signature, TypeRef, VTableSlot,
+    WritePlan, native,
 };
 
 use crate::{
@@ -105,7 +104,7 @@ impl Callback {
             .iter()
             .zip(registration.handle_methods())
             .map(|(source, method)| {
-                HandleMethod::from_declaration(source, method, version, context)
+                HandleMethod::from_declaration(source, method, bridge, version, context)
             })
             .collect::<Result<Vec<_>>>()?;
         let lifecycle = bridge.callback_handle_lifecycle();

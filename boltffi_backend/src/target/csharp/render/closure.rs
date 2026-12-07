@@ -1,12 +1,10 @@
 use boltffi_binding::{
-    CanonicalName, ClosureParameter, DirectVectorElementType, ErrorChannel, HandlePresence, Native,
-    OutgoingParam, ParamPlan, Primitive, ReturnPlan, TypeRef, native,
+    CanonicalName, Closure, Crossing, DirectVectorElementType, HandlePresence, Native, Primitive,
+    TypeRef, native,
 };
 
 use crate::{
-    bridge::c::{
-        CBridgeContract, ClosureParameter as CClosureParameter, ParameterGroup, Type as CBridgeType,
-    },
+    bridge::c::{CBridgeContract, ClosureCall, Type as CBridgeType},
     core::{Error, HelperId, RenderContext, Result},
 };
 
@@ -40,36 +38,28 @@ impl ClosureArgument {
     pub(super) fn from_declaration(
         name: Identifier,
         helper_name: Identifier,
-        declaration: &ClosureParameter<Native, boltffi_binding::IntoRust>,
-        c_closure: &CClosureParameter,
+        declaration: &Closure<Native>,
+        c_closure: &ClosureCall,
         bridge: &CBridgeContract,
         context: &RenderContext<Native>,
     ) -> Result<Self> {
-        let c_closure = c_closure.call();
-        let all_groups = c_closure.parameter_groups();
-        if declaration.invoke().params().len() > all_groups.len() {
-            return broken("closure source parameter count");
-        }
-        let (groups, return_groups) = all_groups.split_at(declaration.invoke().params().len());
-        if !return_groups.is_empty() {
-            return broken("closure return parameter groups");
-        }
-
         let mut public_parameters = Vec::new();
         let mut native_parameters = vec!["nint context".to_owned()];
         let mut invocation_arguments = Vec::new();
         let mut entry_setup = Vec::new();
         let mut requires_wire_runtime = false;
-        for (parameter, group) in declaration.invoke().params().iter().zip(groups) {
-            let OutgoingParam::Value(plan) = parameter.payload() else {
+        for (parameter, c_parameter) in declaration
+            .invoke()
+            .params()
+            .iter()
+            .zip(c_closure.parameters())
+        {
+            if parameter.crossing().as_closure().is_some() {
                 return super::super::unsupported("nested closure parameter");
-            };
-            match plan.crossing() {
-                ParamPlan::Direct { ty, .. } => {
-                    let ParameterGroup::Value(index) = group else {
-                        return broken("direct closure parameter group");
-                    };
-                    let parameter_name = Identifier::escape(c_closure.parameter(*index).name())?;
+            }
+            match parameter.crossing().resolved() {
+                Crossing::Direct(ty) => {
+                    let parameter_name = Identifier::escape(c_parameter.name())?;
                     let ty = direct_type(ty, context)?;
                     public_parameters.push(ty.clone());
                     native_parameters.push(format!(
@@ -83,12 +73,10 @@ impl ClosureArgument {
                     ));
                     invocation_arguments.push(parameter_name.to_string());
                 }
-                ParamPlan::Encoded { ty, codec, .. } => {
-                    let ParameterGroup::Value(index) = group else {
-                        return broken("encoded closure parameter group");
-                    };
+                Crossing::Encoded(encoded) => {
+                    let (ty, codec) = (encoded.ty(), encoded.read());
                     requires_wire_runtime = true;
-                    let span = Identifier::escape(c_closure.parameter(*index).name())?;
+                    let span = Identifier::escape(c_parameter.name())?;
                     let reader = Identifier::parse(format!("boltffi{span}Reader"))?;
                     let decode = codec
                         .render_with(&mut Reader::new(reader.clone(), context))
@@ -100,12 +88,9 @@ impl ClosureArgument {
                     ));
                     invocation_arguments.push(decode.to_string());
                 }
-                ParamPlan::DirectVec { element, .. } => {
-                    let ParameterGroup::DirectVectorSpan(vector) = group else {
-                        return broken("direct-vector closure parameter group");
-                    };
+                Crossing::DirectVec { element, .. } => {
                     requires_wire_runtime = true;
-                    let span = Identifier::escape(c_closure.parameter(vector.span()).name())?;
+                    let span = Identifier::escape(c_parameter.name())?;
                     let element_type = direct_vector_element_type(element, None, context)?;
                     let reader = Identifier::parse(format!("boltffi{span}Reader"))?;
                     public_parameters.push(TypeFragment::new(format!("{element_type}[]")));
@@ -126,15 +111,15 @@ impl ClosureArgument {
 
         let implementation = format!("implementation({})", invocation_arguments.join(", "));
         let (public_return, value_type, setup, value, requires_copy_buffer) =
-            match declaration.invoke().returns().plan().crossing() {
-                ReturnPlan::Void => (
+            match declaration.invoke().returns().map(Crossing::resolved) {
+                None => (
                     None,
                     TypeFragment::void(),
                     vec![format!("{implementation};")],
                     None,
                     false,
                 ),
-                ReturnPlan::DirectViaReturnSlot { ty } => {
+                Some(Crossing::Direct(ty)) => {
                     let ty = direct_type(ty, context)?;
                     (
                         Some(ty.clone()),
@@ -144,7 +129,8 @@ impl ClosureArgument {
                         false,
                     )
                 }
-                ReturnPlan::EncodedViaReturnSlot { ty, codec, .. } => {
+                Some(Crossing::Encoded(encoded)) => {
+                    let (ty, codec) = (encoded.ty(), encoded.write());
                     requires_wire_runtime = true;
                     let writer = Identifier::parse("boltffiReturnWriter")?;
                     let value = Identifier::parse("boltffiValue")?;
@@ -171,18 +157,11 @@ impl ClosureArgument {
                 }
                 _ => return super::super::unsupported("closure return shape"),
             };
-        let (native_return, call) = match (
-            c_closure.returns(),
-            declaration.invoke().error().channel(),
-        ) {
-            (
-                outcome @ CBridgeType::Fallible(success),
-                ErrorChannel::Encoded {
-                    ty: error_type,
-                    codec: error_codec,
-                    shape: native::BufferShape::Buffer,
-                },
-            ) => {
+        let (native_return, call) = match (c_closure.returns(), declaration.invoke().error()) {
+            (outcome @ CBridgeType::Fallible(success), Some(error))
+                if error.shape() == native::BufferShape::Buffer =>
+            {
+                let (error_type, error_codec) = (error.ty(), error.write());
                 requires_wire_runtime = true;
                 let fallible = super::callback::c_type(outcome, bridge, context)?;
                 let succeeded = match (value, success.as_ref()) {
@@ -218,7 +197,7 @@ impl ClosureArgument {
                 }
                 (fallible, call)
             }
-            (CBridgeType::Fallible(_), _) | (_, ErrorChannel::Encoded { .. }) => {
+            (CBridgeType::Fallible(_), _) | (_, Some(_)) => {
                 return broken("closure error channel does not match its C outcome");
             }
             _ => (

@@ -1,5 +1,5 @@
-use boltffi_ast::{FieldDef, RecordDef, ReprItem};
-use boltffi_binding::{CanonicalName, EncodedFieldDecl, FieldKey, RecordDecl, SourcePosition};
+use boltffi_ast::{RecordDef, ReprItem};
+use boltffi_binding::{RecordDecl, SourcePosition};
 use proc_macro2::TokenStream;
 use quote::quote;
 use syn::Type;
@@ -9,21 +9,12 @@ use crate::expansion::{
     crossing::{record_fields, record_repr},
     error::Error,
     rust_api,
-    wrapper::{
-        encoded,
-        export::{Export, ExportSurface},
-        names,
-    },
+    wrapper::{encoded, export::Export, names, target::Target},
 };
 
 pub struct Record<'expansion, 'lowered, S: boltffi_binding::SurfaceLower> {
     pair: DeclarationPair<'lowered, RecordDef, RecordDecl<S>>,
     expansion: &'expansion Expansion<'lowered, S>,
-}
-
-struct EncodedField<'lowered> {
-    source: &'lowered FieldDef,
-    binding: &'lowered EncodedFieldDecl,
 }
 
 impl<'expansion, 'lowered, S: boltffi_binding::SurfaceLower> Record<'expansion, 'lowered, S> {
@@ -173,23 +164,15 @@ impl<'expansion, 'lowered, S: boltffi_binding::SurfaceLower> Record<'expansion, 
     }
 
     fn require_supported_fields(&self) -> Result<(), Error> {
-        let source = self.pair.source();
         match self.pair.binding() {
             RecordDecl::Direct(_) => Ok(()),
             RecordDecl::Encoded(binding) => {
-                if source.fields.len() != binding.fields().len() {
-                    return Err(Error::SourceSyntaxMismatch(
-                        "source and binding record field counts differ",
-                    ));
-                }
-                source
-                    .fields
+                binding
+                    .fields()
                     .iter()
-                    .zip(binding.fields())
                     .enumerate()
-                    .try_for_each(|(position, (source, binding))| {
-                        EncodedField { source, binding }
-                            .require_supported()
+                    .try_for_each(|(position, field)| {
+                        encoded::require_runtime_wire(field.codec().write().root())
                             .map_err(|error| error.at(SourcePosition::Field(position)))
                     })
             }
@@ -197,7 +180,7 @@ impl<'expansion, 'lowered, S: boltffi_binding::SurfaceLower> Record<'expansion, 
     }
 }
 
-impl<'expansion, 'lowered, S: ExportSurface> Record<'expansion, 'lowered, S> {
+impl<'expansion, 'lowered, S: Target> Record<'expansion, 'lowered, S> {
     pub fn render_exports(self, rust_type: Type) -> Result<TokenStream, Error> {
         Export::associated(
             rust_api::CallableOwner::Record(self.pair.source()),
@@ -206,17 +189,5 @@ impl<'expansion, 'lowered, S: ExportSurface> Record<'expansion, 'lowered, S> {
             self.pair.binding().methods(),
             self.expansion,
         )
-    }
-}
-
-impl EncodedField<'_> {
-    fn require_supported(self) -> Result<(), Error> {
-        let expected = FieldKey::Named(CanonicalName::from(&self.source.name));
-        if self.binding.key() != &expected {
-            return Err(Error::SourceSyntaxMismatch(
-                "source and binding record field keys differ",
-            ));
-        }
-        encoded::require_runtime_wire(self.binding.codec().write().root())
     }
 }

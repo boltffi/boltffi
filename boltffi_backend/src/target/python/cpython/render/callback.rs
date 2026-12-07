@@ -1,9 +1,6 @@
 use askama::Template as AskamaTemplate;
 use boltffi_binding::{
-    CallbackDecl, CallbackId, CanonicalName, CustomTypeId, DirectValueType,
-    DirectVectorElementType, ExecutionDecl, HandlePresence, HandleTarget, ImportedMethodDecl,
-    Native, OutOfRust, OutgoingParam, ParamDecl, ParamPlan, ParamPlanRender, Primitive, ReadPlan,
-    TypeRef, VTableSlot, native,
+    CallbackDecl, CallbackId, CanonicalName, HandlePresence, MethodDecl, Native, VTableSlot,
 };
 
 use crate::{
@@ -13,14 +10,16 @@ use crate::{
     },
     core::{Emitted, Error, RenderContext, Result},
     target::python::{
-        codec::{BorrowedPayload, Marshaling},
-        cpython::render::{class, direct, direct_vector, primitive},
+        cpython::render::{direct_vector, primitive},
         name_style::Name,
         syntax::Identifier as PythonIdentifier,
     },
 };
 
-use super::foreign_return::ForeignReturn;
+use super::{
+    foreign_param::{ForeignParam, Position},
+    foreign_return::ForeignReturn,
+};
 
 #[derive(AskamaTemplate)]
 #[template(path = "target/python/callback.c", escape = "none")]
@@ -259,12 +258,12 @@ struct Method {
     returned: ForeignReturn,
     completion: Option<AsyncCompletion>,
     wire_payload: bool,
-    params: Vec<MethodParam>,
+    params: Vec<ForeignParam>,
 }
 
 impl Method {
     fn new(
-        method: &ImportedMethodDecl<Native, VTableSlot>,
+        method: &MethodDecl<Native, VTableSlot>,
         c_callback: &c::Callback,
         symbols: &Symbols,
         bridge: &PythonCExtBridgeContract,
@@ -284,15 +283,15 @@ impl Method {
             .callable()
             .params()
             .iter()
-            .map(MethodParam::arity)
+            .map(|parameter| ForeignParam::arity(parameter, Position::Callback))
             .collect::<Result<Vec<_>>>()?;
         let (c_params, completion, returned_type) = match method.callable().execution() {
-            ExecutionDecl::Synchronous(_) => (
+            None => (
                 signature.value_params(&arity)?,
                 None,
                 signature.returns().clone(),
             ),
-            ExecutionDecl::Asynchronous(_) => {
+            Some(_) => {
                 let parts = signature.async_value_params(&arity)?;
                 let completion = AsyncCompletion::new(&parts.completion, &parts.completion_data)?;
                 let payload = completion.payload.clone();
@@ -304,10 +303,12 @@ impl Method {
             .params()
             .iter()
             .zip(c_params.iter())
-            .map(|(parameter, c_types)| MethodParam::new(parameter, c_types, bridge, context))
+            .map(|(parameter, c_types)| {
+                ForeignParam::new(parameter, Position::Callback, c_types, bridge, context)
+            })
             .collect::<Result<Vec<_>>>()?;
         let returned = ForeignReturn::new(
-            method.callable().returns().plan(),
+            method.callable().returns(),
             method.callable().error(),
             &returned_type,
             bridge,
@@ -332,35 +333,33 @@ impl Method {
     fn primitives(&self) -> impl Iterator<Item = primitive::Runtime> + '_ {
         self.params
             .iter()
-            .filter_map(|param| param.marshaling().primitive())
+            .filter_map(|param| param.marshaling.primitive())
             .chain(self.returned.marshaling().primitive())
     }
 
     fn direct_vector_elements(&self) -> impl Iterator<Item = direct_vector::Element> + '_ {
         self.params
             .iter()
-            .filter_map(|param| param.marshaling().direct_vector_element())
+            .filter_map(|param| param.marshaling.direct_vector_element())
             .chain(self.returned.marshaling().direct_vector_element())
     }
 
     fn has_string_argument(&self) -> bool {
         self.params
             .iter()
-            .any(|param| param.marshaling().has_string())
+            .any(|param| param.marshaling.has_string())
             || self.returned.marshaling().has_string()
     }
 
     fn has_bytes_argument(&self) -> bool {
-        self.params
-            .iter()
-            .any(|param| param.marshaling().has_bytes())
+        self.params.iter().any(|param| param.marshaling.has_bytes())
             || self.returned.marshaling().has_bytes()
     }
 
     fn has_raw_wire_argument(&self) -> bool {
         self.params
             .iter()
-            .any(|param| param.marshaling().has_raw_wire())
+            .any(|param| param.marshaling.has_raw_wire())
             || self.returned.marshaling().has_raw_wire()
     }
 }
@@ -453,307 +452,6 @@ struct AsyncSignature {
     params: Vec<Vec<c::Type>>,
     completion: c::Type,
     completion_data: c::Type,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct MethodParam {
-    class_release: Option<Identifier>,
-    declarations: Vec<c::Statement>,
-    name: Identifier,
-    object: Identifier,
-    expression: c::Expression,
-    marshaling: Marshaling,
-}
-
-impl MethodParam {
-    fn arity(parameter: &ParamDecl<Native, OutOfRust>) -> Result<usize> {
-        match parameter.payload() {
-            OutgoingParam::Value(plan) => plan.render_with(&mut MethodParamArity),
-            OutgoingParam::Closure(_) => Err(Error::UnsupportedTarget {
-                target: "python",
-                shape: "unknown callback method parameter",
-            }),
-        }
-    }
-
-    fn new(
-        parameter: &ParamDecl<Native, OutOfRust>,
-        c_types: &[c::Type],
-        bridge: &PythonCExtBridgeContract,
-        context: &RenderContext<Native>,
-    ) -> Result<Self> {
-        let name = Identifier::parse(format!(
-            "__boltffi_arg_{}",
-            Name::new(parameter.name()).function_text()?
-        ))?;
-        let object = Identifier::parse(format!("{name}_object"))?;
-        match parameter.payload() {
-            OutgoingParam::Value(plan) => plan.render_with(&mut MethodParamValue {
-                name,
-                object,
-                c_types: c_types.to_vec(),
-                bridge,
-                context,
-            }),
-            OutgoingParam::Closure(_) => Err(Error::UnsupportedTarget {
-                target: "python",
-                shape: "unknown callback method parameter",
-            }),
-        }
-    }
-
-    fn marshaling(&self) -> &Marshaling {
-        &self.marshaling
-    }
-
-    fn direct(
-        name: Identifier,
-        object: Identifier,
-        ty: &DirectValueType,
-        c_types: &[c::Type],
-        bridge: &PythonCExtBridgeContract,
-        context: &RenderContext<Native>,
-    ) -> Result<Self> {
-        if c_types.len() != 1 {
-            return Err(Error::UnsupportedTarget {
-                target: "python",
-                shape: "callback direct parameter ABI mismatch",
-            });
-        }
-        let direct = direct::NativeSlot::from_direct_value(ty, bridge, context)?;
-        let expression = direct.box_expression(name.clone());
-        Ok(Self {
-            class_release: None,
-            declarations: vec![TypeFragment::declaration(&c_types[0], name.as_str())?],
-            name,
-            object,
-            expression,
-            marshaling: Marshaling::direct(direct.primitive()),
-        })
-    }
-
-    fn encoded(
-        name: Identifier,
-        object: Identifier,
-        codec: &ReadPlan,
-        c_types: &[c::Type],
-    ) -> Result<Self> {
-        let [span] = c_types else {
-            return Err(Error::UnsupportedTarget {
-                target: "python",
-                shape: "callback encoded parameter ABI mismatch",
-            });
-        };
-        let span_name = Identifier::parse(format!("{name}_span"))?;
-        let payload = BorrowedPayload::read(codec, span_name.clone())?;
-        let marshaling = payload.marshaling();
-        let expression = payload.expression();
-        Ok(Self {
-            class_release: None,
-            declarations: vec![TypeFragment::declaration(span, span_name.as_str())?],
-            name,
-            object,
-            expression,
-            marshaling,
-        })
-    }
-
-    fn direct_vector_param(
-        name: Identifier,
-        object: Identifier,
-        element: &DirectVectorElementType,
-        c_types: &[c::Type],
-        bridge: &PythonCExtBridgeContract,
-        context: &RenderContext<Native>,
-    ) -> Result<Self> {
-        let [span] = c_types else {
-            return Err(Error::UnsupportedTarget {
-                target: "python",
-                shape: "callback vector parameter ABI mismatch",
-            });
-        };
-        let span_name = Identifier::parse(format!("{name}_span"))?;
-        let element = direct_vector::Element::from_element(element, bridge, context)?;
-        Ok(Self {
-            class_release: None,
-            declarations: vec![TypeFragment::declaration(span, span_name.as_str())?],
-            name,
-            object,
-            expression: element.box_span(span_name),
-            marshaling: Marshaling::direct_vector(element),
-        })
-    }
-}
-
-struct MethodParamArity;
-
-impl<'plan> ParamPlanRender<'plan, Native, OutOfRust> for MethodParamArity {
-    type Output = Result<usize>;
-
-    fn direct(&mut self, _: &DirectValueType, _: ()) -> Self::Output {
-        Ok(1)
-    }
-
-    fn encoded(
-        &mut self,
-        _: &TypeRef,
-        _: &ReadPlan,
-        shape: native::BufferShape,
-        _: (),
-    ) -> Self::Output {
-        match shape {
-            native::BufferShape::Span => Ok(1),
-            _ => Err(Error::UnsupportedTarget {
-                target: "python",
-                shape: "unsupported callback method parameter",
-            }),
-        }
-    }
-
-    fn handle(
-        &mut self,
-        _: &HandleTarget,
-        _: native::HandleCarrier,
-        _: HandlePresence,
-        _: (),
-    ) -> Self::Output {
-        Ok(1)
-    }
-
-    fn scalar_option(&mut self, _: Primitive) -> Self::Output {
-        Err(Error::UnsupportedTarget {
-            target: "python",
-            shape: "unsupported callback method parameter",
-        })
-    }
-
-    fn direct_vector(
-        &mut self,
-        _: &DirectVectorElementType,
-        _: native::BufferShape,
-        _: (),
-    ) -> Self::Output {
-        Ok(1)
-    }
-
-    fn custom(
-        &mut self,
-        _: CustomTypeId,
-        representation: &'plan ParamPlan<Native, OutOfRust>,
-    ) -> Self::Output {
-        representation.render_with(self)
-    }
-}
-
-struct MethodParamValue<'render> {
-    name: Identifier,
-    object: Identifier,
-    c_types: Vec<c::Type>,
-    bridge: &'render PythonCExtBridgeContract,
-    context: &'render RenderContext<'render, Native>,
-}
-
-impl<'plan, 'render> ParamPlanRender<'plan, Native, OutOfRust> for MethodParamValue<'render> {
-    type Output = Result<MethodParam>;
-
-    fn direct(&mut self, ty: &DirectValueType, _: ()) -> Self::Output {
-        MethodParam::direct(
-            self.name.clone(),
-            self.object.clone(),
-            ty,
-            &self.c_types,
-            self.bridge,
-            self.context,
-        )
-    }
-
-    fn encoded(
-        &mut self,
-        _: &TypeRef,
-        codec: &ReadPlan,
-        shape: native::BufferShape,
-        _: (),
-    ) -> Self::Output {
-        match shape {
-            native::BufferShape::Span => {
-                MethodParam::encoded(self.name.clone(), self.object.clone(), codec, &self.c_types)
-            }
-            _ => Err(Error::UnsupportedTarget {
-                target: "python",
-                shape: "unsupported callback method encoded parameter",
-            }),
-        }
-    }
-
-    fn handle(
-        &mut self,
-        target: &HandleTarget,
-        carrier: native::HandleCarrier,
-        _: HandlePresence,
-        _: (),
-    ) -> Self::Output {
-        let (HandleTarget::Class(class), [ty]) = (target, self.c_types.as_slice()) else {
-            return Err(Error::UnsupportedTarget {
-                target: "python",
-                shape: "callback class parameter ABI mismatch",
-            });
-        };
-        let declaration = self.context.class(*class).ok_or(Error::UnsupportedTarget {
-            target: "python",
-            shape: "callback class without declaration",
-        })?;
-        let symbols = class::Symbols::new(declaration)?;
-        let release =
-            self.bridge
-                .loaded_function(declaration.release())
-                .ok_or(Error::UnsupportedTarget {
-                    target: "python",
-                    shape: "callback class release without C bridge symbol",
-                })?;
-        let name = self.name.clone();
-        Ok(MethodParam {
-            class_release: Some(release.storage_name().clone()),
-            declarations: vec![TypeFragment::declaration(ty, name.as_str())?],
-            expression: c::Expression::call(
-                symbols.boxer()?,
-                c::ArgumentList::from_iter([c::Expression::identifier(name.clone())]),
-            ),
-            name,
-            object: self.object.clone(),
-            marshaling: Marshaling::direct(Some(primitive::Runtime::native_handle(carrier)?)),
-        })
-    }
-
-    fn scalar_option(&mut self, _: Primitive) -> Self::Output {
-        Err(Error::UnsupportedTarget {
-            target: "python",
-            shape: "unknown callback method parameter",
-        })
-    }
-
-    fn direct_vector(
-        &mut self,
-        element: &DirectVectorElementType,
-        _: native::BufferShape,
-        _: (),
-    ) -> Self::Output {
-        MethodParam::direct_vector_param(
-            self.name.clone(),
-            self.object.clone(),
-            element,
-            &self.c_types,
-            self.bridge,
-            self.context,
-        )
-    }
-
-    fn custom(
-        &mut self,
-        _: CustomTypeId,
-        representation: &'plan ParamPlan<Native, OutOfRust>,
-    ) -> Self::Output {
-        representation.render_with(self)
-    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

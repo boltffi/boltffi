@@ -1,7 +1,6 @@
 use boltffi_binding::{
-    CallbackId, CustomTypeId, DirectValueType, DirectVectorElementType, EnumId, HandlePresence,
-    HandleTarget, IncomingParam, IntoRust, Native, ParamDecl, ParamPlan, ParamPlanRender,
-    Primitive, Receive, RecordId, TypeRef, WritePlan, native,
+    CallbackId, Closure, Crossing, DirectValueType, EnumId, HandlePresence, HandleTarget, Native,
+    Param, Receive, RecordId, native,
 };
 
 use crate::{
@@ -38,22 +37,23 @@ impl Conversion {
     pub fn from_parameter(
         owner: &str,
         index: usize,
-        parameter: &ParamDecl<Native, IntoRust>,
+        parameter: &Param<Native>,
         c_parameters: &[c::Parameter],
         bridge: &PythonCExtBridgeContract,
         context: &RenderContext<Native>,
     ) -> Result<Self> {
         let name = Identifier::escape(Name::new(parameter.name()).function_text()?)?;
-        match parameter.payload() {
-            IncomingParam::Value(plan) => plan.render_with(&mut ParameterConversion {
+        match parameter.crossing() {
+            Crossing::Closure(closure) => {
+                Self::from_closure(owner, index, name, closure, c_parameters, bridge, context)
+            }
+            crossing => ParameterConversion {
                 index,
                 name,
                 bridge,
                 context,
-            }),
-            IncomingParam::Closure(closure) => {
-                Self::from_closure(owner, index, name, closure, c_parameters, bridge, context)
             }
+            .crossing(crossing, parameter.receive()),
         }
     }
 
@@ -405,7 +405,7 @@ impl Conversion {
         owner: &str,
         index: usize,
         name: Identifier,
-        closure: &boltffi_binding::ClosureParameter<Native, IntoRust>,
+        closure: &Closure<Native>,
         c_parameters: &[c::Parameter],
         bridge: &PythonCExtBridgeContract,
         context: &RenderContext<Native>,
@@ -587,93 +587,72 @@ impl<'render> ParameterConversion<'render> {
     }
 }
 
-impl<'plan, 'render> ParamPlanRender<'plan, Native, IntoRust> for ParameterConversion<'render> {
-    type Output = Result<Conversion>;
-
-    fn direct(&mut self, ty: &DirectValueType, receive: Receive) -> Self::Output {
-        self.direct_type(ty, receive)
-    }
-
-    fn encoded(
-        &mut self,
-        _: &TypeRef,
-        codec: &WritePlan,
-        shape: native::BufferShape,
-        receive: Receive,
-    ) -> Self::Output {
-        match shape {
-            native::BufferShape::Span | native::BufferShape::Writeback => {
-                let native = native_codec::NativeCodec::from_node(codec.root(), self.context)?;
-                Conversion::encoded(
-                    self.index,
-                    self.name.clone(),
-                    receive,
-                    match (native, EncodedCrossing::of(codec.root()), receive) {
-                        (Some(native), _, Receive::ByValue | Receive::ByRef) => {
-                            BufferedArgument::Native(native)
-                        }
-                        (_, EncodedCrossing::Utf8Text, Receive::ByValue | Receive::ByRef) => {
-                            BufferedArgument::Utf8Text
-                        }
-                        (_, EncodedCrossing::Bytes, Receive::ByValue | Receive::ByRef) => {
-                            BufferedArgument::Bytes
-                        }
-                        _ => BufferedArgument::RawWire,
-                    },
-                )
-                .and_then(|conversion| Ok(conversion.with_slots(Slots::from_shape(shape)?)))
+impl<'render> ParameterConversion<'render> {
+    fn crossing(&self, crossing: &Crossing<Native>, receive: Receive) -> Result<Conversion> {
+        match crossing {
+            Crossing::Direct(ty) => self.direct_type(ty, receive),
+            Crossing::Encoded(encoded) => {
+                let shape = encoded.shape();
+                match shape {
+                    native::BufferShape::Span | native::BufferShape::Writeback => {
+                        let codec = encoded.write();
+                        let native =
+                            native_codec::NativeCodec::from_node(codec.root(), self.context)?;
+                        Conversion::encoded(
+                            self.index,
+                            self.name.clone(),
+                            receive,
+                            match (native, EncodedCrossing::of(codec.root()), receive) {
+                                (Some(native), _, Receive::ByValue | Receive::ByRef) => {
+                                    BufferedArgument::Native(native)
+                                }
+                                (
+                                    _,
+                                    EncodedCrossing::Utf8Text,
+                                    Receive::ByValue | Receive::ByRef,
+                                ) => BufferedArgument::Utf8Text,
+                                (_, EncodedCrossing::Bytes, Receive::ByValue | Receive::ByRef) => {
+                                    BufferedArgument::Bytes
+                                }
+                                _ => BufferedArgument::RawWire,
+                            },
+                        )
+                        .and_then(|conversion| Ok(conversion.with_slots(Slots::from_shape(shape)?)))
+                    }
+                    _ => Err(Error::UnsupportedTarget {
+                        target: "python",
+                        shape: "unsupported encoded parameter",
+                    }),
+                }
             }
-            _ => Err(Error::UnsupportedTarget {
+            Crossing::Handle {
+                target,
+                carrier,
+                presence,
+            } => self.handle_type(target, *carrier, *presence, receive),
+            Crossing::ScalarOption { primitive, .. } => Conversion::from_direct_slot_with_passing(
+                self.index,
+                self.name.clone(),
+                direct::NativeSlot::from_option(*primitive)?,
+                DirectPassing::Value,
+            ),
+            Crossing::DirectVec { element, shape } => Conversion::encoded(
+                self.index,
+                self.name.clone(),
+                receive,
+                BufferedArgument::DirectVector(direct_vector::Element::from_element(
+                    element,
+                    self.bridge,
+                    self.context,
+                )?),
+            )
+            .and_then(|conversion| Ok(conversion.with_slots(Slots::from_shape(*shape)?))),
+            Crossing::Closure(_) => Err(Error::UnsupportedTarget {
                 target: "python",
-                shape: "unsupported encoded parameter",
+                shape: "unsupported closure parameter",
             }),
+            Crossing::Custom { representation, .. } => self.crossing(representation, receive),
         }
-    }
-
-    fn handle(
-        &mut self,
-        target: &HandleTarget,
-        carrier: native::HandleCarrier,
-        presence: HandlePresence,
-        receive: Receive,
-    ) -> Self::Output {
-        self.handle_type(target, carrier, presence, receive)
-    }
-
-    fn scalar_option(&mut self, primitive: Primitive) -> Self::Output {
-        Conversion::from_direct_slot_with_passing(
-            self.index,
-            self.name.clone(),
-            direct::NativeSlot::from_option(primitive)?,
-            DirectPassing::Value,
-        )
-    }
-
-    fn direct_vector(
-        &mut self,
-        element: &DirectVectorElementType,
-        shape: native::BufferShape,
-        receive: Receive,
-    ) -> Self::Output {
-        Conversion::encoded(
-            self.index,
-            self.name.clone(),
-            receive,
-            BufferedArgument::DirectVector(direct_vector::Element::from_element(
-                element,
-                self.bridge,
-                self.context,
-            )?),
-        )
-        .and_then(|conversion| Ok(conversion.with_slots(Slots::from_shape(shape)?)))
-    }
-
-    fn custom(
-        &mut self,
-        _: CustomTypeId,
-        representation: &'plan ParamPlan<Native, IntoRust>,
-    ) -> Self::Output {
-        representation.render_with(self)
     }
 }
 

@@ -19,9 +19,9 @@
 //!         │
 //!         │  macros and backends consume the binding facts
 //!         ▼
-//!   Rust glue + serialized metadata in the user's .rlib
+//!   Rust glue + serialized source fragments in the user's .rlib
 //!         │
-//!         │  boltffi_bindgen reads the metadata back into Bindings
+//!         │  boltffi_bindgen aggregates the fragments and lowers them again
 //!         ▼
 //!   per-language source                   ← Swift, Kotlin, Python, C, …
 //! ```
@@ -44,9 +44,9 @@
 //!   `boltffi_macros` invokes [`lower`] while expanding the user's
 //!   crate.
 //! - [`ir`] is the data-only surface every downstream consumer
-//!   imports. `boltffi_bindgen` reconstructs a [`Bindings<S>`] from
-//!   the serialized metadata embedded in the user's compiled
-//!   artifact and reads it through the [`ir`] types.
+//!   imports. `boltffi_bindgen` lowers the source fragments embedded in
+//!   the user's compiled artifact and reads the result through the
+//!   [`ir`] types.
 //! - A record crosses the way rustc compiled it. Lowering reads that
 //!   decision, and a direct record's layout, from
 //!   [`boltffi_ast::RecordDef::compiled`]; it applies no layout rule of
@@ -65,7 +65,6 @@
 pub mod ir;
 mod lower;
 
-pub use ir::ErrorChannel;
 pub use ir::*;
 pub use lower::{
     DeclarationFamily, DeclarationMap, LowerError, LowerErrorKind, LoweredBindings,

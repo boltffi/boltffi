@@ -10,12 +10,9 @@ use boltffi_scan::SlotSource;
 use proc_macro2::{Group, Ident, Span, TokenStream, TokenTree};
 use quote::{ToTokens, format_ident, quote, quote_spanned};
 
-use crate::capture::{self, Capture, Fragments};
+use crate::capture::{self, Fragments};
 use crate::expansion::{
-    contract::Expansion,
-    error::Error,
-    expander::{ExpandedSurface, Expander},
-    location,
+    contract::Expansion, error::Error, expander::Expander, location, wrapper::target::Target,
 };
 
 pub static NUMBERING: AtomicUsize = AtomicUsize::new(0);
@@ -59,15 +56,6 @@ impl Kind {
         ]
         .into_iter()
         .find(|kind| kind.keyword() == keyword)
-    }
-
-    pub fn capture(self, attribute: &TokenStream) -> Capture {
-        match self {
-            Self::Export => Capture::Class(attribute.clone()),
-            Self::DataImpl => Capture::Methods,
-            Self::ExportMethods => Capture::ClassMethods,
-            _ => Capture::Item,
-        }
     }
 
     const fn methods_target(self) -> Option<MethodsTarget> {
@@ -175,8 +163,7 @@ pub fn fragments(
         }
         _ => {
             let parsed = syn::parse2::<syn::Item>(item.clone()).map_err(prefixed)?;
-            capture::fragments(&parsed, &kind.capture(attribute), kind == Kind::Error)
-                .map_err(|error| refusal(&error))
+            capture::fragments(&parsed, kind, attribute).map_err(|error| refusal(&error))
         }
     }
 }
@@ -535,7 +522,7 @@ fn one_module_deeper(tokens: TokenStream) -> TokenStream {
         .collect()
 }
 
-fn render_surface<S: ExpandedSurface>(
+fn render_surface<S: Target>(
     kind: Kind,
     contract: &SourceContract,
     selected: &[String],

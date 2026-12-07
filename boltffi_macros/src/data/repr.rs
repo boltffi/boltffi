@@ -2,7 +2,7 @@ use proc_macro2::TokenStream;
 use quote::quote;
 use syn::{Attribute, Item, ItemEnum, ItemStruct};
 
-pub(crate) fn materialize(item: proc_macro::TokenStream) -> proc_macro::TokenStream {
+pub fn materialize(item: proc_macro::TokenStream) -> proc_macro::TokenStream {
     materialize_tokens(item.into()).into()
 }
 

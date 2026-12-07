@@ -1,28 +1,3 @@
-//! Async protocol lowering.
-//!
-//! Async callables describe the same eventual value as their sync
-//! peers (the [`CallableDecl`]'s `returns` and `error` are what
-//! `complete_*` yields once the operation is ready). The async-ness
-//! lives entirely on the [`ExecutionDecl::Asynchronous`] axis, which
-//! carries the surface's chosen [`Surface::AsyncProtocol`] value with
-//! the lifecycle symbols foreign code drives.
-//!
-//! Both supported surfaces ship the `PollHandle` protocol today. The
-//! other native variants ([`native::AsyncProtocol::NativeFuture`],
-//! [`native::AsyncProtocol::Continuation`]) live in the IR for future
-//! use but the lowering pass never produces them.
-//!
-//! The protocol's symbol names are derived from the start callable's
-//! own symbol so every async operation's symbols group together when
-//! grepped: a method `compute` on `demo::Engine` adds
-//! `boltffi_async_method_data_demo_engine_compute_poll`, and so on.
-//!
-//! [`CallableDecl`]: crate::CallableDecl
-//! [`ExecutionDecl::Asynchronous`]: crate::ExecutionDecl::Asynchronous
-//! [`Surface::AsyncProtocol`]: crate::Surface::AsyncProtocol
-//! [`native::AsyncProtocol::NativeFuture`]: crate::native::AsyncProtocol::NativeFuture
-//! [`native::AsyncProtocol::Continuation`]: crate::native::AsyncProtocol::Continuation
-
 use crate::{Native, NativeSymbol, Surface, Wasm32, native, wasm32};
 
 use super::LowerError;

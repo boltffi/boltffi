@@ -2,7 +2,7 @@
 //!
 //! Records, enums, and classes can promote static `Self`-returning methods to
 //! [`InitializerDecl<S>`]. Records, enums, and classes keep every other
-//! method as a [`ExportedMethodDecl<S, NativeSymbol>`]. The callable body is
+//! method as a [`MethodDecl<S, NativeSymbol>`]. The callable body is
 //! lowered by [`super::callable`]; this module owns the initializer
 //! discriminator, target symbol allocation, and owner-specific constructed
 //! type recorded on an initializer.
@@ -12,8 +12,8 @@ use boltffi_ast::{
 };
 
 use crate::{
-    CanonicalName, ExecutionDecl, ExportedMethodDecl, ImportedMethodDecl, InitializerDecl,
-    InitializerId, MethodId, NativeSymbol, ReturnTypeRef, TypeRef,
+    CanonicalName, InitializerDecl, InitializerId, MethodDecl, MethodId, NativeSymbol,
+    ReturnTypeRef, TypeRef,
 };
 
 use super::{
@@ -57,7 +57,7 @@ pub fn lower_record_methods<S: SurfaceLower>(
     ids: &DeclarationIds,
     allocator: &mut SymbolAllocator,
     record: &RecordDef,
-) -> Result<Vec<ExportedMethodDecl<S, NativeSymbol>>, LowerError> {
+) -> Result<Vec<MethodDecl<S, NativeSymbol>>, LowerError> {
     let owner = callable::CallableOwner::Record(record);
     record
         .methods
@@ -102,7 +102,7 @@ pub fn lower_enum_methods<S: SurfaceLower>(
     ids: &DeclarationIds,
     allocator: &mut SymbolAllocator,
     enumeration: &EnumDef,
-) -> Result<Vec<ExportedMethodDecl<S, NativeSymbol>>, LowerError> {
+) -> Result<Vec<MethodDecl<S, NativeSymbol>>, LowerError> {
     let owner = callable::CallableOwner::Enum(enumeration);
     enumeration
         .methods
@@ -154,7 +154,7 @@ pub fn lower_class_methods<S: SurfaceLower>(
     ids: &DeclarationIds,
     allocator: &mut SymbolAllocator,
     class: &ClassDef,
-) -> Result<Vec<ExportedMethodDecl<S, NativeSymbol>>, LowerError> {
+) -> Result<Vec<MethodDecl<S, NativeSymbol>>, LowerError> {
     let owner = callable::CallableOwner::Class(class);
     class
         .methods
@@ -252,7 +252,7 @@ fn lower_method<S: SurfaceLower>(
     owner: callable::CallableOwner,
     method: &MethodDef,
     id: MethodId,
-) -> Result<ExportedMethodDecl<S, NativeSymbol>, LowerError> {
+) -> Result<MethodDecl<S, NativeSymbol>, LowerError> {
     let symbol = allocator.mint_method(symbol_owner(owner, method), &method.name)?;
     let callable_decl = callable::lower_exported_method::<S>(
         index,
@@ -263,7 +263,7 @@ fn lower_method<S: SurfaceLower>(
         symbol.name().as_str(),
     )
     .map_err(|error| error.in_member(method.name.spelling()))?;
-    Ok(ExportedMethodDecl::new(
+    Ok(MethodDecl::new(
         id,
         CanonicalName::from(&method.name),
         metadata::decl_meta(method.doc.as_ref(), method.deprecated.as_ref()),
@@ -293,7 +293,7 @@ pub fn lower_callback_methods<S: SurfaceLower, T, F>(
     allocator: &mut SymbolAllocator,
     source_trait: &TraitDef,
     mut surface_for: F,
-) -> Result<Vec<ImportedMethodDecl<S, T>>, LowerError>
+) -> Result<Vec<MethodDecl<S, T>>, LowerError>
 where
     F: FnMut(
         &mut SymbolAllocator,
@@ -321,7 +321,7 @@ where
                 surface.execution,
             )
             .map_err(in_method)?;
-            Ok(ImportedMethodDecl::new(
+            Ok(MethodDecl::new(
                 MethodId::from_raw(method_index as u32),
                 CanonicalName::from(&method.name),
                 metadata::decl_meta(method.doc.as_ref(), method.deprecated.as_ref()),
@@ -334,11 +334,11 @@ where
 
 pub struct CallbackMethodSurface<S: SurfaceLower, T> {
     target: T,
-    execution: ExecutionDecl<S>,
+    execution: Option<S::AsyncProtocol>,
 }
 
 impl<S: SurfaceLower, T> CallbackMethodSurface<S, T> {
-    pub fn new(target: T, execution: ExecutionDecl<S>) -> Self {
+    pub fn new(target: T, execution: Option<S::AsyncProtocol>) -> Self {
         Self { target, execution }
     }
 }

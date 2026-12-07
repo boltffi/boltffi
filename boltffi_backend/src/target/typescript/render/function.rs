@@ -1,11 +1,9 @@
 use askama::Template as AskamaTemplate;
 use boltffi_binding::{
-    CallbackId, CanonicalName, ClassId, CustomTypeId, DefaultValue, DirectValueType,
-    DirectVectorElementType, EnumDecl, EnumId, ErrorChannel, ExecutionDecl, ExportedCallable,
-    ExportedMethodDecl, FunctionDecl, HandlePresence, HandleTarget, IncomingParam, InitializerDecl,
-    IntoRust, NativeSymbol, OutOfRust, ParamDecl, ParamPlan, ParamPlanRender, Primitive, Receive,
-    RecordDecl, RecordId, ReturnPlan, ReturnPlanRender, TypeRef, Wasm32, WasmIncomingClosure,
-    wasm32,
+    CallbackId, CanonicalName, ClassId, Closure, ClosureRegistration, Crossing, DefaultValue,
+    DirectValueType, DirectVectorElementType, Encoded, EnumDecl, EnumId, FunctionDecl,
+    HandlePresence, HandleTarget, InitializerDecl, MethodDecl, NativeSymbol, Param, Primitive,
+    Receive, RecordDecl, RecordId, Signature, TypeRef, Wasm32, wasm32,
 };
 
 use crate::core::{CoverageMode, Diagnostic, Emitted, Error, RenderContext, Result};
@@ -170,15 +168,6 @@ enum Exception {
     Typed(TypeName),
 }
 
-struct ParameterRenderer<'context> {
-    name: Identifier,
-    context: &'context RenderContext<'context, Wasm32>,
-}
-
-struct ReturnRenderer<'context> {
-    context: &'context RenderContext<'context, Wasm32>,
-}
-
 struct CallReceiver {
     parameter: Option<Parameter>,
     setup: Vec<Statement>,
@@ -255,7 +244,7 @@ impl Function {
     pub fn record_methods(
         owner: RecordId,
         initializers: &[InitializerDecl<Wasm32>],
-        methods: &[ExportedMethodDecl<Wasm32, NativeSymbol>],
+        methods: &[MethodDecl<Wasm32, NativeSymbol>],
         context: &RenderContext<Wasm32>,
     ) -> Result<(Vec<MethodDeclaration>, Vec<Diagnostic>)> {
         Self::owned_methods(ReceiverOwner::Record(owner), initializers, methods, context)
@@ -264,7 +253,7 @@ impl Function {
     pub fn c_style_enum_methods(
         owner: EnumId,
         initializers: &[InitializerDecl<Wasm32>],
-        methods: &[ExportedMethodDecl<Wasm32, NativeSymbol>],
+        methods: &[MethodDecl<Wasm32, NativeSymbol>],
         context: &RenderContext<Wasm32>,
     ) -> Result<(Vec<MethodDeclaration>, Vec<Diagnostic>)> {
         Self::owned_methods(
@@ -278,7 +267,7 @@ impl Function {
     pub fn data_enum_methods(
         owner: EnumId,
         initializers: &[InitializerDecl<Wasm32>],
-        methods: &[ExportedMethodDecl<Wasm32, NativeSymbol>],
+        methods: &[MethodDecl<Wasm32, NativeSymbol>],
         context: &RenderContext<Wasm32>,
     ) -> Result<(Vec<MethodDeclaration>, Vec<Diagnostic>)> {
         Self::owned_methods(
@@ -304,7 +293,7 @@ impl Function {
     }
 
     pub fn from_class_method(
-        method: &ExportedMethodDecl<Wasm32, NativeSymbol>,
+        method: &MethodDecl<Wasm32, NativeSymbol>,
         class: &TypeName,
         context: &RenderContext<Wasm32>,
     ) -> Result<Self> {
@@ -369,7 +358,7 @@ impl Function {
     pub fn constant_accessor(
         name: &boltffi_binding::CanonicalName,
         symbol: &NativeSymbol,
-        callable: &ExportedCallable<Wasm32>,
+        callable: &Signature<Wasm32>,
         context: &RenderContext<Wasm32>,
     ) -> Result<Self> {
         Self::from_callable(name, symbol.name().as_str(), callable, None, context)
@@ -410,7 +399,7 @@ impl Function {
     }
 
     fn from_record_method(
-        method: &ExportedMethodDecl<Wasm32, NativeSymbol>,
+        method: &MethodDecl<Wasm32, NativeSymbol>,
         owner: RecordId,
         context: &RenderContext<Wasm32>,
     ) -> Result<Self> {
@@ -428,7 +417,7 @@ impl Function {
     }
 
     fn from_enum_method(
-        method: &ExportedMethodDecl<Wasm32, NativeSymbol>,
+        method: &MethodDecl<Wasm32, NativeSymbol>,
         owner: ReceiverOwner,
         context: &RenderContext<Wasm32>,
     ) -> Result<Self> {
@@ -487,7 +476,7 @@ impl Function {
     fn owned_methods(
         owner: ReceiverOwner,
         initializers: &[InitializerDecl<Wasm32>],
-        methods: &[ExportedMethodDecl<Wasm32, NativeSymbol>],
+        methods: &[MethodDecl<Wasm32, NativeSymbol>],
         context: &RenderContext<Wasm32>,
     ) -> Result<(Vec<MethodDeclaration>, Vec<Diagnostic>)> {
         initializers
@@ -570,7 +559,7 @@ impl Function {
     fn from_callable(
         name: &boltffi_binding::CanonicalName,
         symbol: &str,
-        callable: &ExportedCallable<Wasm32>,
+        callable: &Signature<Wasm32>,
         receiver: Option<CallReceiver>,
         context: &RenderContext<Wasm32>,
     ) -> Result<Self> {
@@ -587,12 +576,12 @@ impl Function {
     fn from_callable_with_failure(
         name: &boltffi_binding::CanonicalName,
         symbol: &str,
-        callable: &ExportedCallable<Wasm32>,
+        callable: &Signature<Wasm32>,
         receiver: Option<CallReceiver>,
         failure_policy: FailurePolicy,
         context: &RenderContext<Wasm32>,
     ) -> Result<Self> {
-        let failure = Failure::new(callable.error().channel(), failure_policy, context)?;
+        let failure = Failure::new(callable.error(), failure_policy, context)?;
         let parameters = receiver
             .as_ref()
             .and_then(|receiver| receiver.parameter.clone())
@@ -605,10 +594,7 @@ impl Function {
                     .map(|parameter| Parameter::from_declaration(parameter, context)),
             )
             .collect::<Result<Vec<_>>>()?;
-        let returns = callable
-            .returns()
-            .plan()
-            .render_with(&mut ReturnRenderer { context })?;
+        let returns = Return::from_crossing(callable.returns(), context)?;
         let arguments = receiver
             .iter()
             .flat_map(|receiver| receiver.arguments.iter().cloned())
@@ -631,7 +617,7 @@ impl Function {
             false => Identifier::known("options"),
         };
         let (pre_setup, call, asynchronous, async_options) = match callable.execution() {
-            ExecutionDecl::Synchronous(_) => {
+            None => {
                 let area = failure.return_area(&returns);
                 let arguments = area
                     .iter()
@@ -652,7 +638,7 @@ impl Function {
                 };
                 (Vec::new(), call, false, None)
             }
-            ExecutionDecl::Asynchronous(protocol) => {
+            Some(protocol) => {
                 if receiver
                     .as_ref()
                     .is_some_and(|receiver| receiver.mutation.is_some())
@@ -850,19 +836,18 @@ impl ReceiverMutation {
 
 impl Failure {
     fn new(
-        channel: ErrorChannel<'_, Wasm32, boltffi_binding::OutOfRust>,
+        error: Option<&Encoded<Wasm32>>,
         policy: FailurePolicy,
         context: &RenderContext<Wasm32>,
     ) -> Result<Self> {
-        match channel {
-            ErrorChannel::None => Ok(Self::None),
-            ErrorChannel::Encoded {
-                ty,
-                codec,
-                shape: wasm32::BufferShape::Buffer,
-            } => {
+        match error {
+            None => Ok(Self::None),
+            Some(error) if error.shape() == wasm32::BufferShape::Buffer => {
+                let ty = error.ty();
                 let reader = Identifier::known("__boltffiErrorReader");
-                let decode = codec.render_with(&mut Reader::new(reader.clone(), context))?;
+                let decode = error
+                    .read()
+                    .render_with(&mut Reader::new(reader.clone(), context))?;
                 let value = match decode.kind() {
                     Some(ReadKind::String) => FailureValue::String,
                     Some(ReadKind::Utf8String) => FailureValue::Utf8String,
@@ -911,7 +896,7 @@ impl Failure {
                 };
                 Ok(Self::Encoded { value, action })
             }
-            ErrorChannel::Encoded { .. } => Err(Function::unsupported("encoded error placement")),
+            Some(_) => Err(Function::unsupported("encoded error placement")),
         }
     }
 
@@ -1016,30 +1001,24 @@ impl FailureValue {
 
 impl Parameter {
     fn from_declaration(
-        parameter: &ParamDecl<Wasm32, IntoRust>,
+        parameter: &Param<Wasm32>,
         context: &RenderContext<Wasm32>,
     ) -> Result<Self> {
         let name = Name::new(parameter.name()).identifier()?;
-        let mut rendered = match parameter.payload() {
-            IncomingParam::Value(plan) => {
-                plan.render_with(&mut ParameterRenderer { name, context })?
-            }
-            IncomingParam::Closure(closure) => Self::closure(name, closure, context)?,
+        let mut rendered = match parameter.crossing().as_closure() {
+            Some(closure) => Self::closure(name, closure, context)?,
+            None => Self::crossing(name, parameter.crossing(), parameter.receive(), context)?,
         };
         if let Some(value) = parameter.meta().default() {
-            rendered.default = Some(match parameter.payload() {
-                IncomingParam::Value(plan) => {
-                    let ty = plan.value_type().ok_or_else(|| {
+            rendered.default = Some(match parameter.crossing().as_closure() {
+                None => {
+                    let ty = parameter.crossing().value_type().ok_or_else(|| {
                         Function::unsupported("default value for this parameter type")
                     })?;
                     DefaultExpression::render(&ty, value, context)?
                 }
-                IncomingParam::Closure(_) if matches!(value, DefaultValue::Null) => {
-                    Expression::null()
-                }
-                IncomingParam::Closure(_) => {
-                    return Err(Function::unsupported("non-null closure default"));
-                }
+                Some(_) if matches!(value, DefaultValue::Null) => Expression::null(),
+                Some(_) => return Err(Function::unsupported("non-null closure default")),
             });
         }
         Ok(rendered)
@@ -1054,12 +1033,14 @@ impl Parameter {
 
     fn closure(
         name: Identifier,
-        closure: &boltffi_binding::ClosureParameter<Wasm32, IntoRust>,
+        closure: &Closure<Wasm32>,
         context: &RenderContext<Wasm32>,
     ) -> Result<Self> {
-        let adapter =
-            ClosureAdapter::from_closure(WasmIncomingClosure::Parameter(closure), context)?
-                .ok_or_else(|| Function::unsupported("closure parameter"))?;
+        let ClosureRegistration::Incoming(registration) = closure.registration() else {
+            return Err(Function::unsupported("closure parameter"));
+        };
+        let adapter = ClosureAdapter::from_parts(closure.invoke(), registration, context)?
+            .ok_or_else(|| Function::unsupported("closure parameter"))?;
         let handle = Identifier::parse(format!("__boltffi_{name}_handle"))?;
         Ok(Self {
             default: None,
@@ -1890,123 +1871,129 @@ impl ReturnedBuffer {
     }
 }
 
-impl<'plan> ParamPlanRender<'plan, Wasm32, IntoRust> for ParameterRenderer<'_> {
-    type Output = Result<Parameter>;
-
-    fn direct(&mut self, ty: &'plan DirectValueType, receive: Receive) -> Self::Output {
-        match ty {
-            DirectValueType::Primitive(primitive) => {
-                Parameter::direct(self.name.clone(), *primitive)
-            }
-            DirectValueType::Enum(id) => {
-                Parameter::direct_enum(self.name.clone(), *id, self.context)
-            }
-            DirectValueType::Record(id) => {
-                Parameter::direct_record(self.name.clone(), *id, receive, self.context)
-            }
-        }
-    }
-
-    fn encoded(
-        &mut self,
-        ty: &'plan TypeRef,
-        codec: &'plan boltffi_binding::WritePlan,
-        shape: wasm32::BufferShape,
+impl Parameter {
+    fn crossing(
+        name: Identifier,
+        crossing: &Crossing<Wasm32>,
         receive: Receive,
-    ) -> Self::Output {
-        if matches!(receive, Receive::ByMutRef) {
-            return Err(Function::unsupported("mutable encoded parameter"));
-        }
-        match shape {
-            wasm32::BufferShape::Span => {
-                Parameter::encoded(self.name.clone(), ty, codec, self.context)
+        context: &RenderContext<Wasm32>,
+    ) -> Result<Self> {
+        match crossing {
+            Crossing::Direct(ty) => match ty {
+                DirectValueType::Primitive(primitive) => Self::direct(name, *primitive),
+                DirectValueType::Enum(id) => Self::direct_enum(name, *id, context),
+                DirectValueType::Record(id) => Self::direct_record(name, *id, receive, context),
+            },
+            Crossing::Encoded(encoded) => {
+                if matches!(receive, Receive::ByMutRef) {
+                    return Err(Function::unsupported("mutable encoded parameter"));
+                }
+                match encoded.shape() {
+                    wasm32::BufferShape::Span => {
+                        Self::encoded(name, encoded.ty(), encoded.write(), context)
+                    }
+                    wasm32::BufferShape::Writeback => {
+                        Err(Function::unsupported("mutable encoded parameter"))
+                    }
+                    wasm32::BufferShape::Buffer => Err(Function::unsupported(
+                        "returned buffer as an encoded parameter",
+                    )),
+                    _ => Err(Function::unsupported("unknown encoded parameter shape")),
+                }
             }
-            wasm32::BufferShape::Writeback => {
-                Err(Function::unsupported("mutable encoded parameter"))
+            Crossing::Handle {
+                target,
+                carrier,
+                presence,
+            } => {
+                if !matches!(carrier, wasm32::HandleCarrier::U32) {
+                    return Err(Function::unsupported("unknown handle carrier"));
+                }
+                match target {
+                    HandleTarget::Class(id) => {
+                        Self::class_handle(name, *id, *presence, receive, context)
+                    }
+                    HandleTarget::Callback(id) => {
+                        Self::callback_handle(name, *id, *presence, context)
+                    }
+                    _ => Err(Function::unsupported("handle parameter")),
+                }
             }
-            wasm32::BufferShape::Buffer => Err(Function::unsupported(
-                "returned buffer as an encoded parameter",
-            )),
-            _ => Err(Function::unsupported("unknown encoded parameter shape")),
-        }
-    }
-
-    fn handle(
-        &mut self,
-        target: &'plan HandleTarget,
-        carrier: wasm32::HandleCarrier,
-        presence: HandlePresence,
-        receive: Receive,
-    ) -> Self::Output {
-        if !matches!(carrier, wasm32::HandleCarrier::U32) {
-            return Err(Function::unsupported("unknown handle carrier"));
-        }
-        match target {
-            HandleTarget::Class(id) => {
-                Parameter::class_handle(self.name.clone(), *id, presence, receive, self.context)
+            Crossing::ScalarOption { primitive, .. } => Self::scalar_option(name, *primitive),
+            Crossing::DirectVec { element, .. } => {
+                Self::direct_vector(name, element, receive, context)
             }
-            HandleTarget::Callback(id) => {
-                Parameter::callback_handle(self.name.clone(), *id, presence, self.context)
+            Crossing::Custom { id, representation } => {
+                let parameter = Self::crossing(name, representation, receive, context)?;
+                Ok(Self {
+                    ty: Type::from_ref(&TypeRef::Custom(*id), context)?,
+                    ..parameter
+                })
             }
-            _ => Err(Function::unsupported("handle parameter")),
+            Crossing::Closure(_) => Err(Function::unsupported("closure parameter")),
         }
-    }
-
-    fn scalar_option(&mut self, primitive: Primitive) -> Self::Output {
-        Parameter::scalar_option(self.name.clone(), primitive)
-    }
-
-    fn direct_vector(
-        &mut self,
-        element: &'plan DirectVectorElementType,
-        _: wasm32::BufferShape,
-        receive: Receive,
-    ) -> Self::Output {
-        Parameter::direct_vector(self.name.clone(), element, receive, self.context)
-    }
-
-    fn custom(
-        &mut self,
-        id: CustomTypeId,
-        representation: &'plan ParamPlan<Wasm32, IntoRust>,
-    ) -> Self::Output {
-        let parameter = representation.render_with(self)?;
-        Ok(Parameter {
-            ty: Type::from_ref(&TypeRef::Custom(id), self.context)?,
-            ..parameter
-        })
     }
 }
 
-impl<'plan> ReturnPlanRender<'plan, Wasm32, boltffi_binding::OutOfRust> for ReturnRenderer<'_> {
-    type Output = Result<Return>;
-
-    fn void(&mut self) -> Self::Output {
-        Ok(Return::new(TypeName::void(), ReturnConversion::Void))
+impl Return {
+    fn from_crossing(
+        crossing: Option<&Crossing<Wasm32>>,
+        context: &RenderContext<Wasm32>,
+    ) -> Result<Self> {
+        let Some(crossing) = crossing else {
+            return Ok(Self::new(TypeName::void(), ReturnConversion::Void));
+        };
+        match crossing {
+            Crossing::Direct(ty) => Self::direct(ty, context),
+            Crossing::Encoded(encoded) => Self::encoded(encoded, context),
+            Crossing::Handle {
+                target,
+                carrier,
+                presence,
+            } => Self::from_handle(target, *carrier, *presence, context),
+            Crossing::ScalarOption {
+                primitive,
+                enumeration,
+            } => Self::scalar_option(*primitive, *enumeration, context),
+            Crossing::DirectVec { element, .. } => {
+                let vector = DirectVector::new(element, Receive::ByValue, context)?;
+                Ok(Self::new(
+                    vector.return_type(),
+                    ReturnConversion::Buffer(ReturnedBuffer::Vector(vector)),
+                ))
+            }
+            Crossing::Closure(_) => Err(Function::unsupported("closure return")),
+            Crossing::Custom { id, representation } => {
+                let returned = Self::from_crossing(Some(representation), context)?;
+                Ok(Self {
+                    ty: Type::from_ref(&TypeRef::Custom(*id), context)?,
+                    ..returned
+                })
+            }
+        }
     }
 
-    fn direct(&mut self, ty: &'plan DirectValueType) -> Self::Output {
+    fn direct(ty: &DirectValueType, context: &RenderContext<Wasm32>) -> Result<Self> {
         match ty {
             DirectValueType::Primitive(primitive) => {
                 let scalar = Scalar::new(*primitive)?;
-                Ok(Return::new(scalar.ty(), ReturnConversion::Scalar(scalar)))
+                Ok(Self::new(scalar.ty(), ReturnConversion::Scalar(scalar)))
             }
             DirectValueType::Enum(id) => {
-                let enumeration = self
-                    .context
+                let enumeration = context
                     .enumeration(*id)
                     .ok_or_else(|| Function::unsupported("enum without declaration"))?;
                 let EnumDecl::CStyle(enumeration) = enumeration else {
                     return Err(Function::unsupported("direct data enum return"));
                 };
-                Ok(Return::new(
+                Ok(Self::new(
                     Name::new(enumeration.name()).type_name(),
                     ReturnConversion::ScalarEnum(Scalar::new(enumeration.repr().primitive())?),
                 ))
             }
             DirectValueType::Record(id) => {
-                let record = ReturnedRecord::new(*id, self.context)?;
-                Ok(Return::new(
+                let record = ReturnedRecord::new(*id, context)?;
+                Ok(Self::new(
                     record.ty().clone(),
                     ReturnConversion::Record(record),
                 ))
@@ -2015,16 +2002,16 @@ impl<'plan> ReturnPlanRender<'plan, Wasm32, boltffi_binding::OutOfRust> for Retu
     }
 
     fn encoded(
-        &mut self,
-        ty: &'plan TypeRef,
-        codec: &'plan boltffi_binding::ReadPlan,
-        shape: wasm32::BufferShape,
-    ) -> Self::Output {
-        if !matches!(shape, wasm32::BufferShape::Buffer) {
+        encoded: &boltffi_binding::Encoded<Wasm32>,
+        context: &RenderContext<Wasm32>,
+    ) -> Result<Self> {
+        if !matches!(encoded.shape(), wasm32::BufferShape::Buffer) {
             return Err(Function::unsupported("encoded return placement"));
         }
         let reader = Identifier::known("__boltffiReader");
-        let read = codec.render_with(&mut Reader::new(reader.clone(), self.context))?;
+        let read = encoded
+            .read()
+            .render_with(&mut Reader::new(reader.clone(), context))?;
         let buffer = match read.kind() {
             Some(ReadKind::String) => ReturnedBuffer::WireString,
             Some(ReadKind::Utf8String) => ReturnedBuffer::Utf8String,
@@ -2043,18 +2030,18 @@ impl<'plan> ReturnPlanRender<'plan, Wasm32, boltffi_binding::OutOfRust> for Retu
                 return Err(Function::unsupported("unknown encoded return placement"));
             }
         };
-        Ok(Return::new(
-            Type::from_ref(ty, self.context)?,
+        Ok(Self::new(
+            Type::from_ref(encoded.ty(), context)?,
             ReturnConversion::Buffer(buffer),
         ))
     }
 
-    fn handle(
-        &mut self,
-        target: &'plan HandleTarget,
+    fn from_handle(
+        target: &HandleTarget,
         carrier: wasm32::HandleCarrier,
         presence: HandlePresence,
-    ) -> Self::Output {
+        context: &RenderContext<Wasm32>,
+    ) -> Result<Self> {
         if !matches!(carrier, wasm32::HandleCarrier::U32) {
             return Err(Function::unsupported("handle return placement"));
         }
@@ -2064,8 +2051,7 @@ impl<'plan> ReturnPlanRender<'plan, Wasm32, boltffi_binding::OutOfRust> for Retu
         };
         let (ty, conversion) = match target {
             HandleTarget::Class(id) => {
-                let class = self
-                    .context
+                let class = context
                     .class(*id)
                     .map(|class| Name::new(class.name()).type_name())
                     .ok_or_else(|| Function::unsupported("class without declaration"))?;
@@ -2076,8 +2062,7 @@ impl<'plan> ReturnPlanRender<'plan, Wasm32, boltffi_binding::OutOfRust> for Retu
                 (ty, ReturnConversion::ClassHandle { class, nullable })
             }
             HandleTarget::Callback(id) => {
-                let callback = self
-                    .context
+                let callback = context
                     .callback(*id)
                     .map(|callback| Name::new(callback.name()).type_name())
                     .ok_or_else(|| Function::unsupported("callback without declaration"))?;
@@ -2095,64 +2080,33 @@ impl<'plan> ReturnPlanRender<'plan, Wasm32, boltffi_binding::OutOfRust> for Retu
             }
             _ => return Err(Function::unsupported("handle return")),
         };
-        Ok(Return::new(ty, conversion))
+        Ok(Self::new(ty, conversion))
     }
 
-    fn scalar_option(&mut self, primitive: Primitive) -> Self::Output {
+    fn scalar_option(
+        primitive: Primitive,
+        enumeration: Option<EnumId>,
+        context: &RenderContext<Wasm32>,
+    ) -> Result<Self> {
         let option = ScalarOption::new(primitive)?;
-        Ok(Return::new(
-            option.ty()?,
-            ReturnConversion::ScalarOption {
-                unpack: option.return_unpack_method(),
-            },
-        ))
-    }
-
-    fn scalar_option_enum(&mut self, primitive: Primitive, target: &'plan TypeRef) -> Self::Output {
-        let option = ScalarOption::new(primitive)?;
-        // Falling back to the plain scalar rendering here would silently widen
-        // the declared type from the enum to `number`.
-        let TypeRef::Enum(id) = target else {
-            return Err(Function::unsupported("scalar option target is not an enum"));
+        let Some(id) = enumeration else {
+            return Ok(Self::new(
+                option.ty()?,
+                ReturnConversion::ScalarOption {
+                    unpack: option.return_unpack_method(),
+                },
+            ));
         };
-        let enum_type = self
-            .context
-            .enumeration(*id)
+        let enum_type = context
+            .enumeration(id)
             .map(|enumeration| TypeName::named(Name::new(enumeration.name()).type_name()))
             .ok_or_else(|| Function::unsupported("scalar option enum without declaration"))?;
-        Ok(Return::new(
+        Ok(Self::new(
             enum_type.clone().nullable(),
             ReturnConversion::ScalarOptionEnum {
                 unpack: option.return_unpack_method(),
                 enum_type,
             },
         ))
-    }
-
-    fn direct_vector(&mut self, element: &'plan DirectVectorElementType) -> Self::Output {
-        let vector = DirectVector::new(element, Receive::ByValue, self.context)?;
-        Ok(Return::new(
-            vector.return_type(),
-            ReturnConversion::Buffer(ReturnedBuffer::Vector(vector)),
-        ))
-    }
-
-    fn closure(
-        &mut self,
-        _closure: &'plan boltffi_binding::ClosureReturn<Wasm32, boltffi_binding::OutOfRust>,
-    ) -> Self::Output {
-        Err(Function::unsupported("closure return"))
-    }
-
-    fn custom(
-        &mut self,
-        id: CustomTypeId,
-        representation: &'plan ReturnPlan<Wasm32, OutOfRust>,
-    ) -> Self::Output {
-        let returned = representation.render_with(self)?;
-        Ok(Return {
-            ty: Type::from_ref(&TypeRef::Custom(id), self.context)?,
-            ..returned
-        })
     }
 }

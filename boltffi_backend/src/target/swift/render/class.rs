@@ -1,6 +1,6 @@
 use askama::Template;
 use boltffi_binding::{
-    ClassDecl, ClassId, ConstantOwner, ExportedMethodDecl, HandlePresence, Native, NativeSymbol,
+    ClassDecl, ClassId, ConstantOwner, HandlePresence, MethodDecl, Native, NativeSymbol,
 };
 
 use crate::{
@@ -146,7 +146,7 @@ impl Class {
     }
 
     fn methods(
-        methods: &[ExportedMethodDecl<Native, NativeSymbol>],
+        methods: &[MethodDecl<Native, NativeSymbol>],
         receiver: Option<Receiver>,
         bridge: &CBridgeContract,
         context: &RenderContext<Native>,
@@ -187,6 +187,23 @@ impl ClassHandle {
                 Expression::member(Expression::new(format!("{value}?")), "handle"),
                 Self::empty(),
             ),
+        }
+    }
+
+    pub fn taken(&self, value: Expression) -> Expression {
+        let take = Expression::call(
+            Expression::member(
+                match self.presence {
+                    HandlePresence::Required => value,
+                    HandlePresence::Nullable => Expression::new(format!("{value}?")),
+                },
+                "__boltffiTakeHandle",
+            ),
+            ArgumentList::default(),
+        );
+        match self.presence {
+            HandlePresence::Required => take,
+            HandlePresence::Nullable => Expression::nil_coalescing(take, Self::empty()),
         }
     }
 
@@ -238,19 +255,4 @@ impl ClassHandle {
     fn empty() -> Expression {
         Expression::new("0")
     }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct OwnedClassArgument {
-    pub parameter: Identifier,
-    pub local: Identifier,
-    pub release: Identifier,
-    pub presence: HandlePresence,
-}
-
-#[derive(Template)]
-#[template(path = "target/swift/owned_call.swift", escape = "none")]
-pub struct OwnedCallTemplate<'call> {
-    pub arguments: Vec<&'call OwnedClassArgument>,
-    pub invocation: Expression,
 }

@@ -1,7 +1,6 @@
 use std::collections::BTreeSet;
 
 use boltffi_ast::BuiltinType;
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use crate::{
     ByteAlignment, ByteSize, CallbackId, ClassId, CustomTypeId, DeclarationId, EnumId, Primitive,
@@ -20,7 +19,7 @@ use crate::{
 /// `Optional(Sequence(Record(id_of_user_profile)))`; whether it renders as
 /// `[UserProfile]?` in Swift or `list[UserProfile] | None` in Python is a
 /// later decision.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum TypeRef {
     /// Primitive scalar value.
     Primitive(Primitive),
@@ -120,13 +119,6 @@ impl TypeRef {
         }
     }
 
-    /// Returns whether this type tree references a declaration.
-    pub fn references_declaration(&self, declaration: DeclarationId) -> bool {
-        let mut references = BTreeSet::new();
-        self.append_referenced_declarations(&mut references);
-        references.contains(&declaration)
-    }
-
     /// Returns whether this type tree contains an [`InternedString`](TypeRef::InternedString).
     ///
     /// Used by the capability gate to detect bindings that require the
@@ -181,24 +173,6 @@ impl DirectVectorPrimitive {
     }
 }
 
-impl Serialize for DirectVectorPrimitive {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        self.0.serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for DirectVectorPrimitive {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        Ok(Self(Primitive::deserialize(deserializer)?))
-    }
-}
-
 /// Primitive type admitted by direct record layout.
 ///
 /// Direct records are copied as target-independent bytes, so fields with
@@ -247,28 +221,8 @@ impl DirectFieldType {
     }
 }
 
-impl Serialize for DirectFieldType {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        self.0.serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for DirectFieldType {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let primitive = Primitive::deserialize(deserializer)?;
-        Self::new(primitive)
-            .ok_or_else(|| de::Error::custom("pointer-width primitives require encoded transport"))
-    }
-}
-
 /// Element type admitted by direct-vector transport.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum DirectVectorElementType {
     /// Primitive element copied directly.
     Primitive(DirectVectorPrimitive),
@@ -277,7 +231,7 @@ pub enum DirectVectorElementType {
 }
 
 /// Value type admitted by direct ABI transport.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum DirectValueType {
     /// Primitive scalar copied directly.
     Primitive(Primitive),
@@ -459,7 +413,7 @@ impl TypeRefWalker {
 /// `ReturnTypeRef::Void` for `fn save() -> ()`,
 /// `ReturnTypeRef::Value(TypeRef::Primitive(Primitive::I32))` for
 /// `fn count() -> i32`.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum ReturnTypeRef {
     /// The callable returns no value.
     Void,
@@ -480,7 +434,7 @@ pub enum ReturnTypeRef {
 /// A `Class` handle into a Rust-owned `Engine` instance is represented
 /// as `HandleTarget::Class(engine_id)`. A foreign-implemented callback
 /// trait is `HandleTarget::Callback(listener_id)`.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum HandleTarget {
     /// Class instance owned by Rust.
     Class(ClassId),
@@ -497,7 +451,7 @@ pub enum HandleTarget {
 /// on one method and nullable on another. The wire shape is identical;
 /// the carrier is the same width and a zero/null sentinel encodes the
 /// absent state.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum HandlePresence {
     /// Caller must supply a live handle.
     Required,

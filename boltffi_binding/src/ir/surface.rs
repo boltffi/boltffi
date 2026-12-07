@@ -30,9 +30,7 @@
 use std::fmt::Debug;
 use std::hash::Hash;
 
-use serde::{Deserialize, Serialize};
-
-use crate::{ByteSize, ImportedCallable, NativeSymbol};
+use crate::{ByteSize, NativeSymbol, Signature};
 
 /// A target whose call surface a binding contract describes.
 ///
@@ -54,33 +52,11 @@ pub trait Surface:
     /// Protocol foreign code uses to install and dispatch a callback
     /// trait. Native targets bind a vtable struct; wasm targets bind a
     /// set of imported functions.
-    type CallbackProtocol: Clone
-        + Debug
-        + Eq
-        + Hash
-        + PartialEq
-        + Serialize
-        + for<'de> Deserialize<'de>
-        + CallbackProtocolIntrospect<Self>;
+    type CallbackProtocol: Clone + Debug + Eq + Hash + PartialEq + CallbackProtocolIntrospect<Self>;
     /// Native-slot layout chosen for an encoded buffer crossing.
-    type BufferShape: Copy
-        + Clone
-        + Debug
-        + Eq
-        + Hash
-        + PartialEq
-        + Serialize
-        + for<'de> Deserialize<'de>
-        + BufferShapeRules;
+    type BufferShape: Copy + Clone + Debug + Eq + Hash + PartialEq + BufferShapeRules;
     /// Carrier used to move an opaque handle across the boundary.
-    type HandleCarrier: Copy
-        + Clone
-        + Debug
-        + Eq
-        + Hash
-        + PartialEq
-        + Serialize
-        + for<'de> Deserialize<'de>;
+    type HandleCarrier: Copy + Clone + Debug + Eq + Hash + PartialEq;
     /// Wire shape used when a foreign-provided closure registers with
     /// Rust.
     type IncomingClosureRegistration: Clone
@@ -88,8 +64,6 @@ pub trait Surface:
         + Eq
         + Hash
         + PartialEq
-        + Serialize
-        + for<'de> Deserialize<'de>
         + ClosureRegistrationIntrospect;
     /// Wire shape used when a Rust-provided closure registers with
     /// foreign code.
@@ -98,18 +72,9 @@ pub trait Surface:
         + Eq
         + Hash
         + PartialEq
-        + Serialize
-        + for<'de> Deserialize<'de>
         + ClosureRegistrationIntrospect;
     /// Protocol used to drive an asynchronous callable to completion.
-    type AsyncProtocol: Clone
-        + Debug
-        + Eq
-        + Hash
-        + PartialEq
-        + Serialize
-        + for<'de> Deserialize<'de>
-        + AsyncProtocolIntrospect;
+    type AsyncProtocol: Clone + Debug + Eq + Hash + PartialEq + AsyncProtocolIntrospect;
 }
 
 /// Introspection a callback protocol exposes for cross-cutting walks.
@@ -119,15 +84,13 @@ pub trait Surface:
 /// dispatch surface, and to collect every native symbol the protocol
 /// references so the symbol-table membership invariant can be checked.
 ///
-/// Callback methods are [`ImportedCallable<S>`] because foreign code
-/// implements them and Rust calls in. The contained callables flow
-/// params [`OutOfRust`](crate::OutOfRust) (Rust pushes args to the
-/// foreign implementation) and returns [`IntoRust`](crate::IntoRust)
-/// (foreign returns back to Rust).
+/// Callback methods are [`Signature<S>`]s with a foreign
+/// [`Body`](crate::Body): Rust passes the arguments out and the foreign
+/// implementation returns back into Rust.
 pub trait CallbackProtocolIntrospect<S: Surface> {
     /// Iterates over the call shape of every method the protocol
     /// exposes.
-    fn method_callables(&self) -> Box<dyn Iterator<Item = &ImportedCallable<S>> + '_>;
+    fn method_callables(&self) -> Box<dyn Iterator<Item = &Signature<S>> + '_>;
     /// Iterates over every native symbol the protocol references.
     fn native_symbols(&self) -> Box<dyn Iterator<Item = &NativeSymbol> + '_>;
 }
@@ -150,7 +113,7 @@ pub trait ClosureRegistrationIntrospect {
 /// Buffer descriptors cross by value or by pointer, handles cross as
 /// integer carriers, callbacks dispatch through a registered vtable
 /// struct, and async callables use the poll-handle protocol.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub struct Native;
 
 impl Surface for Native {
@@ -170,7 +133,7 @@ impl Surface for Native {
 /// descriptor returned by value, handles cross as `u32`, callbacks dispatch through individually
 /// imported functions, and async callables use the synchronous-poll
 /// protocol the wasm runtime expects.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub struct Wasm32;
 
 impl Surface for Wasm32 {
@@ -186,12 +149,10 @@ impl Surface for Wasm32 {
 
 /// Concrete IR types for the [`Native`] surface.
 pub mod native {
-    use serde::{Deserialize, Serialize};
-
     use super::{
         AsyncProtocolIntrospect, CallbackProtocolIntrospect, ClosureRegistrationIntrospect, Native,
     };
-    use crate::{ImportedCallable, ImportedMethodDecl, NativeSymbol, VTableSlot};
+    use crate::{MethodDecl, NativeSymbol, Signature, VTableSlot};
 
     /// How an encoded payload occupies native call slots.
     ///
@@ -199,7 +160,7 @@ pub mod native {
     /// element count, in a single slot; encoded bytes count as `u8`s. A
     /// buffer descriptor is a struct with pointer, length, and capacity
     /// passed in one slot.
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum BufferShape {
         /// Borrowed elements as one `FfiSpan`, pointer and element count, by
         /// value.
@@ -222,7 +183,7 @@ pub mod native {
     /// vtable pointer; callback-typed parameters cross as that struct
     /// rather than as a bare integer because the callee must dispatch
     /// through the paired vtable.
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum HandleCarrier {
         /// 64-bit unsigned handle.
         U64,
@@ -238,9 +199,8 @@ pub mod native {
     /// A closure crosses as one `FfiClosure` value holding its invoke
     /// function, its context pointer and the release function that frees
     /// the context. The same value fills a parameter slot
-    /// ([`crate::IncomingParam::Closure`], [`crate::OutgoingParam::Closure`])
-    /// and the return slot ([`crate::ReturnPlan::ClosureViaReturnSlot`]).
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+    /// and the return slot as [`crate::Crossing::Closure`].
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum ClosureRegistration {
         /// Invoke function, context pointer, and release function.
         InvokeContextRelease,
@@ -259,7 +219,7 @@ pub mod native {
     /// function pointers, and calls `register` to install it. It then
     /// calls `create_handle` to bind one implementation to a handle.
     /// Rust dispatches through the [`CallbackVTable`] slots.
-    #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+    #[derive(Clone, Debug, Eq, Hash, PartialEq)]
     pub struct CallbackProtocol {
         register: NativeSymbol,
         create_handle: NativeSymbol,
@@ -303,18 +263,18 @@ pub mod native {
     /// implementation. `clone_slot` is invoked when Rust duplicates the
     /// handle. Each method on the trait occupies its own slot named on
     /// the corresponding method declaration.
-    #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+    #[derive(Clone, Debug, Eq, Hash, PartialEq)]
     pub struct CallbackVTable {
         free_slot: VTableSlot,
         clone_slot: VTableSlot,
-        methods: Vec<ImportedMethodDecl<Native, VTableSlot>>,
+        methods: Vec<MethodDecl<Native, VTableSlot>>,
     }
 
     impl CallbackVTable {
         pub(crate) fn new(
             free_slot: VTableSlot,
             clone_slot: VTableSlot,
-            methods: Vec<ImportedMethodDecl<Native, VTableSlot>>,
+            methods: Vec<MethodDecl<Native, VTableSlot>>,
         ) -> Self {
             Self {
                 free_slot,
@@ -334,7 +294,7 @@ pub mod native {
         }
 
         /// Returns the methods the foreign implementation must provide.
-        pub fn methods(&self) -> &[ImportedMethodDecl<Native, VTableSlot>] {
+        pub fn methods(&self) -> &[MethodDecl<Native, VTableSlot>] {
             &self.methods
         }
     }
@@ -347,7 +307,7 @@ pub mod native {
     /// invokes a callback symbol when finished. `PollHandle` returns a
     /// handle the foreign side polls until completion, then extracts
     /// the result and releases the handle.
-    #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+    #[derive(Clone, Debug, Eq, Hash, PartialEq)]
     pub enum AsyncProtocol {
         /// Returns a runtime-native future-like value.
         NativeFuture,
@@ -378,7 +338,7 @@ pub mod native {
     }
 
     impl CallbackProtocolIntrospect<Native> for CallbackProtocol {
-        fn method_callables(&self) -> Box<dyn Iterator<Item = &ImportedCallable<Native>> + '_> {
+        fn method_callables(&self) -> Box<dyn Iterator<Item = &Signature<Native>> + '_> {
             Box::new(
                 self.vtable()
                     .methods()
@@ -412,12 +372,10 @@ pub mod native {
 
 /// Concrete IR types for the [`Wasm32`] surface.
 pub mod wasm32 {
-    use serde::{Deserialize, Serialize};
-
     use super::{
         AsyncProtocolIntrospect, CallbackProtocolIntrospect, ClosureRegistrationIntrospect, Wasm32,
     };
-    use crate::{ImportSymbol, ImportedCallable, ImportedMethodDecl, NativeSymbol};
+    use crate::{ImportSymbol, MethodDecl, NativeSymbol, Signature};
 
     /// First handle value reserved for foreign-owned callback implementations.
     pub const FOREIGN_CALLBACK_HANDLE_START: u32 = 0x8000_0000;
@@ -430,7 +388,7 @@ pub mod wasm32 {
     /// the address of a copy in linear memory. A buffer is an owned
     /// descriptor returned by value, which the wasm32 C ABI writes through
     /// the hidden result pointer the caller passes first.
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum BufferShape {
         /// Borrowed elements as one `FfiSpan`, pointer and element count,
         /// passed as the address of its copy.
@@ -450,7 +408,7 @@ pub mod wasm32 {
     ///
     /// Wasm32 functions exchange 32-bit integers; every handle is a
     /// `u32`.
-    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum HandleCarrier {
         /// 32-bit unsigned handle.
         U32,
@@ -461,7 +419,7 @@ pub mod wasm32 {
     ///
     /// Closures cross as a handle backed by imported invoke and release
     /// functions.
-    #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+    #[derive(Clone, Debug, Eq, Hash, PartialEq)]
     pub struct IncomingClosureRegistration {
         call: ImportSymbol,
         free: ImportSymbol,
@@ -491,7 +449,7 @@ pub mod wasm32 {
 
     /// Wire shape used when a Rust-provided closure registers across
     /// the wasm boundary.
-    #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+    #[derive(Clone, Debug, Eq, Hash, PartialEq)]
     pub struct OutgoingClosureRegistration {
         call: NativeSymbol,
         free: NativeSymbol,
@@ -528,12 +486,12 @@ pub mod wasm32 {
     /// links each import directly and calls it without an indirection.
     /// `create_handle` is the only Rust-exported entry point because
     /// wasm needs no separate vtable installation step.
-    #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+    #[derive(Clone, Debug, Eq, Hash, PartialEq)]
     pub struct CallbackProtocol {
         create_handle: NativeSymbol,
         free: ImportSymbol,
         clone: ImportSymbol,
-        methods: Vec<ImportedMethodDecl<Wasm32, ImportSymbol>>,
+        methods: Vec<MethodDecl<Wasm32, ImportSymbol>>,
     }
 
     impl CallbackProtocol {
@@ -541,7 +499,7 @@ pub mod wasm32 {
             create_handle: NativeSymbol,
             free: ImportSymbol,
             clone: ImportSymbol,
-            methods: Vec<ImportedMethodDecl<Wasm32, ImportSymbol>>,
+            methods: Vec<MethodDecl<Wasm32, ImportSymbol>>,
         ) -> Self {
             Self {
                 create_handle,
@@ -569,7 +527,7 @@ pub mod wasm32 {
 
         /// Returns the wasm imports the foreign implementation must
         /// provide for each method.
-        pub fn methods(&self) -> &[ImportedMethodDecl<Wasm32, ImportSymbol>] {
+        pub fn methods(&self) -> &[MethodDecl<Wasm32, ImportSymbol>] {
             &self.methods
         }
     }
@@ -580,7 +538,7 @@ pub mod wasm32 {
     /// `PollHandle` returns a handle the foreign side polls; the
     /// synchronous variant of `poll` is required because wasm hosts
     /// drive the loop themselves and need a blocking step.
-    #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+    #[derive(Clone, Debug, Eq, Hash, PartialEq)]
     pub enum AsyncProtocol {
         /// Returns a handle the foreign side polls.
         PollHandle {
@@ -609,7 +567,7 @@ pub mod wasm32 {
     }
 
     impl CallbackProtocolIntrospect<Wasm32> for CallbackProtocol {
-        fn method_callables(&self) -> Box<dyn Iterator<Item = &ImportedCallable<Wasm32>> + '_> {
+        fn method_callables(&self) -> Box<dyn Iterator<Item = &Signature<Wasm32>> + '_> {
             Box::new(self.methods().iter().map(|method| method.callable()))
         }
 

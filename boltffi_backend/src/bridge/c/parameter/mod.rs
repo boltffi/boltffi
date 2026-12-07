@@ -1,189 +1,165 @@
-mod callback_completion;
 mod closure;
-mod continuation;
-mod direct_vector;
-mod group;
-
-use crate::core::Result;
 
 use boltffi_binding::HandlePresence;
 
+use crate::core::Result;
+
 use super::{Identifier, Type};
 
-pub use callback_completion::CallbackCompletionParameter;
-pub use closure::{ClosureCall, ClosureParameter};
-pub use continuation::ContinuationParameter;
-pub use direct_vector::DirectVectorSpanParameter;
-pub use group::ParameterGroup;
+pub use closure::ClosureCall;
 
-/// A C function parameter.
+/// One logical parameter of a C function. Its kind decides how it crosses and which C slots it occupies.
 #[derive(Clone, Debug, Eq, PartialEq)]
-#[non_exhaustive]
 pub struct Parameter {
     name: Identifier,
-    ty: Type,
-    role: ParameterRole,
+    kind: ParameterKind,
 }
 
-/// Position of a C ABI parameter in a function declaration.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-#[non_exhaustive]
-pub struct ParameterIndex {
-    index: usize,
-}
-
+/// How a parameter crosses the C boundary. Every kind but the async ones occupies one C slot.
 #[derive(Clone, Debug, Eq, PartialEq)]
-enum ParameterRole {
-    Value,
-    OwnedClass(Identifier),
-    DirectVectorSpan {
-        name: Identifier,
+pub enum ParameterKind {
+    /// A primitive, C-style enum, integer handle or raw pointer passed as is, or a mutable pointer to a primitive or enum the callee writes through.
+    Scalar(Type),
+    /// A `#[repr(C)]` record, passed by value or through a const or mutable pointer.
+    Record(Type),
+    /// A wire buffer: a borrowed span, a mutable span, or a pointer the callee writes the result back through.
+    Encoded(Type),
+    /// An optional primitive packed with its presence tag in an `FfiOption` value.
+    Option(Type),
+    /// A handle to a Rust class instance.
+    Class {
+        /// The integer or pointer type the handle travels as.
+        ty: Type,
+        /// The function that frees the object, present when the callee takes ownership of the handle.
+        release: Option<Identifier>,
+    },
+    /// A handle to a foreign object implementing a callback trait.
+    Callback(Type),
+    /// Elements passed in their native layout through a span.
+    DirectVector {
+        /// `FfiSpan` when the callee reads the elements, `FfiSpanMut` when it may write them.
+        span: Type,
+        /// The C type of one element.
         element: Type,
     },
-    CompletionStatusOut,
-    CallbackCompletionCallback(Identifier),
-    CallbackCompletionContext(Identifier),
-    ContinuationData(Identifier),
-    ContinuationCallback(Identifier),
+    /// A closure passed as one `FfiClosure` value: invoke function, context and release function.
     Closure {
-        name: Identifier,
+        /// Whether the closure may be absent, as with an `Option<impl Fn(..)>` parameter.
         presence: HandlePresence,
+        /// The closure's invoke signature and carrier type.
         call: Box<ClosureCall>,
     },
+    /// The out-pointer a completed async call writes its `FfiStatus` through.
+    StatusOut,
+    /// Two slots, `name` then `name_context`: the function an async callback method completes through, and the context to hand back to it.
+    CallbackCompletion {
+        /// The value the completion passes after the status, absent for methods that return nothing.
+        payload: Option<Type>,
+    },
+    /// Two slots, `name_data` then `name`: the word a poll hands back, and the continuation it calls when the future can make progress.
+    Continuation {
+        /// The poll result the continuation receives.
+        result: Type,
+    },
+}
+
+/// One C-level argument of a function: a name and a C type.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Slot {
+    name: Identifier,
+    ty: Type,
 }
 
 impl Parameter {
-    /// Creates a value C ABI parameter.
-    pub fn new(name: impl Into<String>, ty: Type) -> Result<Self> {
-        Self::with_role(name, ty, ParameterRole::Value)
+    /// A parameter named `name`, escaped when it collides with a C keyword.
+    pub fn new(name: impl Into<String>, kind: ParameterKind) -> Result<Self> {
+        Ok(Self {
+            name: Identifier::escape(name)?,
+            kind,
+        })
     }
 
-    pub(crate) fn owned_class(
-        name: impl Into<String>,
-        ty: Type,
-        release: Identifier,
-    ) -> Result<Self> {
-        Self::with_role(name, ty, ParameterRole::OwnedClass(release))
-    }
-
-    pub(crate) fn class_release(&self) -> Option<&Identifier> {
-        match &self.role {
-            ParameterRole::OwnedClass(release) => Some(release),
-            _ => None,
-        }
-    }
-
-    /// Creates a direct vector lent as one span holding the elements and
-    /// how many there are: `FfiSpan` when Rust reads the elements,
-    /// `FfiSpanMut` when it writes into them.
-    pub fn direct_vector_span(name: &str, span: Type, element: Type) -> Result<Self> {
-        Self::with_role(
-            name,
-            span,
-            ParameterRole::DirectVectorSpan {
-                name: Identifier::escape(name)?,
-                element,
-            },
-        )
-    }
-
-    /// Creates caller-owned status storage.
-    pub fn completion_status_out(name: &str) -> Result<Self> {
-        Self::with_role(
-            name,
-            Type::MutPointer(Box::new(Type::Status)),
-            ParameterRole::CompletionStatusOut,
-        )
-    }
-
-    /// Creates the callback function pointer in an async callback completion group.
-    pub fn callback_completion(name: &str, ty: Type) -> Result<Self> {
-        Self::with_role(
-            name,
-            ty,
-            ParameterRole::CallbackCompletionCallback(Identifier::escape(name)?),
-        )
-    }
-
-    /// Creates the context pointer in an async callback completion group.
-    pub fn callback_completion_context(name: &str) -> Result<Self> {
-        Self::with_role(
-            format!("{name}_context"),
-            Type::MutPointer(Box::new(Type::Void)),
-            ParameterRole::CallbackCompletionContext(Identifier::escape(name)?),
-        )
-    }
-
-    /// Creates the data half of a poll continuation C ABI parameter group.
-    pub fn continuation_data(name: &str) -> Result<Self> {
-        Self::with_role(
-            format!("{name}_data"),
-            Type::Uint64,
-            ParameterRole::ContinuationData(Identifier::escape(name)?),
-        )
-    }
-
-    /// Creates the function pointer half of a poll continuation C ABI parameter group.
-    pub fn continuation_callback(name: &str, result: Type) -> Result<Self> {
-        Self::with_role(
-            name,
-            Type::FunctionPointer {
-                returns: Box::new(Type::Void),
-                params: vec![Type::Uint64, result],
-            },
-            ParameterRole::ContinuationCallback(Identifier::escape(name)?),
-        )
-    }
-
-    /// Creates the parameter that carries one closure.
-    pub fn closure(name: &str, presence: HandlePresence, call: ClosureCall) -> Result<Self> {
-        Self::with_role(
-            name,
-            call.carrier().clone(),
-            ParameterRole::Closure {
-                name: Identifier::escape(name)?,
-                presence,
-                call: Box::new(call),
-            },
-        )
-    }
-
-    /// Returns the parameter name.
+    /// The escaped C name.
     pub fn name(&self) -> &str {
         self.name.as_str()
     }
 
-    /// Returns the parameter type.
+    /// How the parameter crosses the C boundary.
+    pub fn kind(&self) -> &ParameterKind {
+        &self.kind
+    }
+
+    /// The C arguments the parameter expands to, in declaration order.
+    pub fn slots(&self) -> Vec<Slot> {
+        let slot = |name: Identifier, ty: Type| Slot { name, ty };
+        match &self.kind {
+            ParameterKind::Scalar(ty)
+            | ParameterKind::Record(ty)
+            | ParameterKind::Encoded(ty)
+            | ParameterKind::Option(ty)
+            | ParameterKind::Class { ty, .. }
+            | ParameterKind::Callback(ty)
+            | ParameterKind::DirectVector { span: ty, .. } => {
+                vec![slot(self.name.clone(), ty.clone())]
+            }
+            ParameterKind::Closure { call, .. } => {
+                vec![slot(self.name.clone(), call.carrier().clone())]
+            }
+            ParameterKind::StatusOut => vec![slot(
+                self.name.clone(),
+                Type::MutPointer(Box::new(Type::Status)),
+            )],
+            ParameterKind::CallbackCompletion { payload } => vec![
+                slot(
+                    self.name.clone(),
+                    Type::FunctionPointer {
+                        returns: Box::new(Type::Void),
+                        params: [Type::MutPointer(Box::new(Type::Void)), Type::Status]
+                            .into_iter()
+                            .chain(payload.clone())
+                            .collect(),
+                    },
+                ),
+                slot(
+                    self.name.suffixed("_context"),
+                    Type::MutPointer(Box::new(Type::Void)),
+                ),
+            ],
+            ParameterKind::Continuation { result } => vec![
+                slot(self.name.suffixed("_data"), Type::Uint64),
+                slot(
+                    self.name.clone(),
+                    Type::FunctionPointer {
+                        returns: Box::new(Type::Void),
+                        params: vec![Type::Uint64, result.clone()],
+                    },
+                ),
+            ],
+        }
+    }
+
+    /// The function that frees an owned class handle, if the parameter passes one.
+    pub fn class_release(&self) -> Option<&Identifier> {
+        match &self.kind {
+            ParameterKind::Class { release, .. } => release.as_ref(),
+            _ => None,
+        }
+    }
+}
+
+impl Slot {
+    /// The C argument name.
+    pub fn name(&self) -> &str {
+        self.name.as_str()
+    }
+
+    /// The C argument type.
     pub fn ty(&self) -> &Type {
         &self.ty
     }
-
-    fn with_role(name: impl Into<String>, ty: Type, role: ParameterRole) -> Result<Self> {
-        Ok(Self {
-            name: Identifier::escape(name)?,
-            ty,
-            role,
-        })
-    }
 }
 
-impl ParameterIndex {
-    /// Returns the zero-based C ABI parameter position.
-    pub const fn position(self) -> usize {
-        self.index
-    }
-
-    const fn new(index: usize) -> Self {
-        Self { index }
-    }
-}
-
-impl ParameterRole {
-    fn is_callback_completion_context(&self, expected: &Identifier) -> bool {
-        matches!(self, Self::CallbackCompletionContext(name) if name == expected)
-    }
-
-    fn is_continuation_callback(&self, expected: &Identifier) -> bool {
-        matches!(self, Self::ContinuationCallback(name) if name == expected)
-    }
+/// The C arguments `parameters` expand to, in declaration order.
+pub fn slots(parameters: &[Parameter]) -> Vec<Slot> {
+    parameters.iter().flat_map(Parameter::slots).collect()
 }

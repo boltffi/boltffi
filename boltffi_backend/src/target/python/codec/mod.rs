@@ -4,7 +4,6 @@ mod crossing;
 mod expression;
 mod fixed;
 mod marshaling;
-mod operation;
 mod read;
 mod value;
 mod write;

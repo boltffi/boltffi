@@ -3,11 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use boltffi_binding::{
-    Bindings, CallableDecl, CallbackDecl, ClassDecl, ConstantDecl, ConstantValueDecl,
-    CustomTypeDecl, CustomTypeId, DataVariantDecl, DataVariantPayload, Decl, DeclarationRef,
-    DirectValueType, EncodedFieldDecl, EnumDecl, EnumId, ErrorChannel, ErrorDecl, ExecutionDecl,
-    ExportedMethodDecl, FunctionDecl, IncomingParam, InitializerDecl, Native, NativeSymbol,
-    ParamPlan, Receive, RecordDecl, RecordId, ReturnPlan, RustBody, TypeRef,
+    Bindings, CallbackDecl, ClassDecl, ConstantDecl, ConstantValueDecl, Crossing, CustomTypeDecl,
+    CustomTypeId, DataVariantDecl, DataVariantPayload, Decl, DeclarationRef, DirectValueType,
+    Encoded, EncodedFieldDecl, EnumDecl, EnumId, FunctionDecl, InitializerDecl, MethodDecl, Native,
+    NativeSymbol, Receive, RecordDecl, RecordId, Signature, TypeRef,
 };
 
 use crate::core::DeclarationLabel;
@@ -211,7 +210,7 @@ impl<'bindings> KmpAdmission<'bindings> {
         &self,
         kind: &'static str,
         name: String,
-        callable: &CallableDecl<Native, RustBody>,
+        callable: &Signature<Native>,
     ) -> KmpAdmissionRecord {
         self.admit(kind, name, self.callable_capabilities(callable))
     }
@@ -220,7 +219,7 @@ impl<'bindings> KmpAdmission<'bindings> {
         &self,
         owner: &boltffi_binding::CanonicalName,
         initializers: &[InitializerDecl<Native>],
-        methods: &[ExportedMethodDecl<Native, NativeSymbol>],
+        methods: &[MethodDecl<Native, NativeSymbol>],
         initializer_kind: &'static str,
         method_kind: &'static str,
         owner_record: &KmpAdmissionRecord,
@@ -250,7 +249,7 @@ impl<'bindings> KmpAdmission<'bindings> {
         &self,
         kind: &'static str,
         name: String,
-        callable: &CallableDecl<Native, RustBody>,
+        callable: &Signature<Native>,
         owner_record: &KmpAdmissionRecord,
     ) -> KmpAdmissionRecord {
         let required = union(
@@ -288,10 +287,11 @@ impl<'bindings> KmpAdmission<'bindings> {
         KmpAdmissionRecord::rejected(kind, name, required_capabilities, reason)
     }
 
-    fn callable_capabilities(&self, callable: &CallableDecl<Native, RustBody>) -> KmpCapabilitySet {
-        let execution = match callable.execution() {
-            ExecutionDecl::Synchronous(_) => KmpCapability::SyncCallables,
-            ExecutionDecl::Asynchronous(_) => KmpCapability::AsyncCallables,
+    fn callable_capabilities(&self, callable: &Signature<Native>) -> KmpCapabilitySet {
+        let execution = if callable.is_async() {
+            KmpCapability::AsyncCallables
+        } else {
+            KmpCapability::SyncCallables
         };
         let capabilities = std::iter::once(execution)
             .chain(self.receiver_capabilities(callable.receiver()))
@@ -299,9 +299,9 @@ impl<'bindings> KmpAdmission<'bindings> {
                 callable
                     .params()
                     .iter()
-                    .flat_map(|param| self.param_capabilities(param.payload()).into_iter()),
+                    .flat_map(|param| self.param_capabilities(param.crossing()).into_iter()),
             )
-            .chain(self.return_capabilities(callable.returns().plan()))
+            .chain(self.return_capabilities(callable.returns()))
             .chain(self.error_capabilities(callable.error()));
         KmpCapabilitySet::from_iter(capabilities)
     }
@@ -325,60 +325,37 @@ impl<'bindings> KmpAdmission<'bindings> {
         }
     }
 
-    fn param_capabilities(&self, payload: &IncomingParam<Native>) -> Vec<KmpCapability> {
-        match payload {
-            IncomingParam::Value(plan) => self.param_plan_capabilities(plan),
-            IncomingParam::Closure(_) => vec![KmpCapability::Callbacks],
+    fn param_capabilities(&self, crossing: &Crossing<Native>) -> Vec<KmpCapability> {
+        match crossing {
+            Crossing::Closure(_) => vec![KmpCapability::Callbacks],
+            crossing => self.crossing_capabilities(crossing),
         }
     }
 
-    fn param_plan_capabilities<D>(&self, plan: &ParamPlan<Native, D>) -> Vec<KmpCapability>
-    where
-        D: boltffi_binding::Direction,
-    {
-        match plan {
-            ParamPlan::Direct { ty, .. } => self.direct_value_capabilities(ty),
-            ParamPlan::Encoded { ty, .. } => self.type_ref_capabilities(ty),
-            ParamPlan::Handle { target, .. } => handle_capability(target),
-            ParamPlan::ScalarOption { .. } => Vec::new(),
-            ParamPlan::DirectVec { element, .. } => match element {
+    fn return_capabilities(&self, returns: Option<&Crossing<Native>>) -> Vec<KmpCapability> {
+        returns.map_or_else(Vec::new, |crossing| self.crossing_capabilities(crossing))
+    }
+
+    fn crossing_capabilities(&self, crossing: &Crossing<Native>) -> Vec<KmpCapability> {
+        match crossing {
+            Crossing::Direct(ty) => self.direct_value_capabilities(ty),
+            Crossing::Encoded(encoded) => self.type_ref_capabilities(encoded.ty()),
+            Crossing::Handle { target, .. } => handle_capability(target),
+            Crossing::ScalarOption { .. } => Vec::new(),
+            Crossing::DirectVec { element, .. } => match element {
                 boltffi_binding::DirectVectorElementType::Primitive(_) => Vec::new(),
                 boltffi_binding::DirectVectorElementType::Record(_) => {
                     vec![KmpCapability::DirectRecords]
                 }
             },
-            _ => vec![KmpCapability::UnknownBindingShapes],
+            Crossing::Closure(_) | Crossing::Custom { .. } => {
+                vec![KmpCapability::UnknownBindingShapes]
+            }
         }
     }
 
-    fn return_capabilities(
-        &self,
-        plan: &ReturnPlan<Native, boltffi_binding::OutOfRust>,
-    ) -> Vec<KmpCapability> {
-        match plan {
-            ReturnPlan::Void => Vec::new(),
-            ReturnPlan::DirectViaReturnSlot { ty } => self.direct_value_capabilities(ty),
-            ReturnPlan::EncodedViaReturnSlot { ty, .. } => self.type_ref_capabilities(ty),
-            ReturnPlan::HandleViaReturnSlot { target, .. } => handle_capability(target),
-            ReturnPlan::ScalarOptionViaReturnSlot { .. } => Vec::new(),
-            ReturnPlan::DirectVecViaReturnSlot { element } => match element {
-                boltffi_binding::DirectVectorElementType::Primitive(_) => Vec::new(),
-                boltffi_binding::DirectVectorElementType::Record(_) => {
-                    vec![KmpCapability::DirectRecords]
-                }
-            },
-            _ => vec![KmpCapability::UnknownBindingShapes],
-        }
-    }
-
-    fn error_capabilities(
-        &self,
-        error: &ErrorDecl<Native, boltffi_binding::OutOfRust>,
-    ) -> Vec<KmpCapability> {
-        match error.channel() {
-            ErrorChannel::None => Vec::new(),
-            ErrorChannel::Encoded { ty, .. } => self.type_ref_capabilities(ty),
-        }
+    fn error_capabilities(&self, error: Option<&Encoded<Native>>) -> Vec<KmpCapability> {
+        error.map_or_else(Vec::new, |error| self.type_ref_capabilities(error.ty()))
     }
 
     fn direct_value_capabilities(&self, ty: &DirectValueType) -> Vec<KmpCapability> {

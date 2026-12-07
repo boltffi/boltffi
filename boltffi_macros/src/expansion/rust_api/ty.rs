@@ -15,9 +15,8 @@ pub struct TypeTokens {
 impl TypeTokens {
     pub fn new(type_expr: &TypeExpr) -> Result<Self, Error> {
         Ok(Self {
-            ty: parse2(Self::tokens(type_expr)?).map_err(|_| {
-                Error::SourceSyntaxMismatch("source type expression is not a Rust type")
-            })?,
+            ty: parse2(Self::tokens(type_expr)?)
+                .map_err(|_| Error::message("source type expression is not a Rust type"))?,
         })
     }
 
@@ -29,9 +28,8 @@ impl TypeTokens {
             ParameterPassing::RefMut => quote! { &mut #type_tokens },
         };
         Ok(Self {
-            ty: parse2(tokens).map_err(|_| {
-                Error::SourceSyntaxMismatch("source parameter type is not Rust syntax")
-            })?,
+            ty: parse2(tokens)
+                .map_err(|_| Error::message("source parameter type is not Rust syntax"))?,
         })
     }
 
@@ -96,7 +94,7 @@ impl MapKey {
     fn require_key_type(&self, type_expr: &TypeExpr) -> Result<(), Error> {
         match type_expr {
             TypeExpr::Primitive(Primitive::F32 | Primitive::F64) => {
-                Err(Error::Unsupported(FLOAT_MAP_KEY))
+                Err(Error::message(FLOAT_MAP_KEY))
             }
             TypeExpr::Custom { .. } => Err(Error::UnsupportedExpansion("custom encoded map key")),
             TypeExpr::Str | TypeExpr::Slice(_) => {
@@ -123,9 +121,8 @@ impl TypeTokens {
     fn tokens(type_expr: &TypeExpr) -> Result<TokenStream, Error> {
         Ok(match type_expr {
             TypeExpr::Primitive(primitive) => {
-                let primitive_type: Type = parse_str(primitive.rust_name()).map_err(|_| {
-                    Error::SourceSyntaxMismatch("primitive type is not Rust syntax")
-                })?;
+                let primitive_type: Type = parse_str(primitive.rust_name())
+                    .map_err(|_| Error::message("primitive type is not Rust syntax"))?;
                 quote! { #primitive_type }
             }
             TypeExpr::Unit => quote! { () },
@@ -190,9 +187,8 @@ impl TypeTokens {
             }
             TypeExpr::SelfType => quote! { Self },
             TypeExpr::Parameter(parameter) => {
-                let ident: Ident = parse_str(&parameter.name).map_err(|_| {
-                    Error::SourceSyntaxMismatch("type parameter is not an identifier")
-                })?;
+                let ident: Ident = parse_str(&parameter.name)
+                    .map_err(|_| Error::message("type parameter is not an identifier"))?;
                 quote! { #ident }
             }
         })
@@ -203,9 +199,8 @@ impl TypeTokens {
             BaseTrait::Named { path, .. } => Self::path_tokens(path)?,
             BaseTrait::Function(function_trait) => {
                 let name = function_trait.kind.as_ref();
-                let trait_ident: Ident = parse_str(name).map_err(|_| {
-                    Error::SourceSyntaxMismatch("closure trait name is not an identifier")
-                })?;
+                let trait_ident: Ident = parse_str(name)
+                    .map_err(|_| Error::message("closure trait name is not an identifier"))?;
                 let parameters = function_trait
                     .signature
                     .parameters
@@ -234,9 +229,7 @@ impl TypeTokens {
             AdditionalBound::AutoTrait(path) => Self::path_tokens(path),
             AdditionalBound::Lifetime(lifetime) => parse_str::<syn::Lifetime>(lifetime)
                 .map(|lifetime| quote! { #lifetime })
-                .map_err(|_| {
-                    Error::SourceSyntaxMismatch("trait lifetime bound is not Rust syntax")
-                }),
+                .map_err(|_| Error::message("trait lifetime bound is not Rust syntax")),
         }
     }
 
@@ -267,11 +260,11 @@ impl TypeTokens {
         })
     }
 
-    pub(crate) fn path_tokens(path: &Path) -> Result<TokenStream, Error> {
+    pub fn path_tokens(path: &Path) -> Result<TokenStream, Error> {
         let path = Self::path_string(path)?;
         parse_str::<Type>(&path)
             .map(|ty| quote!(#ty))
-            .map_err(|_| Error::SourceSyntaxMismatch("source path is not a Rust type path"))
+            .map_err(|_| Error::message("source path is not a Rust type path"))
     }
 
     fn path_string(path: &Path) -> Result<String, Error> {

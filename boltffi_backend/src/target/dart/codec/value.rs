@@ -27,7 +27,7 @@ impl ValueScope {
                     return self.field_root(value.path());
                 }
             },
-            ValueRoot::Named(name) | ValueRoot::Local(name) => match self {
+            ValueRoot::Named(name) => match self {
                 Self::Current(_) => Name::new(name).lower_camel()?.to_string(),
                 Self::Fields(_) => return self.named_root(name, value.path()),
             },

@@ -2,7 +2,7 @@ use boltffi_ast::{FieldDef, RecordDef as SourceRecord, TypeExpr};
 
 use crate::{
     CanonicalName, DirectFieldDecl, DirectRecordDecl, EncodedFieldDecl, EncodedRecordDecl,
-    ExportedMethodDecl, FieldKey, InitializerDecl, NativeSymbol, RecordDecl, ValueRef,
+    FieldKey, InitializerDecl, MethodDecl, NativeSymbol, RecordDecl, ValueRef,
 };
 
 use super::{
@@ -71,7 +71,7 @@ fn lower_direct<S: SurfaceLower>(
     ids: &DeclarationIds,
     record: &SourceRecord,
     initializers: Vec<InitializerDecl<S>>,
-    record_methods: Vec<ExportedMethodDecl<S, NativeSymbol>>,
+    record_methods: Vec<MethodDecl<S, NativeSymbol>>,
 ) -> Result<DirectRecordDecl<S>, LowerError> {
     let fields = record
         .fields
@@ -99,7 +99,7 @@ fn lower_encoded<S: SurfaceLower>(
     ids: &DeclarationIds,
     record: &SourceRecord,
     initializers: Vec<InitializerDecl<S>>,
-    record_methods: Vec<ExportedMethodDecl<S, NativeSymbol>>,
+    record_methods: Vec<MethodDecl<S, NativeSymbol>>,
 ) -> Result<EncodedRecordDecl<S>, LowerError> {
     let fields = if index.is_shallow(record.id.as_str()) {
         Vec::new()
@@ -151,7 +151,7 @@ fn lower_direct_field(index: &Index, field: &FieldDef) -> Result<DirectFieldDecl
 }
 
 /// Rejects a field that holds its own declaration through `Box` or `Arc`.
-pub(super) fn reject_boxed_self(type_expr: &TypeExpr, owner: &str) -> Result<(), LowerError> {
+pub fn reject_boxed_self(type_expr: &TypeExpr, owner: &str) -> Result<(), LowerError> {
     match boxes_owner(type_expr, owner) {
         true => Err(LowerError::unsupported_type(UnsupportedType::RecursiveBox)),
         false => Ok(()),
@@ -182,7 +182,7 @@ fn names_owner(type_expr: &TypeExpr, owner: &str) -> bool {
     }
 }
 
-pub(super) fn lower_encoded_field(
+pub fn lower_encoded_field(
     index: &Index,
     ids: &DeclarationIds,
     field: &FieldDef,
@@ -219,13 +219,12 @@ mod tests {
 
     use crate::lower::lower;
     use crate::{
-        BindingErrorKind, Bindings, ByteSize, CanonicalName, CodecNode, Decl, DefaultValue,
-        DirectRecordDecl, DirectValueType, DirectVectorElementType, EncodedRecordDecl, EnumId,
-        ErrorDecl, ExecutionDecl, ExportedMethodDecl, FieldKey, HandlePresence, InitializerDecl,
-        IntegerValue, IntrinsicOp, LowerError, LowerErrorKind, Native, NativeSymbol, OpNode,
-        OutOfRust, ParamPlan, Primitive as BindingPrimitive, ReadPlan, Receive, RecordDecl,
-        RecordId, ReturnPlan, SurfaceLower, TypeRef, UnsupportedType, ValueRef, Wasm32, native,
-        wasm32,
+        BindingErrorKind, Bindings, ByteSize, CanonicalName, Closure, ClosureRegistration,
+        CodecNode, Crossing, Decl, DefaultValue, DirectRecordDecl, DirectValueType,
+        DirectVectorElementType, Encoded, EncodedRecordDecl, EnumId, FieldKey, HandlePresence,
+        InitializerDecl, IntegerValue, LowerError, LowerErrorKind, MethodDecl, Native,
+        NativeSymbol, Primitive as BindingPrimitive, ReadPlan, Receive, RecordDecl, RecordId,
+        Surface, SurfaceLower, TypeRef, UnsupportedType, ValueRef, Wasm32, native, wasm32,
     };
 
     fn package() -> SourceContract {
@@ -266,31 +265,25 @@ mod tests {
         }
     }
 
-    fn sequence_len_value(node: &CodecNode) -> &ValueRef {
-        match node {
-            CodecNode::Sequence { len, .. } => match len.node() {
-                OpNode::Intrinsic {
-                    intrinsic: IntrinsicOp::SequenceLen,
-                    args,
-                } => match args.first() {
-                    Some(OpNode::Value(value)) => value,
-                    _ => panic!("expected sequence length value argument"),
-                },
-                _ => panic!("expected sequence length intrinsic"),
-            },
-            _ => panic!("expected sequence codec"),
+    fn incoming_registration<S: Surface>(closure: &Closure<S>) -> &S::IncomingClosureRegistration {
+        match closure.registration() {
+            ClosureRegistration::Incoming(registration) => registration,
+            ClosureRegistration::Outgoing(_) => panic!("expected an incoming closure registration"),
         }
     }
 
-    fn assert_encoded_string_error(error: &ErrorDecl<Native, OutOfRust>) {
+    fn outgoing_registration<S: Surface>(closure: &Closure<S>) -> &S::OutgoingClosureRegistration {
+        match closure.registration() {
+            ClosureRegistration::Outgoing(registration) => registration,
+            ClosureRegistration::Incoming(_) => panic!("expected an outgoing closure registration"),
+        }
+    }
+
+    fn assert_encoded_string_error(error: Option<&Encoded<Native>>) {
         match error {
-            ErrorDecl::EncodedViaReturnSlot {
-                ty,
-                codec,
-                shape: native::BufferShape::Buffer,
-            } => {
-                assert_eq!(ty, &TypeRef::String);
-                assert_eq!(codec.root(), &CodecNode::String);
+            Some(encoded) if encoded.shape() == native::BufferShape::Buffer => {
+                assert_eq!(encoded.ty(), &TypeRef::String);
+                assert_eq!(encoded.read().root(), &CodecNode::String);
             }
             other => panic!("expected encoded string error, got {other:?}"),
         }
@@ -384,14 +377,14 @@ mod tests {
     }
 
     #[test]
-    fn sequence_field_codec_counts_the_field_value() {
+    fn sequence_field_codec_writes_the_field_value() {
         let bindings = lower_record::<Native>(record(
             "demo::Names",
             "names",
             vec![field("items", TypeExpr::vec(TypeExpr::String))],
         ));
         let record = encoded_record(&bindings);
-        let value = sequence_len_value(record.fields()[0].write().root());
+        let value = record.fields()[0].write().value();
 
         assert_eq!(
             value.path(),
@@ -425,9 +418,7 @@ mod tests {
         ParameterDef::value(name(param_name), type_expr)
     }
 
-    fn record_decl_methods(
-        bindings: &Bindings<Native>,
-    ) -> &[ExportedMethodDecl<Native, NativeSymbol>] {
+    fn record_decl_methods(bindings: &Bindings<Native>) -> &[MethodDecl<Native, NativeSymbol>] {
         direct_record(bindings).methods()
     }
 
@@ -468,7 +459,7 @@ mod tests {
     fn record_methods_at<S: SurfaceLower>(
         bindings: &Bindings<S>,
         index: usize,
-    ) -> &[ExportedMethodDecl<S, NativeSymbol>] {
+    ) -> &[MethodDecl<S, NativeSymbol>] {
         match bindings.decls().get(index) {
             Some(Decl::Record(record)) => record.methods(),
             _ => panic!("expected record declaration"),
@@ -524,21 +515,17 @@ mod tests {
         let callable = methods[0].callable();
         assert_eq!(callable.receiver(), Some(Receive::ByRef));
         assert_eq!(callable.params().len(), 2);
-        assert!(matches!(
-            callable.params()[0].as_value().unwrap(),
-            ParamPlan::Direct {
-                ty: DirectValueType::Primitive(BindingPrimitive::F64),
-                receive: Receive::ByValue,
-            }
-        ));
-        assert!(matches!(
-            callable.params()[1].as_value().unwrap(),
-            ParamPlan::Direct {
-                ty: DirectValueType::Primitive(BindingPrimitive::F64),
-                receive: Receive::ByValue,
-            }
-        ));
-        assert!(matches!(callable.returns().plan(), ReturnPlan::Void));
+        assert_eq!(
+            callable.params()[0].crossing(),
+            &Crossing::Direct(DirectValueType::Primitive(BindingPrimitive::F64))
+        );
+        assert_eq!(callable.params()[0].receive(), Receive::ByValue);
+        assert_eq!(
+            callable.params()[1].crossing(),
+            &Crossing::Direct(DirectValueType::Primitive(BindingPrimitive::F64))
+        );
+        assert_eq!(callable.params()[1].receive(), Receive::ByValue);
+        assert_eq!(callable.returns(), None);
     }
 
     #[test]
@@ -603,10 +590,10 @@ mod tests {
             "boltffi_init_data_4demo5Point7try_new"
         );
         assert_eq!(
-            initializers[0].callable().returns().plan(),
-            &ReturnPlan::DirectViaReturnSlot {
-                ty: DirectValueType::Record(RecordId::from_raw(0)),
-            }
+            initializers[0].callable().returns(),
+            Some(&Crossing::Direct(DirectValueType::Record(
+                RecordId::from_raw(0)
+            )))
         );
         assert_encoded_string_error(initializers[0].callable().error());
     }
@@ -629,14 +616,17 @@ mod tests {
 
         assert_eq!(initializers.len(), 1);
         assert!(record.methods().is_empty());
-        assert_eq!(
-            initializers[0].callable().returns().plan(),
-            &ReturnPlan::EncodedViaReturnSlot {
-                ty: TypeRef::Record(RecordId::from_raw(0)),
-                codec: ReadPlan::new(CodecNode::EncodedRecord(RecordId::from_raw(0))),
-                shape: native::BufferShape::Buffer,
+        match initializers[0].callable().returns() {
+            Some(Crossing::Encoded(encoded)) => {
+                assert_eq!(encoded.ty(), &TypeRef::Record(RecordId::from_raw(0)));
+                assert_eq!(
+                    encoded.read(),
+                    &ReadPlan::new(CodecNode::EncodedRecord(RecordId::from_raw(0)))
+                );
+                assert_eq!(encoded.shape(), native::BufferShape::Buffer);
             }
-        );
+            other => panic!("expected an encoded return, got {other:?}"),
+        }
         assert_encoded_string_error(initializers[0].callable().error());
     }
 
@@ -649,10 +639,10 @@ mod tests {
             ReturnDef::value(TypeExpr::SelfType),
         ));
         let methods = record_decl_methods(&bindings);
-        let returns = methods[0].callable().returns().plan();
+        let returns = methods[0].callable().returns();
 
         match returns {
-            ReturnPlan::DirectViaReturnSlot { ty } => {
+            Some(Crossing::Direct(ty)) => {
                 assert_eq!(ty, &DirectValueType::Record(RecordId::from_raw(0)))
             }
             other => panic!("expected direct record return, got {other:?}"),
@@ -674,7 +664,7 @@ mod tests {
             "boltffi_method_data_4demo5Point7compute"
         );
         match callable.execution() {
-            ExecutionDecl::Asynchronous(native::AsyncProtocol::PollHandle {
+            Some(native::AsyncProtocol::PollHandle {
                 handle,
                 poll,
                 complete,
@@ -718,7 +708,7 @@ mod tests {
         let callable = methods[0].callable();
 
         match callable.execution() {
-            ExecutionDecl::Asynchronous(wasm32::AsyncProtocol::PollHandle {
+            Some(wasm32::AsyncProtocol::PollHandle {
                 handle,
                 poll_sync,
                 complete,
@@ -809,7 +799,7 @@ mod tests {
             "boltffi_init_data_4demo5Point3new"
         );
         match initializers[0].callable().execution() {
-            ExecutionDecl::Asynchronous(native::AsyncProtocol::PollHandle {
+            Some(native::AsyncProtocol::PollHandle {
                 poll,
                 complete,
                 cancel,
@@ -857,10 +847,10 @@ mod tests {
 
         assert_eq!(methods.len(), 1);
         assert_eq!(
-            methods[0].callable().returns().plan(),
-            &ReturnPlan::DirectViaReturnSlot {
-                ty: DirectValueType::Primitive(BindingPrimitive::F64),
-            }
+            methods[0].callable().returns(),
+            Some(&Crossing::Direct(DirectValueType::Primitive(
+                BindingPrimitive::F64
+            )))
         );
         assert_encoded_string_error(methods[0].callable().error());
     }
@@ -980,7 +970,7 @@ mod tests {
 
     fn first_record_methods<S: SurfaceLower>(
         bindings: &Bindings<S>,
-    ) -> &[ExportedMethodDecl<S, NativeSymbol>] {
+    ) -> &[MethodDecl<S, NativeSymbol>] {
         first_record(bindings).methods()
     }
 
@@ -1033,12 +1023,10 @@ mod tests {
         ));
         let methods = first_record_methods(&bindings);
 
+        assert_eq!(methods[0].callable().params()[0].receive(), Receive::ByRef);
         assert!(matches!(
-            methods[0].callable().params()[0].as_value().unwrap(),
-            ParamPlan::Direct {
-                receive: Receive::ByRef,
-                ..
-            }
+            methods[0].callable().params()[0].crossing(),
+            Crossing::Direct(_)
         ));
     }
 
@@ -1052,12 +1040,13 @@ mod tests {
         ));
         let methods = first_record_methods(&bindings);
 
+        assert_eq!(
+            methods[0].callable().params()[0].receive(),
+            Receive::ByMutRef
+        );
         assert!(matches!(
-            methods[0].callable().params()[0].as_value().unwrap(),
-            ParamPlan::Direct {
-                receive: Receive::ByMutRef,
-                ..
-            }
+            methods[0].callable().params()[0].crossing(),
+            Crossing::Direct(_)
         ));
     }
 
@@ -1071,13 +1060,12 @@ mod tests {
         ));
         let methods = first_record_methods(&bindings);
 
-        match methods[0].callable().params()[0].as_value().unwrap() {
-            ParamPlan::Encoded {
-                ty: TypeRef::String,
-                shape: native::BufferShape::Span,
-                receive: Receive::ByValue,
-                ..
-            } => {}
+        let param = &methods[0].callable().params()[0];
+        assert_eq!(param.receive(), Receive::ByValue);
+        match param.crossing() {
+            Crossing::Encoded(encoded)
+                if encoded.ty() == &TypeRef::String
+                    && encoded.shape() == native::BufferShape::Span => {}
             other => panic!("expected encoded String param with span shape, got {other:?}"),
         }
     }
@@ -1092,13 +1080,11 @@ mod tests {
         ));
         let methods = first_record_methods(&bindings);
 
-        let ParamPlan::Encoded { codec, .. } =
-            methods[0].callable().params()[0].as_value().unwrap()
-        else {
+        let Crossing::Encoded(encoded) = methods[0].callable().params()[0].crossing() else {
             panic!("expected encoded Vec<String> param");
         };
         assert_eq!(
-            codec.value(),
+            encoded.write().value(),
             &ValueRef::named(CanonicalName::single("items"))
         );
     }
@@ -1116,13 +1102,12 @@ mod tests {
         ));
         let methods = first_record_methods(&bindings);
 
-        match methods[0].callable().params()[0].as_value().unwrap() {
-            ParamPlan::Encoded {
-                ty,
-                codec,
-                shape: native::BufferShape::Span,
-                receive: Receive::ByValue,
-            } => {
+        let param = &methods[0].callable().params()[0];
+        assert_eq!(param.receive(), Receive::ByValue);
+        match param.crossing() {
+            Crossing::Encoded(encoded) if encoded.shape() == native::BufferShape::Span => {
+                let ty = encoded.ty();
+                let codec = encoded.write();
                 assert_eq!(ty, &TypeRef::Optional(Box::new(TypeRef::String)));
                 assert_eq!(
                     codec.root(),
@@ -1146,13 +1131,12 @@ mod tests {
         ));
         let methods = first_record_methods(&bindings);
 
-        match methods[0].callable().params()[0].as_value().unwrap() {
-            ParamPlan::Encoded {
-                ty,
-                codec,
-                shape: native::BufferShape::Span,
-                receive: Receive::ByValue,
-            } => {
+        let param = &methods[0].callable().params()[0];
+        assert_eq!(param.receive(), Receive::ByValue);
+        match param.crossing() {
+            Crossing::Encoded(encoded) if encoded.shape() == native::BufferShape::Span => {
+                let ty = encoded.ty();
+                let codec = encoded.write();
                 assert_eq!(
                     ty,
                     &TypeRef::Tuple(vec![
@@ -1185,13 +1169,12 @@ mod tests {
         ));
         let methods = first_record_methods(&bindings);
 
-        match methods[0].callable().params()[0].as_value().unwrap() {
-            ParamPlan::Encoded {
-                ty,
-                codec,
-                shape: native::BufferShape::Span,
-                receive: Receive::ByValue,
-            } => {
+        let param = &methods[0].callable().params()[0];
+        assert_eq!(param.receive(), Receive::ByValue);
+        match param.crossing() {
+            Crossing::Encoded(encoded) if encoded.shape() == native::BufferShape::Span => {
+                let ty = encoded.ty();
+                let codec = encoded.write();
                 assert_eq!(
                     ty,
                     &TypeRef::Map {
@@ -1229,11 +1212,12 @@ mod tests {
         let bindings = lower_records::<Native>(vec![point_record(), other]);
         let path_methods = record_methods_at(&bindings, 1);
 
-        match path_methods[0].callable().params()[0].as_value().unwrap() {
-            ParamPlan::Direct {
-                ty,
-                receive: Receive::ByValue,
-            } => assert_eq!(ty, &DirectValueType::Record(RecordId::from_raw(0))),
+        assert_eq!(
+            path_methods[0].callable().params()[0].receive(),
+            Receive::ByValue
+        );
+        match path_methods[0].callable().params()[0].crossing() {
+            Crossing::Direct(ty) => assert_eq!(ty, &DirectValueType::Record(RecordId::from_raw(0))),
             other => panic!("expected direct record param, got {other:?}"),
         }
     }
@@ -1255,16 +1239,12 @@ mod tests {
         let bindings = lower_records::<Native>(vec![user_record(), other]);
         let greeter_methods = record_methods_at(&bindings, 1);
 
-        match greeter_methods[0].callable().params()[0]
-            .as_value()
-            .unwrap()
-        {
-            ParamPlan::Encoded {
-                ty,
-                codec,
-                shape: native::BufferShape::Span,
-                receive: Receive::ByValue,
-            } => {
+        let param = &greeter_methods[0].callable().params()[0];
+        assert_eq!(param.receive(), Receive::ByValue);
+        match param.crossing() {
+            Crossing::Encoded(encoded) if encoded.shape() == native::BufferShape::Span => {
+                let ty = encoded.ty();
+                let codec = encoded.write();
                 assert_eq!(ty, &TypeRef::Record(RecordId::from_raw(0)));
                 assert_eq!(
                     codec.root(),
@@ -1297,11 +1277,12 @@ mod tests {
         );
         let methods = first_record_methods(&bindings);
 
-        match methods[0].callable().params()[0].as_value().unwrap() {
-            ParamPlan::Direct {
-                ty,
-                receive: Receive::ByValue,
-            } => assert_eq!(ty, &DirectValueType::Enum(EnumId::from_raw(0))),
+        assert_eq!(
+            methods[0].callable().params()[0].receive(),
+            Receive::ByValue
+        );
+        match methods[0].callable().params()[0].crossing() {
+            Crossing::Direct(ty) => assert_eq!(ty, &DirectValueType::Enum(EnumId::from_raw(0))),
             other => panic!("expected direct enum param, got {other:?}"),
         }
     }
@@ -1333,13 +1314,12 @@ mod tests {
         );
         let methods = first_record_methods(&bindings);
 
-        match methods[0].callable().params()[0].as_value().unwrap() {
-            ParamPlan::Encoded {
-                ty,
-                codec,
-                shape: native::BufferShape::Span,
-                receive: Receive::ByValue,
-            } => {
+        let param = &methods[0].callable().params()[0];
+        assert_eq!(param.receive(), Receive::ByValue);
+        match param.crossing() {
+            Crossing::Encoded(encoded) if encoded.shape() == native::BufferShape::Span => {
+                let ty = encoded.ty();
+                let codec = encoded.write();
                 assert_eq!(ty, &TypeRef::Enum(EnumId::from_raw(0)));
                 assert_eq!(codec.root(), &CodecNode::DataEnum(EnumId::from_raw(0)));
             }
@@ -1361,24 +1341,22 @@ mod tests {
         let methods = first_record_methods(&bindings);
 
         let closure = methods[0].callable().params()[0]
+            .crossing()
             .as_closure()
-            .expect("expected ParamPlan::Closure");
+            .expect("expected a closure");
         assert_eq!(closure.presence(), HandlePresence::Required);
         assert!(matches!(
-            closure.registration().shape(),
+            incoming_registration(closure),
             native::ClosureRegistration::InvokeContextRelease
         ));
         let callable = closure.invoke();
         let params = callable.params();
         assert_eq!(params.len(), 1);
         assert!(matches!(
-            params[0].as_value().unwrap(),
-            ParamPlan::Direct {
-                ty: DirectValueType::Primitive(BindingPrimitive::F64),
-                ..
-            }
+            params[0].crossing(),
+            Crossing::Direct(DirectValueType::Primitive(BindingPrimitive::F64))
         ));
-        assert!(matches!(callable.returns().plan(), ReturnPlan::Void));
+        assert_eq!(callable.returns(), None);
     }
 
     #[test]
@@ -1398,18 +1376,16 @@ mod tests {
         let methods = first_record_methods(&bindings);
 
         let closure = methods[0].callable().params()[0]
+            .crossing()
             .as_closure()
             .expect("expected nullable closure param");
         assert_eq!(closure.presence(), HandlePresence::Nullable);
         assert_eq!(closure.form(), crate::ClosureForm::Fn);
         assert!(matches!(
-            closure.registration().shape(),
+            incoming_registration(closure),
             native::ClosureRegistration::InvokeContextRelease
         ));
-        assert!(matches!(
-            closure.invoke().returns().plan(),
-            ReturnPlan::Void
-        ));
+        assert_eq!(closure.invoke().returns(), None);
     }
 
     #[test]
@@ -1426,28 +1402,26 @@ mod tests {
         let methods = first_record_methods(&bindings);
 
         let callable = methods[0].callable().params()[0]
+            .crossing()
             .as_closure()
             .expect("expected closure param")
             .invoke();
-        match callable.params()[0].as_value().unwrap() {
-            ParamPlan::Encoded {
-                ty: TypeRef::String,
-                codec,
-                shape: native::BufferShape::Span,
-                receive: (),
-            } => {
-                assert_eq!(codec.root(), &CodecNode::String);
+        match callable.params()[0].crossing() {
+            Crossing::Encoded(encoded)
+                if encoded.ty() == &TypeRef::String
+                    && encoded.shape() == native::BufferShape::Span =>
+            {
+                assert_eq!(encoded.read().root(), &CodecNode::String);
             }
             other => panic!("expected closure string arg to use read codec, got {other:?}"),
         }
-        match callable.returns().plan() {
-            ReturnPlan::EncodedViaReturnSlot {
-                ty: TypeRef::String,
-                codec,
-                shape: native::BufferShape::Buffer,
-            } => {
-                assert_eq!(codec.value(), &ValueRef::self_value());
-                assert_eq!(codec.root(), &CodecNode::String);
+        match callable.returns() {
+            Some(Crossing::Encoded(encoded))
+                if encoded.ty() == &TypeRef::String
+                    && encoded.shape() == native::BufferShape::Buffer =>
+            {
+                assert_eq!(encoded.write().value(), &ValueRef::self_value());
+                assert_eq!(encoded.write().root(), &CodecNode::String);
             }
             other => panic!("expected closure string return to use write codec, got {other:?}"),
         }
@@ -1469,31 +1443,27 @@ mod tests {
         let bindings =
             lower_record_result::<Native>(record).expect("native closure return should lower");
         let methods = direct_record(&bindings).methods();
-        let plan = methods[0].callable().returns().plan();
+        let plan = methods[0].callable().returns();
 
         let closure_crossing = match plan {
-            ReturnPlan::ClosureViaReturnSlot(crossing) => crossing,
-            other => panic!("expected ClosureViaReturnSlot, got {other:?}"),
+            Some(Crossing::Closure(crossing)) => crossing,
+            other => panic!("expected a closure return, got {other:?}"),
         };
         assert_eq!(closure_crossing.form(), crate::ClosureForm::Fn);
         assert_eq!(closure_crossing.presence(), HandlePresence::Required);
         assert_eq!(
-            closure_crossing.registration().shape(),
+            outgoing_registration(closure_crossing),
             &native::ClosureRegistration::InvokeContextRelease
         );
         let invoke = closure_crossing.invoke();
         assert_eq!(invoke.params().len(), 1);
-        match invoke.params()[0].as_value().unwrap() {
-            ParamPlan::Direct {
-                ty: DirectValueType::Primitive(BindingPrimitive::F64),
-                receive: Receive::ByValue,
-            } => {}
+        match invoke.params()[0].crossing() {
+            Crossing::Direct(DirectValueType::Primitive(BindingPrimitive::F64)) => {}
             other => panic!("expected f64 direct invoke param, got {other:?}"),
         }
-        match invoke.returns().plan() {
-            ReturnPlan::DirectViaReturnSlot {
-                ty: DirectValueType::Primitive(BindingPrimitive::F64),
-            } => {}
+        assert_eq!(invoke.params()[0].receive(), Receive::ByValue);
+        match invoke.returns() {
+            Some(Crossing::Direct(DirectValueType::Primitive(BindingPrimitive::F64))) => {}
             other => panic!("expected f64 direct invoke return, got {other:?}"),
         }
     }
@@ -1515,12 +1485,12 @@ mod tests {
             lower_record_result::<Native>(record).expect("nullable closure return should lower");
         let methods = direct_record(&bindings).methods();
 
-        match methods[0].callable().returns().plan() {
-            ReturnPlan::ClosureViaReturnSlot(closure) => {
+        match methods[0].callable().returns() {
+            Some(Crossing::Closure(closure)) => {
                 assert_eq!(closure.presence(), HandlePresence::Nullable);
                 assert_eq!(closure.form(), crate::ClosureForm::Fn);
             }
-            other => panic!("expected nullable ClosureViaReturnSlot, got {other:?}"),
+            other => panic!("expected a nullable closure return, got {other:?}"),
         }
     }
 
@@ -1548,32 +1518,28 @@ mod tests {
             })
             .expect("expected record");
         let methods = record_decl.methods();
-        let plan = methods[0].callable().returns().plan();
+        let plan = methods[0].callable().returns();
 
         let closure_param = match plan {
-            ReturnPlan::ClosureViaReturnSlot(closure_param) => closure_param,
-            other => panic!("expected ClosureViaReturnSlot, got {other:?}"),
+            Some(Crossing::Closure(closure_param)) => closure_param,
+            other => panic!("expected a closure return, got {other:?}"),
         };
 
         assert_eq!(closure_param.form(), crate::ClosureForm::Fn);
         let invoke = closure_param.invoke();
         assert_eq!(invoke.params().len(), 1);
-        match invoke.params()[0].as_value().unwrap() {
-            ParamPlan::Direct {
-                ty: DirectValueType::Primitive(BindingPrimitive::F64),
-                receive: Receive::ByValue,
-            } => {}
+        match invoke.params()[0].crossing() {
+            Crossing::Direct(DirectValueType::Primitive(BindingPrimitive::F64)) => {}
             other => panic!("expected f64 direct invoke param, got {other:?}"),
         }
-        match invoke.returns().plan() {
-            ReturnPlan::DirectViaReturnSlot {
-                ty: DirectValueType::Primitive(BindingPrimitive::F64),
-            } => {}
+        assert_eq!(invoke.params()[0].receive(), Receive::ByValue);
+        match invoke.returns() {
+            Some(Crossing::Direct(DirectValueType::Primitive(BindingPrimitive::F64))) => {}
             other => panic!("expected f64 direct invoke return, got {other:?}"),
         }
 
-        let call_symbol = closure_param.registration().shape().call().name().as_str();
-        let free_symbol = closure_param.registration().shape().free().name().as_str();
+        let call_symbol = outgoing_registration(closure_param).call().name().as_str();
+        let free_symbol = outgoing_registration(closure_param).free().name().as_str();
         let symbol_names: Vec<&str> = bindings
             .symbols()
             .symbols()
@@ -1620,19 +1586,15 @@ mod tests {
         let callable = methods[0].callable();
 
         assert!(
-            matches!(
-                callable.returns().plan(),
-                ReturnPlan::ClosureViaReturnSlot(_)
-            ),
+            matches!(callable.returns(), Some(Crossing::Closure(_))),
             "closure success crosses in the result slot beside the error"
         );
         match callable.error() {
-            ErrorDecl::EncodedViaReturnSlot {
-                ty: TypeRef::String,
-                codec,
-                shape: wasm32::BufferShape::Buffer,
-            } => {
-                assert_eq!(codec.root(), &CodecNode::String);
+            Some(encoded)
+                if encoded.ty() == &TypeRef::String
+                    && encoded.shape() == wasm32::BufferShape::Buffer =>
+            {
+                assert_eq!(encoded.read().root(), &CodecNode::String);
             }
             other => panic!("expected encoded string error in return slot, got {other:?}"),
         }
@@ -1661,20 +1623,18 @@ mod tests {
         let methods = first_record_methods(&bindings);
 
         let callable = methods[0].callable().params()[0]
+            .crossing()
             .as_closure()
-            .expect("expected ParamPlan::Closure for Result-returning closure")
+            .expect("expected a closure for Result-returning closure")
             .invoke();
-        assert!(matches!(
-            callable.returns().plan(),
-            ReturnPlan::DirectViaReturnSlot {
-                ty: DirectValueType::Primitive(BindingPrimitive::I32),
-            }
-        ));
+        assert_eq!(
+            callable.returns(),
+            Some(&Crossing::Direct(DirectValueType::Primitive(
+                BindingPrimitive::I32
+            )))
+        );
         match callable.error() {
-            ErrorDecl::EncodedViaReturnSlot {
-                ty: TypeRef::Enum(_),
-                ..
-            } => {}
+            Some(encoded) if matches!(encoded.ty(), TypeRef::Enum(_)) => {}
             other => panic!("expected encoded enum error channel, got {other:?}"),
         }
     }
@@ -1702,15 +1662,13 @@ mod tests {
         let methods = first_record_methods(&bindings);
 
         let callable = methods[0].callable().params()[0]
+            .crossing()
             .as_closure()
-            .expect("expected ParamPlan::Closure for Result<(), E>-returning closure")
+            .expect("expected a closure for Result<(), E>-returning closure")
             .invoke();
-        assert!(matches!(callable.returns().plan(), ReturnPlan::Void));
+        assert_eq!(callable.returns(), None);
         match callable.error() {
-            ErrorDecl::EncodedViaReturnSlot {
-                ty: TypeRef::Enum(_),
-                ..
-            } => {}
+            Some(encoded) if matches!(encoded.ty(), TypeRef::Enum(_)) => {}
             other => panic!("expected encoded enum error channel, got {other:?}"),
         }
     }
@@ -1759,12 +1717,13 @@ mod tests {
         let methods = first_record_methods(&bindings);
 
         let closure = methods[0].callable().params()[0]
+            .crossing()
             .as_closure()
-            .expect("expected ParamPlan::Closure for {kind:?}");
+            .expect("expected a closure for {kind:?}");
         assert_eq!(closure.presence(), HandlePresence::Required);
         let callable = closure.invoke();
         assert_eq!(callable.params().len(), 1);
-        assert!(matches!(callable.returns().plan(), ReturnPlan::Void));
+        assert_eq!(callable.returns(), None);
     }
 
     #[test]
@@ -1857,12 +1816,10 @@ mod tests {
         ));
         let methods = first_record_methods(&bindings);
 
-        match methods[0].callable().returns().plan() {
-            ReturnPlan::EncodedViaReturnSlot {
-                ty: TypeRef::String,
-                shape: native::BufferShape::Buffer,
-                ..
-            } => {}
+        match methods[0].callable().returns() {
+            Some(Crossing::Encoded(encoded))
+                if encoded.ty() == &TypeRef::String
+                    && encoded.shape() == native::BufferShape::Buffer => {}
             other => panic!("expected encoded String return with buffer shape, got {other:?}"),
         }
     }
@@ -1877,8 +1834,8 @@ mod tests {
         ));
         let methods = first_record_methods(&bindings);
 
-        match methods[0].callable().returns().plan() {
-            ReturnPlan::DirectVecViaReturnSlot { element } => {
+        match methods[0].callable().returns() {
+            Some(Crossing::DirectVec { element, .. }) => {
                 assert_eq!(
                     element,
                     &DirectVectorElementType::primitive(BindingPrimitive::F64)
@@ -1899,8 +1856,8 @@ mod tests {
         ));
         let methods = first_record_methods(&bindings);
 
-        match methods[0].callable().returns().plan() {
-            ReturnPlan::DirectVecViaReturnSlot { element } => {
+        match methods[0].callable().returns() {
+            Some(Crossing::DirectVec { element, .. }) => {
                 assert_eq!(
                     element,
                     &DirectVectorElementType::record(RecordId::from_raw(0))
@@ -1920,11 +1877,10 @@ mod tests {
         ));
         let methods = first_record_methods(&bindings);
 
-        let ReturnPlan::EncodedViaReturnSlot { ty, codec, .. } =
-            methods[0].callable().returns().plan()
-        else {
+        let Some(Crossing::Encoded(encoded)) = methods[0].callable().returns() else {
             panic!("expected encoded return");
         };
+        let (ty, codec) = (encoded.ty(), encoded.read());
         assert_eq!(
             ty,
             &TypeRef::Optional(Box::new(TypeRef::Record(RecordId::from_raw(0))))
@@ -1948,11 +1904,10 @@ mod tests {
         ));
         let methods = first_record_methods(&bindings);
 
-        let ReturnPlan::EncodedViaReturnSlot { ty, codec, .. } =
-            methods[0].callable().returns().plan()
-        else {
+        let Some(Crossing::Encoded(encoded)) = methods[0].callable().returns() else {
             panic!("expected encoded return");
         };
+        let (ty, codec) = (encoded.ty(), encoded.read());
         assert_eq!(
             ty,
             &TypeRef::Tuple(vec![
@@ -1986,23 +1941,19 @@ mod tests {
         let methods = first_record_methods(&bindings);
 
         let callable = methods[0].callable().params()[0]
+            .crossing()
             .as_closure()
-            .expect("expected ParamPlan::Closure")
+            .expect("expected a closure")
             .invoke();
         let params = callable.params();
         assert_eq!(params.len(), 1);
         assert!(matches!(
-            params[0].as_value().unwrap(),
-            ParamPlan::Direct {
-                ty: DirectValueType::Record(_),
-                ..
-            }
+            params[0].crossing(),
+            Crossing::Direct(DirectValueType::Record(_))
         ));
         assert!(matches!(
-            callable.returns().plan(),
-            ReturnPlan::DirectViaReturnSlot {
-                ty: DirectValueType::Record(_),
-            }
+            callable.returns(),
+            Some(Crossing::Direct(DirectValueType::Record(_)))
         ));
     }
 
@@ -2016,11 +1967,12 @@ mod tests {
         ));
         let methods = first_record_methods(&bindings);
 
-        match methods[0].callable().params()[0].as_value().unwrap() {
-            ParamPlan::Direct {
-                ty,
-                receive: Receive::ByValue,
-            } => assert_eq!(ty, &DirectValueType::Record(RecordId::from_raw(0))),
+        assert_eq!(
+            methods[0].callable().params()[0].receive(),
+            Receive::ByValue
+        );
+        match methods[0].callable().params()[0].crossing() {
+            Crossing::Direct(ty) => assert_eq!(ty, &DirectValueType::Record(RecordId::from_raw(0))),
             other => panic!("expected direct self param, got {other:?}"),
         }
     }
@@ -2035,13 +1987,17 @@ mod tests {
         ));
         let methods = first_record_methods(&bindings);
 
-        match methods[0].callable().params()[0].as_value().unwrap() {
-            ParamPlan::Encoded {
-                ty: TypeRef::String,
-                codec,
-                shape: wasm32::BufferShape::Span,
-                receive: Receive::ByValue,
-            } => assert_eq!(codec.root(), &CodecNode::Utf8String),
+        assert_eq!(
+            methods[0].callable().params()[0].receive(),
+            Receive::ByValue
+        );
+        match methods[0].callable().params()[0].crossing() {
+            Crossing::Encoded(encoded)
+                if encoded.ty() == &TypeRef::String
+                    && encoded.shape() == wasm32::BufferShape::Span =>
+            {
+                assert_eq!(encoded.write().root(), &CodecNode::Utf8String)
+            }
             other => panic!("expected wasm32 slice param shape, got {other:?}"),
         }
     }
@@ -2056,12 +2012,13 @@ mod tests {
         ));
         let methods = first_record_methods(&bindings);
 
-        match methods[0].callable().returns().plan() {
-            ReturnPlan::EncodedViaReturnSlot {
-                ty: TypeRef::String,
-                codec,
-                shape: wasm32::BufferShape::Buffer,
-            } => assert_eq!(codec.root(), &CodecNode::Utf8String),
+        match methods[0].callable().returns() {
+            Some(Crossing::Encoded(encoded))
+                if encoded.ty() == &TypeRef::String
+                    && encoded.shape() == wasm32::BufferShape::Buffer =>
+            {
+                assert_eq!(encoded.read().root(), &CodecNode::Utf8String)
+            }
             other => panic!("expected wasm32 buffer return shape, got {other:?}"),
         }
     }
@@ -2080,28 +2037,26 @@ mod tests {
         let methods = first_record_methods(&bindings);
 
         let closure = methods[0].callable().params()[0]
+            .crossing()
             .as_closure()
-            .expect("expected ParamPlan::Closure on wasm32");
+            .expect("expected a closure on wasm32");
         assert_eq!(closure.presence(), HandlePresence::Required);
         assert_eq!(
-            closure.registration().shape().call().name().as_str(),
+            incoming_registration(closure).call().name().as_str(),
             "__boltffi_callback_closure____closure__f64_call"
         );
         assert_eq!(
-            closure.registration().shape().free().name().as_str(),
+            incoming_registration(closure).free().name().as_str(),
             "__boltffi_callback_closure____closure__f64_free"
         );
         let callable = closure.invoke();
         let params = callable.params();
         assert_eq!(params.len(), 1);
         assert!(matches!(
-            params[0].as_value().unwrap(),
-            ParamPlan::Direct {
-                ty: DirectValueType::Primitive(BindingPrimitive::F64),
-                ..
-            }
+            params[0].crossing(),
+            Crossing::Direct(DirectValueType::Primitive(BindingPrimitive::F64))
         ));
-        assert!(matches!(callable.returns().plan(), ReturnPlan::Void));
+        assert_eq!(callable.returns(), None);
     }
 
     #[test]
@@ -2121,17 +2076,15 @@ mod tests {
         let methods = first_record_methods(&bindings);
 
         let closure = methods[0].callable().params()[0]
+            .crossing()
             .as_closure()
             .expect("expected nullable wasm32 closure param");
         assert_eq!(closure.presence(), HandlePresence::Nullable);
         assert_eq!(
-            closure.registration().shape().call().name().as_str(),
+            incoming_registration(closure).call().name().as_str(),
             "__boltffi_callback_closure____closure__f64_call"
         );
-        assert!(matches!(
-            closure.invoke().returns().plan(),
-            ReturnPlan::Void
-        ));
+        assert_eq!(closure.invoke().returns(), None);
     }
 
     #[test]
@@ -2249,8 +2202,8 @@ mod tests {
         let bindings = lower_records::<Native>(vec![point_record(), path]);
         let path_methods = record_methods_at(&bindings, 1);
 
-        match path_methods[0].callable().returns().plan() {
-            ReturnPlan::DirectViaReturnSlot { ty } => {
+        match path_methods[0].callable().returns() {
+            Some(Crossing::Direct(ty)) => {
                 assert_eq!(ty, &DirectValueType::Record(RecordId::from_raw(0)));
             }
             other => panic!("expected direct record return, got {other:?}"),
@@ -2276,8 +2229,8 @@ mod tests {
         );
         let methods = first_record_methods(&bindings);
 
-        match methods[0].callable().returns().plan() {
-            ReturnPlan::DirectViaReturnSlot { ty } => {
+        match methods[0].callable().returns() {
+            Some(Crossing::Direct(ty)) => {
                 assert_eq!(ty, &DirectValueType::Enum(EnumId::from_raw(0)));
             }
             other => panic!("expected direct enum return, got {other:?}"),
@@ -2503,10 +2456,7 @@ mod tests {
         let methods = first_record_methods(&bindings);
         let callable = methods[0].callable();
 
-        assert!(matches!(
-            callable.execution(),
-            ExecutionDecl::Synchronous(_)
-        ));
-        assert!(matches!(callable.error(), ErrorDecl::None(_)));
+        assert!(!callable.is_async());
+        assert_eq!(callable.error(), None);
     }
 }

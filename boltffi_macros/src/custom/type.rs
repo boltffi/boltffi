@@ -2,20 +2,16 @@ use proc_macro::TokenStream;
 use quote::{format_ident, quote};
 use syn::parse::Parse;
 
-pub(crate) struct CustomTypeSpec {
-    pub(crate) name: syn::Ident,
-    pub(crate) remote: syn::Type,
+pub struct CustomTypeSpec {
+    pub name: syn::Ident,
+    pub remote: syn::Type,
     repr: syn::Type,
     error: syn::Type,
     into_ffi: syn::Expr,
     try_from_ffi: syn::Expr,
 }
 
-struct CustomTypeExpansion {
-    spec: CustomTypeSpec,
-}
-
-pub(crate) fn parse_spec(item: TokenStream) -> syn::Result<CustomTypeSpec> {
+pub fn parse_spec(item: TokenStream) -> syn::Result<CustomTypeSpec> {
     syn::parse(item)
 }
 
@@ -82,54 +78,48 @@ impl Parse for CustomTypeSpec {
 
 pub fn custom_type_impl(item: TokenStream) -> TokenStream {
     let spec = syn::parse_macro_input!(item as CustomTypeSpec);
-    CustomTypeExpansion::new(spec).render().into()
+    render(spec).into()
 }
 
-impl CustomTypeExpansion {
-    fn new(spec: CustomTypeSpec) -> Self {
-        Self { spec }
-    }
+fn render(spec: CustomTypeSpec) -> proc_macro2::TokenStream {
+    let CustomTypeSpec {
+        name,
+        remote,
+        repr,
+        error,
+        into_ffi,
+        try_from_ffi,
+    } = spec;
 
-    fn render(self) -> proc_macro2::TokenStream {
-        let CustomTypeSpec {
-            name,
-            remote,
-            repr,
-            error,
-            into_ffi,
-            try_from_ffi,
-        } = self.spec;
+    let crossing = super::crossing::tokens(&remote, &repr);
+    let snake = boltffi_ast::CanonicalName::from(name.to_string().as_str()).to_string();
+    let into_fn_name = format_ident!("__boltffi_custom_type_{}_into_ffi", snake);
+    let try_from_fn_name = format_ident!("__boltffi_custom_type_{}_try_from_ffi", snake);
 
-        let crossing = super::crossing::tokens(&remote, &repr);
-        let snake = boltffi_ast::CanonicalName::from(name.to_string().as_str()).to_string();
-        let into_fn_name = format_ident!("__boltffi_custom_type_{}_into_ffi", snake);
-        let try_from_fn_name = format_ident!("__boltffi_custom_type_{}_try_from_ffi", snake);
-
-        quote! {
-            #[doc(hidden)]
-            pub(crate) fn #into_fn_name(value: &#remote) -> #repr {
-                (#into_ffi)(value)
-            }
-
-            #[doc(hidden)]
-            pub(crate) fn #try_from_fn_name(value: #repr) -> ::core::result::Result<#remote, #error> {
-                (#try_from_ffi)(value)
-            }
-
-            impl ::boltffi::__private::CustomType<crate::BoltffiScaffolding> for #remote {
-                type Repr = #repr;
-                type Error = #error;
-
-                fn into_ffi(value: &Self) -> Self::Repr {
-                    #into_fn_name(value)
-                }
-
-                fn try_from_ffi(repr: Self::Repr) -> ::core::result::Result<Self, Self::Error> {
-                    #try_from_fn_name(repr)
-                }
-            }
-
-            #crossing
+    quote! {
+        #[doc(hidden)]
+        pub fn #into_fn_name(value: &#remote) -> #repr {
+            (#into_ffi)(value)
         }
+
+        #[doc(hidden)]
+        pub fn #try_from_fn_name(value: #repr) -> ::core::result::Result<#remote, #error> {
+            (#try_from_ffi)(value)
+        }
+
+        impl ::boltffi::__private::CustomType<crate::BoltffiScaffolding> for #remote {
+            type Repr = #repr;
+            type Error = #error;
+
+            fn into_ffi(value: &Self) -> Self::Repr {
+                #into_fn_name(value)
+            }
+
+            fn try_from_ffi(repr: Self::Repr) -> ::core::result::Result<Self, Self::Error> {
+                #try_from_fn_name(repr)
+            }
+        }
+
+        #crossing
     }
 }

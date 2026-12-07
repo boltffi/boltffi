@@ -1,6 +1,4 @@
-use boltffi_binding::{
-    DirectValueType, EnumDecl, ErrorDecl, IntoRust, ReturnPlan, Wasm32, WritePlan, wasm32,
-};
+use boltffi_binding::{Crossing, DirectValueType, Encoded, EnumDecl, Wasm32, WritePlan, wasm32};
 
 use crate::core::{Error, RenderContext, Result};
 
@@ -41,18 +39,19 @@ enum Stored {
 
 impl ForeignReturn {
     pub fn new(
-        plan: &ReturnPlan<Wasm32, IntoRust>,
-        error: &ErrorDecl<Wasm32, IntoRust>,
+        plan: Option<&Crossing<Wasm32>>,
+        error: Option<&Encoded<Wasm32>>,
         context: &RenderContext<Wasm32>,
     ) -> Result<Self> {
         match error {
-            ErrorDecl::None(_) => Self::infallible(plan, context),
-            ErrorDecl::EncodedViaReturnSlot {
-                ty,
-                codec,
-                shape: wasm32::BufferShape::Buffer,
-            } => Self::fallible(plan, Type::from_ref(ty, context)?, codec, context),
-            _ => Err(Self::unsupported("foreign return error shape")),
+            None => Self::infallible(plan, context),
+            Some(error) if error.shape() == wasm32::BufferShape::Buffer => Self::fallible(
+                plan,
+                Type::from_ref(error.ty(), context)?,
+                error.write(),
+                context,
+            ),
+            Some(_) => Err(Self::unsupported("foreign return error shape")),
         }
     }
 
@@ -89,7 +88,7 @@ impl ForeignReturn {
     }
 
     fn infallible(
-        plan: &ReturnPlan<Wasm32, IntoRust>,
+        plan: Option<&Crossing<Wasm32>>,
         context: &RenderContext<Wasm32>,
     ) -> Result<Self> {
         let result = Expression::identifier(Identifier::known("result"));
@@ -102,7 +101,7 @@ impl ForeignReturn {
             recovery: Vec::new(),
         };
         match plan {
-            ReturnPlan::Void => Ok(Self {
+            None => Ok(Self {
                 public: TypeName::void(),
                 carrier: TypeName::void(),
                 written: false,
@@ -110,9 +109,7 @@ impl ForeignReturn {
                 statements: Vec::new(),
                 recovery: Vec::new(),
             }),
-            ReturnPlan::DirectViaReturnSlot {
-                ty: DirectValueType::Primitive(primitive),
-            } => {
+            Some(Crossing::Direct(DirectValueType::Primitive(primitive))) => {
                 let scalar = Scalar::new(*primitive)?;
                 Ok(returned(
                     scalar.ty(),
@@ -120,15 +117,11 @@ impl ForeignReturn {
                     scalar.lower(result),
                 ))
             }
-            ReturnPlan::DirectViaReturnSlot {
-                ty: DirectValueType::Enum(id),
-            } => {
+            Some(Crossing::Direct(DirectValueType::Enum(id))) => {
                 let (public, scalar) = Self::enumeration(*id, context)?;
                 Ok(returned(public, scalar.carrier_type(), result))
             }
-            ReturnPlan::DirectViaReturnSlot {
-                ty: DirectValueType::Record(id),
-            } => {
+            Some(Crossing::Direct(DirectValueType::Record(id))) => {
                 let record = ReturnedRecord::new(*id, context)?;
                 match record.scalar() {
                     Some(scalar) => Ok(returned(
@@ -143,16 +136,14 @@ impl ForeignReturn {
                     )?),
                 }
             }
-            ReturnPlan::EncodedViaReturnSlot {
-                ty,
-                codec,
-                shape: wasm32::BufferShape::Buffer,
-            } => Self::stored(
-                Type::from_ref(ty, context)?,
-                &Stored::Encoded(codec.clone()),
-                context,
-            ),
-            ReturnPlan::ScalarOptionViaReturnSlot { primitive, .. } => {
+            Some(Crossing::Encoded(encoded)) if encoded.shape() == wasm32::BufferShape::Buffer => {
+                Self::stored(
+                    Type::from_ref(encoded.ty(), context)?,
+                    &Stored::Encoded(encoded.write().clone()),
+                    context,
+                )
+            }
+            Some(Crossing::ScalarOption { primitive, .. }) => {
                 let option = ScalarOption::new(*primitive)?;
                 Ok(returned(
                     Scalar::new(*primitive)?.ty().nullable(),
@@ -164,7 +155,7 @@ impl ForeignReturn {
                     ),
                 ))
             }
-            ReturnPlan::DirectVecViaReturnSlot { element } => {
+            Some(Crossing::DirectVec { element, .. }) => {
                 let vector = DirectVector::outgoing(element, context)?;
                 Self::stored(vector.return_type(), &Stored::Vector(vector), context)
             }
@@ -173,7 +164,7 @@ impl ForeignReturn {
     }
 
     fn fallible(
-        plan: &ReturnPlan<Wasm32, IntoRust>,
+        plan: Option<&Crossing<Wasm32>>,
         error: TypeName,
         error_codec: &WritePlan,
         context: &RenderContext<Wasm32>,
@@ -255,35 +246,30 @@ impl ForeignReturn {
     }
 
     fn success(
-        plan: &ReturnPlan<Wasm32, IntoRust>,
+        plan: Option<&Crossing<Wasm32>>,
         context: &RenderContext<Wasm32>,
     ) -> Result<(TypeName, Stored)> {
         match plan {
-            ReturnPlan::Void => Ok((TypeName::void(), Stored::Nothing)),
-            ReturnPlan::DirectViaReturnSlot {
-                ty: DirectValueType::Primitive(primitive),
-            } => {
+            None => Ok((TypeName::void(), Stored::Nothing)),
+            Some(Crossing::Direct(DirectValueType::Primitive(primitive))) => {
                 let scalar = Scalar::new(*primitive)?;
                 Ok((scalar.ty(), Stored::Primitive(scalar)))
             }
-            ReturnPlan::DirectViaReturnSlot {
-                ty: DirectValueType::Enum(id),
-            } => {
+            Some(Crossing::Direct(DirectValueType::Enum(id))) => {
                 let (public, scalar) = Self::enumeration(*id, context)?;
                 Ok((public, Stored::Primitive(scalar)))
             }
-            ReturnPlan::DirectViaReturnSlot {
-                ty: DirectValueType::Record(id),
-            } => {
+            Some(Crossing::Direct(DirectValueType::Record(id))) => {
                 let record = ReturnedRecord::new(*id, context)?;
                 Ok((record.ty().clone(), Stored::Record(record)))
             }
-            ReturnPlan::EncodedViaReturnSlot {
-                ty,
-                codec,
-                shape: wasm32::BufferShape::Buffer,
-            } => Ok((Type::from_ref(ty, context)?, Stored::Encoded(codec.clone()))),
-            ReturnPlan::DirectVecViaReturnSlot { element } => {
+            Some(Crossing::Encoded(encoded)) if encoded.shape() == wasm32::BufferShape::Buffer => {
+                Ok((
+                    Type::from_ref(encoded.ty(), context)?,
+                    Stored::Encoded(encoded.write().clone()),
+                ))
+            }
+            Some(Crossing::DirectVec { element, .. }) => {
                 let vector = DirectVector::outgoing(element, context)?;
                 Ok((vector.return_type(), Stored::Vector(vector)))
             }

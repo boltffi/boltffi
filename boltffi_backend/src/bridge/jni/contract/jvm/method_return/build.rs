@@ -1,15 +1,4 @@
-//! JVM method return contracts built from C ABI return types.
-//!
-//! Callback vtable slots and closure trampolines call static JVM methods. After
-//! the call returns, generated C must translate the Java value back into the C
-//! shape Rust expects: no value, scalar value, byte buffer, direct record, or
-//! callback handle.
-//!
-//! This module is the single place that maps a C return type into that JVM
-//! return contract. It keeps failure values, method descriptors, and callback
-//! handle construction aligned for callbacks and closures instead of letting
-//! each caller invent its own return mapping.
-
+use super::super::super::closure::ClosureNames;
 use crate::{
     bridge::{
         c::{self, Identifier, TypeFragment},
@@ -22,7 +11,11 @@ use crate::bridge::jni::JNI_BRIDGE;
 
 impl JvmMethodReturn {
     /// Creates a JVM method return contract from one C ABI return type.
-    pub fn from_c_type(ty: &c::Type, callbacks: &[c::Callback]) -> Result<Self> {
+    pub fn from_c_type(
+        ty: &c::Type,
+        callbacks: &[c::Callback],
+        returned_closure: Option<&c::ClosureCall>,
+    ) -> Result<Self> {
         match ty {
             c::Type::Void => Ok(Self::Void {
                 c_type: TypeFragment::anonymous(ty)?,
@@ -33,9 +26,21 @@ impl JvmMethodReturn {
             c::Type::DirectRecord(_) => Ok(Self::Record {
                 c_type: TypeFragment::anonymous(ty)?,
             }),
-            c::Type::Closure { .. } => Ok(Self::Closure {
-                c_type: TypeFragment::anonymous(ty)?,
-            }),
+            c::Type::Closure { .. } => {
+                let names = ClosureNames::new(
+                    returned_closure
+                        .ok_or(Error::BrokenBridgeContract {
+                            bridge: JNI_BRIDGE,
+                            invariant: "JVM closure return has no closure call",
+                        })?
+                        .signature(),
+                );
+                Ok(Self::Closure {
+                    c_type: TypeFragment::anonymous(ty)?,
+                    call: names.call()?,
+                    release: names.release()?,
+                })
+            }
             c::Type::CallbackHandle(callback) => {
                 let declaration = callbacks
                     .iter()
@@ -83,10 +88,7 @@ impl JvmMethodReturn {
                 shape: "JVM method return",
             }),
             c::Type::Option(_) => {
-                let value = OptionArray::from_c_type(ty)?.ok_or(Error::BrokenBridgeContract {
-                    bridge: JNI_BRIDGE,
-                    invariant: "C option type has no JNI option carrier",
-                })?;
+                let value = OptionArray::of(ty)?;
                 Ok(Self::Option {
                     c_type: value.c_type().clone(),
                     value,

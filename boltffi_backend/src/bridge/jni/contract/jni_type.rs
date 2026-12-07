@@ -1,15 +1,3 @@
-//! JNI primitive type vocabulary.
-//!
-//! One primitive value has several spellings in generated JNI glue: the native
-//! C alias such as `jint`, the array type such as `jintArray`, the JVM method
-//! descriptor such as `I`, and the function-table members used to borrow,
-//! release, allocate, or copy arrays.
-//!
-//! This module keeps those spellings behind one enum. Contract builders ask the
-//! enum for the spelling they need, which keeps templates from carrying their
-//! own primitive tables and prevents one call path from drifting away from
-//! another.
-
 use crate::{
     bridge::c::{self, Literal, TypeFragment},
     core::{Error, Result},

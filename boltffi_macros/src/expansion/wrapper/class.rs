@@ -8,10 +8,7 @@ use crate::expansion::{
     contract::{DeclarationPair, Expansion},
     error::Error,
     rust_api,
-    wrapper::{
-        export::{Export, ExportSurface},
-        names,
-    },
+    wrapper::{export::Export, names, target::Target},
 };
 
 pub struct Class<'expansion, 'lowered, S: boltffi_binding::SurfaceLower> {
@@ -38,7 +35,7 @@ impl<'expansion, 'lowered, S: boltffi_binding::SurfaceLower> Class<'expansion, '
     }
 }
 
-impl<'expansion, 'lowered, S: ExportSurface> Class<'expansion, 'lowered, S> {
+impl<'expansion, 'lowered, S: Target> Class<'expansion, 'lowered, S> {
     pub fn render(self) -> Result<TokenStream, Error> {
         let source = self.pair.source();
         let binding = self.pair.binding();
@@ -58,7 +55,7 @@ impl<'expansion, 'lowered, S: ExportSurface> Class<'expansion, 'lowered, S> {
                 #exports
             });
         }
-        let release = Self::release(binding.release(), binding.handle(), &class_type)?;
+        let release = Self::release(binding.release(), binding.handle(), &class_type);
 
         Ok(quote! {
             #thread_safety
@@ -71,13 +68,13 @@ impl<'expansion, 'lowered, S: ExportSurface> Class<'expansion, 'lowered, S> {
         symbol: &'lowered NativeSymbol,
         handle: S::HandleCarrier,
         class_type: &TokenStream,
-    ) -> Result<TokenStream, Error> {
+    ) -> TokenStream {
         let symbol = names::symbol(symbol);
         let handle_type = quote! { ::boltffi::__private::Instance::<#class_type> };
-        let carrier = S::handle_carrier(handle)?;
+        let carrier = S::handle_carrier(handle);
         let ty = carrier.ty();
         let zero = carrier.zero();
-        Ok(quote! {
+        quote! {
             #[unsafe(no_mangle)]
             pub unsafe extern "C" fn #symbol(handle: #ty) {
                 if handle != #zero {
@@ -86,7 +83,7 @@ impl<'expansion, 'lowered, S: ExportSurface> Class<'expansion, 'lowered, S> {
                     }
                 }
             }
-        })
+        }
     }
 }
 

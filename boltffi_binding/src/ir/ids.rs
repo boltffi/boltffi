@@ -1,10 +1,7 @@
-use serde::{Deserialize, Serialize};
-
 macro_rules! binding_id {
     ($(#[$meta:meta])* $name:ident) => {
         $(#[$meta])*
-        #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-        #[serde(transparent)]
+        #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
         pub struct $name(u32);
 
         impl $name {
@@ -93,7 +90,7 @@ binding_id! {
 /// `DeclarationId::Record(RecordId::from_raw(0))` and
 /// `DeclarationId::Function(FunctionId::from_raw(0))` share the same raw value but
 /// are distinct `DeclarationId`s; both can coexist in the same contract.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum DeclarationId {
     /// Record id.
     Record(RecordId),

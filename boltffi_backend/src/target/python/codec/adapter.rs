@@ -4,11 +4,8 @@ use std::{
 };
 
 use boltffi_binding::{
-    Bindings, CallableDecl, ClosureReturn, CustomTypeId, Decl, DeclarationRef, DirectValueType,
-    DirectVectorElementType, ErrorChannel, ErrorDecl, ExportedCallable, ForeignBody,
-    HandlePresence, HandleTarget, ImportedCallable, IncomingParam, IntoRust, Native, OutOfRust,
-    OutgoingParam, ParamPlan, ParamPlanRender, Primitive, ReadPlan, Receive, ReturnPlan,
-    ReturnPlanRender, RustBody, TypeRef, ValueRoot, WritePlan, native,
+    Bindings, Body, Crossing, Decl, DeclarationRef, Encoded, Native, ReadPlan, Signature,
+    ValueRoot, WritePlan,
 };
 
 use crate::{
@@ -224,7 +221,7 @@ impl WriteFunction {
     fn plan_argument(plan: &WritePlan) -> Result<PythonIdentifier> {
         match plan.value().root() {
             ValueRoot::SelfValue => PythonIdentifier::parse("self"),
-            ValueRoot::Named(name) | ValueRoot::Local(name) => Name::new(name).function(),
+            ValueRoot::Named(name) => Name::new(name).function(),
             ValueRoot::Binder(binder) => {
                 PythonIdentifier::parse(format!("__boltffi_value_{}", binder.raw()))
             }
@@ -243,82 +240,48 @@ struct CollectedAdapters<'binding> {
 impl<'binding> CollectedAdapters<'binding> {
     fn collect_decl(self, decl: &'binding Decl<Native>) -> Self {
         decl.exported_callables()
-            .fold(self, Self::collect_exported_callable)
-            .collect_imported_callables(decl.imported_callables())
+            .chain(decl.imported_callables())
+            .fold(self, |mut adapters, signature| {
+                adapters.collect_signature(signature);
+                adapters
+            })
     }
 
-    fn collect_imported_callables(
-        self,
-        callables: impl IntoIterator<Item = &'binding ImportedCallable<Native>>,
-    ) -> Self {
-        callables
+    fn collect_signature(&mut self, signature: &'binding Signature<Native>) {
+        let foreign = signature.body() == Body::Foreign;
+        signature
+            .params()
+            .iter()
+            .for_each(|param| self.collect_crossing(param.crossing(), !foreign));
+        signature
+            .returns()
             .into_iter()
-            .fold(self, Self::collect_imported_callable)
+            .for_each(|crossing| self.collect_crossing(crossing, foreign));
+        signature
+            .error()
+            .into_iter()
+            .for_each(|encoded| self.collect_encoded(encoded, foreign));
     }
 
-    fn collect_exported_callable(mut self, callable: &'binding ExportedCallable<Native>) -> Self {
-        self.collect_rust_callable(callable);
-        self
-    }
-
-    fn collect_imported_callable(mut self, callable: &'binding ImportedCallable<Native>) -> Self {
-        self.collect_foreign_callable(callable);
-        self
-    }
-
-    fn collect_rust_callable(&mut self, callable: &'binding CallableDecl<Native, RustBody>) {
-        callable
-            .params()
-            .iter()
-            .for_each(|param| self.collect_incoming_param(param.payload()));
-        self.collect_out_of_rust_return(callable.returns().plan());
-        self.collect_out_of_rust_error(callable.error());
-    }
-
-    fn collect_foreign_callable(&mut self, callable: &'binding CallableDecl<Native, ForeignBody>) {
-        callable
-            .params()
-            .iter()
-            .for_each(|param| self.collect_outgoing_param(param.payload()));
-        self.collect_into_rust_return(callable.returns().plan());
-        self.collect_into_rust_error(callable.error());
-    }
-
-    fn collect_incoming_param(&mut self, param: &'binding IncomingParam<Native>) {
-        match param {
-            IncomingParam::Value(plan) => {
-                plan.render_with(&mut IncomingParamAdapters { adapters: self })
+    fn collect_crossing(&mut self, crossing: &'binding Crossing<Native>, encodes: bool) {
+        match crossing {
+            Crossing::Encoded(encoded) => self.collect_encoded(encoded, encodes),
+            Crossing::Closure(closure) => self.collect_signature(closure.invoke()),
+            Crossing::Custom { representation, .. } => {
+                self.collect_crossing(representation, encodes)
             }
-            IncomingParam::Closure(closure) => self.collect_foreign_callable(closure.invoke()),
+            Crossing::Direct(_)
+            | Crossing::Handle { .. }
+            | Crossing::ScalarOption { .. }
+            | Crossing::DirectVec { .. } => {}
         }
     }
 
-    fn collect_outgoing_param(&mut self, param: &'binding OutgoingParam<Native>) {
-        match param {
-            OutgoingParam::Value(plan) => {
-                plan.render_with(&mut OutgoingParamAdapters { adapters: self })
-            }
-            OutgoingParam::Closure(closure) => self.collect_rust_callable(closure.invoke()),
-        }
-    }
-
-    fn collect_out_of_rust_return(&mut self, plan: &'binding ReturnPlan<Native, OutOfRust>) {
-        plan.render_with(&mut OutOfRustReturnAdapters { adapters: self });
-    }
-
-    fn collect_into_rust_return(&mut self, plan: &'binding ReturnPlan<Native, IntoRust>) {
-        plan.render_with(&mut IntoRustReturnAdapters { adapters: self });
-    }
-
-    fn collect_out_of_rust_error(&mut self, error: &'binding ErrorDecl<Native, OutOfRust>) {
-        if let ErrorChannel::Encoded { codec, .. } = error.channel() {
-            self.insert_decoder(codec);
-        }
-    }
-
-    fn collect_into_rust_error(&mut self, error: &'binding ErrorDecl<Native, IntoRust>) {
-        if let ErrorChannel::Encoded { codec, .. } = error.channel() {
-            self.insert_encoder(codec);
+    fn collect_encoded(&mut self, encoded: &'binding Encoded<Native>, encodes: bool) {
+        if encodes {
+            self.insert_encoder(encoded.write());
+        } else {
+            self.insert_decoder(encoded.read());
         }
     }
 
@@ -334,181 +297,6 @@ impl<'binding> CollectedAdapters<'binding> {
         if self.encoder_keys.insert(adapter.key().clone()) {
             self.encoders.push(adapter);
         }
-    }
-}
-
-struct IncomingParamAdapters<'collector, 'binding> {
-    adapters: &'collector mut CollectedAdapters<'binding>,
-}
-
-impl<'collector, 'binding> ParamPlanRender<'binding, Native, IntoRust>
-    for IncomingParamAdapters<'collector, 'binding>
-{
-    type Output = ();
-
-    fn direct(&mut self, _: &'binding DirectValueType, _: Receive) {}
-
-    fn encoded(
-        &mut self,
-        _: &'binding TypeRef,
-        codec: &'binding WritePlan,
-        _: native::BufferShape,
-        _: Receive,
-    ) {
-        self.adapters.insert_encoder(codec);
-    }
-
-    fn handle(
-        &mut self,
-        _: &'binding HandleTarget,
-        _: native::HandleCarrier,
-        _: HandlePresence,
-        _: Receive,
-    ) {
-    }
-
-    fn scalar_option(&mut self, _: Primitive) {}
-
-    fn direct_vector(
-        &mut self,
-        _: &'binding DirectVectorElementType,
-        _: native::BufferShape,
-        _: Receive,
-    ) {
-    }
-
-    fn custom(
-        &mut self,
-        _: CustomTypeId,
-        representation: &'binding ParamPlan<Native, IntoRust>,
-    ) -> Self::Output {
-        representation.render_with(self)
-    }
-}
-
-struct OutgoingParamAdapters<'collector, 'binding> {
-    adapters: &'collector mut CollectedAdapters<'binding>,
-}
-
-impl<'collector, 'binding> ParamPlanRender<'binding, Native, OutOfRust>
-    for OutgoingParamAdapters<'collector, 'binding>
-{
-    type Output = ();
-
-    fn direct(&mut self, _: &'binding DirectValueType, _: ()) {}
-
-    fn encoded(
-        &mut self,
-        _: &'binding TypeRef,
-        codec: &'binding ReadPlan,
-        _: native::BufferShape,
-        _: (),
-    ) {
-        self.adapters.insert_decoder(codec);
-    }
-
-    fn handle(
-        &mut self,
-        _: &'binding HandleTarget,
-        _: native::HandleCarrier,
-        _: HandlePresence,
-        _: (),
-    ) {
-    }
-
-    fn scalar_option(&mut self, _: Primitive) {}
-
-    fn direct_vector(
-        &mut self,
-        _: &'binding DirectVectorElementType,
-        _: native::BufferShape,
-        _: (),
-    ) {
-    }
-
-    fn custom(
-        &mut self,
-        _: CustomTypeId,
-        representation: &'binding ParamPlan<Native, OutOfRust>,
-    ) -> Self::Output {
-        representation.render_with(self)
-    }
-}
-
-struct OutOfRustReturnAdapters<'collector, 'binding> {
-    adapters: &'collector mut CollectedAdapters<'binding>,
-}
-
-impl<'collector, 'binding> ReturnPlanRender<'binding, Native, OutOfRust>
-    for OutOfRustReturnAdapters<'collector, 'binding>
-{
-    type Output = ();
-
-    fn void(&mut self) {}
-
-    fn direct(&mut self, _: &'binding DirectValueType) {}
-
-    fn encoded(&mut self, _: &'binding TypeRef, codec: &'binding ReadPlan, _: native::BufferShape) {
-        self.adapters.insert_decoder(codec);
-    }
-
-    fn handle(&mut self, _: &'binding HandleTarget, _: native::HandleCarrier, _: HandlePresence) {}
-
-    fn scalar_option(&mut self, _: Primitive) {}
-
-    fn direct_vector(&mut self, _: &'binding DirectVectorElementType) {}
-
-    fn closure(&mut self, closure: &'binding ClosureReturn<Native, OutOfRust>) {
-        self.adapters.collect_rust_callable(closure.invoke());
-    }
-
-    fn custom(
-        &mut self,
-        _: CustomTypeId,
-        representation: &'binding ReturnPlan<Native, OutOfRust>,
-    ) -> Self::Output {
-        representation.render_with(self)
-    }
-}
-
-struct IntoRustReturnAdapters<'collector, 'binding> {
-    adapters: &'collector mut CollectedAdapters<'binding>,
-}
-
-impl<'collector, 'binding> ReturnPlanRender<'binding, Native, IntoRust>
-    for IntoRustReturnAdapters<'collector, 'binding>
-{
-    type Output = ();
-
-    fn void(&mut self) {}
-
-    fn direct(&mut self, _: &'binding DirectValueType) {}
-
-    fn encoded(
-        &mut self,
-        _: &'binding TypeRef,
-        codec: &'binding WritePlan,
-        _: native::BufferShape,
-    ) {
-        self.adapters.insert_encoder(codec);
-    }
-
-    fn handle(&mut self, _: &'binding HandleTarget, _: native::HandleCarrier, _: HandlePresence) {}
-
-    fn scalar_option(&mut self, _: Primitive) {}
-
-    fn direct_vector(&mut self, _: &'binding DirectVectorElementType) {}
-
-    fn closure(&mut self, closure: &'binding ClosureReturn<Native, IntoRust>) {
-        self.adapters.collect_foreign_callable(closure.invoke());
-    }
-
-    fn custom(
-        &mut self,
-        _: CustomTypeId,
-        representation: &'binding ReturnPlan<Native, IntoRust>,
-    ) -> Self::Output {
-        representation.render_with(self)
     }
 }
 
