@@ -7,43 +7,6 @@ expression: rendered
 
 package com.boltffi.demo
 
-data class Label(
-    val text: String
-) {
-    internal fun wireSize(): Int {
-        return 4 + Utf8Codec.maxBytes(this.text)
-    }
-
-    internal fun writeTo(writer: WireWriter) {
-        writer.writeString(this.text)
-    }
-
-    internal fun toByteArray(): ByteArray {
-        val buffer = WireWriterPool.acquire(wireSize())
-        val writer = buffer.writer
-        try {
-            writeTo(writer)
-            return buffer.bytes()
-        } finally {
-            buffer.close()
-        }
-    }
-
-    companion object {
-        internal fun fromReader(reader: WireReader): Label {
-            return Label(
-                reader.readString()
-            )
-        }
-
-        internal fun fromByteArray(bytes: ByteArray): Label {
-            val reader = WireReader(bytes)
-            return fromReader(reader)
-        }
-    }
-}
-
-
 data class CollectionSizes(
     val strings: List<String>,
     val states: List<State>,
@@ -93,16 +56,63 @@ data class CollectionSizes(
             return fromReader(reader)
         }
     }
+
+    override fun equals(other: kotlin.Any?): kotlin.Boolean {
+        if (this === other) return true
+        if (other !is CollectionSizes) return false
+        return this.strings == other.strings &&
+            this.states == other.states &&
+            this.nested == other.nested &&
+            this.optional == other.optional &&
+            this.records == other.records &&
+            this.numbers.contentEquals(other.numbers)
+    }
+
+    override fun hashCode(): kotlin.Int {
+        var result = this.strings.hashCode()
+        result = 31 * result + this.states.hashCode()
+        result = 31 * result + this.nested.hashCode()
+        result = 31 * result + this.optional.hashCode()
+        result = 31 * result + this.records.hashCode()
+        result = 31 * result + this.numbers.contentHashCode()
+        return result
+    }
 }
 
 
-enum class State(val value: Int) {
-    READY(0),
-    COMPLETE(1);
+data class Label(
+    val text: String
+) {
+    internal fun wireSize(): Int {
+        return 4 + Utf8Codec.maxBytes(this.text)
+    }
+
+    internal fun writeTo(writer: WireWriter) {
+        writer.writeString(this.text)
+    }
+
+    internal fun toByteArray(): ByteArray {
+        val buffer = WireWriterPool.acquire(wireSize())
+        val writer = buffer.writer
+        try {
+            writeTo(writer)
+            return buffer.bytes()
+        } finally {
+            buffer.close()
+        }
+    }
 
     companion object {
-        fun fromValue(value: Int): State =
-            entries.first { it.value == value }
+        internal fun fromReader(reader: WireReader): Label {
+            return Label(
+                reader.readString()
+            )
+        }
+
+        internal fun fromByteArray(bytes: ByteArray): Label {
+            val reader = WireReader(bytes)
+            return fromReader(reader)
+        }
     }
 }
 
@@ -150,5 +160,16 @@ sealed class CollectionEvent {
             val reader = WireReader(bytes)
             return fromReader(reader)
         }
+    }
+}
+
+
+enum class State(val value: Int) {
+    READY(0),
+    COMPLETE(1);
+
+    companion object {
+        fun fromValue(value: Int): State =
+            entries.first { it.value == value }
     }
 }
