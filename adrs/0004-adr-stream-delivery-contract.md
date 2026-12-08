@@ -71,6 +71,11 @@ July on 0.27.5.
   soon as `wait` reports the close, and items pushed just before the close are
   freed undelivered. #1071 fixes this in core: `wait_for_events` and `poll`
   report buffered items first.
+- **Freed while a call is in flight.** Java, Kotlin and Swift freed the handle
+  on the cancelling thread while another thread was inside `wait`, `pop_batch`
+  or `poll` on it, and C# did the same in `Dispose()`. A Kotlin batch
+  subscription also accepted calls after `close()`. #1072 fixes this in each
+  host.
 - **Owner freed before registration, in C#.** A method stream passes only
   `self.Handle` to the enumerable and subscribes in the first `MoveNextAsync`.
   If the owner is finalized in between, subscribe reads a freed handle.
@@ -250,6 +255,11 @@ These rules go into `streaming.mdx` as the contract.
    `__del__` in Python. A collection suspended while
    it waits for items is reachable through its pending poll. It is live, and
    only cancellation ends it.
+6. **Release.** Cancelling unsubscribes at once, which wakes a waiting `wait`
+   or `poll`. The handle is freed only when no call on it is in flight, and no
+   call starts after the free. A host either makes every call from one task, as
+   the `flow { }` loop does, or counts in-flight calls and lets the last one
+   free.
 
 Rule 1 keeps a Kotlin `Flow` cold, so `repeatOnLifecycle`, `retry` and
 `shareIn` keep working. A consumer that needs "collect, then emit" without a
@@ -282,7 +292,9 @@ job already makes every target either pass each case or record an
    same PR.
 4. `DropOldest`, and `StreamProducer::latest` built on it. `fail_on_overflow`
    follows #933.
-5. Release of abandoned subscriptions, per target.
+5. Release of abandoned subscriptions, per target. A `Cleaner` or finalizer
+   gives up the owner's share under rule 6 instead of freeing the handle
+   itself. Kotlin batch subscriptions have none today.
 
 Each step is one PR with the conformance cases for its rules.
 
@@ -370,7 +382,7 @@ already pull based.
 - Loss is counted on the Rust side, in the `push` result and the producer's
   totals. A consumer sees it only if the crate exports the total or uses
   `fail_on_overflow`.
-- A new backend implements five rules and passes the conformance cases.
+- A new backend implements six rules and passes the conformance cases.
 - A crate can publish state as a stream, and a new consumer cannot miss a
   change made while it subscribes.
 - Swift and Dart consumers that fall behind now lose items under the default
