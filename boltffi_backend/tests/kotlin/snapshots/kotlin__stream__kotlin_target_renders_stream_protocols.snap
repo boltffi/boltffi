@@ -146,33 +146,49 @@ class PointsSubscription(
     private val popBatch: (Long, Long) -> ByteArray?,
     private val wait: (Long, Int) -> Int,
     private val unsubscribe: (Long) -> Unit,
-    private val free: (Long) -> Unit
+    free: (Long) -> Unit
 ) : AutoCloseable {
     private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val lease = BoltFfiStreamHandle(handle, free)
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         if (handle == 0L) return
-        free(handle)
+        try {
+            unsubscribe(handle)
+        } finally {
+            lease.release()
+        }
     }
 
     fun popBatch(maxCount: Long = 16L): List<Point> {
-        if (handle == 0L) return emptyList()
-        val bytes = popBatch(handle, maxCount)
-            ?: throw IllegalStateException("BoltFFI stream pop_batch returned null")
+        if (handle == 0L || closed.get() || !lease.acquire()) return emptyList()
+        val bytes = try {
+            popBatch(handle, maxCount)
+        } finally {
+            lease.release()
+        } ?: throw IllegalStateException("BoltFFI stream pop_batch returned null")
         if (bytes.isEmpty()) return emptyList()
         val items = DirectVectorCodec.readRecordList(bytes, 16, { buffer, offset -> Point.fromBuffer(buffer, offset) })
         return items
     }
 
     fun wait(timeout: Int): Int {
-        if (handle == 0L) return -1
-        return wait(handle, timeout)
+        if (handle == 0L || closed.get() || !lease.acquire()) return -1
+        return try {
+            wait(handle, timeout)
+        } finally {
+            lease.release()
+        }
     }
 
     fun unsubscribe() {
-        if (handle == 0L) return
-        unsubscribe(handle)
+        if (handle == 0L || closed.get() || !lease.acquire()) return
+        try {
+            unsubscribe(handle)
+        } finally {
+            lease.release()
+        }
     }
 }
 

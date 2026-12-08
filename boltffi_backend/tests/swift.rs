@@ -710,3 +710,56 @@ fn swift_padded_decode_locals_do_not_shadow_the_reader() {
     );
     assert!(!rendered.contains("let reader ="));
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn swift_stream_handles_outlive_in_flight_native_calls() {
+    let directory = env::temp_dir().join(format!(
+        "boltffi-swift-stream-lifecycle-{}-{}",
+        std::process::id(),
+        UNIX_EPOCH.elapsed().expect("system clock").as_nanos()
+    ));
+    fs::create_dir_all(&directory).expect("create Swift stream directory");
+    let output = rendered_output(SourceFixture::one("stream/protocol_functions"));
+    output.files().iter().for_each(|file| {
+        let path = directory.join(file.path().as_path());
+        fs::create_dir_all(path.parent().expect("generated file directory"))
+            .expect("create generated file directory");
+        fs::write(path, file.contents()).expect("write generated file");
+    });
+    fs::write(
+        directory.join("module.modulemap"),
+        "module DemoFFI { header \"boltffi.h\" export * }\n",
+    )
+    .expect("write C module map");
+    let executable = directory.join("stream-lifecycle");
+    let compilation = Command::new("swiftc")
+        .arg("-I")
+        .arg(&directory)
+        .arg(directory.join(swift_file(&output).path().as_path()))
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/swift/stream_lifecycle/main.swift"
+        ))
+        .arg("-o")
+        .arg(&executable)
+        .output()
+        .expect("run Swift compiler");
+    assert!(
+        compilation.status.success(),
+        "generated Swift failed to compile in {}:\n{}\n{}",
+        directory.display(),
+        String::from_utf8_lossy(&compilation.stdout),
+        String::from_utf8_lossy(&compilation.stderr)
+    );
+    let execution = Command::new(&executable)
+        .output()
+        .expect("run Swift stream probe");
+    assert!(
+        execution.status.success(),
+        "Swift stream lifecycle probe failed:\n{}\n{}",
+        String::from_utf8_lossy(&execution.stdout),
+        String::from_utf8_lossy(&execution.stderr)
+    );
+    fs::remove_dir_all(directory).expect("remove Swift stream directory");
+}

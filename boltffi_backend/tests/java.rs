@@ -648,10 +648,12 @@ const STREAM_RUNTIME_PROBE: &str = r#"
     public final class StreamRuntimeProbe {
         private StreamRuntimeProbe() {}
 
-        public static void main(String[] arguments) {
+        public static void main(String[] arguments) throws Exception {
             callbackDelivery();
             callbackFailure();
+            callbackCloseDuringPoll();
             batchLifecycle();
+            batchCloseDuringWait();
             directBatches();
         }
 
@@ -752,6 +754,58 @@ const STREAM_RUNTIME_PROBE: &str = r#"
             require(failureFree.get() == 1, "batch failure free");
         }
 
+        private static void callbackCloseDuringPoll() throws Exception {
+            StreamNativeCall call = new StreamNativeCall();
+            AtomicInteger polls = new AtomicInteger();
+            AtomicLong pending = new AtomicLong();
+            StreamSubscription<Integer> subscription = BoltFfiStream.callback(
+                12L,
+                16L,
+                (stream, maxCount) -> Collections.emptyList(),
+                (stream, continuation) -> {
+                    int poll = polls.getAndIncrement();
+                    if (poll == 0) {
+                        BoltFfiAsync.resume(continuation, (byte) 0);
+                    } else if (poll == 1) {
+                        pending.set(continuation);
+                    } else {
+                        call.holdUntilClosed();
+                        BoltFfiAsync.resume(continuation, (byte) 1);
+                    }
+                },
+                stream -> {},
+                stream -> call.free(),
+                item -> {}
+            );
+            new Thread(() -> BoltFfiAsync.resume(pending.get(), (byte) 0)).start();
+            call.close(subscription::close);
+            call.requireFreedAfterCall("callback poll");
+        }
+
+        private static void batchCloseDuringWait() throws Exception {
+            StreamNativeCall call = new StreamNativeCall();
+            StreamSubscription<Integer> subscription = StreamSubscription.batch(
+                11L,
+                (stream, maxCount) -> Collections.emptyList(),
+                (stream, timeout) -> {
+                    call.holdUntilClosed();
+                    return -1;
+                },
+                stream -> {},
+                stream -> call.free()
+            );
+            java.util.concurrent.CompletableFuture<Integer> waited =
+                java.util.concurrent.CompletableFuture.supplyAsync(
+                    () -> subscription.waitForItems(100)
+                );
+            call.close(subscription::close);
+            call.requireFreedAfterCall("batch wait");
+            require(
+                waited.get(5, java.util.concurrent.TimeUnit.SECONDS) == -1,
+                "batch wait result"
+            );
+        }
+
         private static void directBatches() {
             require(BoltFfiStreamBatches.booleans(new byte[] { 0, 1 }).equals(
                 Arrays.asList(false, true)
@@ -788,6 +842,7 @@ const STREAM_FLOW_RUNTIME_PROBE: &str = r#"
     import java.util.concurrent.Flow;
     import java.util.concurrent.TimeUnit;
     import java.util.concurrent.atomic.AtomicInteger;
+    import java.util.concurrent.atomic.AtomicReference;
 
     public final class StreamFlowRuntimeProbe {
         private StreamFlowRuntimeProbe() {}
@@ -795,6 +850,40 @@ const STREAM_FLOW_RUNTIME_PROBE: &str = r#"
         public static void main(String[] arguments) throws Exception {
             deliversDemandAndCompletes();
             externalCloseWakesPublisher();
+            cancelDuringWaitKeepsHandleUntilWaitReturns();
+        }
+
+        private static void cancelDuringWaitKeepsHandleUntilWaitReturns() throws Exception {
+            StreamNativeCall call = new StreamNativeCall();
+            AtomicReference<Flow.Subscription> flow = new AtomicReference<>();
+            StreamSubscription<Integer> stream = StreamSubscription.batch(
+                23L,
+                (handle, maxCount) -> Collections.emptyList(),
+                (handle, timeout) -> {
+                    call.holdUntilClosed();
+                    return -1;
+                },
+                handle -> {},
+                handle -> call.free()
+            );
+            stream.toPublisher().subscribe(new Flow.Subscriber<Integer>() {
+                public void onSubscribe(Flow.Subscription subscription) {
+                    flow.set(subscription);
+                    subscription.request(1);
+                }
+
+                public void onNext(Integer item) {
+                    throw new AssertionError("unexpected item");
+                }
+
+                public void onError(Throwable failure) {
+                    throw new AssertionError(failure);
+                }
+
+                public void onComplete() {}
+            });
+            call.close(() -> flow.get().cancel());
+            call.requireFreedAfterCall("publisher wait");
         }
 
         private static void deliversDemandAndCompletes() throws Exception {
@@ -875,6 +964,56 @@ const STREAM_FLOW_RUNTIME_PROBE: &str = r#"
             require(completed.await(5, TimeUnit.SECONDS), "external close completion");
             require(unsubscribed.get() == 1, "external close unsubscribe");
             require(freed.get() == 1, "external close free");
+        }
+
+        private static void require(boolean condition, String message) {
+            if (!condition) throw new AssertionError(message);
+        }
+    }
+"#;
+
+const STREAM_NATIVE_CALL: &str = r#"
+    package com.boltffi.demo;
+
+    import java.util.concurrent.CountDownLatch;
+    import java.util.concurrent.TimeUnit;
+    import java.util.concurrent.atomic.AtomicInteger;
+
+    final class StreamNativeCall {
+        private final CountDownLatch entered = new CountDownLatch(1);
+        private final CountDownLatch closeReturned = new CountDownLatch(1);
+        private final CountDownLatch returned = new CountDownLatch(1);
+        private final CountDownLatch released = new CountDownLatch(1);
+        private final AtomicInteger freed = new AtomicInteger();
+        private volatile boolean freedDuringCall;
+
+        void holdUntilClosed() {
+            entered.countDown();
+            try {
+                closeReturned.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+            freedDuringCall = freed.get() != 0;
+            returned.countDown();
+        }
+
+        void free() {
+            freed.incrementAndGet();
+            released.countDown();
+        }
+
+        void close(Runnable close) throws InterruptedException {
+            require(entered.await(5, TimeUnit.SECONDS), "native call entered");
+            close.run();
+            closeReturned.countDown();
+        }
+
+        void requireFreedAfterCall(String call) throws InterruptedException {
+            require(returned.await(5, TimeUnit.SECONDS), call + " returned");
+            require(released.await(5, TimeUnit.SECONDS), call + " released");
+            require(!freedDuringCall, call + " freed the handle while in flight");
+            require(freed.get() == 1, call + " freed once");
         }
 
         private static void require(boolean condition, String message) {
@@ -2393,10 +2532,13 @@ fn generated_stream_runtime_obeys_delivery_and_ownership_contracts() {
             JavaHost::new("com.boltffi.demo", "Demo").expect("Java host"),
         ),
         "boltffi-java-stream-runtime",
-        &[(
-            "com/boltffi/demo/StreamRuntimeProbe.java",
-            STREAM_RUNTIME_PROBE,
-        )],
+        &[
+            (
+                "com/boltffi/demo/StreamRuntimeProbe.java",
+                STREAM_RUNTIME_PROBE,
+            ),
+            ("com/boltffi/demo/StreamNativeCall.java", STREAM_NATIVE_CALL),
+        ],
         "com.boltffi.demo.StreamRuntimeProbe",
     );
 }
@@ -2421,10 +2563,13 @@ fn java_nine_stream_publisher_is_lock_free_and_compiles_when_available() {
         &compiler,
         &output,
         "boltffi-java-stream-flow",
-        &[(
-            "com/boltffi/demo/StreamFlowRuntimeProbe.java",
-            STREAM_FLOW_RUNTIME_PROBE,
-        )],
+        &[
+            (
+                "com/boltffi/demo/StreamFlowRuntimeProbe.java",
+                STREAM_FLOW_RUNTIME_PROBE,
+            ),
+            ("com/boltffi/demo/StreamNativeCall.java", STREAM_NATIVE_CALL),
+        ],
         9,
         "com.boltffi.demo.StreamFlowRuntimeProbe",
     );

@@ -1,5 +1,22 @@
 private const val BOLTFFI_STREAM_POLL_CLOSED: Byte = 1
 
+/** Frees the native handle once the owner and every in-flight native call have released it. */
+internal class BoltFfiStreamHandle(private val handle: Long, private val free: (Long) -> Unit) {
+    private val leases = java.util.concurrent.atomic.AtomicInteger(1)
+
+    fun acquire(): Boolean {
+        while (true) {
+            val current = leases.get()
+            if (current == 0) return false
+            if (leases.compareAndSet(current, current + 1)) return true
+        }
+    }
+
+    fun release() {
+        if (leases.decrementAndGet() == 0) free(handle)
+    }
+}
+
 internal class BoltFfiStreamContext(
     private val scope: kotlinx.coroutines.CoroutineScope,
     private val subscription: Long,
@@ -7,12 +24,13 @@ internal class BoltFfiStreamContext(
     private val popBatch: (Long, Long) -> ByteArray?,
     private val poll: (Long, Long) -> Unit,
     private val unsubscribe: (Long) -> Unit,
-    private val free: (Long) -> Unit,
+    free: (Long) -> Unit,
     private val processItems: suspend (ByteArray) -> Unit,
     private val finish: () -> Unit
 ) {
     private val lifecycle = java.util.concurrent.atomic.AtomicInteger(0)
     private val processing = java.util.concurrent.atomic.AtomicInteger(0)
+    private val handle = BoltFfiStreamHandle(subscription, free)
 
     fun start() {
         registerPoll()
@@ -33,7 +51,15 @@ internal class BoltFfiStreamContext(
         }
         scope.launch {
             val pollResult = kotlinx.coroutines.suspendCancellableCoroutine { continuation ->
-                poll(subscription, boltffiContinuationMap.insert(continuation))
+                if (!handle.acquire()) {
+                    continuation.resumeWith(Result.success(BOLTFFI_STREAM_POLL_CLOSED))
+                    return@suspendCancellableCoroutine
+                }
+                try {
+                    poll(subscription, boltffiContinuationMap.insert(continuation))
+                } finally {
+                    handle.release()
+                }
             }
             handlePoll(pollResult)
         }
@@ -74,7 +100,7 @@ internal class BoltFfiStreamContext(
     private fun finalizeIfIdle() {
         if (!processing.compareAndSet(0, 0)) return
         if (!lifecycle.compareAndSet(2, 3)) return
-        free(subscription)
+        handle.release()
         finish()
     }
 }
