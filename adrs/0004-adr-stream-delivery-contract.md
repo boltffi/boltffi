@@ -69,13 +69,11 @@ July on 0.27.5.
   before they look at the ring, so each host has to read the ring once more
   after the close. The C# pull loop and the Java publisher do not: they end as
   soon as `wait` reports the close, and items pushed just before the close are
-  freed undelivered. #1071 fixes this in core: `wait_for_events` and `poll`
-  report buffered items first.
-- **Freed while a call is in flight.** Java, Kotlin and Swift freed the handle
-  on the cancelling thread while another thread was inside `wait`, `pop_batch`
-  or `poll` on it, and C# did the same in `Dispose()`. A Kotlin batch
-  subscription also accepted calls after `close()`. #1072 fixes this in each
-  host.
+  freed undelivered.
+- **Freed while a call is in flight.** Java, Kotlin and Swift free the handle
+  on the cancelling thread while another thread is inside `wait`, `pop_batch`
+  or `poll` on it, and C# does the same in `Dispose()`. A Kotlin batch
+  subscription also accepts calls after `close()`.
 - **Owner freed before registration, in C#.** A method stream passes only
   `self.Handle` to the enumerable and subscribes in the first `MoveNextAsync`.
   If the owner is finalized in between, subscribe reads a freed handle.
@@ -91,8 +89,7 @@ July on 0.27.5.
   `push` and `pop` on `&self`, but it is built for one producer and one
   consumer and takes no lock. Two concurrent pushes can write the same slot.
   Two consumers on one `Arc<EventSubscription>` can read the same slot and
-  free its item twice, which is undefined behavior from safe code. #1071 fixes
-  this on its own with a short lock on each end of the ring.
+  free its item twice, which is undefined behavior from safe code.
 
 ## 2. Decision
 
@@ -278,14 +275,15 @@ job already makes every target either pass each case or record an
 
 ## 3. Rollout
 
-1. Loss that is already a bug. #1071 is the first part: a ring that is safe
-   for several producers and consumers, and buffered items reported before the
-   close. The rest: the counters and the `push` result, exact ring capacity,
-   ending subscribers when the producer drops, the subscriber list without a
-   limit, which also removes the freed-memory read in `push`, a push that
-   races the close on another thread, and keeping the owner alive until
-   registration in C#. The contract text lands here with a table of which
-   targets meet which rule, and each later step updates the table.
+1. Loss that is already a bug: a ring that is safe for several producers and
+   consumers, buffered items reported before the close, handles freed only
+   after in-flight calls return (rule 6), the counters and the `push` result,
+   exact ring capacity, ending subscribers when the producer drops, the
+   subscriber list without a limit, which also removes the freed-memory read
+   in `push`, a push that races the close on another thread, and keeping the
+   owner alive until registration in C#. The contract text lands here with a
+   table of which targets meet which rule, and each later step updates the
+   table.
 2. Kotlin moves to the `flow { }` pull loop of 2.1, and the demo tests drop
    `delay(100)`.
 3. Swift and Dart deliver at the consumer's pace, and `unbounded()` lands in the
@@ -392,8 +390,8 @@ already pull based.
   code that names it, as in `StreamProducer<Event, 64>`.
 - `StreamProducer::push` returns counts instead of `()`, which breaks Rust code
   that uses it as the tail expression of a function returning `()`.
-- The ring is no longer lock-free. With #1071 each push and each read takes an
-  uncontended lock. Measured there, that adds about 14 ns to a push and read
+- The ring is no longer lock-free. Each push and each read takes an
+  uncontended lock, which adds about 14 ns to a push and read
   pair on one thread, and nothing measurable when the producer and the
   consumer run on separate threads.
 - The ring needs more work. It is fixed-size, and only a consumer moves the
