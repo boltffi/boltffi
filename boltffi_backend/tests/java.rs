@@ -794,9 +794,16 @@ const STREAM_RUNTIME_PROBE: &str = r#"
                 stream -> {},
                 stream -> call.free()
             );
-            new Thread(() -> subscription.waitForItems(100)).start();
+            java.util.concurrent.CompletableFuture<Integer> waited =
+                java.util.concurrent.CompletableFuture.supplyAsync(
+                    () -> subscription.waitForItems(100)
+                );
             call.close(subscription::close);
             call.requireFreedAfterCall("batch wait");
+            require(
+                waited.get(5, java.util.concurrent.TimeUnit.SECONDS) == -1,
+                "batch wait result"
+            );
         }
 
         private static void directBatches() {
