@@ -2040,10 +2040,22 @@ static int boltffi_tests_check_streams(void) {
         return 757;
     }
     boltffi_stream_13boltffi_tests13CounterStream9subscribe_unsubscribe(subscription);
-    if (boltffi_stream_13boltffi_tests13CounterStream9subscribe_wait(subscription, 0) != -1) {
+    if (boltffi_stream_13boltffi_tests13CounterStream9subscribe_wait(subscription, 0) != 1) {
         boltffi_stream_13boltffi_tests13CounterStream9subscribe_free(subscription);
         boltffi_release_class_13boltffi_tests13CounterStream(stream);
         return 758;
+    }
+    int32_t buffered[3] = {0, 0, 0};
+    uintptr_t buffered_count = boltffi_stream_13boltffi_tests13CounterStream9subscribe_pop_batch(subscription, buffered, 3);
+    if (buffered_count != 3 || buffered[0] != 30 || buffered[1] != 40 || buffered[2] != 50) {
+        boltffi_stream_13boltffi_tests13CounterStream9subscribe_free(subscription);
+        boltffi_release_class_13boltffi_tests13CounterStream(stream);
+        return 822;
+    }
+    if (boltffi_stream_13boltffi_tests13CounterStream9subscribe_wait(subscription, 0) != -1) {
+        boltffi_stream_13boltffi_tests13CounterStream9subscribe_free(subscription);
+        boltffi_release_class_13boltffi_tests13CounterStream(stream);
+        return 823;
     }
     boltffi_stream_13boltffi_tests13CounterStream9subscribe_free(subscription);
     boltffi_release_class_13boltffi_tests13CounterStream(stream);
@@ -2085,10 +2097,21 @@ static int boltffi_tests_check_streams(void) {
         return 766;
     }
     boltffi_stream_13boltffi_tests11PointStream9subscribe_unsubscribe(point_subscription);
-    if (boltffi_stream_13boltffi_tests11PointStream9subscribe_wait(point_subscription, 0) != -1) {
+    if (boltffi_stream_13boltffi_tests11PointStream9subscribe_wait(point_subscription, 0) != 1) {
         boltffi_stream_13boltffi_tests11PointStream9subscribe_free(point_subscription);
         boltffi_release_class_13boltffi_tests11PointStream(point_stream);
         return 767;
+    }
+    point_batch_count = boltffi_stream_13boltffi_tests11PointStream9subscribe_pop_batch(point_subscription, point_batch, 1);
+    if (point_batch_count != 1 || point_batch[0].x != 3.5 || point_batch[0].y != 4.5) {
+        boltffi_stream_13boltffi_tests11PointStream9subscribe_free(point_subscription);
+        boltffi_release_class_13boltffi_tests11PointStream(point_stream);
+        return 824;
+    }
+    if (boltffi_stream_13boltffi_tests11PointStream9subscribe_wait(point_subscription, 0) != -1) {
+        boltffi_stream_13boltffi_tests11PointStream9subscribe_free(point_subscription);
+        boltffi_release_class_13boltffi_tests11PointStream(point_stream);
+        return 825;
     }
     boltffi_stream_13boltffi_tests11PointStream9subscribe_free(point_subscription);
     boltffi_release_class_13boltffi_tests11PointStream(point_stream);
@@ -2139,10 +2162,29 @@ static int boltffi_tests_check_streams(void) {
         return 775;
     }
     boltffi_stream_13boltffi_tests11LabelStream9subscribe_unsubscribe(label_subscription);
-    if (boltffi_stream_13boltffi_tests11LabelStream9subscribe_wait(label_subscription, 0) != -1) {
+    if (boltffi_stream_13boltffi_tests11LabelStream9subscribe_wait(label_subscription, 0) != 1) {
         boltffi_stream_13boltffi_tests11LabelStream9subscribe_free(label_subscription);
         boltffi_release_class_13boltffi_tests11LabelStream(label_stream);
         return 776;
+    }
+    FfiBuf_u8 buffered_labels = boltffi_stream_13boltffi_tests11LabelStream9subscribe_pop_batch(label_subscription, 1);
+    const uint8_t buffered_expected[7] = {3, 0, 0, 0, 't', 'w', 'o'};
+    int buffered_joined = boltffi_tests_check_buf(
+        boltffi_function_13boltffi_tests11join_labels(buffered_labels.ptr, buffered_labels.len),
+        buffered_expected,
+        7,
+        826
+    );
+    boltffi_free_buf(buffered_labels);
+    if (buffered_joined != 0) {
+        boltffi_stream_13boltffi_tests11LabelStream9subscribe_free(label_subscription);
+        boltffi_release_class_13boltffi_tests11LabelStream(label_stream);
+        return buffered_joined;
+    }
+    if (boltffi_stream_13boltffi_tests11LabelStream9subscribe_wait(label_subscription, 0) != -1) {
+        boltffi_stream_13boltffi_tests11LabelStream9subscribe_free(label_subscription);
+        boltffi_release_class_13boltffi_tests11LabelStream(label_stream);
+        return 829;
     }
     boltffi_stream_13boltffi_tests11LabelStream9subscribe_free(label_subscription);
     boltffi_release_class_13boltffi_tests11LabelStream(label_stream);

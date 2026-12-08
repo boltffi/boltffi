@@ -394,7 +394,7 @@ Streams can be stopped from either side. The producer can complete the stream, o
 
 ### Producer-side completion
 
-Call `unsubscribe()` on the subscription to signal that no more events will be sent. Active consumers receive a completion signal.
+Call `unsubscribe()` on the subscription to signal that no more events will be sent. Active consumers receive the events pushed before the call, then a completion signal.
 
 ```rust
 impl Sensor {

@@ -99,53 +99,41 @@ impl<T: Send + 'static> EventSubscription<T> {
         self.ring_buffer.pop_batch_into(output_buffer)
     }
 
-    pub fn wait_for_events(&self, timeout_milliseconds: u32) -> WaitResult {
-        if !self.is_active() {
-            return WaitResult::Unsubscribed;
-        }
-
+    fn buffered_items_or_close(&self) -> Option<WaitResult> {
+        let is_active = self.is_active();
         if self.ring_buffer.available_count() > 0 {
-            return WaitResult::EventsAvailable;
+            return Some(WaitResult::EventsAvailable);
+        }
+        (!is_active).then_some(WaitResult::Unsubscribed)
+    }
+
+    /// Reports items already in the ring before it reports the close.
+    pub fn wait_for_events(&self, timeout_milliseconds: u32) -> WaitResult {
+        if let Some(result) = self.buffered_items_or_close() {
+            return result;
         }
 
         let notification_guard = self.notification_mutex.lock().unwrap();
         let timeout_duration = Duration::from_millis(timeout_milliseconds as u64);
 
-        let wait_result = self.notification_condvar.wait_timeout_while(
+        drop(self.notification_condvar.wait_timeout_while(
             notification_guard,
             timeout_duration,
-            |_| self.is_active() && self.ring_buffer.is_empty(),
-        );
+            |_| self.buffered_items_or_close().is_none(),
+        ));
 
-        if !self.is_active() {
-            return WaitResult::Unsubscribed;
-        }
-
-        match wait_result {
-            Ok((_, timeout_result)) if timeout_result.timed_out() => WaitResult::Timeout,
-            _ => {
-                if self.ring_buffer.available_count() > 0 {
-                    WaitResult::EventsAvailable
-                } else {
-                    WaitResult::Timeout
-                }
-            }
-        }
+        self.buffered_items_or_close()
+            .unwrap_or(WaitResult::Timeout)
     }
 
     pub fn poll(&self, callback_data: u64, callback: StreamContinuationCallback) {
-        if !self.is_active() {
-            callback(callback_data, StreamPollResult::Closed);
-            return;
+        match self.buffered_items_or_close() {
+            Some(WaitResult::Unsubscribed) => callback(callback_data, StreamPollResult::Closed),
+            Some(_) => callback(callback_data, StreamPollResult::Ready),
+            None => self
+                .continuation_scheduler
+                .store_continuation(callback, callback_data),
         }
-
-        if self.ring_buffer.available_count() > 0 {
-            callback(callback_data, StreamPollResult::Ready);
-            return;
-        }
-
-        self.continuation_scheduler
-            .store_continuation(callback, callback_data);
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -454,6 +442,60 @@ mod tests {
     fn test_subscription_wait_timeout() {
         let subscription = EventSubscription::<i32>::new(16);
         assert_eq!(subscription.wait_for_events(10), WaitResult::Timeout);
+    }
+
+    extern "C" fn record_poll_result(callback_data: u64, result: StreamPollResult) {
+        let recorded = unsafe { &*(callback_data as usize as *const Mutex<Vec<StreamPollResult>>) };
+        recorded.lock().unwrap().push(result);
+    }
+
+    #[test]
+    fn test_wait_reports_buffered_items_before_the_close() {
+        let subscription = EventSubscription::<i32>::new(16);
+        subscription.push_event(1);
+        subscription.unsubscribe();
+
+        assert_eq!(
+            subscription.wait_for_events(10),
+            WaitResult::EventsAvailable
+        );
+        assert_eq!(subscription.pop_event(), Some(1));
+        assert_eq!(subscription.wait_for_events(10), WaitResult::Unsubscribed);
+    }
+
+    #[test]
+    fn test_blocked_wait_reports_buffered_items_before_the_close() {
+        let subscription = EventSubscription::<i32>::new(16);
+
+        let wait_result = thread::scope(|scope| {
+            let waiter = scope.spawn(|| subscription.wait_for_events(10_000));
+            thread::sleep(Duration::from_millis(50));
+            subscription.push_event(1);
+            subscription.unsubscribe();
+            waiter.join().expect("waiter thread panicked")
+        });
+
+        assert_eq!(wait_result, WaitResult::EventsAvailable);
+        assert_eq!(subscription.pop_event(), Some(1));
+        assert_eq!(subscription.wait_for_events(10), WaitResult::Unsubscribed);
+    }
+
+    #[test]
+    fn test_poll_reports_buffered_items_before_the_close() {
+        let subscription = EventSubscription::<i32>::new(16);
+        let recorded = Mutex::new(Vec::new());
+        let callback_data = &recorded as *const Mutex<Vec<StreamPollResult>> as usize as u64;
+        subscription.push_event(1);
+        subscription.unsubscribe();
+
+        subscription.poll(callback_data, record_poll_result);
+        assert_eq!(subscription.pop_event(), Some(1));
+        subscription.poll(callback_data, record_poll_result);
+
+        assert_eq!(
+            *recorded.lock().unwrap(),
+            [StreamPollResult::Ready, StreamPollResult::Closed]
+        );
     }
 
     #[test]
