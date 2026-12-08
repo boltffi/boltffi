@@ -336,7 +336,7 @@ private final class BoltFFIStreamContext<Item>: BoltFFIStreamPollContext, @unche
         guard withUnsafeMutablePointer(to: &processing, { atomicCompareExchange($0, 0, 0) }) else {
             return
         }
-        guard withUnsafeMutablePointer(to: &polling, { boltffi_atomic_u64_load($0) }) == 0 else {
+        guard withUnsafeMutablePointer(to: &polling, { boltffi_atomic_u64_cas($0, 0, 0) }) else {
             return
         }
         guard withUnsafeMutablePointer(to: &lifecycle, { atomicCompareExchange($0, 2, 3) }) else {
