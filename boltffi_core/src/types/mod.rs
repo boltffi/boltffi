@@ -1,6 +1,5 @@
 mod buf;
 mod closure;
-mod error;
 mod fallible;
 mod option;
 mod span;
@@ -9,7 +8,6 @@ mod writeback;
 
 pub use buf::FfiBuf;
 pub use closure::{FfiClosure, FfiRelease};
-pub use error::FfiError;
 pub use fallible::{FfiFallible, FfiOutcome};
 pub use option::FfiOption;
 pub use span::{FfiSpan, FfiSpanMut};

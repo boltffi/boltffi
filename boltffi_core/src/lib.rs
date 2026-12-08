@@ -9,12 +9,10 @@ pub mod capture;
 pub mod crossing;
 pub mod custom_ffi;
 pub mod declaration;
-pub mod handle;
 pub mod instance;
 pub mod interned_string;
 pub mod ringbuffer;
 pub mod runtime;
-pub mod safety;
 pub mod status;
 pub mod types;
 pub mod wasm;
@@ -49,7 +47,6 @@ pub use callback::{
 };
 pub use custom_ffi::{CustomFfiConvertible, CustomType};
 pub use declaration::{DeclaredData, SingleThreadedClass};
-pub use handle::HandleBox;
 pub use instance::{Instance, Retained};
 pub use interned_string::{InternedString, InternedStringPool, InternedStringRepr};
 pub use ringbuffer::SpscRingBuffer;
@@ -73,19 +70,13 @@ pub use runtime::subscription::{
     EventSubscription, StreamContinuationCallback, StreamPollResult, StreamProducer,
     SubscriptionHandle, WaitResult,
 };
-pub use safety::catch_ffi_panic;
-pub use status::{
-    FfiStatus, clear_last_error, set_last_error, set_last_error_debug, set_last_error_display,
-    set_last_error_len, take_last_error,
-};
+pub use status::{FfiStatus, clear_last_error, set_last_error, take_last_error};
 
 pub use types::{
-    FfiBuf, FfiClosure, FfiError, FfiFallible, FfiOption, FfiRelease, FfiSpan, FfiSpanMut,
-    FfiString, FfiWriteback,
+    FfiBuf, FfiClosure, FfiFallible, FfiOption, FfiRelease, FfiSpan, FfiSpanMut, FfiString,
+    FfiWriteback,
 };
 pub use wasm::WASM_ABI_VERSION;
-#[cfg(target_arch = "wasm32")]
-pub use wasm::{take_packed_bytes, take_packed_utf8_string, write_option_f64_presence};
 
 /// Describes an error thrown by a foreign callback that was not its declared Rust error type.
 ///
@@ -382,11 +373,6 @@ pub unsafe extern "C" fn boltffi_last_error_message(out: *mut FfiString) -> FfiS
 #[unsafe(no_mangle)]
 pub extern "C" fn boltffi_clear_last_error() {
     clear_last_error();
-}
-
-pub fn fail_with_error(status: FfiStatus, message: impl Into<String>) -> FfiStatus {
-    set_last_error(message);
-    status
 }
 
 #[cfg(test)]

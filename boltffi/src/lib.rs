@@ -97,15 +97,13 @@ pub mod __private {
         NativeCallbackOwner, RustFutureContinuationCallback, RustFutureHandle, SingleThreadedClass,
         StreamContinuationCallback, StreamPollResult, SubscriptionHandle,
         UnexpectedFfiCallbackError, UnexpectedFfiCallbackPayload, WaitResult, callback_arc,
-        callback_box, rustfuture, set_last_error, set_last_error_debug, set_last_error_display,
-        set_last_error_len, take_last_error, wire,
+        callback_box, rustfuture, set_last_error, take_last_error, wire,
     };
     #[cfg(target_arch = "wasm32")]
     pub use boltffi_core::{
         AsyncCallbackCompletion, AsyncCallbackCompletionCode, AsyncCallbackCompletionResult,
         AsyncCallbackRegistry, AsyncCallbackRequestGuard, AsyncCallbackRequestId,
         AsyncCallbackWait, WasmCallbackOwner, rust_future_panic_message, rust_future_poll_sync,
-        take_packed_bytes, take_packed_utf8_string, write_option_f64_presence,
     };
     pub use boltffi_core::{callback_error, if_url, if_uuid};
 }
