@@ -22,6 +22,23 @@ The packaging process has three stages:
 
 For Apple, this produces an xcframework and SwiftPM package. For Android, this produces jniLibs and Kotlin sources. For Java (JVM), this produces a JNI shared library and Java sources. For C#, this produces a NuGet package containing the bindings and native runtime assets. For WASM, this produces an npm package with TypeScript bindings. For Python, this produces a generated source package plus one or more wheels for the current host. For C, it produces a header, shared library, and static library for the current host.
 
+## Declarations a target cannot render
+
+`generate` and `pack` fail when a target cannot render an exported declaration. The error lists each declaration with the reason, and the bindings for that target are not written:
+
+```
+kotlin cannot fully render 1 declaration(s)
+kind         name                                             reason
+constant     demo::single                                     tuple arity
+pass --allow-skipped to generate without them
+```
+
+Pass `--allow-skipped` to generate without them. A declaration that uses a skipped type is left out too, so the bindings still compile. The same Rust API then has a different surface on that target.
+
+`generate` without a target stops at the first target that fails. The targets before it are already written.
+
+Swift, Dart, and Kotlin Multiplatform do not print this list. They stop at the first declaration they cannot render, and `--allow-skipped` does not change that.
+
 ## Getting Started
 
 Initialize your project with a configuration file:
@@ -884,7 +901,7 @@ If you omit `--python` and do not configure `[targets.python.wheel].interpreters
 Enable the [C target](/docs/configuration#c-configuration), then build the header and native libraries for the current host:
 
 ```bash
-boltffi pack c --experimental --release --deny-skipped
+boltffi pack c --experimental --release
 ```
 
 The Rust library must declare both `cdylib` and `staticlib` crate types:
@@ -894,7 +911,7 @@ The Rust library must declare both `cdylib` and `staticlib` crate types:
 crate-type = ["cdylib", "staticlib"]
 ```
 
-`--deny-skipped` makes the command fail if an exported declaration cannot be generated for C. Without it, generation reports skipped declarations and continues with the supported ones. Check that report when sharing a Rust API with other targets.
+The command fails if an exported declaration cannot be generated for C, and lists each one. See [Declarations a target cannot render](#declarations-a-target-cannot-render).
 
 ### Output structure
 
@@ -935,7 +952,7 @@ Compile consumers as C11 or later, or include the header from C++. See [linking 
 ### Header-only generation
 
 ```bash
-boltffi generate c --experimental --deny-skipped
+boltffi generate c --experimental
 ```
 
 This writes `dist/c/boltffi.h` without packaging native libraries. `pack c` copies the public header to `dist/c/include/mylib.h` and builds the matching libraries.

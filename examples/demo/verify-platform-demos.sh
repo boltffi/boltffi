@@ -181,7 +181,7 @@ for selected_platform in "${selected_platforms[@]}"; do
             run_step "kotlin test" gradle -p "$kotlin_dir" test
             ;;
         java)
-            run_step "pack java" run_boltffi --cargo-arg=--features --cargo-arg=async-initializers pack java
+            run_step "pack java" run_boltffi --cargo-arg=--features --cargo-arg=async-initializers pack java --allow-skipped
             run_step "java demo" "$java_dir/test-demo.sh" --auto
             ;;
         csharp)
@@ -212,7 +212,7 @@ for selected_platform in "${selected_platforms[@]}"; do
             # pack ruby keeps an existing gemspec and lib/ entry file. The demo
             # checks the current starter files, so it removes the earlier output.
             rm -rf "$ruby_dir/dist"
-            run_step "pack ruby" run_boltffi pack ruby --experimental --allow-external-path-dependencies
+            run_step "pack ruby" run_boltffi pack ruby --experimental --allow-skipped --allow-external-path-dependencies
             if [[ -n "$ruby_interpreter" ]]; then
                 run_step "ruby demo" "$ruby_dir/test-demo.sh" --ruby "$ruby_interpreter"
                 run_step "ruby fixture" "$ruby_dir/test-fixture.sh" --ruby "$ruby_interpreter"

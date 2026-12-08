@@ -102,7 +102,7 @@ pub(crate) fn pack_c(config: &Config, options: PackCOptions, reporter: &Reporter
                     &GenerateTarget::C,
                     &options.execution.cargo_args,
                 ),
-                deny_skipped: options.execution.deny_skipped,
+                allow_skipped: options.execution.allow_skipped,
             },
         )?;
         step.finish_success();
@@ -250,7 +250,7 @@ mod tests {
                 release: false,
                 regenerate: false,
                 no_build: true,
-                deny_skipped: false,
+                allow_skipped: false,
                 cargo_args: Vec::new(),
             },
             experimental: false,

@@ -35,7 +35,7 @@ rm -rf "$SCRIPT_DIR/dist/android/kotlin" "$SCRIPT_DIR/dist/android/include"
 cd "$DEMO_DIR"
 cargo run --manifest-path "$ROOT_DIR/Cargo.toml" -p boltffi_cli -- \
     --overlay boltffi.benchmark.toml \
-    generate kotlin
+    generate kotlin --allow-skipped
 
 mkdir -p "$SCRIPT_DIR/dist/android/include"
 cp "$SCRIPT_DIR/dist/android/kotlin/jni/demo.h" "$SCRIPT_DIR/dist/android/include/demo.h"

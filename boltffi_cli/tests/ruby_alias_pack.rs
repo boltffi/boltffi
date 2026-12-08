@@ -66,6 +66,7 @@ fn a_crate_copy_with_alias_exports_builds_in_a_new_folder_with_the_portable_stor
             "pack",
             "ruby",
             "--experimental",
+            "--allow-skipped",
             "--allow-external-path-dependencies",
         ])
         .current_dir(fixture())

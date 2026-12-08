@@ -39,7 +39,7 @@ rm -rf "$fixture_dir/dist"
 cargo generate-lockfile --manifest-path "$fixture_dir/Cargo.toml"
 (
     cd "$fixture_dir"
-    cargo run -q --manifest-path "$repo_root/Cargo.toml" -p boltffi_cli -- pack ruby --experimental
+    cargo run -q --manifest-path "$repo_root/Cargo.toml" -p boltffi_cli -- pack ruby --experimental --allow-skipped
 )
 
 work_directory="$(mktemp -d "${TMPDIR:-/tmp}/boltffi-ruby-fixture.XXXXXX")"

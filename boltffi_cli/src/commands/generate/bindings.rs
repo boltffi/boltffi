@@ -171,7 +171,7 @@ fn generate_dart(config: &Config, options: &GenerateOptions) -> Result<()> {
         .render(Target::Dart)
         .map_err(|error| generation_error(Target::Dart.name(), error))?;
 
-    print_coverage(Target::Dart.name(), &output, options.deny_skipped)?;
+    print_coverage(Target::Dart.name(), &output, options.allow_skipped)?;
     Generation::write_output(output, &output_directory)
         .map(drop)
         .map_err(|error| generation_error(Target::Dart.name(), error))
@@ -201,7 +201,7 @@ fn generate_dart_web(config: &Config, options: &GenerateOptions) -> Result<()> {
         .render(Target::DartWeb)
         .map_err(|error| generation_error(Target::DartWeb.name(), error))
         .and_then(|output| {
-            print_coverage(Target::DartWeb.name(), &output, options.deny_skipped)?;
+            print_coverage(Target::DartWeb.name(), &output, options.allow_skipped)?;
             Generation::write_output(output, &output_directory)
                 .map(drop)
                 .map_err(|error| generation_error(Target::DartWeb.name(), error))
@@ -234,7 +234,7 @@ fn generate_typescript(config: &Config, options: &GenerateOptions) -> Result<()>
         .render(Target::TypeScript)
         .map_err(|error| generation_error("typescript", error))
         .and_then(|output| {
-            print_coverage("typescript", &output, options.deny_skipped)?;
+            print_coverage("typescript", &output, options.allow_skipped)?;
             Generation::write_output(output, &output_directory)
                 .map(drop)
                 .map_err(|error| generation_error("typescript", error))
@@ -252,7 +252,7 @@ fn generate_java(config: &Config, options: &GenerateOptions) -> Result<()> {
         &plan,
         expansion.artifact_name(),
         generations,
-        options.deny_skipped,
+        options.allow_skipped,
     )
 }
 
@@ -333,10 +333,10 @@ pub fn run_java_generations(
     output: Option<PathBuf>,
     artifact_name: &str,
     generations: impl IntoIterator<Item = TargetGeneration>,
-    deny_skipped: bool,
+    allow_skipped: bool,
 ) -> Result<()> {
     let plan = JavaPlan::resolve(config, output)?;
-    write_java(config, &plan, artifact_name, generations, deny_skipped)
+    write_java(config, &plan, artifact_name, generations, allow_skipped)
 }
 
 fn write_java(
@@ -344,7 +344,7 @@ fn write_java(
     plan: &JavaPlan,
     artifact_name: &str,
     generations: impl IntoIterator<Item = TargetGeneration>,
-    deny_skipped: bool,
+    allow_skipped: bool,
 ) -> Result<()> {
     let bindgen_target = Target::Java;
     let target_name = bindgen_target.name();
@@ -389,7 +389,7 @@ fn write_java(
             status: None,
         });
     }
-    print_coverage(target_name, &generated.output, deny_skipped)?;
+    print_coverage(target_name, &generated.output, allow_skipped)?;
     JavaOutput::new(plan.output(), &config.java_package())?.write(generated.output)
 }
 
@@ -422,7 +422,7 @@ fn generate_swift(config: &Config, options: &GenerateOptions) -> Result<()> {
         .render(target)
         .map_err(|error| generation_error(target_name, error))
         .and_then(|output| {
-            print_coverage(target_name, &output, options.deny_skipped)?;
+            print_coverage(target_name, &output, options.allow_skipped)?;
             Generation::write_output(output, &output_directory)
                 .map(drop)
                 .map_err(|error| generation_error(target_name, error))
@@ -465,7 +465,7 @@ fn generate_csharp(config: &Config, options: &GenerateOptions) -> Result<()> {
         .render(Target::CSharp)
         .map_err(|error| generation_error(Target::CSharp.name(), error))
         .and_then(|output| {
-            print_coverage(Target::CSharp.name(), &output, options.deny_skipped)?;
+            print_coverage(Target::CSharp.name(), &output, options.allow_skipped)?;
             Generation::write_output(output, &output_directory)
                 .map(drop)
                 .map_err(|error| generation_error(Target::CSharp.name(), error))
@@ -496,7 +496,7 @@ fn generate_python(config: &Config, options: &GenerateOptions) -> Result<()> {
         expansion.artifact_name().to_string(),
         expansion.cargo_args().clone().into_vec(),
         expansion.toolchain_selector().map(str::to_owned),
-        options.deny_skipped,
+        options.allow_skipped,
     )
 }
 
@@ -531,7 +531,7 @@ fn generate_c(config: &Config, options: &GenerateOptions) -> Result<()> {
         .render(Target::C)
         .map_err(|error| generation_error(Target::C.name(), error))
         .and_then(|output| {
-            print_coverage(Target::C.name(), &output, options.deny_skipped)?;
+            print_coverage(Target::C.name(), &output, options.allow_skipped)?;
             Generation::write_output(output, &output_directory)
                 .map(drop)
                 .map_err(|error| generation_error(Target::C.name(), error))
@@ -566,7 +566,7 @@ fn generate_ruby(config: &Config, options: &GenerateOptions) -> Result<()> {
         .output
         .clone()
         .unwrap_or_else(|| config.ruby_output());
-    render_ruby(config, &expansion, &output_directory, options.deny_skipped)
+    render_ruby(config, &expansion, &output_directory, options.allow_skipped)
 }
 
 /// Writes the Ruby gem sources for one binding expansion.
@@ -580,7 +580,7 @@ pub(crate) fn render_ruby(
     config: &Config,
     expansion: &BindingExpansion,
     output_directory: &Path,
-    deny_skipped: bool,
+    allow_skipped: bool,
 ) -> Result<()> {
     let target = Target::Ruby;
     let ruby = &config.targets.ruby;
@@ -599,7 +599,7 @@ pub(crate) fn render_ruby(
         .render(target)
         .map_err(|error| generation_error(target.name(), error))
         .and_then(|output| {
-            print_coverage(target.name(), &output, deny_skipped)?;
+            print_coverage(target.name(), &output, allow_skipped)?;
             write_ruby_output(
                 output,
                 output_directory,
@@ -759,7 +759,7 @@ fn generate_kotlin(config: &Config, options: &GenerateOptions) -> Result<()> {
         .render(target)
         .map_err(|error| generation_error(target_name, error))
         .and_then(|output| {
-            print_coverage(target_name, &output, options.deny_skipped)?;
+            print_coverage(target_name, &output, options.allow_skipped)?;
             Generation::write_output(output, &output_directory)
                 .map(drop)
                 .map_err(|error| generation_error(target_name, error))
@@ -807,7 +807,7 @@ fn generate_kmp(config: &Config, options: &GenerateOptions) -> Result<()> {
         library_target.name.clone(),
         cargo.probe_command_arguments(),
         cargo.toolchain_selector().map(str::to_owned),
-        options.deny_skipped,
+        options.allow_skipped,
     )
 }
 
@@ -840,7 +840,7 @@ pub fn run_python_generation(
     artifact_name: String,
     cargo_args: Vec<String>,
     toolchain_selector: Option<String>,
-    deny_skipped: bool,
+    allow_skipped: bool,
 ) -> Result<()> {
     if !config.is_python_enabled() {
         return Err(CliError::CommandFailed {
@@ -858,7 +858,7 @@ pub fn run_python_generation(
         artifact_name,
         cargo_args,
         toolchain_selector,
-        deny_skipped,
+        allow_skipped,
     )
 }
 
@@ -869,7 +869,7 @@ pub fn run_csharp_generation(
     artifact_name: String,
     cargo_args: Vec<String>,
     toolchain_selector: Option<String>,
-    deny_skipped: bool,
+    allow_skipped: bool,
 ) -> Result<()> {
     if !config.is_csharp_enabled() {
         return Err(CliError::CommandFailed {
@@ -888,7 +888,7 @@ pub fn run_csharp_generation(
         .render(Target::CSharp)
         .map_err(|error| generation_error(Target::CSharp.name(), error))
         .and_then(|output| {
-            print_coverage(Target::CSharp.name(), &output, deny_skipped)?;
+            print_coverage(Target::CSharp.name(), &output, allow_skipped)?;
             Generation::write_output(output, &output_directory)
                 .map(drop)
                 .map_err(|error| generation_error(Target::CSharp.name(), error))
@@ -902,7 +902,7 @@ pub fn run_kmp_generation(
     artifact_name: String,
     cargo_args: Vec<String>,
     toolchain_selector: Option<String>,
-    deny_skipped: bool,
+    allow_skipped: bool,
 ) -> Result<()> {
     if !config.is_kotlin_multiplatform_enabled() {
         return Err(CliError::CommandFailed {
@@ -920,7 +920,7 @@ pub fn run_kmp_generation(
         artifact_name,
         cargo_args,
         toolchain_selector,
-        deny_skipped,
+        allow_skipped,
     )
 }
 
@@ -947,7 +947,7 @@ fn write_python(
     artifact_name: String,
     cargo_args: Vec<String>,
     toolchain_selector: Option<String>,
-    deny_skipped: bool,
+    allow_skipped: bool,
 ) -> Result<()> {
     Generation::new(manifest_path)
         .cargo_args(cargo_args)
@@ -960,7 +960,7 @@ fn write_python(
         .render(Target::Python)
         .map_err(|error| generation_error("python", error))
         .and_then(|output| {
-            print_coverage("python", &output, deny_skipped)?;
+            print_coverage("python", &output, allow_skipped)?;
             Generation::write_output(output, &output_directory)
                 .map(drop)
                 .map_err(|error| generation_error("python", error))
@@ -974,7 +974,7 @@ fn write_kmp(
     artifact_name: String,
     cargo_args: Vec<String>,
     toolchain_selector: Option<String>,
-    deny_skipped: bool,
+    allow_skipped: bool,
 ) -> Result<()> {
     let support_mode = if config.kotlin_multiplatform_preview_prune_unsupported() {
         eprintln!(
@@ -1014,7 +1014,8 @@ fn write_kmp(
         .render(Target::KotlinMultiplatform)
         .map_err(|error| generation_error("kmp", error))?;
 
-    print_coverage("kmp", &output, deny_skipped)?;
+    let pruning = matches!(coverage, CoverageMode::Partial);
+    print_coverage("kmp", &output, allow_skipped || pruning)?;
 
     write_kmp_output(output, &output_directory)
 }
@@ -1057,13 +1058,21 @@ fn remove_stale_generated_path(path: PathBuf) -> Result<()> {
     }
 }
 
-pub fn print_coverage(target: &str, output: &GeneratedOutput, deny: bool) -> Result<()> {
+pub fn print_coverage(target: &str, output: &GeneratedOutput, allow: bool) -> Result<()> {
     let unsupported = output.coverage().unsupported();
     if unsupported.is_empty() {
         return Ok(());
     }
 
-    eprintln!("{target} generation skipped unsupported declarations");
+    let declarations = unsupported
+        .iter()
+        .map(|item| (item.declaration().kind(), item.declaration().name()))
+        .collect::<BTreeSet<_>>()
+        .len();
+    match allow {
+        true => eprintln!("{target} generation skipped unsupported declarations"),
+        false => eprintln!("{target} cannot fully render {declarations} declaration(s)"),
+    }
     eprintln!("{:<12} {:<48} reason", "kind", "name");
     unsupported.iter().for_each(|item| {
         eprintln!(
@@ -1074,13 +1083,13 @@ pub fn print_coverage(target: &str, output: &GeneratedOutput, deny: bool) -> Res
         );
     });
 
-    if !deny {
+    if allow {
         return Ok(());
     }
+    eprintln!("pass --allow-skipped to generate without them");
     Err(CliError::CommandFailed {
         command: format!(
-            "generate {target}: {} declaration(s) skipped",
-            unsupported.len()
+            "generate {target}: {declarations} declaration(s) cannot be fully rendered"
         ),
         status: None,
     })
@@ -1180,7 +1189,7 @@ enabled = true
                 output: None,
                 experimental: false,
                 cargo_args: Vec::new(),
-                deny_skipped: false,
+                allow_skipped: false,
             },
         );
 
@@ -1206,7 +1215,7 @@ cargo_args = ["--features=kotlin"]
             output: None,
             experimental: false,
             cargo_args: vec!["--features=extra".to_string()],
-            deny_skipped: false,
+            allow_skipped: false,
         };
 
         assert_eq!(
@@ -1309,7 +1318,7 @@ enabled = false
                 output: None,
                 experimental: false,
                 cargo_args: Vec::new(),
-                deny_skipped: false,
+                allow_skipped: false,
             },
         )
         .expect_err("disabled KMP generation should fail before cargo probing");
@@ -1337,7 +1346,7 @@ version = "0.1.0"
                 output: None,
                 experimental: false,
                 cargo_args: Vec::new(),
-                deny_skipped: false,
+                allow_skipped: false,
             },
         )
         .expect_err("disabled Java generation should fail before cargo probing");
@@ -1367,7 +1376,7 @@ enabled = false
                 output: None,
                 experimental: false,
                 cargo_args: Vec::new(),
-                deny_skipped: false,
+                allow_skipped: false,
             },
         )
         .expect_err("disabled TypeScript generation should fail before cargo probing");
@@ -1401,7 +1410,7 @@ host_targets = ["current"]
                     "--target".to_string(),
                     "x86_64-unknown-linux-gnu".to_string(),
                 ],
-                deny_skipped: false,
+                allow_skipped: false,
             },
         )
         .expect_err("explicit Cargo target must not bypass the configured Java matrix");
@@ -1434,7 +1443,7 @@ enabled = true
                     "--target=aarch64-linux-android".to_string(),
                     "--offline".to_string(),
                 ],
-                deny_skipped: false,
+                allow_skipped: false,
             },
         )
         .expect_err("explicit Cargo target must not narrow the configured Android matrix");
@@ -1518,7 +1527,7 @@ enabled = true
                 output: None,
                 experimental: false,
                 cargo_args: Vec::new(),
-                deny_skipped: false,
+                allow_skipped: false,
             },
         )
         .expect_err("KMP generation should require experimental opt-in");

@@ -21,7 +21,7 @@ cargo run -p boltffi_cli --manifest-path "$ROOT_DIR/Cargo.toml" -- \
     --overlay boltffi.benchmark.toml \
     --cargo-arg --features \
     --cargo-arg uniffi \
-    pack android --release --regenerate
+    pack android --allow-skipped --release --regenerate
 
 perl -0pi -e 's/DataPointReader\.read\(buffer, 0\)/DataPoint.decode(WireReader(buffer))/g' \
     "$RUST_BOLTFFI_DIR/dist/android/kotlin/com/example/bench_boltffi/Demo.kt"

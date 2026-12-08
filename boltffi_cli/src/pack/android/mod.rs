@@ -101,7 +101,7 @@ pub(crate) fn pack_android(
                     &GenerateTarget::Kotlin,
                     &options.execution.cargo_args,
                 ),
-                deny_skipped: options.execution.deny_skipped,
+                allow_skipped: options.execution.allow_skipped,
             },
         )?;
         step.finish_success();
@@ -119,7 +119,7 @@ pub(crate) fn pack_android(
                     &GenerateTarget::Header,
                     &options.execution.cargo_args,
                 ),
-                deny_skipped: options.execution.deny_skipped,
+                allow_skipped: options.execution.allow_skipped,
             },
         )?;
         step.finish_success();
@@ -622,7 +622,7 @@ architectures = ["x86_64", "arm64"]
                 release: false,
                 regenerate: true,
                 no_build: false,
-                deny_skipped: false,
+                allow_skipped: false,
                 cargo_args: Vec::new(),
             },
             architectures: Vec::new(),

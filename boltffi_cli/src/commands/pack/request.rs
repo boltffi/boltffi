@@ -22,8 +22,8 @@ pub struct PackExecutionOptions {
     pub release: bool,
     pub regenerate: bool,
     pub no_build: bool,
-    /// Fail instead of emitting a binding with declarations left out.
-    pub deny_skipped: bool,
+    /// Generate without the declarations a target cannot render.
+    pub allow_skipped: bool,
     pub cargo_args: Vec<String>,
 }
 

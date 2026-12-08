@@ -182,10 +182,10 @@ An experimental target is expected to reach GA in six to eight weeks of active w
 Work through it in that order. Generate the demo through the new target:
 
 ```bash
-just demo-generate <lang>
+just demo-generate <lang> --allow-skipped
 ```
 
-The two coverage modes serve two different moments. While bringing a kind up, `just demo-generate` runs the CLI in `CoverageMode::Partial` (set in `boltffi_cli/src/commands/generate/bindings.rs`): it skips declarations the host cannot render yet, collects them into the coverage report, and prints what it skipped instead of failing. That is what keeps the demo usable mid-build, so you see every remaining gap in one pass.
+The two coverage modes serve two different moments. While bringing a kind up, `just demo-generate` runs the CLI in `CoverageMode::Partial` (set in `boltffi_cli/src/commands/generate/bindings.rs`): it skips declarations the host cannot render yet and collects them into the coverage report. With `--allow-skipped` it prints what it skipped instead of failing. That is what keeps the demo usable mid-build, so you see every remaining gap in one pass.
 
 `CoverageMode::Complete` is the stabilization check, and it is the default on `Generation`. Under it, anything not built yet stops generation. A declaration kind still marked `unsupported` is rejected up front by the capability gate with `Error::BindingCapability`. A shape a stable renderer cannot handle yet either returns a render error or records a coverage diagnostic, and a complete render with any incomplete coverage fails with `Error::IncompleteCoverage` naming the declaration and reason. Run complete mode to prove a feature is actually done, and each failure names the next task, so build that case, mark the kind `stable` once it fully works, and run again.
 

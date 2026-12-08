@@ -145,7 +145,7 @@ Console.WriteLine(counter.Get());        // 0
 Enable `[targets.c]` with `enabled = true` in `boltffi.toml`, then run:
 
 ```sh
-boltffi pack c --experimental --deny-skipped
+boltffi pack c --experimental
 ```
 
 With the package name `counter`, the class stays `Counter` because its name already contains the package prefix. Save this as `main.c` and [link it against the packaged library](/docs/c#link-a-c-program), using `counter` in place of `mylib`:
@@ -267,7 +267,7 @@ The final call releases either the constructed counter or the constructor's erro
 
 ## Adding async
 
-The C target does not generate async methods yet. This part of the tutorial applies to the other targets; a C build reports those methods as skipped.
+The C target does not generate async methods yet. This part of the tutorial applies to the other targets; a C build fails on those methods unless you pass `--allow-skipped`.
 
 Make the counter persist to a file asynchronously:
 

@@ -136,7 +136,7 @@ pub(crate) fn generate_and_vendor_web(
                 output: Some(output_directory.to_path_buf()),
                 experimental,
                 cargo_args: execution.cargo_args.clone(),
-                deny_skipped: execution.deny_skipped,
+                allow_skipped: execution.allow_skipped,
             },
         )?;
         step.finish_success();
@@ -299,7 +299,7 @@ enabled = true
                     release: false,
                     regenerate: false,
                     no_build: true,
-                    deny_skipped: false,
+                    allow_skipped: false,
                     cargo_args: Vec::new(),
                 },
                 experimental: false,
