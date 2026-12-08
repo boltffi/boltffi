@@ -1,4 +1,6 @@
-use boltffi_binding::{Bindings, Decl, DeclarationRef, Surface};
+use std::collections::{BTreeMap, BTreeSet};
+
+use boltffi_binding::{Bindings, Decl, DeclarationId, DeclarationRef, Surface};
 
 use crate::core::capabilities::BindingCapabilityAnalysis;
 use crate::core::{
@@ -92,6 +94,14 @@ pub struct Target<H, S> {
     stack: S,
 }
 
+/// One pass over a contract: what rendered, what to report about it, and
+/// what to report about the declarations left out so far.
+struct Rendering<'decl, S: Surface> {
+    declarations: Vec<RenderedDeclaration<'decl, S>>,
+    coverage: CoverageReport,
+    reported: CoverageReport,
+}
+
 impl<H, S> Target<H, S>
 where
     H: host::HostBackend<Bridge = S::Contract, Surface = S::Surface>,
@@ -130,6 +140,27 @@ where
     ) -> Result<GeneratedOutput> {
         let bridge = self.stack.build(bindings)?;
         let (contract, mut output) = bridge.into_parts();
+        let host_emitted = self.render_host(
+            bindings,
+            &contract,
+            mode,
+            BTreeSet::new(),
+            CoverageReport::new(),
+        )?;
+        output.append(host_emitted);
+        Ok(output)
+    }
+
+    /// Renders the host output, and renders it again without the declarations
+    /// that were skipped or that name a skipped one until the rest all render.
+    fn render_host(
+        &self,
+        bindings: &Bindings<S::Surface>,
+        contract: &S::Contract,
+        mode: CoverageMode,
+        left_out: BTreeSet<DeclarationId>,
+        reported: CoverageReport,
+    ) -> Result<GeneratedOutput> {
         let host_capabilities = self.host.binding_capabilities();
         let capability_analysis = BindingCapabilityAnalysis::new(bindings);
         if matches!(mode, CoverageMode::Complete) {
@@ -143,32 +174,47 @@ where
             .require_bridge(self.host.name(), &self.host.bridge_capabilities())?;
         let context = RenderContext::new(bindings, self.host.name(), mode)
             .with_custom_type_mappings(self.host.custom_type_mappings(bindings)?)
-            .with_capability_analysis(capability_analysis);
-        let preflight_coverage = self
-            .host
-            .preflight_coverage(bindings, &contract, &context)?;
-        let (declarations, coverage) = bindings.decls().iter().try_fold(
-            (Vec::new(), preflight_coverage),
-            |accumulator, decl| {
-                self.render_declaration_with_coverage(
-                    decl,
-                    &contract,
-                    &context,
-                    &host_capabilities,
-                    mode,
-                    accumulator,
-                )
-            },
-        )?;
-        if matches!(mode, CoverageMode::Complete) && !coverage.is_complete() {
-            return Err(Self::coverage_error(self.host.name(), &coverage));
+            .with_capability_analysis(capability_analysis)
+            .with_left_out(left_out);
+        let preflight_coverage = self.host.preflight_coverage(bindings, contract, &context)?;
+        let rendering = bindings
+            .decls()
+            .iter()
+            .filter(|decl| !context.left_out().contains(&decl.id()))
+            .try_fold(
+                Rendering {
+                    declarations: Vec::new(),
+                    coverage: preflight_coverage,
+                    reported,
+                },
+                |rendering, decl| {
+                    self.render_declaration_with_coverage(
+                        decl,
+                        contract,
+                        &context,
+                        &host_capabilities,
+                        mode,
+                        rendering,
+                    )
+                },
+            )?;
+        if matches!(mode, CoverageMode::Complete) && !rendering.coverage.is_complete() {
+            return Err(Self::coverage_error(self.host.name(), &rendering.coverage));
         }
-        let host_emitted = self
+        if rendering.declarations.len() + context.left_out().len() < bindings.decls().len() {
+            let (left_out, reported) = self.left_out(bindings, rendering)?;
+            return self.render_host(bindings, contract, mode, left_out, reported);
+        }
+        let Rendering {
+            declarations,
+            coverage,
+            mut reported,
+        } = rendering;
+        reported.append(coverage);
+        Ok(self
             .host
-            .assemble(bindings, &contract, &context, declarations)?
-            .with_coverage(coverage);
-        output.append(host_emitted);
-        Ok(output)
+            .assemble(bindings, contract, &context, declarations)?
+            .with_coverage(reported))
     }
 
     fn render_declaration_with_coverage<'decl>(
@@ -178,8 +224,8 @@ where
         context: &RenderContext<S::Surface>,
         host_capabilities: &HostCapabilities,
         mode: CoverageMode,
-        mut accumulator: (Vec<RenderedDeclaration<'decl, S::Surface>>, CoverageReport),
-    ) -> Result<(Vec<RenderedDeclaration<'decl, S::Surface>>, CoverageReport)> {
+        mut rendering: Rendering<'decl, S::Surface>,
+    ) -> Result<Rendering<'decl, S::Surface>> {
         let declaration = DeclarationRef::from(decl);
         let label = DeclarationLabel::from_ref(declaration);
         let decl_requirements = context
@@ -203,10 +249,10 @@ where
                     });
                 }
                 if !status.renderable_in_partial() {
-                    accumulator
-                        .1
+                    rendering
+                        .reported
                         .push(UnsupportedDeclaration::new(label, status.reason()));
-                    return Ok(accumulator);
+                    return Ok(rendering);
                 }
                 partial_status.get_or_insert(status);
             }
@@ -215,8 +261,8 @@ where
         match self.render_declaration(decl, bridge, context) {
             Ok(rendered) => {
                 if let Some(status) = partial_status {
-                    accumulator
-                        .1
+                    rendering
+                        .coverage
                         .push(UnsupportedDeclaration::new(label.clone(), status.reason()));
                 }
                 rendered
@@ -224,25 +270,77 @@ where
                     .diagnostics()
                     .iter()
                     .for_each(|diagnostic| {
-                        accumulator.1.push(UnsupportedDeclaration::new(
+                        rendering.coverage.push(UnsupportedDeclaration::new(
                             label.clone(),
                             diagnostic.message(),
                         ));
                     });
-                accumulator.0.push(rendered);
-                Ok(accumulator)
+                rendering.declarations.push(rendered);
+                Ok(rendering)
             }
             Err(error) if matches!(mode, CoverageMode::Partial) => match error {
                 Error::UnsupportedTarget { shape, .. } | Error::UnsupportedCAbi { shape } => {
-                    accumulator
-                        .1
+                    rendering
+                        .reported
                         .push(UnsupportedDeclaration::new(label, shape));
-                    Ok(accumulator)
+                    Ok(rendering)
                 }
                 other => Err(other),
             },
             Err(error) => Err(error),
         }
+    }
+
+    /// Returns every declaration that was skipped or that names a skipped
+    /// one, and the report with the latter added.
+    fn left_out(
+        &self,
+        bindings: &Bindings<S::Surface>,
+        rendering: Rendering<'_, S::Surface>,
+    ) -> Result<(BTreeSet<DeclarationId>, CoverageReport)> {
+        let rendered = rendering
+            .declarations
+            .iter()
+            .map(|rendered| rendered.declaration().id())
+            .collect::<BTreeSet<_>>();
+        let closed =
+            bindings
+                .dependency_closed(&rendered)
+                .map_err(|_| Error::BrokenBridgeContract {
+                    bridge: self.host.name(),
+                    invariant: "rendered declarations come from the binding contract",
+                })?;
+        let retained = closed.decls().iter().map(Decl::id).collect::<BTreeSet<_>>();
+        let label = |decl| DeclarationLabel::from_ref(DeclarationRef::from(decl));
+        let labels = bindings
+            .decls()
+            .iter()
+            .map(|decl| (decl.id(), label(decl)))
+            .collect::<BTreeMap<_, _>>();
+        let mut reported = rendering.reported;
+        bindings
+            .decls()
+            .iter()
+            .filter(|decl| rendered.contains(&decl.id()) && !retained.contains(&decl.id()))
+            .filter_map(|decl| {
+                let dependency = decl
+                    .referenced_declarations()
+                    .into_iter()
+                    .filter(|referenced| *referenced != decl.id() && !retained.contains(referenced))
+                    .min_by_key(|referenced| rendered.contains(referenced))?;
+                Some((label(decl), labels.get(&dependency)?))
+            })
+            .for_each(|(dependent, dependency)| {
+                reported.push(UnsupportedDeclaration::new(
+                    dependent,
+                    format!("depends on {} {}", dependency.kind(), dependency.name()),
+                ));
+            });
+        let left_out = labels
+            .into_keys()
+            .filter(|declaration| !retained.contains(declaration))
+            .collect();
+        Ok((left_out, reported))
     }
 
     fn coverage_error(target: &'static str, coverage: &CoverageReport) -> Error {
@@ -294,9 +392,9 @@ mod tests {
 
     use crate::core::{
         BindingCapability, BridgeCapabilities, BridgeCapability, BridgeContract,
-        CapabilityRequirements, CapabilityStatus, Emitted, Error, GeneratedOutput,
-        HostCapabilities, LanguageSyntax, RenderContext, RenderedDeclaration, Result, bridge,
-        contract::sealed, host, syntax::sealed as syntax_sealed,
+        CapabilityRequirements, CapabilityStatus, DeclarationLabel, Emitted, Error,
+        GeneratedOutput, HostCapabilities, LanguageSyntax, RenderContext, RenderedDeclaration,
+        Result, bridge, contract::sealed, host, syntax::sealed as syntax_sealed,
     };
 
     #[derive(Clone)]
@@ -778,6 +876,225 @@ mod tests {
     }
 
     impl sealed::HostBackend for FunctionsOnlyHost {}
+
+    fn shape_bindings() -> Bindings<Native> {
+        let source = boltffi_test_source::scan_file(
+            syn::parse_str(
+                r#"
+                #[data]
+                pub struct Plain {
+                    value: i32,
+                }
+
+                #[data]
+                pub enum Shape {
+                    Dot,
+                    Line { length: f64 },
+                }
+
+                #[data]
+                pub struct Drawing {
+                    shape: Shape,
+                }
+
+                #[data(impl)]
+                impl Plain {
+                    pub const ORIGIN: i32 = 0;
+                    pub const DEFAULT_SHAPE: Shape = Shape::Dot;
+                }
+
+                #[data(impl)]
+                impl Shape {
+                    pub const SIDES: u32 = 4;
+                }
+
+                #[export]
+                pub fn plain_value(plain: Plain) -> i32 {
+                    plain.value
+                }
+
+                #[export]
+                pub fn shape_length(shape: Shape) -> f64 {
+                    unimplemented!()
+                }
+
+                #[export]
+                pub fn drawing_length(drawing: Drawing) -> f64 {
+                    unimplemented!()
+                }
+                "#,
+            )
+            .expect("valid source"),
+            PackageInfo::new("demo", None),
+        )
+        .expect("source scans");
+        lower::<Native>(&source).expect("source lowers")
+    }
+
+    #[derive(Clone, Copy)]
+    struct EnumGapHost;
+
+    impl host::HostBackend for EnumGapHost {
+        type Surface = Native;
+        type Bridge = NativeContract;
+        type Syntax = TestSyntax;
+
+        fn name(&self) -> &'static str {
+            "test"
+        }
+
+        fn binding_capabilities(&self) -> HostCapabilities {
+            HostCapabilities::new()
+                .stable(BindingCapability::Records)
+                .stable(BindingCapability::Enums)
+                .stable(BindingCapability::Functions)
+                .stable(BindingCapability::Constants)
+        }
+
+        fn bridge_capabilities(&self) -> CapabilityRequirements<BridgeCapability> {
+            SwiftHost.bridge_capabilities()
+        }
+
+        fn enumeration(
+            &self,
+            _decl: &boltffi_binding::EnumDecl<Self::Surface>,
+            _bridge: &Self::Bridge,
+            _context: &RenderContext<Self::Surface>,
+        ) -> Result<Emitted> {
+            Err(Error::UnsupportedTarget {
+                target: "test",
+                shape: "enum",
+            })
+        }
+
+        fn record(
+            &self,
+            decl: &boltffi_binding::RecordDecl<Self::Surface>,
+            bridge: &Self::Bridge,
+            context: &RenderContext<Self::Surface>,
+        ) -> Result<Emitted> {
+            SwiftHost.record(decl, bridge, context)
+        }
+
+        fn function(
+            &self,
+            decl: &boltffi_binding::FunctionDecl<Self::Surface>,
+            bridge: &Self::Bridge,
+            context: &RenderContext<Self::Surface>,
+        ) -> Result<Emitted> {
+            SwiftHost.function(decl, bridge, context)
+        }
+
+        fn class(
+            &self,
+            decl: &boltffi_binding::ClassDecl<Self::Surface>,
+            bridge: &Self::Bridge,
+            context: &RenderContext<Self::Surface>,
+        ) -> Result<Emitted> {
+            SwiftHost.class(decl, bridge, context)
+        }
+
+        fn callback(
+            &self,
+            decl: &boltffi_binding::CallbackDecl<Self::Surface>,
+            bridge: &Self::Bridge,
+            context: &RenderContext<Self::Surface>,
+        ) -> Result<Emitted> {
+            SwiftHost.callback(decl, bridge, context)
+        }
+
+        fn stream(
+            &self,
+            decl: &boltffi_binding::StreamDecl<Self::Surface>,
+            bridge: &Self::Bridge,
+            context: &RenderContext<Self::Surface>,
+        ) -> Result<Emitted> {
+            SwiftHost.stream(decl, bridge, context)
+        }
+
+        fn constant(
+            &self,
+            decl: &boltffi_binding::ConstantDecl<Self::Surface>,
+            bridge: &Self::Bridge,
+            context: &RenderContext<Self::Surface>,
+        ) -> Result<Emitted> {
+            SwiftHost.constant(decl, bridge, context)
+        }
+
+        fn custom_type(
+            &self,
+            decl: &boltffi_binding::CustomTypeDecl,
+            bridge: &Self::Bridge,
+            context: &RenderContext<Self::Surface>,
+        ) -> Result<Emitted> {
+            SwiftHost.custom_type(decl, bridge, context)
+        }
+
+        fn assemble<'decl>(
+            &self,
+            bindings: &Bindings<Self::Surface>,
+            _bridge: &Self::Bridge,
+            context: &RenderContext<Self::Surface>,
+            declarations: Vec<RenderedDeclaration<'decl, Self::Surface>>,
+        ) -> Result<GeneratedOutput> {
+            let assembled = declarations
+                .iter()
+                .map(|rendered| DeclarationLabel::from_ref(rendered.declaration()))
+                .map(|label| label.name().to_owned())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                assembled,
+                ["plain", "plain::value", "origin"],
+                "a declaration that names a skipped one must not reach assembly"
+            );
+            let owned = bindings
+                .decls()
+                .iter()
+                .filter_map(|decl| match decl {
+                    boltffi_binding::Decl::Record(record) => {
+                        Some(boltffi_binding::ConstantOwner::Record(record.id()))
+                    }
+                    _ => None,
+                })
+                .flat_map(|owner| context.associated_constants(owner))
+                .map(|constant| constant.name().as_path_string())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                owned,
+                ["origin"],
+                "a rendered owner must not find a constant that was left out"
+            );
+            Ok(GeneratedOutput::empty())
+        }
+    }
+
+    impl sealed::HostBackend for EnumGapHost {}
+
+    #[test]
+    fn partial_render_leaves_out_declarations_that_name_a_skipped_one() {
+        let output = super::Target::new(EnumGapHost, NativeBridge)
+            .render_partial(&shape_bindings())
+            .expect("partial render should skip the enum and what names it");
+
+        let mut skipped = output
+            .coverage()
+            .unsupported()
+            .iter()
+            .map(|skipped| (skipped.declaration().name(), skipped.reason()))
+            .collect::<Vec<_>>();
+        skipped.sort_unstable();
+        assert_eq!(
+            skipped,
+            [
+                ("default::shape", "depends on enum shape"),
+                ("drawing", "depends on enum shape"),
+                ("drawing::length", "depends on record drawing"),
+                ("shape", "enum"),
+                ("shape::length", "depends on enum shape"),
+                ("sides", "depends on enum shape"),
+            ]
+        );
+    }
 
     #[test]
     fn partial_render_skips_interned_function_when_host_lacks_interned_string_capability() {
