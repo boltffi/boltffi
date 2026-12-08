@@ -503,4 +503,33 @@ mod tests {
         assert_eq!(first.pop_event(), Some("hello".to_string()));
         assert_eq!(second.pop_event(), Some("hello".to_string()));
     }
+
+    #[test]
+    fn test_stream_producer_concurrent_push_keeps_each_item() {
+        use std::sync::Barrier;
+
+        let items_per_thread = if cfg!(miri) { 32 } else { 32_768 };
+        let item_count = items_per_thread * 2;
+        let producer = StreamProducer::<usize>::new(item_count);
+        let subscription = producer.subscribe();
+        let start = Barrier::new(2);
+
+        thread::scope(|scope| {
+            (0..2).for_each(|thread_index| {
+                let (producer, start) = (&producer, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    (0..items_per_thread)
+                        .for_each(|item| producer.push(thread_index * items_per_thread + item));
+                });
+            });
+        });
+
+        let mut received = std::iter::from_fn(|| subscription.pop_event()).collect::<Vec<_>>();
+        received.sort_unstable();
+        assert!(
+            received.into_iter().eq(0..item_count),
+            "pushes from two threads must all reach the subscriber"
+        );
+    }
 }
