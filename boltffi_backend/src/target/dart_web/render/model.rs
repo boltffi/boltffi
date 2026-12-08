@@ -30,7 +30,6 @@ impl Record {
                         .with_default(field.meta().default())
                 })
                 .collect(),
-            _ => return Err(unsupported("record declaration")),
         };
 
         let source = render_data_class(&name, None, &fields, decl.is_error_payload(), context)?;
@@ -218,7 +217,6 @@ pub(super) fn field_dart_name(key: &boltffi_binding::FieldKey) -> String {
     match key {
         boltffi_binding::FieldKey::Named(name) => Name::new(name).dart_identifier(),
         boltffi_binding::FieldKey::Position(position) => format!("value{position}"),
-        _ => "field".to_owned(),
     }
 }
 
@@ -226,7 +224,6 @@ fn field_wire_key(key: &boltffi_binding::FieldKey) -> String {
     match key {
         boltffi_binding::FieldKey::Named(name) => Name::new(name).js_export_name(),
         boltffi_binding::FieldKey::Position(position) => format!("value{position}"),
-        _ => "field".to_owned(),
     }
 }
 
@@ -242,7 +239,6 @@ impl Enumeration {
         let (initializers, methods) = match decl {
             EnumDecl::CStyle(cstyle) => (cstyle.initializers(), cstyle.methods()),
             EnumDecl::Data(data) => (data.initializers(), data.methods()),
-            _ => return Err(unsupported("enum declaration")),
         };
         if !initializers.is_empty() || !methods.is_empty() {
             return Err(unsupported("enum with inherent initializers/methods"));
@@ -250,7 +246,6 @@ impl Enumeration {
         let source = match decl {
             EnumDecl::CStyle(cstyle) => Self::c_style(cstyle)?,
             EnumDecl::Data(data) => Self::data(data, context)?,
-            _ => return Err(unsupported("enum declaration")),
         };
         Ok(Self { source })
     }

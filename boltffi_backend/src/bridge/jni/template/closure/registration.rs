@@ -13,7 +13,11 @@
 use crate::{
     bridge::{
         c::{ArgumentList, Expression, Identifier, Literal, TypeFragment},
-        jni::{ClosureArgument, ClosureCParameter, ClosureRegistration, name::LookupText},
+        jni::{
+            ClosureArgument, ClosureCParameter, ClosureRegistration,
+            name::LookupText,
+            template::option::{OptionArgumentView, OptionReturnView},
+        },
     },
     core::Result,
 };
@@ -33,11 +37,14 @@ pub struct ClosureRegistrationView {
     pub call: Identifier,
     pub release: Identifier,
     pub c_return_type: TypeFragment,
+    pub c_value_type: TypeFragment,
+    pub fallible: Option<TypeFragment>,
     pub returns_void: bool,
     pub returns_byte_array: bool,
     pub returns_bytes: bool,
     pub returns_error: bool,
     pub returns_record: bool,
+    pub option_return: Option<OptionReturnView>,
     pub returns_callback_handle: bool,
     pub callback_handle_constructor: Option<Identifier>,
     pub method_signature: LookupText,
@@ -47,6 +54,7 @@ pub struct ClosureRegistrationView {
     pub byte_arrays: Vec<ClosureBytesArgumentView>,
     pub direct_vectors: Vec<ClosureDirectVectorArgumentView>,
     pub records: Vec<ClosureRecordArgumentView>,
+    pub option_arrays: Vec<OptionArgumentView>,
     pub closure_handles: Vec<ClosureHandleArgumentView>,
     pub jni_arguments: ArgumentList,
     pub has_jni_arguments: bool,
@@ -71,11 +79,16 @@ impl ClosureRegistrationView {
             call: registration.call().clone(),
             release: registration.release().clone(),
             c_return_type: registration.c_return_type().clone(),
+            c_value_type: registration.c_value_type().clone(),
+            fallible: registration.fallible().cloned(),
             returns_void: registration.returns_void(),
             returns_byte_array: registration.returns_byte_array(),
             returns_bytes: registration.returns_bytes(),
             returns_error: registration.returns_error(),
             returns_record: registration.returns_record(),
+            option_return: registration
+                .option_return()
+                .map(OptionReturnView::from_option),
             returns_callback_handle: registration.returns_callback_handle(),
             callback_handle_constructor: registration.callback_handle_constructor().cloned(),
             method_signature: LookupText::new(&registration.method_signature()),
@@ -104,6 +117,17 @@ impl ClosureRegistrationView {
                 .iter()
                 .filter_map(ClosureArgument::call_record)
                 .map(ClosureRecordArgumentView::from_argument)
+                .collect(),
+            option_arrays: arguments
+                .iter()
+                .filter_map(ClosureArgument::call_option)
+                .map(|option| {
+                    OptionArgumentView::new(
+                        option.array(),
+                        option.parameter().name(),
+                        option.value(),
+                    )
+                })
                 .collect(),
             closure_handles: arguments
                 .iter()

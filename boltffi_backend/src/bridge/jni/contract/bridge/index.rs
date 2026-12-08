@@ -8,7 +8,7 @@ use super::super::{
     CallbackRegistration, DirectStreamBatchMethod, NativeMethod, StreamProtocolMethods,
 };
 
-const JNI_BRIDGE: &str = "jni";
+use crate::bridge::jni::JNI_BRIDGE;
 const DUPLICATE_CALLBACK_ID: &str = "duplicate source callback id";
 const DUPLICATE_SYMBOL_ID: &str = "duplicate source symbol id";
 

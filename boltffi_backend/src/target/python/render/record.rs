@@ -284,10 +284,6 @@ impl RecordField {
         match key {
             FieldKey::Named(name) => Name::new(name).function(),
             FieldKey::Position(position) => Name::position_field(*position),
-            _ => Err(Error::UnsupportedTarget {
-                target: "python",
-                shape: "unknown record field annotation",
-            }),
         }
     }
 

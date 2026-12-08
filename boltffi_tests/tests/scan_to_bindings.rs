@@ -1,8 +1,8 @@
 use boltffi_ast::PackageInfo;
 use boltffi_binding::{
     Bindings, CanonicalName, ClassDecl, ConstantDecl, ConstantValueDecl, Decl, DefaultValue,
-    HandlePresence, HandleTarget, IncomingParam, IntegerValue, Native, ParamPlan, Primitive,
-    Receive, RecordDecl, ReturnPlan, TypeRef, lower,
+    DirectValueType, HandlePresence, HandleTarget, IncomingParam, IntegerValue, Native, ParamPlan,
+    Primitive, Receive, RecordDecl, ReturnPlan, TypeRef, lower,
 };
 use boltffi_test_source::scan_file;
 
@@ -136,7 +136,7 @@ fn class<'a>(bindings: &'a Bindings<Native>, name: &str) -> &'a ClassDecl<Native
 fn scans_and_lowers_point_contract_to_bindings() {
     let file = syn::parse_str(SOURCE).expect("parse source fixture");
     let contract = scan_file(file, PackageInfo::new("demo", None)).expect("scan");
-    let bindings = lower::<Native>(&contract).expect("lower");
+    let bindings = lower::<Native>(&boltffi_testing::compiled(contract)).expect("lower");
 
     let records = bindings
         .decls()
@@ -278,15 +278,28 @@ fn scans_and_lowers_point_contract_to_bindings() {
         })
         .expect("round_trip_time function");
     match round_trip.callable().params()[0].payload() {
-        IncomingParam::Value(ParamPlan::Encoded { ty, .. }) => {
-            assert_eq!(ty, &TypeRef::Custom(custom_id));
+        IncomingParam::Value(ParamPlan::Custom { id, representation }) => {
+            assert_eq!(*id, custom_id);
+            assert!(matches!(
+                representation.as_ref(),
+                ParamPlan::Direct {
+                    ty: DirectValueType::Primitive(Primitive::I64),
+                    receive: Receive::ByValue,
+                }
+            ));
         }
-        other => panic!("expected encoded custom param, got {other:?}"),
+        other => panic!("expected the custom param to cross as its number, got {other:?}"),
     }
     match round_trip.callable().returns().plan() {
-        ReturnPlan::EncodedViaReturnSlot { ty, .. } => {
-            assert_eq!(ty, &TypeRef::Custom(custom_id));
+        ReturnPlan::Custom { id, representation } => {
+            assert_eq!(*id, custom_id);
+            assert!(matches!(
+                representation.as_ref(),
+                ReturnPlan::DirectViaReturnSlot {
+                    ty: DirectValueType::Primitive(Primitive::I64),
+                }
+            ));
         }
-        other => panic!("expected encoded custom return, got {other:?}"),
+        other => panic!("expected the custom return to cross as its number, got {other:?}"),
     }
 }

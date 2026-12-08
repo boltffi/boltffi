@@ -46,6 +46,14 @@ impl Expression {
         Self(format!("new {element}[{length}]"))
     }
 
+    pub fn array_of(element: TypeName, values: ArgumentList) -> Self {
+        Self(format!("new {element}[] {{ {values} }}"))
+    }
+
+    pub fn element(self, index: u64) -> Self {
+        Self(format!("{self}[{index}]"))
+    }
+
     pub fn member(self, member: Identifier) -> Self {
         Self(format!("{self}.{member}"))
     }

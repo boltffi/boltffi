@@ -1,10 +1,10 @@
 use askama::Template as AskamaTemplate;
 use boltffi_binding::{
-    CallbackId, ClassId, ClosureReturn, DefaultValue, DirectValueType, DirectVectorElementType,
-    Direction, DocComment, EnumId, ErrorChannel, ErrorPlacement, ExecutionDecl, ExportedCallable,
-    FunctionDecl, HandlePresence, HandleTarget, IncomingParam, IntoRust, Native, NativeSymbol,
-    OutOfRust, ParamDecl, ParamPlan, ParamPlanRender, Primitive, Receive, RecordId,
-    ReturnPlanRender, ReturnValueSlot, Surface, TypeRef, native,
+    CallbackId, ClassId, ClosureReturn, CustomTypeId, DefaultValue, DirectValueType,
+    DirectVectorElementType, Direction, DocComment, EnumId, ErrorChannel, ExecutionDecl,
+    ExportedCallable, FunctionDecl, HandlePresence, HandleTarget, IncomingParam, IntoRust, Native,
+    NativeSymbol, OutOfRust, ParamDecl, ParamPlan, ParamPlanRender, Primitive, Receive, RecordId,
+    ReturnPlan as BindingReturnPlan, ReturnPlanRender, Surface, TypeRef, native,
 };
 
 use crate::{
@@ -174,7 +174,6 @@ impl ReceiverBinding {
 
 enum ErrorConversion {
     None,
-    Status,
     Encoded {
         ty: TypeRef,
         codec: <OutOfRust as Direction>::Codec,
@@ -379,15 +378,10 @@ impl<'render> ExportedCallRenderer<'render> {
                 )
             })
             .collect::<Result<Vec<_>>>()?;
-        let mut function_return =
-            callable
-                .returns()
-                .plan()
-                .render_with(&mut FunctionReturnPlan::new(
-                    self.context,
-                    package,
-                    callable,
-                ))?;
+        let mut function_return = callable
+            .returns()
+            .plan()
+            .render_with(&mut FunctionReturnPlan::new(self.context, package))?;
         if let Some(receiver_mutation) = receiver.into_mutation() {
             function_return = function_return.with_receiver_writeback(receiver_mutation)?;
         }
@@ -472,7 +466,6 @@ impl<'render> ExportedCallRenderer<'render> {
             ExecutionDecl::Asynchronous(_) => Err(KotlinHost::unsupported(
                 "unsupported async function protocol",
             )),
-            _ => Err(KotlinHost::unsupported("unknown function execution")),
         }
     }
 }
@@ -731,7 +724,7 @@ impl ParameterMutation {
         if receive != Receive::ByMutRef {
             return Ok(None);
         }
-        if shape != native::BufferShape::Slice {
+        if shape != native::BufferShape::Writeback {
             return Err(KotlinHost::unsupported("mutable encoded parameter"));
         }
         MutableParameter::validate(&codec.read_plan())?;
@@ -866,20 +859,10 @@ impl ErrorConversion {
     fn from_channel(channel: ErrorChannel<'_, Native, OutOfRust>) -> Result<Self> {
         match channel {
             ErrorChannel::None => Ok(Self::None),
-            ErrorChannel::Status => Ok(Self::Status),
-            ErrorChannel::Encoded {
-                placement: ErrorPlacement::ReturnSlot,
-                ty,
-                codec,
-                ..
-            } => Ok(Self::Encoded {
+            ErrorChannel::Encoded { ty, codec, .. } => Ok(Self::Encoded {
                 ty: ty.clone(),
                 codec: codec.clone(),
             }),
-            ErrorChannel::Encoded { .. } => {
-                Err(KotlinHost::unsupported("encoded error out-pointer"))
-            }
-            _ => Err(KotlinHost::unsupported("unknown function error channel")),
         }
     }
 
@@ -891,26 +874,8 @@ impl ErrorConversion {
     ) -> Result<Expression> {
         match self {
             Self::None => Ok(call),
-            Self::Status => self.status(call),
             Self::Encoded { ty, codec } => self.encoded(call, ty, codec, host, context),
         }
-    }
-
-    fn status(&self, call: Expression) -> Result<Expression> {
-        let error = Identifier::parse("__boltffi_error")?;
-        let message = Expression::property(
-            Expression::identifier(error.clone()),
-            Identifier::parse("message")?,
-        )
-        .or_else(Expression::literal(Literal::string("BoltFFI call failed")));
-        Ok(call.try_catch(
-            error,
-            TypeName::new("RuntimeException"),
-            Expression::throwing(Expression::construct(
-                TypeName::new("FfiException"),
-                [message].into_iter().collect::<ArgumentList>(),
-            )),
-        ))
     }
 
     fn encoded(
@@ -993,7 +958,6 @@ impl<'plan> ParamPlanRender<'plan, Native, IntoRust> for NativeArgumentRender<'_
                 Enumeration::native_argument(*enumeration, value, self.context)
                     .map(NativeArgument::direct)
             }
-            _ => Err(KotlinHost::unsupported("unknown direct function parameter")),
         }
     }
 
@@ -1052,19 +1016,19 @@ impl<'plan> ParamPlanRender<'plan, Native, IntoRust> for NativeArgumentRender<'_
                 })
             }
             HandleTarget::Stream(_) => Err(KotlinHost::unsupported("handle function parameter")),
-            _ => Err(KotlinHost::unsupported("unknown handle function parameter")),
         }
     }
 
     fn scalar_option(&mut self, primitive: Primitive) -> Self::Output {
         ScalarOption::new(primitive)
-            .write(&self.source_name)
-            .map(|write| NativeArgument::encoded(write, None))
+            .argument(Expression::identifier(self.name.clone()))
+            .map(NativeArgument::direct)
     }
 
     fn direct_vector(
         &mut self,
         element: &'plan DirectVectorElementType,
+        _: <Native as Surface>::BufferShape,
         _: Receive,
     ) -> Self::Output {
         DirectVector::from_element(element, self.context).and_then(|vector| {
@@ -1073,41 +1037,29 @@ impl<'plan> ParamPlanRender<'plan, Native, IntoRust> for NativeArgumentRender<'_
                 .map(NativeArgument::direct)
         })
     }
+
+    fn custom(
+        &mut self,
+        _: CustomTypeId,
+        representation: &'plan ParamPlan<Native, IntoRust>,
+    ) -> Self::Output {
+        representation.render_with(self)
+    }
 }
 
 struct FunctionReturnPlan<'context> {
     context: &'context RenderContext<'context, Native>,
     package: Option<KotlinPackage>,
-    fallible_success_out: bool,
 }
 
 impl<'context> FunctionReturnPlan<'context> {
     fn new(
         context: &'context RenderContext<'context, Native>,
         package: Option<&KotlinPackage>,
-        callable: &ExportedCallable<Native>,
     ) -> Self {
-        let error_channel = callable.error().channel();
         Self {
             context,
             package: package.cloned(),
-            fallible_success_out: matches!(
-                error_channel,
-                ErrorChannel::Status
-                    | ErrorChannel::Encoded {
-                        placement: ErrorPlacement::ReturnSlot,
-                        ..
-                    }
-            ),
-        }
-    }
-
-    fn require_supported_slot(&self, slot: ReturnValueSlot, shape: &'static str) -> Result<()> {
-        match slot {
-            ReturnValueSlot::ReturnSlot => Ok(()),
-            ReturnValueSlot::OutPointer if self.fallible_success_out => Ok(()),
-            ReturnValueSlot::OutPointer => Err(KotlinHost::unsupported(shape)),
-            _ => Err(KotlinHost::unsupported("unknown function return slot")),
         }
     }
 }
@@ -1119,60 +1071,41 @@ impl<'plan> ReturnPlanRender<'plan, Native, OutOfRust> for FunctionReturnPlan<'_
         Ok(FunctionReturn::void())
     }
 
-    fn direct(&mut self, slot: ReturnValueSlot, ty: &'plan DirectValueType) -> Self::Output {
-        self.require_supported_slot(slot, "out-pointer function return")?;
-        match (slot, ty) {
-            (
-                ReturnValueSlot::ReturnSlot | ReturnValueSlot::OutPointer,
-                DirectValueType::Primitive(primitive),
-            ) => FunctionReturn::direct(*primitive),
-            (
-                ReturnValueSlot::ReturnSlot | ReturnValueSlot::OutPointer,
-                DirectValueType::Record(record),
-            ) => FunctionReturn::direct_record(*record, self.context, self.package.as_ref()),
-            (
-                ReturnValueSlot::ReturnSlot | ReturnValueSlot::OutPointer,
-                DirectValueType::Enum(enumeration),
-            ) => FunctionReturn::direct_enum(*enumeration, self.context),
-            _ => Err(KotlinHost::unsupported("unknown direct function return")),
+    fn direct(&mut self, ty: &'plan DirectValueType) -> Self::Output {
+        match ty {
+            DirectValueType::Primitive(primitive) => FunctionReturn::direct(*primitive),
+            DirectValueType::Record(record) => {
+                FunctionReturn::direct_record(*record, self.context, self.package.as_ref())
+            }
+            DirectValueType::Enum(enumeration) => {
+                FunctionReturn::direct_enum(*enumeration, self.context)
+            }
         }
     }
 
     fn encoded(
         &mut self,
-        slot: ReturnValueSlot,
         ty: &'plan TypeRef,
         codec: &'plan <OutOfRust as Direction>::Codec,
         _shape: <Native as Surface>::BufferShape,
     ) -> Self::Output {
-        self.require_supported_slot(slot, "out-pointer encoded function return")?;
-        match slot {
-            ReturnValueSlot::ReturnSlot | ReturnValueSlot::OutPointer => {
-                FunctionReturn::encoded(ty, codec.clone(), self.context, self.package.as_ref())
-            }
-            _ => Err(KotlinHost::unsupported("unknown encoded function return")),
-        }
+        FunctionReturn::encoded(ty, codec.clone(), self.context, self.package.as_ref())
     }
 
     fn handle(
         &mut self,
-        slot: ReturnValueSlot,
         target: &'plan HandleTarget,
         _carrier: <Native as Surface>::HandleCarrier,
         presence: HandlePresence,
     ) -> Self::Output {
-        self.require_supported_slot(slot, "out-pointer handle function return")?;
-        match (slot, target) {
-            (
-                ReturnValueSlot::ReturnSlot | ReturnValueSlot::OutPointer,
-                HandleTarget::Class(class),
-            ) => FunctionReturn::class_handle(*class, presence, self.context),
-            (
-                ReturnValueSlot::ReturnSlot | ReturnValueSlot::OutPointer,
-                HandleTarget::Callback(callback),
-            ) => FunctionReturn::callback_handle(*callback, presence, self.context),
-            (_, HandleTarget::Stream(_)) => Err(KotlinHost::unsupported("handle function return")),
-            _ => Err(KotlinHost::unsupported("unknown handle function return")),
+        match target {
+            HandleTarget::Class(class) => {
+                FunctionReturn::class_handle(*class, presence, self.context)
+            }
+            HandleTarget::Callback(callback) => {
+                FunctionReturn::callback_handle(*callback, presence, self.context)
+            }
+            HandleTarget::Stream(_) => Err(KotlinHost::unsupported("handle function return")),
         }
     }
 
@@ -1186,6 +1119,24 @@ impl<'plan> ReturnPlanRender<'plan, Native, OutOfRust> for FunctionReturnPlan<'_
 
     fn closure(&mut self, _closure: &'plan ClosureReturn<Native, OutOfRust>) -> Self::Output {
         Err(KotlinHost::unsupported("closure function return"))
+    }
+
+    fn custom(
+        &mut self,
+        id: CustomTypeId,
+        representation: &'plan BindingReturnPlan<Native, OutOfRust>,
+    ) -> Self::Output {
+        let returned = representation.render_with(self)?;
+        let ty = match &self.package {
+            Some(package) => {
+                KotlinType::type_ref_with_package(&TypeRef::Custom(id), self.context, package)?
+            }
+            None => KotlinType::type_ref(&TypeRef::Custom(id), self.context)?,
+        };
+        Ok(FunctionReturn {
+            ty: returned.ty.map(|_| ty),
+            conversion: returned.conversion,
+        })
     }
 }
 
@@ -1412,9 +1363,9 @@ impl FunctionReturn {
             }
             ReturnConversion::ClassHandle(handle) => handle.value_statements(call),
             ReturnConversion::CallbackHandle(handle) => handle.value_statements(call),
-            ReturnConversion::ScalarOption(primitive) => {
-                ScalarOption::new(*primitive).read_value(call)
-            }
+            ReturnConversion::ScalarOption(primitive) => Ok(vec![Statement::expression(
+                ScalarOption::new(*primitive).value(call)?,
+            )]),
             ReturnConversion::ParameterMutation(mutation) => {
                 mutation.statements(call, host, context)
             }

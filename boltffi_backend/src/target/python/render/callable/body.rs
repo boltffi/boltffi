@@ -1,6 +1,4 @@
-use boltffi_binding::{
-    ErrorChannel, ErrorPlacement, ExecutionDecl, ExportedCallable, Native, native,
-};
+use boltffi_binding::{ErrorChannel, ExecutionDecl, ExportedCallable, Native, native};
 
 use crate::{
     core::{Error, Result},
@@ -122,21 +120,13 @@ impl ErrorDecoder {
         match callable.error().channel() {
             ErrorChannel::None => Ok(Self::None),
             ErrorChannel::Encoded {
-                placement: ErrorPlacement::ReturnSlot,
                 shape: native::BufferShape::Buffer,
                 codec,
                 ..
             } => Ok(Self::Encoded(AdapterKey::read(codec).python_function()?)),
-            ErrorChannel::Encoded {
-                placement: ErrorPlacement::ReturnSlot,
-                ..
-            } => Err(Error::UnsupportedTarget {
+            ErrorChannel::Encoded { .. } => Err(Error::UnsupportedTarget {
                 target: "python",
                 shape: "fallible async error buffer shape",
-            }),
-            _ => Err(Error::UnsupportedTarget {
-                target: "python",
-                shape: "fallible async callable",
             }),
         }
     }

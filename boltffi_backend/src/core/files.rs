@@ -825,7 +825,7 @@ mod tests {
         .expect("valid source fixture");
         let source = boltffi_test_source::scan_file(file, PackageInfo::new("demo", None))
             .expect("source should scan");
-        lower::<Native>(&source).expect("source should lower")
+        lower::<Native>(&boltffi_testing::compiled(source)).expect("source should lower")
     }
 
     fn rendered<'decl>(

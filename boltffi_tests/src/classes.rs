@@ -386,8 +386,6 @@ impl ClassTestFixture {
     }
 }
 
-// --- baseline repro: async class-handle reference parameters ---
-
 #[export]
 pub fn shared_counter_snapshot(counter: &ThreadSafeCounter) -> i32 {
     counter.get()

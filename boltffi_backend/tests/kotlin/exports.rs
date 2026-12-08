@@ -291,7 +291,7 @@ fn kotlin_target_renders_builtin_values_through_shared_codec() {
 }
 
 #[test]
-fn kotlin_target_encodes_nullable_primitives_as_compact_wire() {
+fn kotlin_target_carries_nullable_primitives_as_nullable_arrays() {
     insta::assert_snapshot!(rendered_fixture("exports/nullable_primitive_functions"));
 }
 

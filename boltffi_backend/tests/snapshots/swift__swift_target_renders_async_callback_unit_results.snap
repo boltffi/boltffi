@@ -18,6 +18,40 @@ public struct FfiError: Error {
     }
 }
 
+protocol BoltFFIFallible {
+    init()
+    var outcome: UInt8 { get set }
+    var error: FfiBuf_u8 { get set }
+}
+
+extension BoltFFIFallible {
+    static var succeeded: Self {
+        Self()
+    }
+
+    static func failed(_ error: FfiBuf_u8) -> Self {
+        var fallible = Self()
+        fallible.outcome = 1
+        fallible.error = error
+        return fallible
+    }
+}
+
+protocol BoltFFIFallibleValue: BoltFFIFallible {
+    associatedtype Success
+    var success: Success { get set }
+}
+
+extension BoltFFIFallibleValue {
+    static func succeeded(_ success: Success) -> Self {
+        var fallible = Self()
+        fallible.success = success
+        return fallible
+    }
+}
+
+extension FfiFallible_void: BoltFFIFallible {}
+
 public enum LoadError: Int32, Hashable, Sendable, CaseIterable, Error {
     case bad = 1
 
@@ -55,19 +89,19 @@ private var boltffiListenerVtable: ___ListenerVTable = {
             return handle
         },
         remove: { handle, key, completion, completionContext in
-            guard handle != 0 else { completion?(completionContext, FfiStatus(code: 1), FfiBuf_u8()); return }
+            guard handle != 0 else { completion?(completionContext, FfiStatus(code: 0), FfiFallible_void.failed(boltffi_callback_error(nil, 0))); return }
             let wrapper = Unmanaged<ListenerWrapper>.fromOpaque(UnsafeRawPointer(bitPattern: UInt(handle))!).takeUnretainedValue()
             _Concurrency.Task {
                 do {
                     try await wrapper.impl.remove(key: key)
-                    completion?(completionContext, FfiStatus(code: 0), FfiBuf_u8())
+                    completion?(completionContext, FfiStatus(code: 0), FfiFallible_void.succeeded)
                 } catch let error as LoadError {
                     let boltffiErrorBytes = boltffiEncode { boltffiErrorWriter in boltffiErrorWriter.writeI32(error.rawValue) }
                     boltffiErrorBytes.withUnsafeBufferPointer { boltffiErrorBuffer in
-                        completion?(completionContext, FfiStatus(code: 1), boltffi_buf_from_bytes(boltffiErrorBuffer.baseAddress, UInt(boltffiErrorBuffer.count)))
+                        completion?(completionContext, FfiStatus(code: 0), FfiFallible_void.failed(boltffi_buf_from_bytes(boltffiErrorBuffer.baseAddress, UInt(boltffiErrorBuffer.count))))
                     }
                 } catch {
-                    completion?(completionContext, FfiStatus(code: 1), boltffiEncodeUnexpectedCallbackError(error))
+                    completion?(completionContext, FfiStatus(code: 0), FfiFallible_void.failed(boltffiEncodeUnexpectedCallbackError(error)))
                 }
             }
         }

@@ -13,17 +13,20 @@ keywords = ["ffi", "swift", "kotlin", "wasm", "bindings"]
 categories = ["development-tools::ffi", "api-bindings"]
 
 [features]
-default = ["uuid", "url"]
+default = ["uuid", "url", "duration", "system-time"]
 fast-alloc = ["boltffi_core/fast-alloc"]
 uuid = ["boltffi_core/uuid"]
 chrono = ["boltffi_core/chrono"]
+duration = ["boltffi_core/duration"]
+system-time = ["boltffi_core/system-time"]
 url = ["boltffi_core/url"]
-dart = ["dep:boltffi_dart_runtime"]
 
 [dependencies]
 boltffi_core.workspace = true
 boltffi_macros.workspace = true
-boltffi_dart_runtime = { workspace = true, optional = true }
+
+[target.'cfg(boltffi_dart)'.dependencies]
+boltffi_dart_runtime.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "macros"] }

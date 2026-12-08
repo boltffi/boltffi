@@ -16,14 +16,16 @@ use crate::bridge::{
 pub struct CallbackCompletionInvokerView {
     pub success: Identifier,
     pub failure: Identifier,
-    pub error: Option<Identifier>,
     pub has_payload: bool,
     pub payload_c_type: TypeFragment,
     pub payload_jni_type: TypeFragment,
     pub payload_bytes: bool,
     pub payload_record: bool,
+    pub payload_from_java: Option<Identifier>,
     pub payload_callback_handle: bool,
     pub payload_create_handle: Option<Identifier>,
+    pub payload_can_fail: bool,
+    pub fallible: Option<TypeFragment>,
 }
 
 impl CallbackCompletionInvokerView {
@@ -32,7 +34,6 @@ impl CallbackCompletionInvokerView {
         Self {
             success: invoker.success().as_identifier().clone(),
             failure: invoker.failure().as_identifier().clone(),
-            error: invoker.error().map(|symbol| symbol.as_identifier().clone()),
             has_payload: payload.is_some(),
             payload_c_type: payload
                 .map(CallbackCompletionPayload::c_type)
@@ -44,12 +45,18 @@ impl CallbackCompletionInvokerView {
                 .unwrap_or_else(|| TypeFragment::new("void")),
             payload_bytes: payload.is_some_and(CallbackCompletionPayload::is_bytes),
             payload_record: payload.is_some_and(CallbackCompletionPayload::is_record),
+            payload_from_java: payload
+                .and_then(CallbackCompletionPayload::option)
+                .map(|option| option.from_java().clone()),
             payload_callback_handle: payload
                 .and_then(CallbackCompletionPayload::callback_handle_constructor)
                 .is_some(),
             payload_create_handle: payload
                 .and_then(CallbackCompletionPayload::callback_handle_constructor)
                 .cloned(),
+            payload_can_fail: payload
+                .is_some_and(|payload| payload.is_bytes() || payload.is_record()),
+            fallible: invoker.fallible().cloned(),
         }
     }
 }

@@ -4,8 +4,8 @@ expression: "rendered_fixture(\"exports/string_functions\")"
 ---
 ===== jni/demo.h =====
 <c abi support declarations>
-FfiBuf_u8 boltffi_function_4demo8echo_str(const uint8_t *message_ptr, uintptr_t message_len);
-FfiBuf_u8 boltffi_function_4demo11echo_string(const uint8_t *message_ptr, uintptr_t message_len);
+FfiBuf_u8 boltffi_function_4demo8echo_str(FfiSpan message);
+FfiBuf_u8 boltffi_function_4demo11echo_string(FfiSpan message);
 
 ===== jni/jni_glue.c =====
 <jni source includes>
@@ -47,7 +47,7 @@ JNIEXPORT jbyteArray JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14de
     }
 
     (void)env;
-    FfiBuf_u8 __boltffi_result = boltffi_function_4demo8echo_str((const uint8_t *)__boltffi_message_ptr, (uintptr_t)__boltffi_message_len);
+    FfiBuf_u8 __boltffi_result = boltffi_function_4demo8echo_str(boltffi_span((const uint8_t *)__boltffi_message_ptr, (uintptr_t)__boltffi_message_len));
 
     return boltffi_jni_buffer_to_byte_array(env, __boltffi_result);
 __boltffi_error:
@@ -64,7 +64,7 @@ JNIEXPORT jbyteArray JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14de
     }
 
     (void)env;
-    FfiBuf_u8 __boltffi_result = boltffi_function_4demo11echo_string((const uint8_t *)__boltffi_message_ptr, (uintptr_t)__boltffi_message_len);
+    FfiBuf_u8 __boltffi_result = boltffi_function_4demo11echo_string(boltffi_span((const uint8_t *)__boltffi_message_ptr, (uintptr_t)__boltffi_message_len));
 
     return boltffi_jni_buffer_to_byte_array(env, __boltffi_result);
 __boltffi_error:

@@ -21,14 +21,14 @@ public struct FfiError: Error {
 public func durationAsMillis(value: Double) -> UInt64 {
     let boltffiValueBytes = boltffiEncode { boltffiValueWriter in boltffiValueWriter.writeDuration(value) }
     return boltffiValueBytes.withUnsafeBufferPointer { boltffiValueBuffer in
-        return boltffi_function_4demo18duration_as_millis(boltffiValueBuffer.baseAddress!, UInt(boltffiValueBuffer.count))
+        return boltffi_function_4demo18duration_as_millis(FfiSpan(ptr: boltffiValueBuffer.baseAddress, len: UInt(boltffiValueBuffer.count)))
     }
 }
 
 public func echoDuration(value: Double) -> Double {
     let boltffiValueBytes = boltffiEncode { boltffiValueWriter in boltffiValueWriter.writeDuration(value) }
     return boltffiValueBytes.withUnsafeBufferPointer { boltffiValueBuffer in
-        let boltffiResult = boltffi_function_4demo13echo_duration(boltffiValueBuffer.baseAddress!, UInt(boltffiValueBuffer.count))
+        let boltffiResult = boltffi_function_4demo13echo_duration(FfiSpan(ptr: boltffiValueBuffer.baseAddress, len: UInt(boltffiValueBuffer.count)))
         defer { boltffi_free_buf(boltffiResult) }
         return boltffiDecodeOwnedBuf(boltffiResult.ptr, Int(boltffiResult.len)) { boltffiReader in boltffiReader.readDuration() }
     }
@@ -37,7 +37,7 @@ public func echoDuration(value: Double) -> Double {
 public func echoSystemTime(value: Date) -> Date {
     let boltffiValueBytes = boltffiEncode { boltffiValueWriter in boltffiValueWriter.writeTimestamp(value) }
     return boltffiValueBytes.withUnsafeBufferPointer { boltffiValueBuffer in
-        let boltffiResult = boltffi_function_4demo16echo_system_time(boltffiValueBuffer.baseAddress!, UInt(boltffiValueBuffer.count))
+        let boltffiResult = boltffi_function_4demo16echo_system_time(FfiSpan(ptr: boltffiValueBuffer.baseAddress, len: UInt(boltffiValueBuffer.count)))
         defer { boltffi_free_buf(boltffiResult) }
         return boltffiDecodeOwnedBuf(boltffiResult.ptr, Int(boltffiResult.len)) { boltffiReader in boltffiReader.readTimestamp() }
     }
@@ -46,7 +46,7 @@ public func echoSystemTime(value: Date) -> Date {
 public func echoUrl(value: URL) -> URL {
     let boltffiValueBytes = boltffiEncode { boltffiValueWriter in boltffiValueWriter.writeUrl(value) }
     return boltffiValueBytes.withUnsafeBufferPointer { boltffiValueBuffer in
-        let boltffiResult = boltffi_function_4demo8echo_url(boltffiValueBuffer.baseAddress!, UInt(boltffiValueBuffer.count))
+        let boltffiResult = boltffi_function_4demo8echo_url(FfiSpan(ptr: boltffiValueBuffer.baseAddress, len: UInt(boltffiValueBuffer.count)))
         defer { boltffi_free_buf(boltffiResult) }
         return boltffiDecodeOwnedBuf(boltffiResult.ptr, Int(boltffiResult.len)) { boltffiReader in boltffiReader.readUrl() }
     }
@@ -55,7 +55,7 @@ public func echoUrl(value: URL) -> URL {
 public func echoUuid(value: UUID) -> UUID {
     let boltffiValueBytes = boltffiEncode { boltffiValueWriter in boltffiValueWriter.writeUuid(value) }
     return boltffiValueBytes.withUnsafeBufferPointer { boltffiValueBuffer in
-        let boltffiResult = boltffi_function_4demo9echo_uuid(boltffiValueBuffer.baseAddress!, UInt(boltffiValueBuffer.count))
+        let boltffiResult = boltffi_function_4demo9echo_uuid(FfiSpan(ptr: boltffiValueBuffer.baseAddress, len: UInt(boltffiValueBuffer.count)))
         defer { boltffi_free_buf(boltffiResult) }
         return boltffiDecodeOwnedBuf(boltffiResult.ptr, Int(boltffiResult.len)) { boltffiReader in boltffiReader.readUuid() }
     }
@@ -76,14 +76,14 @@ public func millisToSystemTime(value: UInt64) -> Date {
 public func systemTimeToMillis(value: Date) -> UInt64 {
     let boltffiValueBytes = boltffiEncode { boltffiValueWriter in boltffiValueWriter.writeTimestamp(value) }
     return boltffiValueBytes.withUnsafeBufferPointer { boltffiValueBuffer in
-        return boltffi_function_4demo21system_time_to_millis(boltffiValueBuffer.baseAddress!, UInt(boltffiValueBuffer.count))
+        return boltffi_function_4demo21system_time_to_millis(FfiSpan(ptr: boltffiValueBuffer.baseAddress, len: UInt(boltffiValueBuffer.count)))
     }
 }
 
 public func urlToString(value: URL) -> String {
     let boltffiValueBytes = boltffiEncode { boltffiValueWriter in boltffiValueWriter.writeUrl(value) }
     return boltffiValueBytes.withUnsafeBufferPointer { boltffiValueBuffer in
-        let boltffiResult = boltffi_function_4demo13url_to_string(boltffiValueBuffer.baseAddress!, UInt(boltffiValueBuffer.count))
+        let boltffiResult = boltffi_function_4demo13url_to_string(FfiSpan(ptr: boltffiValueBuffer.baseAddress, len: UInt(boltffiValueBuffer.count)))
         defer { boltffi_free_buf(boltffiResult) }
         return boltffiDecodeOwnedBuf(boltffiResult.ptr, Int(boltffiResult.len)) { boltffiReader in boltffiReader.readString() }
     }
@@ -92,7 +92,7 @@ public func urlToString(value: URL) -> String {
 public func uuidToString(value: UUID) -> String {
     let boltffiValueBytes = boltffiEncode { boltffiValueWriter in boltffiValueWriter.writeUuid(value) }
     return boltffiValueBytes.withUnsafeBufferPointer { boltffiValueBuffer in
-        let boltffiResult = boltffi_function_4demo14uuid_to_string(boltffiValueBuffer.baseAddress!, UInt(boltffiValueBuffer.count))
+        let boltffiResult = boltffi_function_4demo14uuid_to_string(FfiSpan(ptr: boltffiValueBuffer.baseAddress, len: UInt(boltffiValueBuffer.count)))
         defer { boltffi_free_buf(boltffiResult) }
         return boltffiDecodeOwnedBuf(boltffiResult.ptr, Int(boltffiResult.len)) { boltffiReader in boltffiReader.readString() }
     }

@@ -55,6 +55,44 @@ final class _$$BoltFFIBuf extends $$ffi.Struct {
   external int align;
 }
 
+/// Structs lent as call arguments, one per argument slot. A call copies
+/// each struct it is passed, so the next call can fill the same slot.
+final class _$$BoltLent<T extends $$ffi.Struct> {
+  final T Function() _create;
+  final _slots = <T>[];
+
+  _$$BoltLent(this._create);
+
+  @pragma('vm:prefer-inline')
+  T operator [](int slot) {
+    while (_slots.length <= slot) {
+      _slots.add(_create());
+    }
+    return _slots[slot];
+  }
+}
+
+final class _$$BoltFFISpan extends $$ffi.Struct {
+  external $$ffi.Pointer<$$ffi.Uint8> ptr;
+
+  @$$ffi.UintPtr()
+  external int len;
+
+  @pragma('vm:prefer-inline')
+  static _$$BoltFFISpan lent(int slot, $$ffi.Pointer<$$ffi.Uint8> ptr, int len) =>
+      _k$lent_$$BoltFFISpan[slot]
+        ..ptr = ptr
+        ..len = len;
+}
+
+final _k$lent_$$BoltFFISpan = _$$BoltLent(() => $$ffi.Struct.create<_$$BoltFFISpan>());
+
+final class _$$BoltFFIWriteback extends $$ffi.Struct {
+  external _$$BoltFFISpan input;
+
+  external _$$BoltFFIBuf output;
+}
+
 final class _$$BoltFFIError extends $$ffi.Struct {
   external _$$BoltFFIString message;
 }
@@ -68,10 +106,19 @@ final class _$$BoltCallbackHandle extends $$ffi.Struct {
 
 final _k$BoltCallbackHandleNull = $$ffi.Struct.create<_$$BoltCallbackHandle>();
 
-final class _$$BoltReturnedClosureRegistration extends $$ffi.Struct {
-  external $$ffi.Pointer<$$ffi.Void> invoke;
+final class _$$BoltFFIClosure extends $$ffi.Struct {
+  external $$ffi.Pointer<$$ffi.Void> call;
   external $$ffi.Pointer<$$ffi.Void> context;
   external $$ffi.Pointer<$$ffi.Void> release;
+
+  factory _$$BoltFFIClosure.of(
+    $$ffi.Pointer<$$ffi.Void> call,
+    $$ffi.Pointer<$$ffi.Void> context,
+    $$ffi.Pointer<$$ffi.Void> release,
+  ) => $$ffi.Struct.create<_$$BoltFFIClosure>()
+    ..call = call
+    ..context = context
+    ..release = release;
 }
 
 final class _$$BoltReturnedClosureRelease {
@@ -100,8 +147,8 @@ final class _$$BoltReturnedClosureOwner {
   final $$ffi.Pointer<$$ffi.Void> invoke;
   final $$ffi.Pointer<$$ffi.Void> context;
 
-  _$$BoltReturnedClosureOwner(_$$BoltReturnedClosureRegistration registration)
-    : invoke = registration.invoke,
+  _$$BoltReturnedClosureOwner(_$$BoltFFIClosure registration)
+    : invoke = registration.call,
       context = registration.context {
     _finalizer.attach(
       this,
@@ -224,68 +271,6 @@ abstract final class _$$BoltUtil {
     ptr[1] = (value >> 8) & 0xff;
     ptr[2] = (value >> 16) & 0xff;
     ptr[3] = (value >> 24) & 0xff;
-  }
-
-  /// Wire string: little-endian u32 byte length + UTF-8. ASCII skips encode.
-  @pragma('vm:prefer-inline')
-  static int writeI32le($$ffi.Pointer<$$ffi.Uint8> ptr, int offset, int v) {
-    ptr[offset] = v & 0xff;
-    ptr[offset + 1] = (v >> 8) & 0xff;
-    ptr[offset + 2] = (v >> 16) & 0xff;
-    ptr[offset + 3] = (v >> 24) & 0xff;
-    return offset + 4;
-  }
-
-  @pragma('vm:prefer-inline')
-  static int readI32le($$ffi.Pointer<$$ffi.Uint8> ptr, int offset) {
-    final x =
-        ptr[offset] |
-        (ptr[offset + 1] << 8) |
-        (ptr[offset + 2] << 16) |
-        (ptr[offset + 3] << 24);
-    return x >= 0x80000000 ? x - 0x100000000 : x;
-  }
-
-  @pragma('vm:prefer-inline')
-  static int writeOptionI32($$ffi.Pointer<$$ffi.Uint8> ptr, int? v) {
-    if (v == null) {
-      ptr[0] = 0;
-      return 1;
-    }
-    ptr[0] = 1;
-    writeI32le(ptr, 1, v);
-    return 5;
-  }
-
-  @pragma('vm:prefer-inline')
-  static int? readOptionI32($$ffi.Pointer<$$ffi.Uint8> ptr, int len) {
-    if (len < 1 || ptr[0] == 0) return null;
-    return readI32le(ptr, 1);
-  }
-
-  @pragma('vm:prefer-inline')
-  static int readU32le($$ffi.Pointer<$$ffi.Uint8> ptr, int offset) {
-    return ptr[offset] |
-        (ptr[offset + 1] << 8) |
-        (ptr[offset + 2] << 16) |
-        (ptr[offset + 3] << 24);
-  }
-
-  @pragma('vm:prefer-inline')
-  static int writeOptionU32($$ffi.Pointer<$$ffi.Uint8> ptr, int? v) {
-    if (v == null) {
-      ptr[0] = 0;
-      return 1;
-    }
-    ptr[0] = 1;
-    writeI32le(ptr, 1, v);
-    return 5;
-  }
-
-  @pragma('vm:prefer-inline')
-  static int? readOptionU32($$ffi.Pointer<$$ffi.Uint8> ptr, int len) {
-    if (len < 1 || ptr[0] == 0) return null;
-    return readU32le(ptr, 1);
   }
 
   @pragma('vm:prefer-inline')
@@ -1026,6 +1011,8 @@ final class _$$BoltFFIHandleMap<O> {
 
   O? get(int handle) => _map[handle];
 
+  bool get isNotEmpty => _map.isNotEmpty;
+
   O? remove(int handle) => _map.remove(handle);
 
   int clone(int handle) {
@@ -1103,32 +1090,17 @@ final class _$$BoltFFIAsync {
 
   static int _nextId = 1;
   static final _pending = <int, _$$BoltAsyncWait>{};
-  static $$ffi.NativeCallable<$$ffi.Void Function($$ffi.Uint64, $$ffi.Int8)>?
-  _pollCallable;
 
-  static $$ffi.Pointer<
-    $$ffi.NativeFunction<$$ffi.Void Function($$ffi.Uint64, $$ffi.Int8)>
-  >
-  _pollNative() {
-    // Recreate on demand; closed again when `_pending` empties so a CLI that
-    // only awaited BoltFFI futures can exit without `shutdownBoltffi()`.
-    if (_pollCallable == null) {
-      final callable = $$ffi.NativeCallable<
-        $$ffi.Void Function($$ffi.Uint64, $$ffi.Int8)
-      >.listener(_onPoll);
-      _$$boltTrackListener(callable);
-      _pollCallable = callable;
-    }
-    return _pollCallable!.nativeFunction;
-  }
+  /// One listener for every poll. It keeps the isolate alive only while a
+  /// future is pending, so a CLI that awaited BoltFFI futures can exit
+  /// without `shutdownBoltffi()`.
+  static final _poll = $$ffi.NativeCallable<
+    $$ffi.Void Function($$ffi.Uint64, $$ffi.Int8)
+  >.listener(_onPoll)
+    ..keepIsolateAlive = false;
 
-  static void _releasePollCallableIfIdle() {
-    if (_pending.isNotEmpty) return;
-    final callable = _pollCallable;
-    if (callable == null) return;
-    _pollCallable = null;
-    _$$boltProcessListeners.remove(callable);
-    callable.close();
+  static void _settled() {
+    _poll.keepIsolateAlive = _pending.isNotEmpty;
   }
 
   static void _onPoll(int data, int res) {
@@ -1146,8 +1118,8 @@ final class _$$BoltFFIAsync {
             wait.completeError(const $$BoltCancelledException());
           } finally {
             wait.freeFuture(wait.handle);
+            _settled();
           }
-          _releasePollCallableIfIdle();
           return;
         }
         try {
@@ -1156,10 +1128,10 @@ final class _$$BoltFFIAsync {
           wait.completeError(err);
         } finally {
           wait.freeFuture(wait.handle);
+          _settled();
         }
-        _releasePollCallableIfIdle();
       case _k$RustFuturePoll$MaybeReady:
-        wait.pollFuture(wait.handle, data, _pollNative());
+        wait.pollFuture(wait.handle, data, _poll.nativeFunction);
       case _:
         throw $$BoltException("Unexpected poll result: $res");
     }
@@ -1213,8 +1185,9 @@ final class _$$BoltFFIAsync {
       onCancel: cancellationToken == null ? null : onTokenCancel,
     );
     _pending[id] = wait;
+    _settled();
     cancellationToken?._attach(onTokenCancel);
-    final status = pollFuture(handle, id, _pollNative());
+    final status = pollFuture(handle, id, _poll.nativeFunction);
     if (status == _k$RustFuturePoll$Ready) {
       _onPoll(id, status);
     }

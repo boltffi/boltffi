@@ -18,6 +18,43 @@ public struct FfiError: Error {
     }
 }
 
+protocol BoltFFIFallible {
+    init()
+    var outcome: UInt8 { get set }
+    var error: FfiBuf_u8 { get set }
+}
+
+extension BoltFFIFallible {
+    static var succeeded: Self {
+        Self()
+    }
+
+    static func failed(_ error: FfiBuf_u8) -> Self {
+        var fallible = Self()
+        fallible.outcome = 1
+        fallible.error = error
+        return fallible
+    }
+}
+
+protocol BoltFFIFallibleValue: BoltFFIFallible {
+    associatedtype Success
+    var success: Success { get set }
+}
+
+extension BoltFFIFallibleValue {
+    static func succeeded(_ success: Success) -> Self {
+        var fallible = Self()
+        fallible.success = success
+        return fallible
+    }
+}
+
+extension FfiFallible_void: BoltFFIFallible {}
+extension FfiFallible_int32_t: BoltFFIFallibleValue {}
+extension FfiFallible_FfiBuf_u8: BoltFFIFallibleValue {}
+extension FfiFallible____Point: BoltFFIFallibleValue {}
+
 public struct Point: Hashable, Equatable, Sendable {
     public var x: Int32
     public var y: Int32
@@ -49,34 +86,44 @@ public enum MathError: Int32, Hashable, Sendable, CaseIterable, Error {
 }
 
 public func checkedAdd(left: Int32, right: Int32) throws -> Int32 {
-    var boltffiResult: Int32 = Int32()
-    let boltffiError = boltffi_function_4demo11checked_add(left, right, &boltffiResult)
-    if boltffiError.ptr != nil || Int(boltffiError.len) != 0 {
+    let boltffiFallible = boltffi_function_4demo11checked_add(left, right)
+    if boltffiFallible.outcome != 0 {
+        let boltffiError = boltffiFallible.error
         defer { boltffi_free_buf(boltffiError) }
+        guard boltffiFallible.outcome == 1 else {
+            throw FfiError(message: "BoltFFI rejected the call arguments")
+        }
         throw boltffiDecodeOwnedBuf(boltffiError.ptr, Int(boltffiError.len)) { boltffiErrorReader in MathError(rawValue: boltffiErrorReader.readI32())! }
     }
-    return boltffiResult
+    return boltffiFallible.success
 }
 
 public func parsePoint(text: String) throws -> Point {
     let boltffiTextBytes = boltffiEncode { boltffiTextWriter in boltffiTextWriter.writeString(text) }
     return try boltffiTextBytes.withUnsafeBufferPointer { boltffiTextBuffer in
-        var boltffiResult: ___Point = ___Point()
-        let boltffiError = boltffi_function_4demo11parse_point(boltffiTextBuffer.baseAddress!, UInt(boltffiTextBuffer.count), &boltffiResult)
-        if boltffiError.ptr != nil || Int(boltffiError.len) != 0 {
+        let boltffiFallible = boltffi_function_4demo11parse_point(FfiSpan(ptr: boltffiTextBuffer.baseAddress, len: UInt(boltffiTextBuffer.count)))
+        if boltffiFallible.outcome != 0 {
+            let boltffiError = boltffiFallible.error
             defer { boltffi_free_buf(boltffiError) }
+            guard boltffiFallible.outcome == 1 else {
+                throw FfiError(message: "BoltFFI rejected the call arguments")
+            }
             throw boltffiDecodeOwnedBuf(boltffiError.ptr, Int(boltffiError.len)) { boltffiErrorReader in MathError(rawValue: boltffiErrorReader.readI32())! }
         }
-        return Point(fromC: boltffiResult)
+        return Point(fromC: boltffiFallible.success)
     }
 }
 
 public func storeName(name: String) throws {
     let boltffiNameBytes = boltffiEncode { boltffiNameWriter in boltffiNameWriter.writeString(name) }
     try boltffiNameBytes.withUnsafeBufferPointer { boltffiNameBuffer -> Void in
-        let boltffiError = boltffi_function_4demo10store_name(boltffiNameBuffer.baseAddress!, UInt(boltffiNameBuffer.count))
-        if boltffiError.ptr != nil || Int(boltffiError.len) != 0 {
+        let boltffiFallible = boltffi_function_4demo10store_name(FfiSpan(ptr: boltffiNameBuffer.baseAddress, len: UInt(boltffiNameBuffer.count)))
+        if boltffiFallible.outcome != 0 {
+            let boltffiError = boltffiFallible.error
             defer { boltffi_free_buf(boltffiError) }
+            guard boltffiFallible.outcome == 1 else {
+                throw FfiError(message: "BoltFFI rejected the call arguments")
+            }
             throw boltffiDecodeOwnedBuf(boltffiError.ptr, Int(boltffiError.len)) { boltffiErrorReader in MathError(rawValue: boltffiErrorReader.readI32())! }
         }
     }
@@ -85,12 +132,16 @@ public func storeName(name: String) throws {
 public func validateName(name: String) throws -> String {
     let boltffiNameBytes = boltffiEncode { boltffiNameWriter in boltffiNameWriter.writeString(name) }
     return try boltffiNameBytes.withUnsafeBufferPointer { boltffiNameBuffer in
-        var boltffiResult: FfiBuf_u8 = FfiBuf_u8()
-        let boltffiError = boltffi_function_4demo13validate_name(boltffiNameBuffer.baseAddress!, UInt(boltffiNameBuffer.count), &boltffiResult)
-        if boltffiError.ptr != nil || Int(boltffiError.len) != 0 {
+        let boltffiFallible = boltffi_function_4demo13validate_name(FfiSpan(ptr: boltffiNameBuffer.baseAddress, len: UInt(boltffiNameBuffer.count)))
+        if boltffiFallible.outcome != 0 {
+            let boltffiError = boltffiFallible.error
             defer { boltffi_free_buf(boltffiError) }
+            guard boltffiFallible.outcome == 1 else {
+                throw FfiError(message: "BoltFFI rejected the call arguments")
+            }
             throw boltffiDecodeOwnedBuf(boltffiError.ptr, Int(boltffiError.len)) { boltffiErrorReader in MathError(rawValue: boltffiErrorReader.readI32())! }
         }
+        let boltffiResult = boltffiFallible.success
         defer { boltffi_free_buf(boltffiResult) }
         return boltffiDecodeOwnedBuf(boltffiResult.ptr, Int(boltffiResult.len)) { boltffiReader in boltffiReader.readString() }
     }

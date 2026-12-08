@@ -186,8 +186,6 @@ fn qualify(ty: TypeFragment, namespace: Option<&Namespace>) -> Result<TypeFragme
     }))
 }
 
-// C# tuple syntax requires at least two elements; a single element uses the
-// underlying ValueTuple<T>, whose Item1 field also matches our codec writer.
 pub(super) fn tuple_type(elements: &[String]) -> TypeFragment {
     TypeFragment::new(match elements {
         [element] => format!("global::System.ValueTuple<{element}>"),

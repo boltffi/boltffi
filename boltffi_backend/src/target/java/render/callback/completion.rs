@@ -16,7 +16,6 @@ pub struct Completion {
     context: Identifier,
     success: Identifier,
     failure: Identifier,
-    error: Option<Identifier>,
     payload: Option<CallbackCompletionPayloadValue>,
 }
 
@@ -41,15 +40,7 @@ impl Completion {
                 });
             }
         };
-        let invoker = bridge
-            .callback_completions()
-            .iter()
-            .find(|invoker| invoker.payload() == completion.payload())
-            .ok_or(Error::BrokenBridgeContract {
-                bridge: "jni",
-                invariant: "async callback completion has a shared JNI invoker",
-            })?;
-        Self::from_invoker(invoker, version)
+        Self::from_invoker(bridge.callback_completion(&completion)?, version)
     }
 
     pub fn parameters(&self) -> [super::Parameter<super::ValueType>; 2] {
@@ -77,26 +68,12 @@ impl Completion {
         self.invoke(&self.failure, Some(exception))
     }
 
-    pub fn error(&self, payload: Expression) -> Result<Statement> {
-        self.error
-            .as_ref()
-            .map(|method| self.invoke(method, Some(payload)))
-            .ok_or(Error::BrokenBridgeContract {
-                bridge: "jni",
-                invariant: "fallible async callback has an error completion invoker",
-            })
-    }
-
     fn from_invoker(invoker: &CallbackCompletionInvoker, version: JavaVersion) -> Result<Self> {
         Ok(Self {
             callback: Identifier::known("callbackToken"),
             context: Identifier::known("callbackContext"),
             success: Identifier::parse_for(invoker.success_method().as_str(), version)?,
             failure: Identifier::parse_for(invoker.failure_method().as_str(), version)?,
-            error: invoker
-                .error_method()
-                .map(|method| Identifier::parse_for(method.as_str(), version))
-                .transpose()?,
             payload: invoker.payload().map(|payload| payload.value()),
         })
     }

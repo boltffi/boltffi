@@ -19,7 +19,7 @@
 
 use boltffi_ast::FnSig;
 
-use crate::{IntegerRepr, Native, Primitive, ReturnValueSlot, Surface, Wasm32, native, wasm32};
+use crate::{IntegerRepr, Native, Primitive, Receive, Surface, Wasm32, native, wasm32};
 
 use super::async_protocol::AsyncProtocolBuilder;
 use super::callbacks::CallbackProtocolBuilder;
@@ -59,11 +59,18 @@ pub trait SurfaceLower:
     #[doc(hidden)]
     fn encoded_param_shape() -> Self::BufferShape;
 
-    /// Buffer shape used for an encoded return crossing.
+    /// Buffer shape used for an encoded parameter or receiver a surface
+    /// call hands to Rust.
     ///
-    /// Native returns occupy a single descriptor slot
-    /// ([`native::BufferShape::Buffer`]). Wasm32 returns occupy one
-    /// 64-bit slot folded into [`wasm32::BufferShape::Packed`].
+    /// Native receives a value or a shared borrow as one `FfiSpan`, and a
+    /// mutable borrow as one `FfiWriteback` Rust reads and replaces, so each
+    /// takes one slot like every other value Rust receives.
+    #[doc(hidden)]
+    fn received_encoded_shape(receive: Receive) -> Self::BufferShape;
+
+    #[doc(hidden)]
+    fn received_span_shape(receive: Receive) -> Self::BufferShape;
+
     #[doc(hidden)]
     fn encoded_return_shape() -> Self::BufferShape;
 
@@ -102,9 +109,6 @@ pub trait SurfaceLower:
         false
     }
 
-    #[doc(hidden)]
-    fn direct_record_return_slot() -> ReturnValueSlot;
-
     /// Handle carrier used for a class instance crossing.
     ///
     /// Native classes cross as a 64-bit token
@@ -142,7 +146,21 @@ pub trait SurfaceLower:
 
 impl SurfaceLower for Native {
     fn encoded_param_shape() -> Self::BufferShape {
-        native::BufferShape::Slice
+        native::BufferShape::Span
+    }
+
+    fn received_encoded_shape(receive: Receive) -> Self::BufferShape {
+        match receive {
+            Receive::ByMutRef => native::BufferShape::Writeback,
+            _ => native::BufferShape::Span,
+        }
+    }
+
+    fn received_span_shape(receive: Receive) -> Self::BufferShape {
+        match receive {
+            Receive::ByMutRef => native::BufferShape::SpanMut,
+            _ => native::BufferShape::Span,
+        }
     }
 
     fn encoded_return_shape() -> Self::BufferShape {
@@ -155,10 +173,6 @@ impl SurfaceLower for Native {
 
     fn root_string_codec() -> crate::CodecNode {
         crate::CodecNode::String
-    }
-
-    fn direct_record_return_slot() -> ReturnValueSlot {
-        ReturnValueSlot::ReturnSlot
     }
 
     fn class_handle_carrier() -> Self::HandleCarrier {
@@ -188,11 +202,25 @@ impl SurfaceLower for Native {
 
 impl SurfaceLower for Wasm32 {
     fn encoded_param_shape() -> Self::BufferShape {
-        wasm32::BufferShape::Slice
+        wasm32::BufferShape::Span
+    }
+
+    fn received_encoded_shape(receive: Receive) -> Self::BufferShape {
+        match receive {
+            Receive::ByMutRef => wasm32::BufferShape::Writeback,
+            _ => wasm32::BufferShape::Span,
+        }
+    }
+
+    fn received_span_shape(receive: Receive) -> Self::BufferShape {
+        match receive {
+            Receive::ByMutRef => wasm32::BufferShape::SpanMut,
+            _ => wasm32::BufferShape::Span,
+        }
     }
 
     fn encoded_return_shape() -> Self::BufferShape {
-        wasm32::BufferShape::Packed
+        wasm32::BufferShape::Buffer
     }
 
     fn scalar_option(primitive: Primitive) -> Option<Primitive> {
@@ -214,9 +242,6 @@ impl SurfaceLower for Wasm32 {
 
     fn scalar_option_enum(repr: IntegerRepr) -> Option<Primitive> {
         // i64/u64 discriminants would round-trip through f64 lossily, and
-        // isize/usize are target-dependent. This set must stay in sync with
-        // `ScalarEnumRepr::fits_in_f64` in `boltffi_macros`, which decides the
-        // same thing for the generated Rust side.
         match repr {
             IntegerRepr::I8 => Some(Primitive::I8),
             IntegerRepr::U8 => Some(Primitive::U8),
@@ -238,10 +263,6 @@ impl SurfaceLower for Wasm32 {
 
     fn writable_byte_slice_is_direct_vector() -> bool {
         true
-    }
-
-    fn direct_record_return_slot() -> ReturnValueSlot {
-        ReturnValueSlot::OutPointer
     }
 
     fn class_handle_carrier() -> Self::HandleCarrier {

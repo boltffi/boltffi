@@ -143,23 +143,6 @@ struct UncheckedBindings<S: Surface> {
 }
 
 impl<S: Surface> Bindings<S> {
-    pub(crate) fn new(
-        package: PackageInfo,
-        decls: Vec<Decl<S>>,
-        symbols: NativeSymbolTable,
-    ) -> Result<Self, BindingError> {
-        let mut decls = decls;
-        ErrorPayloadTypes::from_decls(&decls).apply_decls(&mut decls);
-        let bindings = Self {
-            version: ContractVersion::current(),
-            package,
-            decls,
-            symbols,
-        };
-        bindings.validate()?;
-        Ok(bindings)
-    }
-
     /// Returns the schema version.
     pub const fn version(&self) -> ContractVersion {
         self.version
@@ -490,8 +473,8 @@ mod tests {
     use serde_json::Value;
 
     use crate::{
-        BindingErrorKind, Bindings, CanonicalName, Decl, DeclarationId, DeclarationRef, FunctionId,
-        Native, NativeSymbolTable, PackageInfo, RecordDecl, lower,
+        BindingErrorKind, Bindings, Decl, DeclarationId, DeclarationRef, FunctionId, Native,
+        NativeSymbolTable, RecordDecl, lower,
     };
 
     #[test]
@@ -810,19 +793,11 @@ mod tests {
         assert!(error.to_string().contains("as direct record"));
     }
 
-    fn empty_native_bindings() -> Bindings<Native> {
-        Bindings::from_decls(
-            PackageInfo::new(CanonicalName::single("demo"), None),
-            Vec::new(),
-        )
-        .expect("empty bindings")
-    }
-
     fn lower_bindings(source: &str) -> Bindings<Native> {
         let file = syn::parse_str(source).expect("valid source fixture");
         let source = boltffi_test_source::scan_file(file, SourcePackageInfo::new("demo", None))
             .expect("source fixture scans");
-        lower::<Native>(&source).expect("source fixture lowers")
+        lower::<Native>(&boltffi_testing::compiled(source.clone())).expect("source fixture lowers")
     }
 
     fn declaration_id(bindings: &Bindings<Native>, name: &str) -> DeclarationId {

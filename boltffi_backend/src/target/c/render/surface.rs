@@ -55,7 +55,6 @@ pub fn render(
             Ok(())
         })?;
 
-    // Raw bridge declarations precede this facade, so direct aliases are safe here.
     for decl in bindings.decls() {
         match boltffi_binding::DeclarationRef::from(decl) {
             boltffi_binding::DeclarationRef::Enum(EnumDecl::CStyle(enumeration)) => {
@@ -136,7 +135,6 @@ pub fn render(
             }
         });
 
-    // Encoded records are named structs so mutually-referenced slice declarations work.
     for decl in bindings.decls() {
         if let boltffi_binding::DeclarationRef::Record(RecordDecl::Encoded(record)) =
             boltffi_binding::DeclarationRef::from(decl)
@@ -157,8 +155,6 @@ pub fn render(
         }
     }
 
-    // Public primitive views and owned sequences. A Slice is borrowed; a Sequence is
-    // returned by value and released by its package-prefixed free helper.
     all_primitives()
         .iter()
         .try_for_each(|primitive| -> Result<()> {
@@ -574,7 +570,6 @@ pub fn direct_value_type(
                 bridge: "c",
                 invariant: "missing direct enum",
             }),
-        _ => unsupported("direct value type"),
     }
 }
 
@@ -594,7 +589,6 @@ pub fn direct_vector_element_type(
                 bridge: "c",
                 invariant: "missing vector record",
             }),
-        _ => unsupported("direct vector element type"),
     }
 }
 pub fn direct_vector_type(
@@ -620,7 +614,6 @@ pub fn direct_vector_type(
                 bridge: "c",
                 invariant: "missing vector record",
             }),
-        _ => unsupported("direct vector type"),
     }
 }
 
@@ -963,7 +956,6 @@ pub fn wire_write_stmt(primitive: Primitive, expr: &str, package: &str) -> Strin
         Primitive::F64 => format!("boltffi_c_{package}_write_f64(boltffi_writer, {expr});"),
         Primitive::ISize => format!("boltffi_c_{package}_write_isize(boltffi_writer, {expr});"),
         Primitive::USize => format!("boltffi_c_{package}_write_usize(boltffi_writer, {expr});"),
-        _ => format!("(void){expr};"),
     }
 }
 
@@ -982,7 +974,6 @@ pub fn wire_read_expr(primitive: Primitive, package: &str) -> String {
         Primitive::F64 => format!("boltffi_c_{package}_read_f64(boltffi_reader)"),
         Primitive::ISize => format!("boltffi_c_{package}_read_isize(boltffi_reader)"),
         Primitive::USize => format!("boltffi_c_{package}_read_usize(boltffi_reader)"),
-        _ => "0".to_owned(),
     }
 }
 
@@ -1074,7 +1065,6 @@ fn primitive_stem(p: Primitive) -> &'static str {
         Primitive::USize => "USize",
         Primitive::F32 => "F32",
         Primitive::F64 => "F64",
-        _ => "Unsupported",
     }
 }
 fn all_primitives() -> &'static [Primitive] {

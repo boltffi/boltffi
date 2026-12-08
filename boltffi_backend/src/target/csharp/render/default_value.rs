@@ -47,7 +47,6 @@ impl DefaultExpression {
                 Self::enum_variant(ty, variant_name, namespace, context)
             }
             DefaultValue::Null => Ok(Self::Constant(Expression::new("null"))),
-            _ => super::super::unsupported("unknown default literal"),
         }
     }
 
@@ -132,7 +131,6 @@ impl DefaultExpression {
             EnumDecl::Data(_) => Ok(Self::RuntimeReference(Expression::new(format!(
                 "new {ty}.{variant}()"
             )))),
-            _ => super::super::unsupported("unknown enum default type"),
         }
     }
 

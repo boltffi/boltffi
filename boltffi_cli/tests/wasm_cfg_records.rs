@@ -11,6 +11,7 @@ fn typescript_bindings_follow_the_wasm_build() {
         .arg(output.path())
         .current_dir(&fixture)
         .env("CARGO_TARGET_DIR", &target)
+        .env("CARGO_BUILD_BUILD_DIR", &target)
         .output()
         .expect("the boltffi binary runs");
     assert!(

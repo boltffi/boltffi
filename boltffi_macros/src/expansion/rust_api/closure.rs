@@ -30,7 +30,6 @@ impl Closure {
                     "nullable closure binding requires an optional source closure type",
                 )),
             },
-            _ => Err(Error::UnsupportedExpansion("unknown closure presence")),
         }
     }
 

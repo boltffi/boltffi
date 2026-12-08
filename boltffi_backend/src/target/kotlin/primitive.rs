@@ -30,9 +30,6 @@ impl KotlinPrimitive {
             Primitive::U64 | Primitive::USize => TypeName::ulong(),
             Primitive::F32 => TypeName::float(),
             Primitive::F64 => TypeName::double(),
-            _ => {
-                return Err(KotlinHost::unsupported("unknown primitive type"));
-            }
         })
     }
 
@@ -47,9 +44,6 @@ impl KotlinPrimitive {
             }
             Primitive::F32 => TypeName::float(),
             Primitive::F64 => TypeName::double(),
-            _ => {
-                return Err(KotlinHost::unsupported("unknown native primitive type"));
-            }
         })
     }
 
@@ -66,9 +60,6 @@ impl KotlinPrimitive {
             Primitive::U64 | Primitive::USize => TypeName::new("ULongArray"),
             Primitive::F32 => TypeName::new("FloatArray"),
             Primitive::F64 => TypeName::new("DoubleArray"),
-            _ => {
-                return Err(KotlinHost::unsupported("unknown direct-vector primitive"));
-            }
         })
     }
 
@@ -100,7 +91,6 @@ impl KotlinPrimitive {
             | Primitive::ISize
             | Primitive::USize
             | Primitive::F64 => Ok(8),
-            _ => Err(KotlinHost::unsupported("unknown primitive wire size")),
         }
     }
 
@@ -117,7 +107,6 @@ impl KotlinPrimitive {
             Primitive::U64 | Primitive::USize => Ok("U64"),
             Primitive::F32 => Ok("F32"),
             Primitive::F64 => Ok("F64"),
-            _ => Err(KotlinHost::unsupported("unknown primitive wire method")),
         }
     }
 
@@ -130,9 +119,6 @@ impl KotlinPrimitive {
             Primitive::I64 | Primitive::U64 | Primitive::ISize | Primitive::USize => Ok("I64"),
             Primitive::F32 => Ok("F32"),
             Primitive::F64 => Ok("F64"),
-            _ => Err(KotlinHost::unsupported(
-                "unknown primitive native wire method",
-            )),
         }
     }
 
@@ -148,7 +134,6 @@ impl KotlinPrimitive {
             Primitive::U64 | Primitive::USize => Ok("ULong"),
             Primitive::F32 => Ok("Float"),
             Primitive::F64 => Ok("Double"),
-            _ => Err(KotlinHost::unsupported("unknown primitive array method")),
         }
     }
 
@@ -283,9 +268,6 @@ impl KotlinPrimitive {
             | Primitive::ISize
             | Primitive::F32
             | Primitive::F64 => None,
-            _ => {
-                return Err(KotlinHost::unsupported("unknown primitive conversion"));
-            }
         }
         .transpose()
     }

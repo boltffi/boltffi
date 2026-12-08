@@ -1,8 +1,8 @@
-use boltffi_ast::{ReturnDef, TypeExpr};
+use boltffi_ast::{ReturnDef, SourceContract, TypeExpr};
 
 use crate::{
-    DirectValueType, Direction, ElementMeta, ErrorDecl, HandleTarget, ParamDirection, Primitive,
-    ReturnDecl, ReturnPlan, ValueRef,
+    DirectValueType, Direction, ElementMeta, ErrorDecl, HandleTarget, OutOfRust, ParamDirection,
+    Primitive, ReturnDecl, ReturnPlan, ValueRef,
 };
 
 use super::super::{
@@ -10,7 +10,6 @@ use super::super::{
     error::{SourcePosition, UnsupportedType},
     ids::DeclarationIds,
     index::Index,
-    records,
     surface::SurfaceLower,
     symbol::SymbolAllocator,
     types,
@@ -31,10 +30,9 @@ pub type Lowered<S, D> = (ReturnDecl<S, D>, ErrorDecl<S, D>);
 /// [`ErrorDecl<S, D>`] for the failure channel.
 ///
 /// `D` is the enclosing scope's `K::ReturnDirection`. A `Result<T, E>`
-/// return spills the success value into the out-pointer slot through
-/// [`ReturnPlan::into_out`] and routes the error status through the
-/// return slot. A `Result<(), E>` return produces a void success
-/// channel paired with an encoded error channel.
+/// return pairs the success value's plan with an encoded error channel,
+/// and both cross in the one return slot. A `Result<(), E>` return
+/// produces a void success channel paired with an encoded error channel.
 ///
 /// Closure returns dispatch through [`LowerClosure`] (the trait
 /// also covers the return position because the closure crossing shape
@@ -52,11 +50,11 @@ pub fn lower<S: SurfaceLower, D: Direction + LowerClosure<S>>(
 where
     D::Opposite: ParamDirection<S>,
 {
-    lower_return::<S, D>(index, ids, allocator, owner, root_encoding, return_def)
+    lower_def::<S, D>(index, ids, allocator, owner, root_encoding, return_def)
         .map_err(|error| error.at(SourcePosition::Return))
 }
 
-fn lower_return<S: SurfaceLower, D: Direction + LowerClosure<S>>(
+fn lower_def<S: SurfaceLower, D: Direction + LowerClosure<S>>(
     index: &Index,
     ids: &DeclarationIds,
     allocator: &mut SymbolAllocator,
@@ -76,9 +74,13 @@ where
             if let TypeExpr::Result { ok, err } = type_expr {
                 let ok_type_expr = substitute_self_type(owner, ok)?;
                 let err_type_expr = substitute_self_type(owner, err)?;
-                let success =
-                    lower_return_plan::<S, D>(index, ids, allocator, root_encoding, &ok_type_expr)?
-                        .into_out();
+                let success = lower_plain_return::<S, D>(
+                    index,
+                    ids,
+                    allocator,
+                    root_encoding,
+                    &ok_type_expr,
+                )?;
                 let error = lower_error::<S, D>(index, ids, &err_type_expr)?;
                 return Ok((
                     ReturnDecl::new(ElementMeta::new(None, None, None), success),
@@ -99,6 +101,23 @@ where
             ))
         }
     }
+}
+
+/// Lowers a result of the given type, as a Rust function returns it,
+/// against the declarations `source` holds.
+pub fn lower_return<S: SurfaceLower>(
+    source: &SourceContract,
+    type_expr: &TypeExpr,
+) -> Result<ReturnPlan<S, OutOfRust>, LowerError> {
+    super::against(source, &[], |index, ids| {
+        lower_plain_return::<S, OutOfRust>(
+            index,
+            ids,
+            &mut SymbolAllocator::new(),
+            codecs::RootEncoding::SurfaceReturn,
+            type_expr,
+        )
+    })
 }
 
 fn lower_plain_return<S: SurfaceLower, D: Direction + LowerClosure<S>>(
@@ -167,6 +186,24 @@ fn lower_return_plan<S: SurfaceLower, D: Direction + LowerClosure<S>>(
 where
     D::Opposite: ParamDirection<S>,
 {
+    if let TypeExpr::Custom { id, .. } = type_expr {
+        let custom = index
+            .custom(id)
+            .ok_or_else(|| LowerError::unknown_custom(id))?;
+        let representation =
+            lower_plain_return::<S, D>(index, ids, allocator, root_encoding, &custom.repr)?;
+        if matches!(
+            representation,
+            ReturnPlan::DirectViaReturnSlot {
+                ty: DirectValueType::Primitive(_)
+            } | ReturnPlan::Custom { .. }
+        ) {
+            return Ok(ReturnPlan::Custom {
+                id: ids.custom(id)?,
+                representation: Box::new(representation),
+            });
+        }
+    }
     if let Some(handle) = ClassHandleSource::from_type_expr(type_expr) {
         return Ok(ReturnPlan::HandleViaReturnSlot {
             target: HandleTarget::Class(ids.class(handle.id)?),
@@ -183,18 +220,17 @@ where
     }
     if let Some(closure) = ClosureSource::from_type_expr(type_expr) {
         let closure_return = D::lower_closure_return(index, ids, allocator, closure)?;
-        return Ok(ReturnPlan::ClosureViaOutPointer(closure_return));
+        return Ok(ReturnPlan::ClosureViaReturnSlot(closure_return));
     }
+    let memory_record = index.is_memory_record(type_expr)?;
     match type_expr {
         TypeExpr::Unit => Ok(ReturnPlan::Void),
         TypeExpr::Primitive(primitive) => Ok(ReturnPlan::DirectViaReturnSlot {
             ty: DirectValueType::primitive(Primitive::from(*primitive)),
         }),
-        TypeExpr::Record { id, .. } if index.record(id).is_some_and(records::is_direct) => {
-            let ty = DirectValueType::record(ids.record(id)?);
-            Ok(match S::direct_record_return_slot() {
-                crate::ReturnValueSlot::ReturnSlot => ReturnPlan::DirectViaReturnSlot { ty },
-                crate::ReturnValueSlot::OutPointer => ReturnPlan::DirectViaOutPointer { ty },
+        TypeExpr::Record { id, .. } if memory_record => {
+            Ok(ReturnPlan::DirectViaReturnSlot {
+                ty: DirectValueType::record(ids.record(id)?),
             })
         }
         TypeExpr::Enum { id, .. } if index.enumeration(id).is_some_and(enums::is_c_style) => {

@@ -145,7 +145,7 @@ static void ___ListenerVTable_load(uint64_t handle, uint32_t key, void (*complet
     }
 
     (*env)->CallStaticVoidMethod(env, g____ListenerVTable_class, g____ListenerVTable_load_method, (jlong)handle, (jint)key, (jlong)complete, (jlong)complete_context);
-    if (boltffi_jni_clear_exception(env)) {
+    if ((*env)->ExceptionCheck(env)) {
         goto __boltffi_fail;
     }
 
@@ -243,8 +243,10 @@ static void boltffi_jni_unload____ListenerVTable_callbacks(JNIEnv *env) {
 JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1callback_1complete_1U32(JNIEnv *env, jclass cls, jlong callback, jlong context, jint result) {
     (void)cls;
     void (*complete)(void *, FfiStatus, uint32_t) = (void (*)(void *, FfiStatus, uint32_t))callback;
+
     (void)env;
-    complete((void *)context, (FfiStatus){.code = 0}, (uint32_t)result);
+    uint32_t payload = (uint32_t)result;
+    complete((void *)context, (FfiStatus){.code = 0}, payload);
 }
 
 JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1callback_1complete_1U32_1failure(JNIEnv *env, jclass cls, jlong callback, jlong context, jthrowable exception) {
@@ -253,13 +255,6 @@ JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1callback_1co
     (void)env;
     (void)exception;
     complete((void *)context, (FfiStatus){.code = 1}, (uint32_t){0});
-}
-
-JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1callback_1complete_1U32_1error(JNIEnv *env, jclass cls, jlong callback, jlong context, jint result) {
-    (void)cls;
-    void (*complete)(void *, FfiStatus, uint32_t) = (void (*)(void *, FfiStatus, uint32_t))callback;
-    (void)env;
-    complete((void *)context, (FfiStatus){.code = 1}, (uint32_t)result);
 }
 
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
@@ -291,9 +286,13 @@ JNIEXPORT void JNICALL JNI_OnUnload(JavaVM *vm, void *reserved) {
         if (boltffi_jni_native_class != NULL) {
             (*env)->DeleteGlobalRef(env, boltffi_jni_native_class);
         }
+        if (boltffi_jni_error_buffer_class != NULL) {
+            (*env)->DeleteGlobalRef(env, boltffi_jni_error_buffer_class);
+        }
     }
     boltffi_jni_vm = NULL;
     boltffi_jni_native_class = NULL;
+    boltffi_jni_error_buffer_class = NULL;
 }
 
 JNIEXPORT jlong JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14demo13make_1listener(JNIEnv *env, jclass cls) {

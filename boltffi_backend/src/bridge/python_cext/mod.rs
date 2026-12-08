@@ -34,7 +34,7 @@ mod tests {
         let file = syn::parse_str(source).expect("valid source fixture");
         let source = boltffi_test_source::scan_file(file, PackageInfo::new("demo", None))
             .expect("fixture should scan");
-        lower::<Native>(&source).expect("fixture should lower")
+        lower::<Native>(&boltffi_testing::compiled(source)).expect("fixture should lower")
     }
 
     fn bridge(source: &str) -> BridgeOutput<PythonCExtBridgeContract> {

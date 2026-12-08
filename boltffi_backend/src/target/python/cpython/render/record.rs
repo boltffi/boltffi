@@ -64,10 +64,6 @@ impl Record {
         match declaration {
             RecordDecl::Direct(record) => Self::from_direct(record, bridge, context),
             RecordDecl::Encoded(record) => Self::from_encoded(record, bridge, context),
-            _ => Err(Error::UnsupportedTarget {
-                target: "python",
-                shape: "unknown record",
-            }),
         }
     }
 
@@ -168,12 +164,6 @@ impl Record {
         self.callables
             .iter()
             .flat_map(function::Function::owned_buffers)
-    }
-
-    pub fn wire_primitives(&self) -> impl Iterator<Item = primitive::Runtime> + '_ {
-        self.callables
-            .iter()
-            .flat_map(function::Function::wire_primitives)
     }
 
     pub fn direct_vector_elements(&self) -> impl Iterator<Item = direct_vector::Element> + '_ {
@@ -400,10 +390,6 @@ impl Symbols {
                 Self::from_direct(record, c_record)
             }
             RecordDecl::Encoded(record) => Self::from_encoded(record),
-            _ => Err(Error::UnsupportedTarget {
-                target: "python",
-                shape: "unknown record declaration",
-            }),
         }
     }
 
@@ -611,10 +597,6 @@ impl Field {
         match key {
             FieldKey::Named(name) => Name::new(name).function(),
             FieldKey::Position(position) => Name::position_field(*position),
-            _ => Err(Error::UnsupportedTarget {
-                target: "python",
-                shape: "unknown record field key",
-            }),
         }
     }
 }

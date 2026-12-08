@@ -609,11 +609,7 @@ fn collect_item_exports(items: &[Item], module: &str, exports: &mut BTreeSet<Str
             Item::Const(item_const)
                 if is_public(&item_const.vis) && has_export_attr(&item_const.attrs) =>
             {
-                exports.insert(make_export_id(
-                    module,
-                    &item_const.ident.to_string(),
-                    None,
-                ));
+                exports.insert(make_export_id(module, &item_const.ident.to_string(), None));
             }
             Item::Enum(item_enum)
                 if is_public(&item_enum.vis) && has_data_attr(&item_enum.attrs) =>
@@ -626,9 +622,7 @@ fn collect_item_exports(items: &[Item], module: &str, exports: &mut BTreeSet<Str
             Item::Impl(item_impl) => {
                 let is_exported_impl =
                     has_export_attr(&item_impl.attrs) || has_data_impl_attr(&item_impl.attrs);
-                if is_exported_impl
-                    && let Some(owner) = type_owner(&item_impl.self_ty)
-                {
+                if is_exported_impl && let Some(owner) = type_owner(&item_impl.self_ty) {
                     item_impl
                         .items
                         .iter()
@@ -779,24 +773,26 @@ fn collect_demo_case_call_markers(line: &str, markers: &mut BTreeSet<String>) {
 fn strip_line_comment(line: &str) -> &str {
     use std::ops::ControlFlow;
 
-    let comment = line.char_indices().try_fold((None, false), |(quote, escaped), (index, character)| {
-        if let Some(delimiter) = quote {
-            if escaped {
-                return ControlFlow::Continue((quote, false));
-            }
-            return match character {
-                '\\' => ControlFlow::Continue((quote, true)),
-                character if character == delimiter => ControlFlow::Continue((None, false)),
-                _ => ControlFlow::Continue((quote, false)),
-            };
-        }
-        match character {
-            '"' | '\'' => ControlFlow::Continue((Some(character), false)),
-            '#' => ControlFlow::Break(index),
-            '/' if line[index..].starts_with("//") => ControlFlow::Break(index),
-            _ => ControlFlow::Continue((None, false)),
-        }
-    });
+    let comment =
+        line.char_indices()
+            .try_fold((None, false), |(quote, escaped), (index, character)| {
+                if let Some(delimiter) = quote {
+                    if escaped {
+                        return ControlFlow::Continue((quote, false));
+                    }
+                    return match character {
+                        '\\' => ControlFlow::Continue((quote, true)),
+                        character if character == delimiter => ControlFlow::Continue((None, false)),
+                        _ => ControlFlow::Continue((quote, false)),
+                    };
+                }
+                match character {
+                    '"' | '\'' => ControlFlow::Continue((Some(character), false)),
+                    '#' => ControlFlow::Break(index),
+                    '/' if line[index..].starts_with("//") => ControlFlow::Break(index),
+                    _ => ControlFlow::Continue((None, false)),
+                }
+            });
     match comment {
         ControlFlow::Break(index) => &line[..index],
         ControlFlow::Continue(_) => line,
@@ -1045,6 +1041,14 @@ mod tests {
             # case:python.comment
         "##;
         let markers = find_case_markers(source).into_iter().collect::<Vec<_>>();
-        assert_eq!(markers, ["actual.assertion", "character.roundtrip", "escaped.roundtrip", "url.roundtrip"]);
+        assert_eq!(
+            markers,
+            [
+                "actual.assertion",
+                "character.roundtrip",
+                "escaped.roundtrip",
+                "url.roundtrip"
+            ]
+        );
     }
 }

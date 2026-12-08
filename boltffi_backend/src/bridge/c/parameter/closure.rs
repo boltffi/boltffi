@@ -1,37 +1,56 @@
-use crate::core::{Error, Result};
-
 use boltffi_binding::{ClosureSignature, HandlePresence};
 
-use super::super::{C_BRIDGE_CONTRACT, Identifier, ReturnChannel};
+use crate::core::Result;
+
+use super::super::{Identifier, Type};
 use super::{Parameter, ParameterGroup, ParameterIndex};
 
-/// C ABI parameters that carry one closure argument.
+/// The C shape of one closure's call: what it takes after its context
+/// pointer and what it returns.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct ClosureCall {
+    signature: ClosureSignature,
+    carrier: Type,
+    call_type: Type,
+    parameters: Vec<Parameter>,
+    returns: Type,
+    parameter_groups: Vec<ParameterGroup>,
+}
+
+/// C ABI parameter that carries one closure argument.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct ClosureParameter {
     name: Identifier,
-    signature: ClosureSignature,
     presence: HandlePresence,
-    call: ParameterIndex,
-    context: ParameterIndex,
-    release: ParameterIndex,
-    parameters: Vec<Parameter>,
-    return_channel: ReturnChannel,
-    parameter_groups: Vec<ParameterGroup>,
+    index: ParameterIndex,
+    call: ClosureCall,
 }
 
-impl ClosureParameter {
-    pub(crate) fn presence(&self) -> HandlePresence {
-        self.presence
-    }
-
-    pub(crate) fn return_channel(&self) -> ReturnChannel {
-        self.return_channel
-    }
-
-    /// Returns the source parameter name.
-    pub fn name(&self) -> &str {
-        self.name.as_str()
+impl ClosureCall {
+    pub(crate) fn new(
+        signature: &ClosureSignature,
+        parameters: Vec<Parameter>,
+        returns: Type,
+    ) -> Result<Self> {
+        let call_type = Type::FunctionPointer {
+            returns: Box::new(returns.clone()),
+            params: std::iter::once(Type::MutPointer(Box::new(Type::Void)))
+                .chain(parameters.iter().map(|parameter| parameter.ty().clone()))
+                .collect(),
+        };
+        Ok(Self {
+            signature: signature.clone(),
+            carrier: Type::Closure {
+                name: Identifier::escape(signature.as_str())?,
+                call: Box::new(call_type.clone()),
+            },
+            call_type,
+            parameter_groups: ParameterGroup::from_params(&parameters)?,
+            parameters,
+            returns,
+        })
     }
 
     /// Returns the closure invocation signature.
@@ -39,19 +58,19 @@ impl ClosureParameter {
         &self.signature
     }
 
-    /// Returns the call function pointer parameter position.
-    pub const fn call(&self) -> ParameterIndex {
-        self.call
+    /// Returns the `FfiClosure_*` type that carries the closure.
+    pub fn carrier(&self) -> &Type {
+        &self.carrier
     }
 
-    /// Returns the callback context parameter position.
-    pub const fn context(&self) -> ParameterIndex {
-        self.context
+    /// Returns the function pointer type that runs the closure.
+    pub fn call_type(&self) -> &Type {
+        &self.call_type
     }
 
-    /// Returns the callback release function parameter position.
-    pub const fn release(&self) -> ParameterIndex {
-        self.release
+    /// Returns the C return type of the closure call.
+    pub fn returns(&self) -> &Type {
+        &self.returns
     }
 
     /// Returns the C ABI parameter at the given closure-call position.
@@ -63,48 +82,39 @@ impl ClosureParameter {
     pub fn parameter_groups(&self) -> &[ParameterGroup] {
         &self.parameter_groups
     }
+}
 
-    pub(in crate::bridge::c::parameter) fn from_params(
-        params: &[Parameter],
-        call: usize,
+impl ClosureParameter {
+    pub(in crate::bridge::c::parameter) fn new(
         name: &Identifier,
-        signature: &ClosureSignature,
         presence: HandlePresence,
-        parameters: &[Parameter],
-        return_channel: ReturnChannel,
-    ) -> Result<Self> {
-        let context = call + 1;
-        let release = call + 2;
-        let context_role = params.get(context).map(|parameter| &parameter.role).ok_or(
-            Error::BrokenBridgeContract {
-                bridge: C_BRIDGE_CONTRACT,
-                invariant: "closure parameter group is missing context parameter",
-            },
-        )?;
-        let release_role = params.get(release).map(|parameter| &parameter.role).ok_or(
-            Error::BrokenBridgeContract {
-                bridge: C_BRIDGE_CONTRACT,
-                invariant: "closure parameter group is missing release parameter",
-            },
-        )?;
-
-        if !context_role.is_closure_context(name) || !release_role.is_closure_release(name) {
-            return Err(Error::BrokenBridgeContract {
-                bridge: C_BRIDGE_CONTRACT,
-                invariant: "closure parameter group has mismatched context or release parameter",
-            });
-        }
-
-        Ok(Self {
+        index: usize,
+        call: &ClosureCall,
+    ) -> Self {
+        Self {
             name: name.clone(),
-            signature: signature.clone(),
             presence,
-            call: ParameterIndex::new(call),
-            context: ParameterIndex::new(context),
-            release: ParameterIndex::new(release),
-            parameters: parameters.to_vec(),
-            return_channel,
-            parameter_groups: ParameterGroup::from_params(parameters)?,
-        })
+            index: ParameterIndex::new(index),
+            call: call.clone(),
+        }
+    }
+
+    pub(crate) fn presence(&self) -> HandlePresence {
+        self.presence
+    }
+
+    /// Returns the source parameter name.
+    pub fn name(&self) -> &str {
+        self.name.as_str()
+    }
+
+    /// Returns the position of the closure parameter.
+    pub const fn index(&self) -> ParameterIndex {
+        self.index
+    }
+
+    /// Returns the call shape of the closure.
+    pub fn call(&self) -> &ClosureCall {
+        &self.call
     }
 }

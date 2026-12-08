@@ -23,22 +23,18 @@ JNIEXPORT {{ method.return_type }} JNICALL {{ method.symbol }}(JNIEnv *env, jcla
 {%- if method.returns_closure %}
 {%- match method.closure_return %}
 {%- when Some with (closure_return) %}
-    typedef struct {
-        {{ closure_return.invoke_field }};
-        void *context;
-        void (*release)(void *);
-    } {{ closure_return.storage }};
-    {{ closure_return.storage }} {{ closure_return.local }} = {0};
-    FfiStatus status = vtable->{{ method.slot }}({{ method.arguments }});
+    {{ closure_return.carrier }} {{ closure_return.local }} = vtable->{{ method.slot }}({{ method.arguments }});
 {% include "bridge/jni/method/cleanup_arrays.c" %}
-    if (status.code != 0) {
-        boltffi_jni_throw_status(env, status);
-        return 0;
-    }
 {% include "bridge/jni/method/writebacks.c" %}
     return {{ method.return_value }};
 {%- when None %}
 {%- endmatch %}
+{%- else if let Some(fallible) = method.fallible %}
+    {{ fallible.c_type() }} __boltffi_fallible = vtable->{{ method.slot }}({{ method.arguments }});
+{% include "bridge/jni/method/cleanup_arrays.c" %}
+{% include "bridge/jni/method/outcome.c" %}
+{% include "bridge/jni/method/writebacks.c" %}
+{% include "bridge/jni/method/return.c" %}
 {%- else if method.returns_void %}
     vtable->{{ method.slot }}({{ method.arguments }});
 {% include "bridge/jni/method/cleanup_arrays.c" %}
@@ -52,43 +48,12 @@ JNIEXPORT {{ method.return_type }} JNICALL {{ method.symbol }}(JNIEnv *env, jcla
 {%- include "bridge/jni/method/error_return_nested.c" %}
     }
 {% include "bridge/jni/method/writebacks.c" %}
-{%- if method.success_out.is_some() %}
-{%- if method.returns_bytes %}
-    return boltffi_jni_buffer_to_byte_array(env, {{ method.return_value }});
-{%- else if method.returns_record %}
-    return boltffi_jni_record_to_byte_array(env, &{{ method.return_value }}, (uintptr_t)sizeof({{ method.return_value }}));
-{%- else %}
-    return {{ method.return_value }};
-{%- endif %}
-{%- else %}
     return;
-{%- endif %}
-{%- else if method.checks_error_buffer %}
-    {{ method.c_result_type }} error = vtable->{{ method.slot }}({{ method.arguments }});
-{% include "bridge/jni/method/cleanup_arrays.c" %}
-    if (error.ptr != NULL || error.len != 0) {
-        boltffi_jni_throw_error_buffer(env, error);
-{%- include "bridge/jni/method/error_return_nested.c" %}
-    }
-{% include "bridge/jni/method/writebacks.c" %}
-{%- if method.returns_bytes %}
-    return boltffi_jni_buffer_to_byte_array(env, {{ method.return_value }});
-{%- else if method.returns_record %}
-    return boltffi_jni_record_to_byte_array(env, &{{ method.return_value }}, (uintptr_t)sizeof({{ method.return_value }}));
 {%- else %}
-    return {{ method.return_value }};
-{%- endif %}
-{%- else %}
-    {{ method.c_result_type }} result = vtable->{{ method.slot }}({{ method.arguments }});
+    {{ method.c_result_type }} __boltffi_result = vtable->{{ method.slot }}({{ method.arguments }});
 {% include "bridge/jni/method/cleanup_arrays.c" %}
 {% include "bridge/jni/method/writebacks.c" %}
-{%- if method.returns_bytes %}
-    return boltffi_jni_buffer_to_byte_array(env, result);
-{%- else if method.returns_record %}
-    return boltffi_jni_record_to_byte_array(env, &result, (uintptr_t)sizeof(result));
-{%- else %}
-    return {{ method.return_value }};
-{%- endif %}
+{% include "bridge/jni/method/return.c" %}
 {%- endif %}
 __boltffi_error:
 {%- include "bridge/jni/method/cleanup_arrays.c" %}

@@ -16,6 +16,7 @@ pub struct ClosureFeatures {
     pub uses_byte_arrays: bool,
     pub uses_direct_vectors: bool,
     pub uses_records: bool,
+    pub catches_error_buffers: bool,
     pub returns_byte_arrays: bool,
     pub returns_records: bool,
     pub returns_callback_handles: bool,
@@ -34,6 +35,7 @@ impl ClosureFeatures {
             uses_records: closures
                 .iter()
                 .any(|closure| !closure.records.is_empty() || !closure.handle_records.is_empty()),
+            catches_error_buffers: closures.iter().any(|closure| closure.fallible.is_some()),
             returns_byte_arrays: closures
                 .iter()
                 .any(|closure| closure.returns_bytes || closure.returns_record),

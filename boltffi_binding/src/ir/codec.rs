@@ -165,7 +165,6 @@ pub struct CodecPlan {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-#[non_exhaustive]
 #[doc(hidden)]
 #[allow(missing_docs)]
 pub enum OwnedWireEncoding {
@@ -235,7 +234,6 @@ impl CodecPlan {
 /// `Option<Vec<String>>`. The same shape is what reading and writing
 /// agree on; only the direction differs at render time.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[non_exhaustive]
 pub enum CodecNode {
     /// Primitive scalar value.
     Primitive(Primitive),
@@ -321,7 +319,6 @@ impl CodecNode {
             Self::Utf8String => OwnedWireEncoding::Utf8String,
             Self::Bytes => OwnedWireEncoding::Bytes,
             Self::RawBytes => OwnedWireEncoding::RawBytes,
-            Self::Custom { representation, .. } => representation.owned_wire_encoding(),
             _ => OwnedWireEncoding::Generic,
         }
     }

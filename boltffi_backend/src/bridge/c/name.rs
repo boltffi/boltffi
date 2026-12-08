@@ -1,6 +1,6 @@
 use boltffi_binding::{CanonicalName, FieldKey};
 
-use crate::core::{Error, Result, name_case};
+use crate::core::{Result, name_case};
 
 #[derive(Clone, Debug)]
 pub struct Spelling {
@@ -45,9 +45,6 @@ impl Field {
         match &self.0 {
             FieldKey::Named(name) => Ok(Spelling::new(name).parameter()),
             FieldKey::Position(position) => Ok(format!("field_{position}")),
-            _ => Err(Error::UnsupportedCAbi {
-                shape: "unknown field key",
-            }),
         }
     }
 }

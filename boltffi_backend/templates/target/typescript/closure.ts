@@ -1,4 +1,4 @@
-export type {{ name }} = ({% for parameter in parameters %}{{ parameter.imported.name }}: {{ parameter.imported.public_type }}{% if !loop.last %}, {% endif %}{% endfor %}) => {{ public_return }};
+export type {{ name }} = ({% for parameter in parameters %}{{ parameter.imported.name }}: {{ parameter.imported.public_type }}{% if !loop.last %}, {% endif %}{% endfor %}) => {{ returns.public() }};
 
 const {{ registry }} = new CallbackRegistry<{{ name }}>({{ registry_name }});
 
@@ -14,31 +14,14 @@ _callbackImports[{{ free_import }}] = (handle: number): void => {
   {{ registry }}.release(handle);
 };
 
-_callbackImports[{{ call_import }}] = (handle: number{% for parameter in parameters %}{% for binding in parameter.imported.bindings %}, {{ binding.name }}: {{ binding.carrier_type }}{% endfor %}{% endfor %}{% match return_pointer %}{% when Some with (pointer) %}, {{ pointer }}: number{% when None %}{% endmatch %}{% match fallible %}{% when Some with (fallible) %}, {{ fallible.success_pointer }}: number{% when None %}{% endmatch %}): {{ carrier_return }} => {
-{% if fallible.is_some() %}  try {
-{% endif %}{% if fallible.is_some() %}  {% endif %}  const callback = {{ registry }}.get(handle);
-{% for parameter in parameters %}{% for statement in parameter.imported.setup %}{% if fallible.is_some() %}  {% endif %}  {{ statement }}
-{% endfor %}{% endfor %}{% match fallible %}{% when Some with (fallible) %}    const result = {{ invocation }};
-    return matchWireResult(result, (success) => {
-      _module.{{ fallible.success_write }}({{ fallible.success_pointer }}, success);
-      return 0n;
-    }, (error) => {
-{% for statement in fallible.error_setup %}      {{ statement }}
-{% endfor %}      return (BigInt(resultWriter.len) << 32n) | BigInt(resultWriter.ptr >>> 0);
-    });
-  } catch (error) {
-    const errorWriter = writeUnexpectedCallbackError(_module, error);
-    return (BigInt(errorWriter.len) << 32n) | BigInt(errorWriter.ptr >>> 0);
-  }
-{% when None %}{% if returns_void %}  {{ invocation }};
-{% else if returns_string %}  const result = {{ invocation }};
-  const allocation = _module.allocOwnedWireString(result);
-  return (BigInt(allocation.len) << 32n) | BigInt(allocation.ptr >>> 0);
-{% else if returns_direct_record %}  const result = {{ invocation }};
-{% for statement in encoded_setup %}  {{ statement }}
-{% endfor %}
-{% else if returns_encoded %}  const result = {{ invocation }};
-{% for statement in encoded_setup %}  {{ statement }}
-{% endfor %}  return (BigInt(resultWriter.len) << 32n) | BigInt(resultWriter.ptr >>> 0);
-{% else %}  return {{ invocation }};
-{% endif %}{% endmatch %}};
+_callbackImports[{{ call_import }}] = ({% if returns.written() %}returned: number, {% endif %}handle: number{% for parameter in parameters %}{% for binding in parameter.imported.bindings %}, {{ binding.name }}: {{ binding.carrier_type }}{% endfor %}{% endfor %}): {{ returns.carrier() }} => {
+{% let recovers = !returns.recovery().is_empty() %}{% let indent %}{% if recovers %}    {% else %}  {% endif %}{% endlet %}{% if recovers %}  try {
+{% endif %}{{ indent }}const callback = {{ registry }}.get(handle);
+{% for parameter in parameters %}{% for statement in parameter.imported.setup %}{{ indent }}{{ statement }}
+{% endfor %}{% endfor %}{% if returns.binds_result() %}{{ indent }}const result = {{ invocation }};
+{% else %}{{ indent }}{{ invocation }};
+{% endif %}{% for statement in returns.statements() %}{{ indent }}{{ statement }}
+{% endfor %}{% if recovers %}  } catch (error) {
+{% for statement in returns.recovery() %}    {{ statement }}
+{% endfor %}  }
+{% endif %}};

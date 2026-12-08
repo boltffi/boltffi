@@ -1,0 +1,14 @@
+[workspace]
+
+[package]
+name = "async_borrows"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+borrowed_string = []
+borrowed_record = []
+
+[dependencies]
+boltffi = { path = "../../../../boltffi" }

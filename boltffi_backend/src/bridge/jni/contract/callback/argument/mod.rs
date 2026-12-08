@@ -2,7 +2,7 @@
 //!
 //! A Rust callback invocation reaches this bridge as a C vtable call. The slot
 //! parameters are ABI-shaped, not Java-shaped: some are single values, some are
-//! pointer/length pairs, and some are grouped handle protocols. The generated
+//! spans of borrowed bytes, and some are grouped handle protocols. The generated
 //! JVM method needs a cleaner list of Java values.
 //!
 //! This module owns that argument contract. It records the Java-visible shape of
@@ -14,8 +14,8 @@ mod jvm;
 mod jvm_setup;
 
 use crate::bridge::{
-    c::Identifier,
-    jni::{CallbackCParameter, CallbackCompletionPayload, JniType, SuccessOutArgument},
+    c::{Identifier, TypeFragment},
+    jni::{CallbackCParameter, CallbackCompletionPayload, JniType, OptionArray, VectorArray},
 };
 
 /// One callback vtable argument forwarded to a JVM callback method.
@@ -31,24 +31,23 @@ enum CallbackArgumentKind {
         parameter: CallbackCParameter,
         jni_type: JniType,
     },
-    SuccessOut {
-        parameter: CallbackCParameter,
-        argument: SuccessOutArgument,
-    },
     Bytes {
         name: Identifier,
-        pointer: CallbackCParameter,
-        length: CallbackCParameter,
+        span: CallbackCParameter,
     },
     DirectVector {
-        array: Identifier,
-        pointer: CallbackCParameter,
-        length: CallbackCParameter,
-        jni_type: JniType,
+        name: Identifier,
+        span: CallbackCParameter,
+        array: VectorArray,
     },
     Record {
         array: Identifier,
         parameter: CallbackCParameter,
+    },
+    Option {
+        array: Identifier,
+        parameter: CallbackCParameter,
+        value: OptionArray,
     },
     CallbackHandle {
         handle: Identifier,
@@ -56,9 +55,7 @@ enum CallbackArgumentKind {
     },
     Closure {
         handle: Identifier,
-        call: CallbackCParameter,
-        context: CallbackCParameter,
-        release: CallbackCParameter,
+        closure: CallbackCParameter,
         handle_new: Identifier,
         handle_release: Identifier,
     },
@@ -66,5 +63,6 @@ enum CallbackArgumentKind {
         callback: CallbackCParameter,
         context: CallbackCParameter,
         payload: Option<CallbackCompletionPayload>,
+        fallible: Option<TypeFragment>,
     },
 }

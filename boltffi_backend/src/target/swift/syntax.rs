@@ -378,10 +378,6 @@ impl Expression {
         Self::new(format!("{base}.{member}"))
     }
 
-    pub fn optional_member(base: impl fmt::Display, member: impl fmt::Display) -> Self {
-        Self::new(format!("{base}.{member}?"))
-    }
-
     pub fn optional_chain_member(base: impl fmt::Display, member: impl fmt::Display) -> Self {
         Self::new(format!("{base}?.{member}"))
     }
@@ -581,10 +577,6 @@ impl Statement {
         Self::new(format!("var {identifier} = {expression}"))
     }
 
-    pub fn var_nil(identifier: impl fmt::Display, ty: impl fmt::Display) -> Self {
-        Self::new(format!("var {identifier}: {ty} = nil"))
-    }
-
     pub fn stored_var(identifier: impl fmt::Display, ty: impl fmt::Display) -> Self {
         Self::new(format!("var {identifier}: {ty}"))
     }
@@ -720,10 +712,6 @@ impl Statement {
             "{indent}return try await {callee}(\n{}\n{indent}) {{ {parameters} in\n{body}\n{indent}}}",
             arguments.indented(&argument_indent)
         )
-    }
-
-    pub fn structure(name: impl fmt::Display, members: impl IntoIterator<Item = Self>) -> Self {
-        Self::block(format!("struct {name}"), members)
     }
 
     pub fn final_class(name: impl fmt::Display, members: impl IntoIterator<Item = Self>) -> Self {

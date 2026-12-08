@@ -193,8 +193,7 @@ impl<'source> LocalCallbackReturn<'source> {
         match self.definition {
             ReturnDef::Void => true,
             ReturnDef::Value(type_expr) => {
-                ReturnedClosure::new(type_expr).is_some()
-                    || CallbackValueType::new(type_expr).is_supported()
+                returns_closure(type_expr) || CallbackValueType::new(type_expr).is_supported()
             }
         }
     }
@@ -233,38 +232,20 @@ impl<'source> IncomingClosureParameter<'source> {
     }
 }
 
-struct ReturnedClosure<'source> {
-    signature: &'source FnSig,
+fn returns_closure(type_expr: &TypeExpr) -> bool {
+    match type_expr {
+        TypeExpr::FnPtr(_) => true,
+        TypeExpr::Boxed(inner) => boxed_dyn_function(inner),
+        TypeExpr::Option(inner) => match inner.as_ref() {
+            TypeExpr::Boxed(boxed) => boxed_dyn_function(boxed),
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
-impl<'source> ReturnedClosure<'source> {
-    fn new(type_expr: &'source TypeExpr) -> Option<Self> {
-        match type_expr {
-            TypeExpr::FnPtr(signature) => Some(Self { signature }),
-            TypeExpr::Boxed(inner) => Self::boxed_dyn(inner),
-            TypeExpr::Option(inner) => match inner.as_ref() {
-                TypeExpr::Boxed(boxed) => Self::boxed_dyn(boxed),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
-    fn boxed_dyn(type_expr: &'source TypeExpr) -> Option<Self> {
-        match type_expr {
-            TypeExpr::Dyn(bounds) => match &bounds.base {
-                BaseTrait::Function(function) => Some(Self {
-                    signature: &function.signature,
-                }),
-                BaseTrait::Named { .. } => None,
-            },
-            _ => None,
-        }
-    }
-
-    fn is_supported(&self) -> bool {
-        CallbackClosureSignature::new(self.signature).is_supported()
-    }
+fn boxed_dyn_function(type_expr: &TypeExpr) -> bool {
+    matches!(type_expr, TypeExpr::Dyn(bounds) if matches!(bounds.base, BaseTrait::Function(_)))
 }
 
 struct CallbackClosureSignature<'source> {
@@ -666,7 +647,7 @@ mod tests {
     fn lower_callback<S: SurfaceLower>(callback: TraitDef) -> Bindings<S> {
         let mut contract = package();
         contract.traits.push(callback);
-        lower::<S>(&contract).expect("callback should lower")
+        lower::<S>(&boltffi_testing::compiled(contract.clone())).expect("callback should lower")
     }
 
     fn first_callback<S: SurfaceLower>(bindings: &Bindings<S>) -> &CallbackDecl<S> {
@@ -701,7 +682,7 @@ mod tests {
         install.parameters = vec![param("listener", listener_type, passing)];
         record.methods.push(install);
         contract.records.push(record);
-        lower::<S>(&contract)
+        lower::<S>(&boltffi_testing::compiled(contract.clone()))
     }
 
     fn lower_class_returning_listener<S: SurfaceLower>(
@@ -714,7 +695,7 @@ mod tests {
         take_listener.returns = ReturnDef::value(listener_type);
         class.methods.push(take_listener);
         contract.classes.push(class);
-        lower::<S>(&contract)
+        lower::<S>(&boltffi_testing::compiled(contract.clone()))
     }
 
     fn record_first_method_lower_plan<S: SurfaceLower>(
@@ -1022,13 +1003,79 @@ mod tests {
             ParamPlan::Encoded {
                 ty: TypeRef::String,
                 codec,
-                shape: native::BufferShape::Slice,
+                shape: native::BufferShape::Span,
                 receive: (),
             } => {
                 assert_eq!(codec.root(), &CodecNode::String);
             }
             other => panic!("expected encoded string callback param, got {other:?}"),
         }
+    }
+
+    fn string_callback() -> TraitDef {
+        let mut callback = listener_callback();
+        let mut rename = method("rename", Receiver::Shared);
+        rename.parameters = vec![value_param("name", TypeExpr::String)];
+        rename.returns = ReturnDef::value(TypeExpr::String);
+        callback.methods.push(rename);
+        callback
+    }
+
+    fn string_codec_roots<S: SurfaceLower>(
+        callable: &crate::ExportedCallable<S>,
+    ) -> (CodecNode, CodecNode) {
+        let param = match callable.params()[0].as_value().unwrap() {
+            ParamPlan::Encoded { codec, .. } => codec.root().clone(),
+            other => panic!("expected an encoded string parameter, got {other:?}"),
+        };
+        let returned = match callable.returns().plan() {
+            ReturnPlan::EncodedViaReturnSlot { codec, .. } => codec.root().clone(),
+            other => panic!("expected an encoded string return, got {other:?}"),
+        };
+        (param, returned)
+    }
+
+    #[test]
+    fn wasm_rust_implemented_callback_method_takes_and_returns_bare_strings() {
+        let bindings = lower_callback::<Wasm32>(string_callback());
+        let local = first_callback(&bindings)
+            .local_protocol()
+            .expect("callback has a local protocol");
+
+        assert_eq!(
+            string_codec_roots(local.methods()[0].callable()),
+            (CodecNode::Utf8String, CodecNode::Utf8String)
+        );
+    }
+
+    #[test]
+    fn wasm_foreign_implemented_callback_method_frames_its_strings() {
+        let bindings = lower_callback::<Wasm32>(string_callback());
+        let method = &first_callback(&bindings).protocol().methods()[0];
+
+        match method.callable().params()[0].as_value().unwrap() {
+            ParamPlan::Encoded { codec, .. } => assert_eq!(codec.root(), &CodecNode::String),
+            other => panic!("expected an encoded string parameter, got {other:?}"),
+        }
+        match method.callable().returns().plan() {
+            ReturnPlan::EncodedViaReturnSlot { codec, .. } => {
+                assert_eq!(codec.root(), &CodecNode::String)
+            }
+            other => panic!("expected an encoded string return, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn native_rust_implemented_callback_method_frames_its_strings() {
+        let bindings = lower_callback::<Native>(string_callback());
+        let local = first_callback(&bindings)
+            .local_protocol()
+            .expect("callback has a local protocol");
+
+        assert_eq!(
+            string_codec_roots(local.methods()[0].callable()),
+            (CodecNode::String, CodecNode::String)
+        );
     }
 
     #[test]
@@ -1159,8 +1206,8 @@ mod tests {
         // the invoke contract is an `ImportedCallable` and the registration
         // uses wasm32's `IncomingClosureRegistration` (import-side metadata).
         let closure_crossing = match plan {
-            ReturnPlan::ClosureViaOutPointer(crossing) => crossing,
-            other => panic!("expected ClosureViaOutPointer, got {other:?}"),
+            ReturnPlan::ClosureViaReturnSlot(crossing) => crossing,
+            other => panic!("expected ClosureViaReturnSlot, got {other:?}"),
         };
         assert_eq!(closure_crossing.form(), crate::ClosureForm::Fn);
         assert_eq!(closure_crossing.presence(), HandlePresence::Required);
@@ -1205,7 +1252,7 @@ mod tests {
         let methods = first_callback(&bindings).protocol().methods();
 
         match methods[0].callable().returns().plan() {
-            ReturnPlan::ClosureViaOutPointer(closure) => {
+            ReturnPlan::ClosureViaReturnSlot(closure) => {
                 assert_eq!(closure.presence(), HandlePresence::Nullable);
                 assert_eq!(closure.form(), crate::ClosureForm::Fn);
                 assert_eq!(
@@ -1218,7 +1265,7 @@ mod tests {
     }
 
     #[test]
-    fn native_callback_method_returning_closure_lowers_to_closure_via_out_pointer() {
+    fn native_callback_method_returning_closure_lowers_to_closure_via_return_slot() {
         let mut callback = listener_callback();
         let mut handler_factory = method("handler", Receiver::Shared);
         handler_factory.returns = ReturnDef::value(closure_returning(ReturnDef::value(
@@ -1231,13 +1278,9 @@ mod tests {
         let plan = methods[0].callable().returns().plan();
 
         let closure_crossing = match plan {
-            ReturnPlan::ClosureViaOutPointer(crossing) => crossing,
-            other => panic!("expected ClosureViaOutPointer, got {other:?}"),
+            ReturnPlan::ClosureViaReturnSlot(crossing) => crossing,
+            other => panic!("expected ClosureViaReturnSlot, got {other:?}"),
         };
-        // Callback method's return direction is IntoRust: foreign returns to
-        // Rust, and the closure body lives on the foreign side. The return
-        // plan forces out-pointer carriage; parameter closure handling cannot
-        // accidentally cover this case.
         assert_eq!(closure_crossing.form(), crate::ClosureForm::Fn);
         assert_eq!(closure_crossing.presence(), HandlePresence::Required);
         assert_eq!(
@@ -1545,7 +1588,8 @@ mod tests {
 
         let mut contract = package();
         contract.traits.push(callback);
-        let error = lower::<Native>(&contract).expect_err("Self return must reject");
+        let error = lower::<Native>(&boltffi_testing::compiled(contract.clone()))
+            .expect_err("Self return must reject");
 
         assert!(matches!(
             error.kind(),
@@ -1562,7 +1606,8 @@ mod tests {
 
         let mut contract = package();
         contract.traits.push(callback);
-        let error = lower::<Native>(&contract).expect_err("Self parameter must reject");
+        let error = lower::<Native>(&boltffi_testing::compiled(contract.clone()))
+            .expect_err("Self parameter must reject");
 
         assert!(matches!(
             error.kind(),
@@ -1579,7 +1624,8 @@ mod tests {
 
         let mut contract = package();
         contract.traits.push(callback);
-        let error = lower::<Native>(&contract).expect_err("Vec<Self> must reject");
+        let error = lower::<Native>(&boltffi_testing::compiled(contract.clone()))
+            .expect_err("Vec<Self> must reject");
 
         assert!(matches!(
             error.kind(),
@@ -1594,7 +1640,8 @@ mod tests {
 
         let mut contract = package();
         contract.traits.push(callback);
-        let error = lower::<Native>(&contract).expect_err("method named free must reject");
+        let error = lower::<Native>(&boltffi_testing::compiled(contract.clone()))
+            .expect_err("method named free must reject");
 
         assert!(matches!(
             error.kind(),
@@ -1609,7 +1656,8 @@ mod tests {
 
         let mut contract = package();
         contract.traits.push(callback);
-        let error = lower::<Native>(&contract).expect_err("method named clone must reject");
+        let error = lower::<Native>(&boltffi_testing::compiled(contract.clone()))
+            .expect_err("method named clone must reject");
 
         assert!(matches!(
             error.kind(),
@@ -1624,7 +1672,8 @@ mod tests {
 
         let mut contract = package();
         contract.traits.push(callback);
-        let error = lower::<Native>(&contract).expect_err("method named handle must reject");
+        let error = lower::<Native>(&boltffi_testing::compiled(contract.clone()))
+            .expect_err("method named handle must reject");
 
         assert!(matches!(
             error.kind(),
@@ -1640,7 +1689,8 @@ mod tests {
 
         let mut contract = package();
         contract.traits.push(callback);
-        let error = lower::<Native>(&contract).expect_err("colliding snake-case names must reject");
+        let error = lower::<Native>(&boltffi_testing::compiled(contract.clone()))
+            .expect_err("colliding snake-case names must reject");
 
         assert!(matches!(
             error.kind(),
@@ -1655,7 +1705,8 @@ mod tests {
 
         let mut contract = package();
         contract.traits.push(callback);
-        let error = lower::<Native>(&contract).expect_err("static method must reject");
+        let error = lower::<Native>(&boltffi_testing::compiled(contract.clone()))
+            .expect_err("static method must reject");
 
         assert!(matches!(
             error.kind(),
@@ -1670,7 +1721,8 @@ mod tests {
 
         let mut contract = package();
         contract.traits.push(callback);
-        let error = lower::<Native>(&contract).expect_err("owned receiver must reject");
+        let error = lower::<Native>(&boltffi_testing::compiled(contract.clone()))
+            .expect_err("owned receiver must reject");
 
         assert!(matches!(
             error.kind(),
@@ -1685,7 +1737,8 @@ mod tests {
 
         let mut contract = package();
         contract.traits.push(callback);
-        let error = lower::<Native>(&contract).expect_err("mutable receiver must reject");
+        let error = lower::<Native>(&boltffi_testing::compiled(contract.clone()))
+            .expect_err("mutable receiver must reject");
 
         assert!(matches!(
             error.kind(),
@@ -1721,7 +1774,8 @@ mod tests {
         record.methods.push(install);
         contract.records.push(record);
 
-        let bindings = lower::<Native>(&contract).expect("contract should lower");
+        let bindings = lower::<Native>(&boltffi_testing::compiled(contract.clone()))
+            .expect("contract should lower");
         let observer_id = bindings
             .decls()
             .iter()
@@ -1839,7 +1893,7 @@ mod tests {
         class.methods.push(maybe_listener);
         contract.classes.push(class);
 
-        let bindings = lower::<Native>(&contract)
+        let bindings = lower::<Native>(&boltffi_testing::compiled(contract.clone()))
             .expect("Option<Box<dyn Listener>> class param must lower as nullable callback handle");
         let methods = bindings
             .decls()
@@ -1895,7 +1949,7 @@ mod tests {
 
         let mut contract = package();
         contract.traits.push(callback);
-        let error = lower::<Native>(&contract)
+        let error = lower::<Native>(&boltffi_testing::compiled(contract.clone()))
             .expect_err("ReturnDef::Value(Unit) is not canonical; use ReturnDef::Void");
 
         assert!(matches!(

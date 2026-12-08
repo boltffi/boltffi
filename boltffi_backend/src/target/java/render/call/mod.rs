@@ -3,11 +3,12 @@ mod asynchronous;
 use askama::Template as AskamaTemplate;
 use asynchronous::{AsyncCall, BoundArguments};
 use boltffi_binding::{
-    ClassId, ClosureReturn, DataVariantPayload, DirectValueType, DirectVectorElementType,
-    Direction, EnumDecl, ErrorChannel, ExecutionDecl, ExportedCallable, ExportedMethodDecl,
-    FunctionDecl, HandlePresence, HandleTarget, InitializerDecl, IntoRust, Native, NativeSymbol,
-    OutOfRust, ParamDecl, ParamPlanRender, Primitive as BindingPrimitive, ReadPlan, Receive,
-    ReturnPlanRender, ReturnValueSlot, TypeRef, native,
+    ClassId, ClosureReturn, CustomTypeId, DataVariantPayload, DirectValueType,
+    DirectVectorElementType, Direction, EnumDecl, ErrorChannel, ExecutionDecl, ExportedCallable,
+    ExportedMethodDecl, FunctionDecl, HandlePresence, HandleTarget, InitializerDecl, IntoRust,
+    Native, NativeSymbol, OutOfRust, ParamDecl, ParamPlan, ParamPlanRender,
+    Primitive as BindingPrimitive, ReadPlan, Receive, ReturnPlan, ReturnPlanRender, TypeRef,
+    native,
 };
 
 use crate::{
@@ -20,7 +21,7 @@ use crate::{
         name_style::Name,
         primitive::Primitive,
         render::{
-            ClosureHandle, DirectVector, Enumeration,
+            ClosureHandle, DirectVector, Enumeration, ScalarOption,
             callback::CallbackHandle,
             class::{ClassHandle, OwnedCallTemplate, OwnedClassArgument},
             native::Method,
@@ -141,7 +142,7 @@ enum ReturnConversion {
     ClassHandle(ClassHandle),
     CallbackHandle(CallbackHandle),
     Encoded(ReadPlan),
-    ScalarOption(Primitive),
+    ScalarOption(ScalarOption),
     DirectVector(DirectVector),
 }
 
@@ -178,7 +179,6 @@ pub struct CallScope<'scope, 'bindings> {
 #[derive(Clone)]
 pub enum ErrorConversion {
     None,
-    Status,
     Encoded { ty: TypeRef, codec: ReadPlan },
 }
 
@@ -967,7 +967,6 @@ impl<'plan> ParamPlanRender<'plan, Native, IntoRust> for NativeArgumentRender<'_
                     )
                 })
             }
-            _ => Err(JavaHost::unsupported("unknown direct function parameter")),
         }
     }
 
@@ -1041,50 +1040,16 @@ impl<'plan> ParamPlanRender<'plan, Native, IntoRust> for NativeArgumentRender<'_
     }
 
     fn scalar_option(&mut self, primitive: BindingPrimitive) -> Self::Output {
-        let primitive = Primitive::try_from(primitive)?;
-        let value = Expression::identifier(self.name.clone());
-        let writer = self.source.generated("writer", self.version)?;
-        let payload = self.source.generated("value", self.version)?;
-        WireBuffer::new(&self.source, self.version)
-            .and_then(|buffer| {
-                buffer.write_statements(
-                    Expression::integer(1).add(
-                        value
-                            .clone()
-                            .call(Identifier::known("isPresent"), ArgumentList::default())
-                            .conditional(
-                                Expression::integer(primitive.wire_size()),
-                                Expression::integer(0),
-                            ),
-                    ),
-                    vec![Statement::expression(
-                        Expression::identifier(writer.clone()).call(
-                            Identifier::known("writeOptional"),
-                            [
-                                value,
-                                Expression::lambda_statement(
-                                    [payload.clone()],
-                                    Statement::expression(Expression::identifier(writer).call(
-                                        Identifier::parse_for(
-                                            format!("write{}", primitive.wire_method_suffix()),
-                                            self.version,
-                                        )?,
-                                        [Expression::identifier(payload)].into_iter().collect(),
-                                    )),
-                                ),
-                            ]
-                            .into_iter()
-                            .collect(),
-                        ),
-                    )],
-                )
-            })
-            .map(NativeArgument::encoded)
+        Ok(NativeArgument::direct(
+            ScalarOption::new(Primitive::try_from(primitive)?, self.version)
+                .argument(self.name.clone()),
+        ))
     }
 
     fn direct_vector(
         &mut self,
         element: &'plan DirectVectorElementType,
+        _: native::BufferShape,
         _: Receive,
     ) -> Self::Output {
         let vector = DirectVector::from_element(element, self.version, self.context)?;
@@ -1096,6 +1061,14 @@ impl<'plan> ParamPlanRender<'plan, Native, IntoRust> for NativeArgumentRender<'_
             cleanup: Vec::new(),
             runtime: RuntimeRequirement::DirectVector,
         })
+    }
+
+    fn custom(
+        &mut self,
+        _: CustomTypeId,
+        representation: &'plan ParamPlan<Native, IntoRust>,
+    ) -> Self::Output {
+        representation.render_with(self)
     }
 }
 
@@ -1110,7 +1083,7 @@ impl<'plan> ReturnPlanRender<'plan, Native, OutOfRust> for CallReturnRender<'_> 
         })
     }
 
-    fn direct(&mut self, _slot: ReturnValueSlot, ty: &'plan DirectValueType) -> Self::Output {
+    fn direct(&mut self, ty: &'plan DirectValueType) -> Self::Output {
         match ty {
             DirectValueType::Primitive(primitive) => Ok(CallReturn {
                 ty: ReturnType::Value(ValueType::Primitive(Primitive::try_from(*primitive)?)),
@@ -1135,13 +1108,11 @@ impl<'plan> ReturnPlanRender<'plan, Native, OutOfRust> for CallReturnRender<'_> 
                     conversion: ReturnConversion::DirectEnum(self.generated_type(ty)),
                 })
             }
-            _ => Err(JavaHost::unsupported("unknown direct function return")),
         }
     }
 
     fn encoded(
         &mut self,
-        _slot: ReturnValueSlot,
         ty: &'plan TypeRef,
         codec: &'plan <OutOfRust as Direction>::Codec,
         _shape: native::BufferShape,
@@ -1159,7 +1130,6 @@ impl<'plan> ReturnPlanRender<'plan, Native, OutOfRust> for CallReturnRender<'_> 
 
     fn handle(
         &mut self,
-        _slot: ReturnValueSlot,
         target: &'plan HandleTarget,
         carrier: native::HandleCarrier,
         presence: HandlePresence,
@@ -1220,17 +1190,11 @@ impl<'plan> ReturnPlanRender<'plan, Native, OutOfRust> for CallReturnRender<'_> 
     }
 
     fn scalar_option(&mut self, primitive: BindingPrimitive) -> Self::Output {
-        let primitive = Primitive::try_from(primitive)?;
+        let option = ScalarOption::new(Primitive::try_from(primitive)?, self.version);
         Ok(CallReturn {
-            ty: ReturnType::Value(ValueType::Reference(JavaType::optional_primitive(
-                primitive,
-                self.version,
-            ))),
-            native: ReturnType::Value(ValueType::Reference(JavaType::optional_primitive(
-                primitive,
-                self.version,
-            ))),
-            conversion: ReturnConversion::ScalarOption(primitive),
+            ty: ReturnType::Value(ValueType::Reference(option.ty())),
+            native: ReturnType::Value(ValueType::Reference(option.carrier())),
+            conversion: ReturnConversion::ScalarOption(option),
         })
     }
 
@@ -1245,6 +1209,14 @@ impl<'plan> ReturnPlanRender<'plan, Native, OutOfRust> for CallReturnRender<'_> 
 
     fn closure(&mut self, _closure: &'plan ClosureReturn<Native, OutOfRust>) -> Self::Output {
         Err(JavaHost::unsupported("closure function return"))
+    }
+
+    fn custom(
+        &mut self,
+        _: CustomTypeId,
+        representation: &'plan ReturnPlan<Native, OutOfRust>,
+    ) -> Self::Output {
+        representation.render_with(self)
     }
 }
 
@@ -1267,16 +1239,15 @@ impl CallReturnRender<'_> {
 impl CallReturn {
     fn runtime(&self) -> RuntimeRequirement {
         match self.conversion {
-            ReturnConversion::Encoded(_) | ReturnConversion::ScalarOption(_) => {
-                RuntimeRequirement::Wire
-            }
+            ReturnConversion::Encoded(_) => RuntimeRequirement::Wire,
             ReturnConversion::DirectVector(_) => RuntimeRequirement::DirectVector,
             ReturnConversion::Void
             | ReturnConversion::Direct
             | ReturnConversion::DirectRecord(_)
             | ReturnConversion::DirectEnum(_)
             | ReturnConversion::ClassHandle(_)
-            | ReturnConversion::CallbackHandle(_) => RuntimeRequirement::None,
+            | ReturnConversion::CallbackHandle(_)
+            | ReturnConversion::ScalarOption(_) => RuntimeRequirement::None,
         }
     }
 
@@ -1323,36 +1294,11 @@ impl CallReturn {
                     Statement::return_value(decoded),
                 ])
             }
-            ReturnConversion::ScalarOption(primitive) => {
+            ReturnConversion::ScalarOption(option) => {
                 let result = Identifier::known("__boltffi_result");
-                let reader = Identifier::known("__boltffi_reader");
-                let reader_value = Expression::identifier(reader.clone());
-                let decoded = reader_value.clone().call(
-                    Identifier::known("readOptional"),
-                    [Expression::lambda(
-                        [],
-                        reader_value.call(
-                            Identifier::parse_for(
-                                format!("read{}", primitive.wire_method_suffix()),
-                                version,
-                            )?,
-                            ArgumentList::default(),
-                        ),
-                    )]
-                    .into_iter()
-                    .collect(),
-                );
                 Ok(vec![
-                    Statement::value(Self::byte_array(), result.clone(), call),
-                    Statement::value(
-                        TypeName::named(TypeIdentifier::known("WireReader", version)),
-                        reader,
-                        Expression::construct(
-                            TypeName::named(TypeIdentifier::known("WireReader", version)),
-                            [Expression::identifier(result)].into_iter().collect(),
-                        ),
-                    ),
-                    Statement::return_value(decoded),
+                    Statement::value(option.carrier(), result.clone(), call),
+                    Statement::return_value(option.value(result)),
                 ])
             }
             ReturnConversion::DirectVector(vector) => {
@@ -1384,19 +1330,17 @@ impl ErrorConversion {
     fn runtime(&self) -> RuntimeRequirement {
         match self {
             Self::Encoded { .. } => RuntimeRequirement::Wire,
-            Self::None | Self::Status => RuntimeRequirement::None,
+            Self::None => RuntimeRequirement::None,
         }
     }
 
     fn from_channel(channel: ErrorChannel<'_, Native, OutOfRust>) -> Result<Self> {
         match channel {
             ErrorChannel::None => Ok(Self::None),
-            ErrorChannel::Status => Ok(Self::Status),
             ErrorChannel::Encoded { ty, codec, .. } => Ok(Self::Encoded {
                 ty: ty.clone(),
                 codec: codec.clone(),
             }),
-            _ => Err(JavaHost::unsupported("unknown function error channel")),
         }
     }
 
@@ -1409,7 +1353,7 @@ impl ErrorConversion {
         return_context: ReturnContext,
     ) -> Result<Vec<Statement>> {
         match (self, return_context.initializer_failure()) {
-            (Self::None | Self::Status, _) => Ok(success),
+            (Self::None, _) => Ok(success),
             (Self::Encoded { .. }, Some(message)) => Ok(vec![Statement::try_catch(
                 success,
                 TypeName::named(TypeIdentifier::known(
@@ -1469,7 +1413,6 @@ impl ErrorConversion {
                                 )
                             }
                             EnumDecl::Data(_) => decoded,
-                            _ => return Err(JavaHost::unsupported("unknown Java enum error type")),
                         },
                         _ => return Err(JavaHost::unsupported("Java throwable error type")),
                     };
@@ -1553,7 +1496,6 @@ impl Receiver {
                 mutation: None,
                 support: ReceiverSupport::Direct,
             }),
-            _ => Err(JavaHost::unsupported("record method receiver")),
         }
     }
 

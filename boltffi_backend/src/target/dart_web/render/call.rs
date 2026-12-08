@@ -80,7 +80,6 @@ pub(super) fn direct_primitive(ty: &DirectValueType) -> Result<TypeRef> {
         DirectValueType::Primitive(primitive) => Ok(TypeRef::Primitive(*primitive)),
         DirectValueType::Record(id) => Ok(TypeRef::Record(*id)),
         DirectValueType::Enum(id) => Ok(TypeRef::Enum(*id)),
-        _ => Err(unsupported("direct value type")),
     }
 }
 
@@ -88,7 +87,6 @@ fn direct_vector_type(element: &DirectVectorElementType) -> Result<TypeRef> {
     let ty = match element {
         DirectVectorElementType::Primitive(primitive) => TypeRef::Primitive(primitive.primitive()),
         DirectVectorElementType::Record(id) => TypeRef::Record(*id),
-        _ => return Err(unsupported("direct vector element type")),
     };
     Ok(TypeRef::Sequence(Box::new(ty)))
 }
@@ -132,7 +130,13 @@ fn boundary_for_param<D: Direction>(
                 ty,
             })
         }
-        _ => Err(unsupported("param plan")),
+        ParamPlan::Custom { id, .. } => {
+            let ty = TypeRef::Custom(*id);
+            Ok(Boundary {
+                dart_type: interop::dart_type(&ty, context)?,
+                ty,
+            })
+        }
     }
 }
 
@@ -141,7 +145,6 @@ fn handle_type_ref(target: &boltffi_binding::HandleTarget) -> Result<TypeRef> {
         boltffi_binding::HandleTarget::Class(id) => Ok(TypeRef::Class(*id)),
         boltffi_binding::HandleTarget::Callback(id) => Ok(TypeRef::Callback(*id)),
         boltffi_binding::HandleTarget::Stream(_) => Err(unsupported("stream handle")),
-        _ => Err(unsupported("handle target")),
     }
 }
 
@@ -456,10 +459,8 @@ pub(super) fn call_signature(
         return_dart_type,
         return_ty,
         error_ty: match callable.error() {
-            boltffi_binding::ErrorDecl::EncodedViaReturnSlot { ty, .. }
-            | boltffi_binding::ErrorDecl::EncodedViaOutPointer { ty, .. } => Some(ty.clone()),
+            boltffi_binding::ErrorDecl::EncodedViaReturnSlot { ty, .. } => Some(ty.clone()),
             boltffi_binding::ErrorDecl::None(_) => None,
-            _ => return Err(unsupported("outbound error channel")),
         },
         asynchronous,
     })
@@ -626,20 +627,16 @@ where
 {
     Ok(match plan {
         ReturnPlan::Void => ("void".to_owned(), None),
-        ReturnPlan::DirectViaReturnSlot { ty } | ReturnPlan::DirectViaOutPointer { ty } => {
+        ReturnPlan::DirectViaReturnSlot { ty } => {
             let ty = direct_primitive(ty)?;
             let dart_type = interop::dart_type(&ty, context)?;
             (dart_type, Some(ty))
         }
-        ReturnPlan::EncodedViaReturnSlot { ty, .. }
-        | ReturnPlan::EncodedViaOutPointer { ty, .. } => {
+        ReturnPlan::EncodedViaReturnSlot { ty, .. } => {
             let dart_type = interop::dart_type(ty, context)?;
             (dart_type, Some(ty.clone()))
         }
         ReturnPlan::HandleViaReturnSlot {
-            target, presence, ..
-        }
-        | ReturnPlan::HandleViaOutPointer {
             target, presence, ..
         } => {
             let ty = apply_handle_presence(handle_type_ref(target)?, *presence);
@@ -656,7 +653,11 @@ where
             let dart_type = interop::dart_type(&ty, context)?;
             (dart_type, Some(ty))
         }
-        ReturnPlan::ClosureViaOutPointer(_) => return Err(unsupported("closure return")),
-        _ => return Err(unsupported("return plan")),
+        ReturnPlan::Custom { id, .. } => {
+            let ty = TypeRef::Custom(*id);
+            let dart_type = interop::dart_type(&ty, context)?;
+            (dart_type, Some(ty))
+        }
+        ReturnPlan::ClosureViaReturnSlot(_) => return Err(unsupported("closure return")),
     })
 }

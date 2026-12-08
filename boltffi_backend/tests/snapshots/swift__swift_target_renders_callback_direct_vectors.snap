@@ -42,11 +42,11 @@ private var boltffiListenerVtable: ___ListenerVTable = {
             _ = wrapper.retain()
             return handle
         },
-        process: { handle, values_ptr, values_len in
+        process: { handle, values in
             guard handle != 0 else { fatalError("invalid callback handle") }
             let wrapper = Unmanaged<ListenerWrapper>.fromOpaque(UnsafeRawPointer(bitPattern: UInt(handle))!).takeUnretainedValue()
-            let boltffiValuesCount = Int(values_len)
-            let boltffiValuesValue = boltffiValuesCount == 0 ? [] : Array(UnsafeBufferPointer(start: values_ptr!, count: boltffiValuesCount))
+            let boltffiValuesCount = Int(values.len)
+            let boltffiValuesValue = boltffiValuesCount == 0 ? [] : Array(UnsafeBufferPointer(start: UnsafeRawPointer(values.ptr!).assumingMemoryBound(to: Int32.self), count: boltffiValuesCount))
             let boltffiResult = wrapper.impl.process(values: boltffiValuesValue)
             return boltffiResult.withUnsafeBufferPointer { boltffiResultBuffer in
                 return boltffi_buf_from_bytes(UnsafeRawPointer(boltffiResultBuffer.baseAddress)?.assumingMemoryBound(to: UInt8.self), UInt(boltffiResultBuffer.count * MemoryLayout<Int32>.stride))

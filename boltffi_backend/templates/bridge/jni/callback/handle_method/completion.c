@@ -1,11 +1,26 @@
+{%- if let Some(fallible) = completion.fallible %}
+static void {{ completion.function }}(void *context, FfiStatus status, {{ fallible }} __boltffi_completed) {
+    if (status.code == 0 && __boltffi_completed.outcome != 0) {
+        {{ free_buffer }}(__boltffi_completed.error);
+        status.code = 1;
+    }
+{%- if completion.has_payload %}
+    {{ completion.payload_c_type }} result = __boltffi_completed.success;
+{%- endif %}
+{%- else %}
 static void {{ completion.function }}(void *context, FfiStatus status{% if completion.has_payload %}, {{ completion.payload_c_type }} result{% endif %}) {
+{%- endif %}
     JNIEnv *env = NULL;
     int attached = 0;
     if (!boltffi_jni_enter(&env, &attached)) {
 {%- if completion.payload_bytes %}
-        {{ free_buffer }}(result);
+        if (status.code == 0) {
+            {{ free_buffer }}(result);
+        }
 {%- else if completion.payload_callback_handle %}
-        boltffi_jni_release_callback_value(result);
+        if (status.code == 0) {
+            boltffi_jni_release_callback_value(result);
+        }
 {%- endif %}
         return;
     }

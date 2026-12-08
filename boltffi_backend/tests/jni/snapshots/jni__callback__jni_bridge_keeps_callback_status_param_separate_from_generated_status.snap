@@ -5,9 +5,14 @@ expression: "rendered_fixture(\"callback/callback_status_result\")"
 ===== jni/demo.h =====
 <c abi support declarations>
 typedef struct {
+    uint8_t outcome;
+    int32_t success;
+    FfiBuf_u8 error;
+} FfiFallible_int32_t;
+typedef struct {
     void (*free)(uint64_t);
     uint64_t (*clone)(uint64_t);
-    FfiBuf_u8 (*map_status)(uint64_t, int32_t *, int32_t);
+    FfiFallible_int32_t (*map_status)(uint64_t, int32_t);
 } ___StatusMapperVTable;
 void boltffi_register_callback_4demo12StatusMapper(const ___StatusMapperVTable *vtable);
 BoltFFICallbackHandle boltffi_create_callback_4demo12StatusMapper(uint64_t handle);
@@ -15,8 +20,6 @@ BoltFFICallbackHandle boltffi_create_callback_4demo12StatusMapper(uint64_t handl
 ===== jni/jni_glue.c =====
 <jni source includes>
 <jni thread runtime>
-<jni exception helpers>
-<jni byte-array helpers>
 static jclass g____StatusMapperVTable_class = NULL;
 static jmethodID g____StatusMapperVTable_free_method = NULL;
 static jmethodID g____StatusMapperVTable_clone_method = NULL;
@@ -48,35 +51,28 @@ static uint64_t ___StatusMapperVTable_clone(uint64_t handle) {
     return (uint64_t)result;
 }
 
-static FfiBuf_u8 ___StatusMapperVTable_map_status(uint64_t handle, int32_t *return_out, int32_t status) {
+static FfiFallible_int32_t ___StatusMapperVTable_map_status(uint64_t handle, int32_t status) {
     JNIEnv *env = NULL;
     int attached = 0;
 
     if (!boltffi_jni_enter(&env, &attached)) {
-        return boltffi_callback_error(NULL, 0);
+        return (FfiFallible_int32_t){ .outcome = 1, .error = boltffi_callback_error(NULL, 0) };
     }
 
-    jbyteArray __boltffi_return_array = (jbyteArray)(*env)->CallStaticObjectMethod(env, g____StatusMapperVTable_class, g____StatusMapperVTable_map_status_method, (jlong)handle, (jlong)return_out, (jint)status);
+    int32_t result = (int32_t)(*env)->CallStaticIntMethod(env, g____StatusMapperVTable_class, g____StatusMapperVTable_map_status_method, (jlong)handle, (jint)status);
     if ((*env)->ExceptionCheck(env)) {
-        goto __boltffi_fail;
-    }
-
-    FfiBuf_u8 result = boltffi_jni_byte_array_to_buffer(env, __boltffi_return_array);
-    (*env)->DeleteLocalRef(env, __boltffi_return_array);
-    if ((*env)->ExceptionCheck(env)) {
-        boltffi_free_buf(result);
         goto __boltffi_fail;
     }
 
     boltffi_jni_exit(env, attached);
-    return result;
+    return (FfiFallible_int32_t){ .outcome = 0, .success = result };
 __boltffi_fail:;
     FfiBuf_u8 callback_error = boltffi_jni_callback_error(env);
 
     boltffi_jni_clear_exception(env);
     boltffi_jni_exit(env, attached);
 
-    return callback_error;
+    return (FfiFallible_int32_t){ .outcome = 1, .error = callback_error };
 }
 
 static ___StatusMapperVTable g____StatusMapperVTable_vtable = {
@@ -95,7 +91,7 @@ static bool boltffi_jni_load____StatusMapperVTable_callbacks(JNIEnv *env) {
     if (!boltffi_jni_lookup_static_method_with_diagnostic(env, g____StatusMapperVTable_class, "com/boltffi/demo/StatusMapperCallbacks", "clone", "clone", "(J)J", "(J)J", &g____StatusMapperVTable_clone_method)) {
         goto fail;
     }
-    if (!boltffi_jni_lookup_static_method_with_diagnostic(env, g____StatusMapperVTable_class, "com/boltffi/demo/StatusMapperCallbacks", "map_status", "map_status", "(JJI)[B", "(JJI)[B", &g____StatusMapperVTable_map_status_method)) {
+    if (!boltffi_jni_lookup_static_method_with_diagnostic(env, g____StatusMapperVTable_class, "com/boltffi/demo/StatusMapperCallbacks", "map_status", "map_status", "(JI)I", "(JI)I", &g____StatusMapperVTable_map_status_method)) {
         goto fail;
     }
     boltffi_register_callback_4demo12StatusMapper(&g____StatusMapperVTable_vtable);
@@ -116,15 +112,6 @@ static void boltffi_jni_unload____StatusMapperVTable_callbacks(JNIEnv *env) {
     g____StatusMapperVTable_map_status_method = NULL;
 }
 
-JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1success_1i32(JNIEnv *env, jclass cls, jlong return_out, jint value) {
-    (void)cls;
-    if (return_out == 0) {
-        boltffi_jni_throw_runtime(env, "BoltFFI success out pointer was null");
-        return;
-    }
-    *((int32_t *)(uintptr_t)return_out) = (int32_t)value;
-}
-
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
     (void)reserved;
     JNIEnv *env = NULL;
@@ -134,6 +121,11 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
         return JNI_ERR;
     }
     if (!boltffi_jni_lookup_global_class_with_diagnostic(env, "com/boltffi/demo/Native", "com/boltffi/demo/Native", &boltffi_jni_native_class)) {
+        return JNI_ERR;
+    }
+    if (!boltffi_jni_lookup_global_class_with_diagnostic(env, "com/boltffi/demo/BoltFfiErrorBufferException", "com/boltffi/demo/BoltFfiErrorBufferException", &boltffi_jni_error_buffer_class)) {
+        (*env)->DeleteGlobalRef(env, boltffi_jni_native_class);
+        boltffi_jni_native_class = NULL;
         return JNI_ERR;
     }
     if (!boltffi_jni_load____StatusMapperVTable_callbacks(env)) {
@@ -154,7 +146,11 @@ JNIEXPORT void JNICALL JNI_OnUnload(JavaVM *vm, void *reserved) {
         if (boltffi_jni_native_class != NULL) {
             (*env)->DeleteGlobalRef(env, boltffi_jni_native_class);
         }
+        if (boltffi_jni_error_buffer_class != NULL) {
+            (*env)->DeleteGlobalRef(env, boltffi_jni_error_buffer_class);
+        }
     }
     boltffi_jni_vm = NULL;
     boltffi_jni_native_class = NULL;
+    boltffi_jni_error_buffer_class = NULL;
 }

@@ -12,7 +12,6 @@ import kotlinx.coroutines.launch
 private object Native {
     @JvmStatic external fun boltffi_async_callback_complete_Bytes(callback: Long, context: Long, result: ByteArray): Unit
     @JvmStatic external fun boltffi_async_callback_complete_Bytes_failure(callback: Long, context: Long, exception: Throwable): Unit
-    @JvmStatic external fun boltffi_async_callback_complete_Bytes_error(callback: Long, context: Long, result: ByteArray): Unit
 
     @JvmStatic fun boltffiFutureContinuationCallback(handle: Long, pollResult: Byte) {
         BoltFfiAsync.resume(handle, pollResult)

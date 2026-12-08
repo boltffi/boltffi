@@ -18,6 +18,31 @@ public struct FfiError: Error {
     }
 }
 
+protocol BoltFFIOption {
+    associatedtype Value
+    init()
+    var is_some: Bool { get set }
+    var value: Value { get set }
+}
+
+extension BoltFFIOption {
+    init(_ optional: Value?) {
+        self.init()
+        if let optional = optional {
+            is_some = true
+            value = optional
+        }
+    }
+}
+
+extension Optional {
+    init<Carried: BoltFFIOption>(fromC carried: Carried) where Carried.Value == Wrapped {
+        self = carried.is_some ? carried.value : nil
+    }
+}
+
+extension FfiOption_uint32_t: BoltFFIOption {}
+
 public protocol Listener: AnyObject {
     func next() -> UInt32?
 }
@@ -45,11 +70,7 @@ private var boltffiListenerVtable: ___ListenerVTable = {
         next: { handle in
             guard handle != 0 else { fatalError("invalid callback handle") }
             let wrapper = Unmanaged<ListenerWrapper>.fromOpaque(UnsafeRawPointer(bitPattern: UInt(handle))!).takeUnretainedValue()
-            let boltffiResult = wrapper.impl.next()
-            let boltffiResultBytes = boltffiEncode { boltffiResultWriter in boltffiResultWriter.writeOptional(boltffiResult) { writer, value in writer.writeU32(value) } }
-            return boltffiResultBytes.withUnsafeBufferPointer { boltffiResultBuffer in
-                boltffi_buf_from_bytes(boltffiResultBuffer.baseAddress, UInt(boltffiResultBuffer.count))
-            }
+            return FfiOption_uint32_t(wrapper.impl.next())
         }
     )
 }()

@@ -1,6 +1,6 @@
 use boltffi_binding::{
-    DirectValueType, DirectVectorElementType, EnumDecl, HandlePresence, HandleTarget, OutOfRust,
-    ParamPlanRender, Primitive, TypeRef, Wasm32, wasm32,
+    CustomTypeId, DirectValueType, DirectVectorElementType, EnumDecl, HandlePresence, HandleTarget,
+    OutOfRust, ParamPlan, ParamPlanRender, Primitive, TypeRef, Wasm32, wasm32,
 };
 
 use crate::core::{Error, RenderContext, Result};
@@ -132,7 +132,6 @@ impl Parameter {
                     argument: Expression::identifier(name),
                 })
             }
-            _ => Err(Self::unsupported("imported direct parameter")),
         }
     }
 
@@ -142,36 +141,26 @@ impl Parameter {
         codec: &boltffi_binding::ReadPlan,
         context: &RenderContext<Wasm32>,
     ) -> Result<Self> {
-        let pointer = Identifier::parse(format!("{name}Pointer"))?;
-        let length = Identifier::parse(format!("{name}Length"))?;
+        let span = Identifier::parse(format!("{name}Span"))?;
         let reader = Identifier::parse(format!("{name}Reader"))?;
         let decoded = codec.render_with(&mut Reader::new(reader.clone(), context))?;
         Ok(Self {
             class_release: None,
             name: name.clone(),
             public_type: Type::from_ref(ty, context)?,
-            bindings: vec![
-                Binding {
-                    name: pointer.clone(),
-                    carrier_type: TypeName::number(),
-                },
-                Binding {
-                    name: length.clone(),
-                    carrier_type: TypeName::number(),
-                },
-            ],
+            bindings: vec![Binding {
+                name: span.clone(),
+                carrier_type: TypeName::number(),
+            }],
             setup: vec![
                 Statement::constant(
                     reader,
                     Expression::call(
                         Expression::identifier(Identifier::known("_module")),
-                        Identifier::known("readerFromMemory"),
-                        [
-                            Expression::identifier(pointer),
-                            Expression::identifier(length),
-                        ]
-                        .into_iter()
-                        .collect::<ArgumentList>(),
+                        Identifier::known("readerFromSpan"),
+                        [Expression::identifier(span)]
+                            .into_iter()
+                            .collect::<ArgumentList>(),
                     ),
                 ),
                 Statement::constant(name.clone(), decoded.into_expression()),
@@ -206,28 +195,29 @@ impl Parameter {
         context: &RenderContext<Wasm32>,
     ) -> Result<Self> {
         let vector = DirectVector::outgoing(element, context)?;
-        let pointer = Identifier::parse(format!("{name}Pointer"))?;
-        let length = Identifier::parse(format!("{name}Length"))?;
+        let span = Identifier::parse(format!("{name}Span"))?;
+        let runtime = Expression::identifier(Identifier::known("_module"));
+        let pointer = Expression::call(
+            runtime.clone(),
+            Identifier::known("spanPointer"),
+            [Expression::identifier(span.clone())].into_iter().collect(),
+        );
+        let count = Expression::call(
+            runtime,
+            Identifier::known("spanLength"),
+            [Expression::identifier(span.clone())].into_iter().collect(),
+        );
         Ok(Self {
             class_release: None,
             name: name.clone(),
             public_type: vector.return_type(),
-            bindings: vec![
-                Binding {
-                    name: pointer.clone(),
-                    carrier_type: TypeName::number(),
-                },
-                Binding {
-                    name: length.clone(),
-                    carrier_type: TypeName::number(),
-                },
-            ],
+            bindings: vec![Binding {
+                name: span,
+                carrier_type: TypeName::number(),
+            }],
             setup: vec![Statement::constant(
                 name.clone(),
-                vector.borrow(
-                    Expression::identifier(pointer),
-                    Expression::identifier(length),
-                ),
+                vector.borrow(pointer, count),
             )],
             argument: Expression::identifier(name),
         })
@@ -256,7 +246,7 @@ impl<'plan> ParamPlanRender<'plan, Wasm32, OutOfRust> for Renderer<'_> {
         _receive: (),
     ) -> Self::Output {
         match shape {
-            wasm32::BufferShape::Slice => {
+            wasm32::BufferShape::Span => {
                 Parameter::encoded(self.name.clone(), ty, codec, self.context)
             }
             _ => Err(Parameter::unsupported("imported encoded parameter shape")),
@@ -294,7 +284,6 @@ impl<'plan> ParamPlanRender<'plan, Wasm32, OutOfRust> for Renderer<'_> {
                     .strict_equal(Expression::integer(0))
                     .conditional(Expression::null(), wrap),
             ),
-            _ => return Err(Parameter::unsupported("imported class handle presence")),
         };
         Ok(Parameter {
             class_release: Some(Identifier::parse(declaration.release().name().as_str())?),
@@ -316,8 +305,21 @@ impl<'plan> ParamPlanRender<'plan, Wasm32, OutOfRust> for Renderer<'_> {
     fn direct_vector(
         &mut self,
         element: &'plan DirectVectorElementType,
+        _: wasm32::BufferShape,
         _receive: (),
     ) -> Self::Output {
         Parameter::direct_vector(self.name.clone(), element, self.context)
+    }
+
+    fn custom(
+        &mut self,
+        id: CustomTypeId,
+        representation: &'plan ParamPlan<Wasm32, OutOfRust>,
+    ) -> Self::Output {
+        let parameter = representation.render_with(self)?;
+        Ok(Parameter {
+            public_type: Type::from_ref(&TypeRef::Custom(id), self.context)?,
+            ..parameter
+        })
     }
 }

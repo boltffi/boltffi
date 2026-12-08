@@ -1,50 +1,14 @@
-/// 3: byte buffers returned from an exported callable cross unframed. A host
-/// built for 2 reads the length prefix it expects and hands back four bytes of
-/// header as payload, which nothing else would catch.
-pub const WASM_ABI_VERSION: u32 = 3;
+/// 4: a struct an export returns is written through a pointer the host passes
+/// as the first argument, as the C ABI lays it out, and an import that returns
+/// one is handed that pointer the same way. A host built for 3 reads a packed
+/// `u64` where there is nothing, and passes its first argument where the
+/// pointer belongs.
+pub const WASM_ABI_VERSION: u32 = 4;
 
 #[cfg(any(test, target_arch = "wasm32"))]
 use std::alloc::{Layout, alloc, dealloc};
-#[cfg(target_arch = "wasm32")]
-use std::mem;
 #[cfg(any(test, target_arch = "wasm32"))]
 use std::ptr;
-
-#[cfg(target_arch = "wasm32")]
-#[repr(C)]
-pub struct WasmCallbackOutBuf {
-    ptr: u32,
-    len: u32,
-    cap: u32,
-}
-
-#[cfg(target_arch = "wasm32")]
-impl WasmCallbackOutBuf {
-    pub const fn empty() -> Self {
-        Self {
-            ptr: 0,
-            len: 0,
-            cap: 0,
-        }
-    }
-
-    pub unsafe fn as_slice(&self) -> &[u8] {
-        if self.ptr == 0 || self.len == 0 {
-            &[]
-        } else {
-            unsafe { core::slice::from_raw_parts(self.ptr as *const u8, self.len as usize) }
-        }
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-impl Drop for WasmCallbackOutBuf {
-    fn drop(&mut self) {
-        if self.ptr != 0 && self.cap > 0 {
-            boltffi_wasm_free_impl(self.ptr as *mut u8, self.cap as usize);
-        }
-    }
-}
 
 #[cfg(any(test, target_arch = "wasm32"))]
 fn boltffi_wasm_alloc_impl(size: usize) -> *mut u8 {
@@ -130,41 +94,8 @@ static mut RETURN_SLOT: [u32; 4] = [0, 0, 0, 0];
 
 #[cfg(target_arch = "wasm32")]
 #[inline(always)]
-pub fn write_return_slot(ptr: u32, len: u32, cap: u32, align: u32) {
-    unsafe {
-        core::ptr::write_volatile(&raw mut RETURN_SLOT[0], ptr);
-        core::ptr::write_volatile(&raw mut RETURN_SLOT[1], len);
-        core::ptr::write_volatile(&raw mut RETURN_SLOT[2], cap);
-        core::ptr::write_volatile(&raw mut RETURN_SLOT[3], align);
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-#[inline(always)]
 pub fn write_option_f64_presence(present: bool) {
     unsafe { core::ptr::write_volatile(&raw mut RETURN_SLOT[0], u32::from(present)) }
-}
-
-#[cfg(target_arch = "wasm32")]
-pub unsafe fn take_return_slot_vec<T>() -> Vec<T> {
-    let pointer = unsafe { core::ptr::read_volatile(&raw const RETURN_SLOT[0]) };
-    let length = unsafe { core::ptr::read_volatile(&raw const RETURN_SLOT[1]) };
-    let capacity = unsafe { core::ptr::read_volatile(&raw const RETURN_SLOT[2]) };
-    let alignment = unsafe { core::ptr::read_volatile(&raw const RETURN_SLOT[3]) };
-    write_return_slot(0, 0, 0, 0);
-    if pointer == 0 || length == 0 {
-        return Vec::new();
-    }
-    debug_assert_eq!(alignment as usize, mem::align_of::<T>());
-    debug_assert_eq!((length as usize) % mem::size_of::<T>(), 0);
-    debug_assert_eq!((capacity as usize) % mem::size_of::<T>(), 0);
-    unsafe {
-        Vec::from_raw_parts(
-            pointer as *mut T,
-            length as usize / mem::size_of::<T>(),
-            capacity as usize / mem::size_of::<T>(),
-        )
-    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -246,7 +177,7 @@ mod tests {
 
     #[test]
     fn wasm_abi_version_is_stable() {
-        assert_eq!(WASM_ABI_VERSION, 3);
+        assert_eq!(WASM_ABI_VERSION, 4);
     }
 
     #[test]

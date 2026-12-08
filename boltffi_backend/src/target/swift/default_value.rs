@@ -44,7 +44,6 @@ impl DefaultExpression {
                 Name::new(variant_name).variant()?,
             )),
             DefaultValue::Null => Ok(Expression::literal(Literal::nil())),
-            _ => Err(SwiftHost::unsupported("unknown default literal")),
         }
     }
 
@@ -69,7 +68,6 @@ impl DefaultExpression {
                 let label = match record.field().key() {
                     FieldKey::Named(name) => Name::new(name).field()?,
                     FieldKey::Position(position) => Identifier::parse(format!("field{position}"))?,
-                    _ => return Err(SwiftHost::unsupported("custom type default field name")),
                 };
                 Ok(Expression::call(
                     Name::new(record.name()).type_name(),

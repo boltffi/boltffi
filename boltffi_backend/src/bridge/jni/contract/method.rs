@@ -14,12 +14,15 @@ use boltffi_binding::SymbolId;
 use crate::{
     bridge::{
         c::{self, ArgumentList, Expression, Identifier},
-        jni::{ClosureRegistration, JniSymbolName, JvmClassPath, NativeParameter, NativeReturn},
+        jni::{
+            ClosureRegistration, FallibleReturn, JniSymbolName, JvmClassPath, NativeParameter,
+            NativeReturn,
+        },
     },
     core::{Error, Result},
 };
 
-const JNI_BRIDGE: &str = "jni";
+use crate::bridge::jni::JNI_BRIDGE;
 
 /// Native method exported to the JVM by a generated JNI source file.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -82,7 +85,7 @@ impl NativeMethod {
 
     /// Returns whether this method returns no value.
     pub fn returns_void(&self) -> bool {
-        matches!(&self.returns, NativeReturn::Void)
+        self.returns.is_void()
     }
 
     /// Returns whether this method needs an explicit `jboolean` cast.
@@ -109,13 +112,13 @@ impl NativeMethod {
     pub fn checks_status(&self) -> bool {
         matches!(
             &self.returns,
-            NativeReturn::Status | NativeReturn::StatusWriteback(_) | NativeReturn::StatusValue(_)
+            NativeReturn::Status | NativeReturn::StatusWriteback(_)
         )
     }
 
-    /// Returns whether this method checks an encoded error buffer.
-    pub fn checks_error_buffer(&self) -> bool {
-        self.returns.checks_error_buffer()
+    /// Returns the outcome check when the C function returns `FfiFallible_T`.
+    pub fn fallible(&self) -> Option<&FallibleReturn> {
+        self.returns.fallible()
     }
 
     /// Returns whether this method passes bridge-owned status storage.
@@ -126,11 +129,6 @@ impl NativeMethod {
             .any(|group| matches!(group, c::ParameterGroup::CompletionStatusOut(_)))
     }
 
-    /// Returns the success value written through `return_out`.
-    pub fn success_out(&self) -> Option<&crate::bridge::jni::SuccessOutReturn> {
-        self.returns.success_out()
-    }
-
     /// Returns the C bridge arguments passed by this native method.
     pub fn arguments(&self) -> Result<ArgumentList> {
         let mut parameters = self.parameters.iter();
@@ -138,21 +136,10 @@ impl NativeMethod {
             .parameter_groups()
             .iter()
             .map(|group| match group {
-                c::ParameterGroup::SuccessOut(_) => {
-                    self.success_out().map(|value| vec![value.argument()]).ok_or(
-                        Error::BrokenBridgeContract {
-                            bridge: JNI_BRIDGE,
-                            invariant: "success out-pointer has no matching JNI return value",
-                        },
-                    )
-                }
-                c::ParameterGroup::CompletionStatusOut(_) => {
-                    Ok(vec![Expression::address_of(Expression::identifier(
-                        Identifier::parse("__boltffi_status")?,
-                    ))])
-                }
-                c::ParameterGroup::CallbackCompletion(_)
-                | c::ParameterGroup::ClosureReturn(_) => Err(Error::BrokenBridgeContract {
+                c::ParameterGroup::CompletionStatusOut(_) => Ok(vec![Expression::address_of(
+                    Expression::identifier(Identifier::parse("__boltffi_status")?),
+                )]),
+                c::ParameterGroup::CallbackCompletion(_) => Err(Error::BrokenBridgeContract {
                     bridge: JNI_BRIDGE,
                     invariant: "non-native parameter group cannot appear on a JNI native method",
                 }),

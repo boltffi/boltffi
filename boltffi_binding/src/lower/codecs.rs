@@ -1,10 +1,13 @@
+use std::any::TypeId;
+
 use boltffi_ast::{BaseTrait, TypeExpr};
 
-use crate::{CodecNode, CodecPlan, FieldKey, Op, Primitive, ReadPlan, ValueRef, WritePlan};
-
-use super::{
-    LowerError, enums, ids::DeclarationIds, index::Index, records, surface::SurfaceLower, types,
+use crate::{
+    CodecNode, CodecPlan, Direction, FieldKey, IntoRust, Op, OutOfRust, Primitive, ReadPlan,
+    ValueRef, WritePlan,
 };
+
+use super::{LowerError, enums, ids::DeclarationIds, index::Index, surface::SurfaceLower, types};
 
 #[derive(Clone, Copy)]
 pub enum RootEncoding {
@@ -18,6 +21,26 @@ pub enum RootEncoding {
 }
 
 impl RootEncoding {
+    /// Root of a parameter moving in direction `D`: one foreign code hands
+    /// Rust arrives in a slot the surface shapes, and one Rust lends a
+    /// foreign function is framed.
+    pub fn param<D: Direction>() -> Self {
+        match TypeId::of::<D>() == TypeId::of::<IntoRust>() {
+            true => Self::Surface,
+            false => Self::Framed,
+        }
+    }
+
+    /// Root of a result moving in direction `D`: one Rust hands foreign
+    /// code leaves in a slot that carries its length, and one a foreign
+    /// function hands Rust is framed.
+    pub fn returned<D: Direction>() -> Self {
+        match TypeId::of::<D>() == TypeId::of::<OutOfRust>() {
+            true => Self::SurfaceReturn,
+            false => Self::Framed,
+        }
+    }
+
     pub fn node<S: SurfaceLower>(
         self,
         index: &Index,
@@ -68,7 +91,7 @@ pub fn node(
                 .record(id)
                 .ok_or_else(|| LowerError::unknown_record(id))?;
             let id = ids.record(id)?;
-            if records::is_direct(record) {
+            if index.crosses_as_memory(record)? {
                 CodecNode::DirectRecord(id)
             } else {
                 CodecNode::EncodedRecord(id)

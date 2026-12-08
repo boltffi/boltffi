@@ -1,12 +1,9 @@
 use std::fmt;
 
-use boltffi_ast::{
-    ConstExpr, FnSig, GenericArgument, Path, Primitive as AstPrimitive, ReturnDef, TypeExpr,
-};
+use boltffi_ast::{FnSig, Primitive as AstPrimitive, ReturnDef, TypeExpr};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-#[non_exhaustive]
 /// A stable signature name for an inline closure crossing the boundary.
 ///
 /// The value is derived from the closure argument and return types during
@@ -174,41 +171,6 @@ fn source_type_signature(source_id: &str) -> String {
         .filter(|segment| !segment.is_empty())
         .map(capitalize)
         .collect()
-}
-
-fn path_signature(path: &Path) -> String {
-    path.segments
-        .iter()
-        .map(|segment| {
-            let mut signature = capitalize(segment.name.as_str());
-            segment
-                .arguments
-                .iter()
-                .for_each(|argument| signature.push_str(&generic_argument_signature(argument)));
-            signature
-        })
-        .collect()
-}
-
-fn generic_argument_signature(argument: &GenericArgument) -> String {
-    match argument {
-        GenericArgument::Type(type_expr) => TypeSignature(type_expr).to_string(),
-        GenericArgument::Const(expr) => const_expr_signature(expr),
-        GenericArgument::AssociatedType { name, type_expr } => {
-            format!("{}{}", capitalize(name.as_str()), TypeSignature(type_expr))
-        }
-    }
-}
-
-fn const_expr_signature(expr: &ConstExpr) -> String {
-    match expr {
-        ConstExpr::Literal(literal) => source_type_signature(&format!("{:?}", literal)),
-        ConstExpr::Path(path) => path_signature(path),
-        ConstExpr::Array(elements) | ConstExpr::Tuple(elements) => {
-            elements.iter().map(const_expr_signature).collect()
-        }
-        ConstExpr::Raw(text) => source_type_signature(text),
-    }
 }
 
 fn primitive_signature(primitive: AstPrimitive) -> String {

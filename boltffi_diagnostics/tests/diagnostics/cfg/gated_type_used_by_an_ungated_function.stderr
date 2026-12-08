@@ -1,9 +1,3 @@
-error: cannot find macro `P` in this scope
- --> tests/diagnostics/cfg/gated_type_used_by_an_ungated_function.rs:7:13
-  |
-7 | pub fn f(a: P) {}
-  |             ^
-
 error[E0425]: cannot find type `P` in this scope
  --> tests/diagnostics/cfg/gated_type_used_by_an_ungated_function.rs:7:13
   |
@@ -24,10 +18,10 @@ help: you might be missing a type parameter
   |         +++
 
 error[E0425]: cannot find type `P` in this scope
- --> tests/diagnostics/cfg/gated_type_used_by_an_ungated_function.rs:7:13
+ --> tests/diagnostics/cfg/gated_type_used_by_an_ungated_function.rs:6:1
   |
-7 | pub fn f(a: P) {}
-  |             ^ not found in this scope
+6 | #[boltffi::export]
+  | ^^^^^^^^^^^^^^^^^^ not found in this scope
   |
 note: found an item that was configured out
  --> tests/diagnostics/cfg/gated_type_used_by_an_ungated_function.rs:5:12
@@ -37,3 +31,4 @@ note: found an item that was configured out
 ...
 5 | pub struct P { pub x: i32 }
   |            ^
+  = note: this error originates in the attribute macro `boltffi::export` (in Nightly builds, run with -Z macro-backtrace for more info)

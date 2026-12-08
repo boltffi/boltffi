@@ -354,12 +354,6 @@ impl DataEnumVariant {
         Ok(match payload {
             DataVariantPayload::Unit => &[],
             DataVariantPayload::Tuple(fields) | DataVariantPayload::Struct(fields) => fields,
-            _ => {
-                return Err(Error::UnsupportedTarget {
-                    target: "python",
-                    shape: "unknown data enum payload",
-                });
-            }
         })
     }
 }

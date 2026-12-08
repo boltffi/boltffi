@@ -10,9 +10,8 @@ package com.boltffi.demo
 import kotlinx.coroutines.launch
 @Suppress("FunctionName")
 private object Native {
-    @JvmStatic external fun boltffi_async_callback_complete_Bytes(callback: Long, context: Long, result: ByteArray): Unit
-    @JvmStatic external fun boltffi_async_callback_complete_Bytes_failure(callback: Long, context: Long, exception: Throwable): Unit
-    @JvmStatic external fun boltffi_async_callback_complete_Bytes_error(callback: Long, context: Long, result: ByteArray): Unit
+    @JvmStatic external fun boltffi_async_callback_complete_Fallible_Void(callback: Long, context: Long): Unit
+    @JvmStatic external fun boltffi_async_callback_complete_Fallible_Void_failure(callback: Long, context: Long, exception: Throwable): Unit
 
     @JvmStatic fun boltffiFutureContinuationCallback(handle: Long, pollResult: Byte) {
         BoltFfiAsync.resume(handle, pollResult)
@@ -72,9 +71,10 @@ object ListenerCallbacks {
         val impl = ListenerMap.get(handle) ?: error("ListenerMap: invalid handle $handle")
         boltffiLaunchCallback {
             try {
-                try { run { impl.remove(key.toUInt()); Native.boltffi_async_callback_complete_Bytes(callbackToken, callbackContext, ByteArray(0)); Unit } } catch (__boltffi_remove_error: LoadError) { run { val __boltffi_remove_wire = WireWriterPool.acquire(4); val __boltffi_remove_writer = __boltffi_remove_wire.writer; __boltffi_remove_writer.writeI32(__boltffi_remove_error.value); val __boltffi_remove_error_bytes = __boltffi_remove_wire.bytes(); Native.boltffi_async_callback_complete_Bytes_error(callbackToken, callbackContext, __boltffi_remove_error_bytes); __boltffi_remove_wire.close(); Unit } }
+                try { impl.remove(key.toUInt()) } catch (__boltffi_remove_error: LoadError) { throw BoltFfiErrorBufferException(run { val __boltffi_remove_wire = WireWriterPool.acquire(4); val __boltffi_remove_writer = __boltffi_remove_wire.writer; __boltffi_remove_writer.writeI32(__boltffi_remove_error.value); val __boltffi_remove_error_bytes = __boltffi_remove_wire.bytes(); __boltffi_remove_wire.close(); __boltffi_remove_error_bytes }) }
+                Native.boltffi_async_callback_complete_Fallible_Void(callbackToken, callbackContext)
             } catch (throwable: Throwable) {
-                Native.boltffi_async_callback_complete_Bytes_failure(callbackToken, callbackContext, throwable)
+                Native.boltffi_async_callback_complete_Fallible_Void_failure(callbackToken, callbackContext, throwable)
             }
         }
     }

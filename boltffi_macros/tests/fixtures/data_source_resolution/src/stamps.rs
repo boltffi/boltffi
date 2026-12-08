@@ -37,63 +37,71 @@ boltffi::custom_type!(
 );
 
 #[boltffi::export]
-pub fn later(stamp: Stamp, tick: Tick) -> Stamp {
+pub fn later(stamp: remote::Stamp, tick: Tick) -> remote::Stamp {
     remote::Stamp(stamp.0 + tick.0)
 }
 
 #[boltffi::data]
 #[derive(Clone)]
 pub struct Stamped {
-    pub at: registry::Stamp,
-    pub history: Vec<registry::Stamp>,
+    pub at: registry::remote::Stamp,
+    pub history: Vec<registry::remote::Stamp>,
 }
 
 boltffi::custom_type!(
     pub Deadline,
     remote = remote::Deadline,
-    repr = registry::Stamp,
+    repr = registry::remote::Stamp,
     into_ffi = |deadline: &remote::Deadline| deadline.0,
-    try_from_ffi = |stamp: registry::Stamp| Ok(remote::Deadline(stamp)),
+    try_from_ffi = |stamp: registry::remote::Stamp| Ok(remote::Deadline(stamp)),
 );
 
 #[boltffi::export]
-pub fn restamp(stamped: Stamped, window: registry::Window) -> Option<registry::Stamp> {
+pub fn restamp(
+    stamped: Stamped,
+    window: registry::remote::Window,
+) -> Option<registry::remote::Stamp> {
     stamped.history.last().copied().or(Some(window.0))
 }
 
 #[boltffi::export]
-pub fn postpone(deadline: Deadline, window: registry::Window) -> Deadline {
+pub fn postpone(deadline: remote::Deadline, window: registry::remote::Window) -> remote::Deadline {
     remote::Deadline(registry::remote::Stamp(deadline.0.0 + window.0.0))
 }
 
 boltffi::custom_type!(
     pub Streak,
     remote = remote::Streak,
-    repr = Vec<Stamp>,
+    repr = Vec<remote::Stamp>,
     into_ffi = |streak: &remote::Streak| streak.0.clone(),
-    try_from_ffi = |stamps: Vec<Stamp>| Ok(remote::Streak(stamps)),
+    try_from_ffi = |stamps: Vec<remote::Stamp>| Ok(remote::Streak(stamps)),
 );
 
 boltffi::custom_type!(
     pub Lapse,
     remote = remote::Lapse,
-    repr = Option<registry::Stamp>,
+    repr = Option<registry::remote::Stamp>,
     into_ffi = |lapse: &remote::Lapse| lapse.0,
-    try_from_ffi = |stamp: Option<registry::Stamp>| Ok(remote::Lapse(stamp)),
+    try_from_ffi = |stamp: Option<registry::remote::Stamp>| Ok(remote::Lapse(stamp)),
 );
 
 boltffi::custom_type!(
     pub Ledger,
     remote = remote::Ledger,
-    repr = std::collections::HashMap<String, registry::Window>,
+    repr = std::collections::HashMap<String, registry::remote::Window>,
     into_ffi = |ledger: &remote::Ledger| ledger.0.clone(),
-    try_from_ffi = |windows: std::collections::HashMap<String, registry::Window>| {
+    try_from_ffi = |windows: std::collections::HashMap<String, registry::remote::Window>| {
         Ok(remote::Ledger(windows))
     },
 );
 
 #[boltffi::export]
-pub fn retrace(streak: Streak, lapse: Lapse, ledger: Ledger, timeline: registry::Timeline) -> Streak {
+pub fn retrace(
+    streak: remote::Streak,
+    lapse: remote::Lapse,
+    ledger: remote::Ledger,
+    timeline: registry::remote::Timeline,
+) -> remote::Streak {
     let mut stamps = streak.0;
     stamps.extend(lapse.0.map(|stamp| remote::Stamp(stamp.0)));
     stamps.extend(ledger.0.values().map(|window| remote::Stamp(window.0.0)));
@@ -132,6 +140,6 @@ boltffi::custom_type!(
 );
 
 #[boltffi::export]
-pub fn relabel(labels: Labels) -> Labels {
+pub fn relabel(labels: Shelf) -> Shelf {
     labels
 }

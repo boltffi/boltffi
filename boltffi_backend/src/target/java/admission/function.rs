@@ -1,8 +1,8 @@
 use boltffi_binding::{
-    ClosureReturn, DirectValueType, DirectVectorElementType, Direction, ExecutionDecl,
-    ExportedCallable, FunctionDecl, HandlePresence, HandleTarget, IntoRust, Native, OutOfRust,
-    ParamPlanRender, Primitive as BindingPrimitive, Receive, ReturnPlanRender, ReturnValueSlot,
-    TypeRef, native,
+    ClosureReturn, CustomTypeId, DirectValueType, DirectVectorElementType, Direction,
+    ExecutionDecl, ExportedCallable, FunctionDecl, HandlePresence, HandleTarget, IntoRust, Native,
+    OutOfRust, ParamPlan, ParamPlanRender, Primitive as BindingPrimitive, Receive, ReturnPlan,
+    ReturnPlanRender, TypeRef, native,
 };
 
 use crate::{
@@ -20,14 +20,10 @@ pub enum FunctionShape {
     AsyncProtocol,
     ParameterSlots,
     PrimitiveParameter,
-    UnknownDirectParameter,
     EncodedParameter,
     MutableEncodedParameter,
     HandleParameter,
     PrimitiveReturn,
-    OutPointerPrimitiveReturn,
-    DirectEnumReturn,
-    UnknownDirectReturn,
     HandleReturn,
     ScalarOptionReturn,
     ClosureReturn,
@@ -139,14 +135,10 @@ impl FunctionShape {
             Self::AsyncProtocol => Some("asynchronous function protocol"),
             Self::ParameterSlots => Some("method parameter slots exceed 255 units"),
             Self::PrimitiveParameter => Some("primitive Java representation"),
-            Self::UnknownDirectParameter => Some("unknown direct function parameter"),
             Self::EncodedParameter => Some("encoded function parameter"),
             Self::MutableEncodedParameter => Some("mutable encoded function parameter"),
             Self::HandleParameter => Some("handle function parameter"),
             Self::PrimitiveReturn => Some("primitive Java representation"),
-            Self::OutPointerPrimitiveReturn => Some("out-pointer primitive function return"),
-            Self::DirectEnumReturn => Some("direct enum function return"),
-            Self::UnknownDirectReturn => Some("unknown direct function return"),
             Self::HandleReturn => Some("handle function return"),
             Self::ScalarOptionReturn => Some("scalar option function return"),
             Self::ClosureReturn => Some("closure function return"),
@@ -168,7 +160,6 @@ impl<'plan> ParamPlanRender<'plan, Native, IntoRust> for ParameterShape {
                 .map_err(|_| FunctionShape::PrimitiveParameter),
             DirectValueType::Record(_) => Ok(vec![CarrierWidth(SlotWidth::Single)]),
             DirectValueType::Enum(_) => Ok(vec![CarrierWidth(SlotWidth::Single)]),
-            _ => Err(FunctionShape::UnknownDirectParameter),
         }
     }
 
@@ -183,7 +174,7 @@ impl<'plan> ParamPlanRender<'plan, Native, IntoRust> for ParameterShape {
             return Err(FunctionShape::MutableEncodedParameter);
         }
         match shape {
-            native::BufferShape::Slice => Ok(vec![
+            native::BufferShape::Span => Ok(vec![
                 CarrierWidth(SlotWidth::Single),
                 CarrierWidth(SlotWidth::Single),
             ]),
@@ -210,14 +201,24 @@ impl<'plan> ParamPlanRender<'plan, Native, IntoRust> for ParameterShape {
     }
 
     fn scalar_option(&mut self, _: BindingPrimitive) -> Self::Output {
-        Ok(vec![
-            CarrierWidth(SlotWidth::Single),
-            CarrierWidth(SlotWidth::Single),
-        ])
+        Ok(vec![CarrierWidth(SlotWidth::Single)])
     }
 
-    fn direct_vector(&mut self, _: &'plan DirectVectorElementType, _: Receive) -> Self::Output {
+    fn direct_vector(
+        &mut self,
+        _: &'plan DirectVectorElementType,
+        _: native::BufferShape,
+        _: Receive,
+    ) -> Self::Output {
         Ok(vec![CarrierWidth(SlotWidth::Single)])
+    }
+
+    fn custom(
+        &mut self,
+        _: CustomTypeId,
+        representation: &'plan ParamPlan<Native, IntoRust>,
+    ) -> Self::Output {
+        representation.render_with(self)
     }
 }
 
@@ -228,37 +229,18 @@ impl<'plan> ReturnPlanRender<'plan, Native, OutOfRust> for ReturnShape {
         FunctionShape::Supported
     }
 
-    fn direct(&mut self, slot: ReturnValueSlot, ty: &'plan DirectValueType) -> Self::Output {
-        match (slot, ty) {
-            (ReturnValueSlot::ReturnSlot, DirectValueType::Primitive(primitive))
-                if Primitive::try_from(*primitive).is_ok() =>
-            {
+    fn direct(&mut self, ty: &'plan DirectValueType) -> Self::Output {
+        match ty {
+            DirectValueType::Primitive(primitive) if Primitive::try_from(*primitive).is_ok() => {
                 FunctionShape::Supported
             }
-            (ReturnValueSlot::ReturnSlot, DirectValueType::Primitive(_)) => {
-                FunctionShape::PrimitiveReturn
-            }
-            (ReturnValueSlot::OutPointer, DirectValueType::Primitive(primitive))
-                if Primitive::try_from(*primitive).is_ok() =>
-            {
-                FunctionShape::Supported
-            }
-            (ReturnValueSlot::OutPointer, DirectValueType::Primitive(_)) => {
-                FunctionShape::OutPointerPrimitiveReturn
-            }
-            (ReturnValueSlot::ReturnSlot, DirectValueType::Record(_)) => FunctionShape::Supported,
-            (ReturnValueSlot::OutPointer, DirectValueType::Record(_)) => FunctionShape::Supported,
-            (ReturnValueSlot::ReturnSlot, DirectValueType::Enum(_)) => FunctionShape::Supported,
-            (ReturnValueSlot::OutPointer, DirectValueType::Enum(_)) => {
-                FunctionShape::DirectEnumReturn
-            }
-            _ => FunctionShape::UnknownDirectReturn,
+            DirectValueType::Primitive(_) => FunctionShape::PrimitiveReturn,
+            DirectValueType::Record(_) | DirectValueType::Enum(_) => FunctionShape::Supported,
         }
     }
 
     fn encoded(
         &mut self,
-        _: ReturnValueSlot,
         _: &'plan TypeRef,
         _: &'plan <OutOfRust as Direction>::Codec,
         _: native::BufferShape,
@@ -268,14 +250,12 @@ impl<'plan> ReturnPlanRender<'plan, Native, OutOfRust> for ReturnShape {
 
     fn handle(
         &mut self,
-        slot: ReturnValueSlot,
         target: &'plan HandleTarget,
         carrier: native::HandleCarrier,
         presence: HandlePresence,
     ) -> Self::Output {
-        match (slot, target, presence) {
+        match (target, presence) {
             (
-                ReturnValueSlot::ReturnSlot | ReturnValueSlot::OutPointer,
                 HandleTarget::Class(_) | HandleTarget::Callback(_),
                 HandlePresence::Required | HandlePresence::Nullable,
             ) if Primitive::from_handle_carrier(carrier).is_ok() => FunctionShape::Supported,
@@ -296,6 +276,14 @@ impl<'plan> ReturnPlanRender<'plan, Native, OutOfRust> for ReturnShape {
 
     fn closure(&mut self, _: &'plan ClosureReturn<Native, OutOfRust>) -> Self::Output {
         FunctionShape::ClosureReturn
+    }
+
+    fn custom(
+        &mut self,
+        _: CustomTypeId,
+        representation: &'plan ReturnPlan<Native, OutOfRust>,
+    ) -> Self::Output {
+        representation.render_with(self)
     }
 }
 
@@ -380,7 +368,8 @@ mod tests {
         .expect("valid Java function boundary fixture");
         let source = boltffi_test_source::scan_file(file, PackageInfo::new("demo", None))
             .expect("Java function boundary fixture scans");
-        let bindings = lower::<Native>(&source).expect("Java function boundary fixture lowers");
+        let bindings = lower::<Native>(&boltffi_testing::compiled(source))
+            .expect("Java function boundary fixture lowers");
         let shapes = bindings
             .decls()
             .iter()

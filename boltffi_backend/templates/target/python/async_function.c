@@ -19,9 +19,7 @@ static PyObject *{{ start_wrapper }}(PyObject *self, PyObject *const *args, Py_s
     uintptr_t {{ param.length() }} = 0;
 {%- endif %}
 {%- if param.is_closure() %}
-    {{ param.closure_call() }} = NULL;
-    {{ param.closure_context() }} = NULL;
-    {{ param.closure_release() }} = NULL;
+    {{ param.closure_carrier_declaration() }} = {0};
     int {{ param.closure_release_needed() }} = 0;
 {%- endif %}
 {%- endfor %}
@@ -48,10 +46,10 @@ static PyObject *{{ start_wrapper }}(PyObject *self, PyObject *const *args, Py_s
     }
 {%- endif %}
 {%- if param.is_closure() %}
-    if (!{{ param.parser() }}(args[{{ param.index() }}], &{{ param.closure_call() }}, &{{ param.closure_context() }}, &{{ param.closure_release() }})) {
+    if (!{{ param.parser() }}(args[{{ param.index() }}], &{{ param.closure_carrier() }})) {
         goto done;
     }
-    {{ param.closure_release_needed() }} = {{ param.closure_context() }} != NULL && {{ param.closure_release() }} != NULL;
+    {{ param.closure_release_needed() }} = {{ param.closure_carrier() }}.release != NULL;
 {%- endif %}
 {%- endfor %}
 {% include "target/python/class_arguments.c" %}
@@ -79,7 +77,7 @@ done:
 {%- endif %}
 {%- if param.is_closure() %}
     if ({{ param.closure_release_needed() }}) {
-        {{ param.closure_release() }}({{ param.closure_context() }});
+        {{ param.closure_carrier() }}.release({{ param.closure_carrier() }}.context);
     }
 {%- endif %}
 {%- endfor %}
@@ -113,10 +111,7 @@ static PyObject *{{ complete_wrapper }}(PyObject *self, PyObject *handle_object)
     RustFutureHandle handle = NULL;
     FfiStatus status = {0};
 {%- if let Some(fallible) = fallible %}
-{%- if let Some(success_declaration) = fallible.success_declaration %}
-    {{ success_declaration }};
-{%- endif %}
-    {{ fallible.error_type }} {{ fallible.error_value }} = {0};
+    {{ fallible.outcome_type }} {{ fallible.outcome }} = {0};
     PyObject *error = NULL;
 {%- endif %}
     PyObject *result = NULL;
@@ -129,17 +124,11 @@ static PyObject *{{ complete_wrapper }}(PyObject *self, PyObject *handle_object)
         goto done;
     }
 {%- if let Some(fallible) = fallible %}
-    {{ fallible.error_value }} = {{ complete_storage }}(handle, &status{% if !complete_call_args.is_empty() %}, {% endif %}{%- for arg in complete_call_args %}{{ arg }}{% if !loop.last %}, {% endif %}{%- endfor %});
+    {{ fallible.outcome }} = {{ complete_storage }}(handle, &status);
     if (!boltffi_python_check_future_status(status, handle, {{ panic_storage }})) {
         goto done;
     }
-    if ({{ fallible.error_value }}.len != 0) {
-        error = {{ fallible.error.converter() }}({{ fallible.error_value }});
-        if (error != NULL) {
-            PyErr_SetObject(PyExc_RuntimeError, error);
-        }
-        goto done;
-    }
+{% include "target/python/fallible_outcome.c" %}
 {%- if returns.is_void() %}
     Py_INCREF(Py_None);
     result = Py_None;
@@ -148,14 +137,14 @@ static PyObject *{{ complete_wrapper }}(PyObject *self, PyObject *handle_object)
 {%- endif %}
 {%- else %}
 {%- if returns.is_void() %}
-    {{ complete_storage }}(handle, &status{% if !complete_call_args.is_empty() %}, {% endif %}{%- for arg in complete_call_args %}{{ arg }}{% if !loop.last %}, {% endif %}{%- endfor %});
+    {{ complete_storage }}(handle, &status);
     if (!boltffi_python_check_future_status(status, handle, {{ panic_storage }})) {
         goto done;
     }
     Py_INCREF(Py_None);
     result = Py_None;
 {%- else %}
-    result = {{ returns.converter() }}({{ complete_storage }}(handle, &status{% if !complete_call_args.is_empty() %}, {% endif %}{%- for arg in complete_call_args %}{{ arg }}{% if !loop.last %}, {% endif %}{%- endfor %}));
+    result = {{ returns.converter() }}({{ complete_storage }}(handle, &status));
     if (!boltffi_python_check_future_status(status, handle, {{ panic_storage }})) {
         Py_CLEAR(result);
         goto done;

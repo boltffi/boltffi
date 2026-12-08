@@ -21,6 +21,7 @@ pub struct CallbackFeatures {
     pub uses_handles: bool,
     pub checks_status: bool,
     pub checks_error_buffer: bool,
+    pub catches_error_buffers: bool,
     pub returns_byte_arrays: bool,
     pub returns_records: bool,
     pub returns_callback_handles: bool,
@@ -99,7 +100,13 @@ impl CallbackFeatures {
                 callback
                     .handle_methods
                     .iter()
-                    .any(|method| method.checks_error_buffer)
+                    .any(|method| method.fallible.is_some())
+            }),
+            catches_error_buffers: callbacks.iter().any(|callback| {
+                callback
+                    .methods
+                    .iter()
+                    .any(|method| method.fallible.is_some())
             }),
             returns_byte_arrays: callbacks.iter().any(|callback| {
                 callback

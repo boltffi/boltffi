@@ -1,296 +1,198 @@
 use boltffi_binding::{
-    DirectValueType, DirectVectorElementType, IncomingParam, IntoRust, Native, ParamDecl,
-    ParamPlan, Receive, SurfaceLower, TypeRef, Wasm32,
+    HandlePresence, HandleTarget, IncomingParam, IntoRust, ParamDecl, ParamPlan, Receive,
 };
 use proc_macro2::TokenStream;
+use quote::quote;
+use syn::Ident;
 
-use crate::expansion::{contract::Expansion, error::Error, rust_api};
+use crate::expansion::{
+    error::Error,
+    rust_api,
+    wrapper::{
+        encoded,
+        export::ExportSurface,
+        names,
+        projection::{Slot, TypeCrossing},
+    },
+};
 
 pub mod closure;
-pub mod direct;
-mod direct_vec;
-pub mod encoded;
-mod handle;
-mod scalar_option;
+pub mod handle;
 
-pub fn native_requires_failure_return(param: &ParamDecl<Native, IntoRust>) -> bool {
-    match param.payload() {
-        IncomingParam::Value(ParamPlan::Direct { ty, receive }) => {
-            matches!(ty, DirectValueType::Record(_))
-                && matches!(receive, Receive::ByRef | Receive::ByMutRef)
-        }
-        IncomingParam::Value(ParamPlan::Encoded { .. })
-        | IncomingParam::Value(ParamPlan::Handle { .. })
-        | IncomingParam::Value(ParamPlan::ScalarOption { .. })
-        | IncomingParam::Closure(_) => true,
-        IncomingParam::Value(ParamPlan::DirectVec {
-            element: DirectVectorElementType::Record(_),
-            ..
-        }) => true,
-        IncomingParam::Value(ParamPlan::DirectVec {
-            element: DirectVectorElementType::Primitive(_),
-            ..
-        }) => false,
-        IncomingParam::Value(_) => true,
-    }
-}
-
-pub fn wasm32_requires_failure_return(param: &ParamDecl<Wasm32, IntoRust>) -> bool {
-    match param.payload() {
-        IncomingParam::Value(ParamPlan::Direct { ty, .. }) => {
-            matches!(ty, DirectValueType::Record(_))
-        }
-        IncomingParam::Value(ParamPlan::Encoded { .. })
-        | IncomingParam::Value(ParamPlan::Handle { .. })
-        | IncomingParam::Value(ParamPlan::ScalarOption { .. })
-        | IncomingParam::Closure(_) => true,
-        IncomingParam::Value(ParamPlan::DirectVec {
-            element: DirectVectorElementType::Record(_),
-            ..
-        }) => true,
-        IncomingParam::Value(ParamPlan::DirectVec {
-            element: DirectVectorElementType::Primitive(_),
-            ..
-        }) => false,
-        IncomingParam::Value(_) => true,
-    }
-}
-
-/// Whether the wrapper hands a parameter straight to the call or has to keep it
-/// alive past the wrapper's own stack frame (async exports).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum Capture {
-    #[default]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Retention {
     Borrowed,
     Retained,
 }
 
-pub struct Input<'expansion, 'lowered, S: SurfaceLower> {
-    param: &'lowered ParamDecl<S, IntoRust>,
-    source: rust_api::Parameter<'lowered>,
-    failure: TokenStream,
-    expansion: &'expansion Expansion<'lowered, S>,
-    capture: Capture,
+#[derive(Default)]
+pub struct Parameters {
+    pub items: Vec<TokenStream>,
+    pub ffi_parameters: Vec<TokenStream>,
+    pub ffi_types: Vec<TokenStream>,
+    pub received: Vec<TokenStream>,
+    pub checked: Vec<TokenStream>,
+    pub writebacks: Vec<TokenStream>,
+    pub arguments: Vec<TokenStream>,
 }
 
-impl<'expansion, 'lowered, S: SurfaceLower> Input<'expansion, 'lowered, S> {
-    pub fn new(
-        param: &'lowered ParamDecl<S, IntoRust>,
-        source: rust_api::Parameter<'lowered>,
-        failure: TokenStream,
-        expansion: &'expansion Expansion<'lowered, S>,
+impl Parameters {
+    pub fn incoming<S: ExportSurface>(
+        param: &ParamDecl<S, IntoRust>,
+        source: rust_api::Parameter<'_>,
+        rejection: &TokenStream,
+        retention: Retention,
+    ) -> Result<Self, Error> {
+        let ident = source.ident()?;
+        match param.payload() {
+            IncomingParam::Value(plan) => Self::value(plan, ident, source, rejection, retention),
+            IncomingParam::Closure(closure) => S::closure_param(closure::Input::new(
+                closure,
+                source.closure(closure.presence())?,
+                ident,
+                rejection.clone(),
+            )),
+        }
+    }
+
+    pub fn projected(
+        ident: Ident,
+        crossing: &TypeCrossing,
+        receive: Receive,
+        retention: Retention,
+        rejection: &TokenStream,
     ) -> Self {
+        let (slot, crosses) = match receive {
+            Receive::ByValue => (crossing.slot(Slot::IntoRustParam), crossing.by_value()),
+            Receive::ByRef => (crossing.slot(Slot::IntoRustRefParam), crossing.by_ref()),
+            Receive::ByMutRef => (crossing.slot(Slot::IntoRustMutParam), crossing.by_mut()),
+        };
+        let held = names::parameter(&ident, "storage");
+        let (stored, acquired, argument, writeback) = match (receive, retention) {
+            (Receive::ByValue, _) => (
+                ident.clone(),
+                quote! { #crosses::receive_param(#ident) },
+                quote! { #ident },
+                None,
+            ),
+            (Receive::ByRef, Retention::Borrowed) => (
+                held.clone(),
+                quote! { #crosses::hold(#ident) },
+                quote! { #crosses::borrow(&#held) },
+                None,
+            ),
+            (Receive::ByMutRef, Retention::Borrowed) => (
+                held.clone(),
+                quote! { #crosses::hold(#ident) },
+                quote! { #crosses::borrow_mut(&mut #held) },
+                Some(quote! { unsafe { #crosses::write_back(#held, #ident) }; }),
+            ),
+            (Receive::ByRef, Retention::Retained) => (
+                held.clone(),
+                quote! { #crosses::retain(#ident) },
+                quote! { #crosses::borrow_retained(&#held) },
+                None,
+            ),
+            (Receive::ByMutRef, Retention::Retained) => (
+                held.clone(),
+                quote! { #crosses::retain(#ident) },
+                quote! { #crosses::borrow_retained(&mut #held) },
+                None,
+            ),
+        };
+        let mutable = matches!(receive, Receive::ByMutRef).then(|| quote! { mut });
+        let value =
+            TypeCrossing::received_or(quote! { #stored }, quote! { stringify!(#ident) }, rejection);
         Self {
-            param,
-            source,
-            failure,
-            expansion,
-            capture: Capture::Borrowed,
+            ffi_parameters: vec![quote! { #ident: #slot }],
+            ffi_types: vec![slot],
+            received: vec![quote! { let #stored = unsafe { #acquired }; }],
+            checked: vec![quote! { let #mutable #stored = #value; }],
+            writebacks: writeback.into_iter().collect(),
+            arguments: vec![argument],
+            ..Self::default()
         }
     }
 
-    pub fn with_capture(mut self, capture: Capture) -> Self {
-        self.capture = capture;
-        self
-    }
-}
-
-pub struct Tokens {
-    items: Vec<TokenStream>,
-    ffi_parameters: Vec<TokenStream>,
-    ffi_parameter_types: Vec<TokenStream>,
-    owned_values: Vec<TokenStream>,
-    conversions: Vec<TokenStream>,
-    writebacks: Vec<TokenStream>,
-    argument: TokenStream,
-}
-
-impl Tokens {
-    pub fn items(&self) -> &[TokenStream] {
-        &self.items
-    }
-
-    pub fn ffi_parameters(&self) -> &[TokenStream] {
-        &self.ffi_parameters
-    }
-
-    pub fn ffi_parameter_types(&self) -> &[TokenStream] {
-        &self.ffi_parameter_types
-    }
-
-    pub fn conversions(&self) -> &[TokenStream] {
-        &self.conversions
-    }
-
-    pub fn owned_values(&self) -> &[TokenStream] {
-        &self.owned_values
-    }
-
-    pub fn writebacks(&self) -> &[TokenStream] {
-        &self.writebacks
-    }
-
-    pub fn argument(&self) -> &TokenStream {
-        &self.argument
-    }
-}
-
-impl<'expansion, 'lowered> Input<'expansion, 'lowered, Native> {
-    pub fn render(self) -> Result<Tokens, Error> {
-        let ident = self.source.ident()?;
-        match self.param.payload() {
-            IncomingParam::Value(ParamPlan::Direct { ty, receive }) => direct::Input::new(
-                ty,
-                *receive,
-                self.source.written_type()?,
-                ident,
-                self.failure,
-            )
-            .native(),
-            IncomingParam::Value(ParamPlan::Encoded {
-                codec,
-                shape,
-                receive,
-                ty,
+    fn value<S: ExportSurface>(
+        plan: &ParamPlan<S, IntoRust>,
+        ident: Ident,
+        source: rust_api::Parameter<'_>,
+        rejection: &TokenStream,
+        retention: Retention,
+    ) -> Result<Self, Error> {
+        let receive = match plan {
+            ParamPlan::Direct { receive, .. } | ParamPlan::DirectVec { receive, .. } => *receive,
+            ParamPlan::Encoded { codec, receive, .. } => {
+                encoded::require_runtime_wire(codec.root())?;
+                source.incoming_encoded_type().require_supported()?;
+                *receive
+            }
+            ParamPlan::ScalarOption { primitive } => {
+                source.scalar_option(*primitive)?;
+                Receive::ByValue
+            }
+            ParamPlan::Custom { representation, .. } => {
+                return Self::value(representation, ident, source, rejection, retention);
+            }
+            ParamPlan::Handle {
+                target: HandleTarget::Class(_),
+                presence: HandlePresence::Nullable,
+                receive: Receive::ByRef | Receive::ByMutRef,
                 ..
-            }) => {
-                let encoded_input = encoded::Input::new(
-                    codec,
-                    *shape,
-                    self.source.decode_target(*receive)?,
-                    ident,
-                    self.failure,
-                    self.expansion,
-                );
-                let encoded_input = match (receive, ty) {
-                    (Receive::ByMutRef, TypeRef::Bytes) => encoded_input.into_mutable_bytes(),
-                    (Receive::ByMutRef, _) => encoded_input.with_writeback(),
-                    _ => encoded_input,
-                };
-                encoded_input.render()
+            } => {
+                return Err(Error::UnsupportedExpansion(
+                    "nullable borrowed class handle",
+                ));
             }
-            IncomingParam::Value(ParamPlan::ScalarOption { primitive }) => {
-                self.source.scalar_option(*primitive)?;
-                scalar_option::Input::new(
-                    *primitive,
-                    self.source.written_type()?,
-                    ident,
-                    self.failure,
-                )
-                .native()
-            }
-            IncomingParam::Value(ParamPlan::DirectVec { element, receive }) => {
-                direct_vec::Input::new(
-                    element,
-                    *receive,
-                    self.source.direct_vec_element_type()?,
-                    ident,
-                    self.failure,
-                )
-                .render()
-            }
-            IncomingParam::Value(ParamPlan::Handle {
-                target,
+            ParamPlan::Handle {
+                target: HandleTarget::Class(_),
+                receive,
+                ..
+            } => *receive,
+            ParamPlan::Handle {
+                target: target @ HandleTarget::Callback(_),
                 carrier,
                 presence,
-                receive,
-            }) => handle::Input::new(
-                handle::Plan::new(target, *carrier, *presence, *receive),
-                self.source,
-                ident,
-                self.failure,
-                self.capture,
-            )
-            .render(),
-            IncomingParam::Closure(closure) => closure::Input::new(
-                closure,
-                self.source.closure(closure.presence())?,
-                ident,
-                self.failure,
-                self.expansion,
-            )
-            .render(),
-            IncomingParam::Value(_) => Err(Error::UnsupportedExpansion("unknown parameter plan")),
-        }
+                ..
+            } => {
+                return S::handle_param(handle::Input::new(
+                    handle::Plan::new(target, *carrier, *presence),
+                    source,
+                    ident,
+                    rejection.clone(),
+                ));
+            }
+            ParamPlan::Handle {
+                target: HandleTarget::Stream(_),
+                ..
+            } => return Err(Error::UnsupportedExpansion("stream handle parameter")),
+        };
+        let crossing = TypeCrossing::new(source.written_type()?);
+        Ok(Self::projected(
+            ident, &crossing, receive, retention, rejection,
+        ))
     }
 }
 
-impl<'expansion, 'lowered> Input<'expansion, 'lowered, Wasm32> {
-    pub fn render(self) -> Result<Tokens, Error> {
-        let ident = self.source.ident()?;
-        match self.param.payload() {
-            IncomingParam::Value(ParamPlan::Direct { ty, receive }) => direct::Input::new(
-                ty,
-                *receive,
-                self.source.written_type()?,
-                ident,
-                self.failure,
-            )
-            .wasm32(),
-            IncomingParam::Value(ParamPlan::Encoded {
-                codec,
-                shape,
-                receive,
-                ty,
-                ..
-            }) => {
-                let encoded_input = encoded::Input::new(
-                    codec,
-                    *shape,
-                    self.source.decode_target(*receive)?,
-                    ident,
-                    self.failure,
-                    self.expansion,
-                );
-                let encoded_input = match (receive, ty) {
-                    (Receive::ByMutRef, TypeRef::Bytes) => encoded_input.into_mutable_bytes(),
-                    (Receive::ByMutRef, _) => encoded_input.with_writeback(),
-                    _ => encoded_input,
-                };
-                encoded_input.render()
-            }
-            IncomingParam::Value(ParamPlan::ScalarOption { primitive }) => {
-                self.source.scalar_option(*primitive)?;
-                scalar_option::Input::new(
-                    *primitive,
-                    self.source.written_type()?,
-                    ident,
-                    self.failure,
-                )
-                .wasm32()
-            }
-            IncomingParam::Value(ParamPlan::DirectVec { element, receive }) => {
-                direct_vec::Input::new(
-                    element,
-                    *receive,
-                    self.source.direct_vec_element_type()?,
-                    ident,
-                    self.failure,
-                )
-                .render()
-            }
-            IncomingParam::Value(ParamPlan::Handle {
-                target,
-                carrier,
-                presence,
-                receive,
-            }) => handle::Input::new(
-                handle::Plan::new(target, *carrier, *presence, *receive),
-                self.source,
-                ident,
-                self.failure,
-                self.capture,
-            )
-            .render(),
-            IncomingParam::Closure(closure) => closure::Input::new(
-                closure,
-                self.source.closure(closure.presence())?,
-                ident,
-                self.failure,
-                self.expansion,
-            )
-            .render(),
-            IncomingParam::Value(_) => Err(Error::UnsupportedExpansion("unknown parameter plan")),
-        }
+impl Extend<Parameters> for Parameters {
+    fn extend<I: IntoIterator<Item = Parameters>>(&mut self, parameters: I) {
+        parameters.into_iter().for_each(|parameter| {
+            self.items.extend(parameter.items);
+            self.ffi_parameters.extend(parameter.ffi_parameters);
+            self.ffi_types.extend(parameter.ffi_types);
+            self.received.extend(parameter.received);
+            self.checked.extend(parameter.checked);
+            self.writebacks.extend(parameter.writebacks);
+            self.arguments.extend(parameter.arguments);
+        });
+    }
+}
+
+impl FromIterator<Parameters> for Parameters {
+    fn from_iter<I: IntoIterator<Item = Parameters>>(parameters: I) -> Self {
+        let mut merged = Self::default();
+        merged.extend(parameters);
+        merged
     }
 }

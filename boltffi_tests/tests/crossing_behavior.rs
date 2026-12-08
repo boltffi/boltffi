@@ -2,16 +2,19 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr;
 
-use boltffi::__private::{FfiBuf, FfiStatus, rustfuture::RustFuturePoll};
+use boltffi::__private::{
+    FfiBuf, FfiClosure, FfiFallible, FfiOption, FfiSpan, FfiSpanMut, FfiStatus, FfiWriteback,
+    rustfuture::RustFuturePoll,
+};
 use boltffi_core::wire::{WireDecode, WireEncode};
 use boltffi_tests::*;
 
-fn decode_buf<T: WireDecode>(buf: FfiBuf) -> T {
+fn decode_buf<T: WireDecode<Home>, Home>(buf: FfiBuf) -> T {
     let (value, _) = T::decode_from(unsafe { buf.as_byte_slice() }).unwrap();
     value
 }
 
-fn decode_direct_or_wire_vec<T: WireDecode + WireEncode>(buf: FfiBuf) -> Vec<T> {
+fn decode_direct_or_wire_vec<T: WireDecode<Home> + WireEncode<Home>, Home>(buf: FfiBuf) -> Vec<T> {
     if buf.align() == core::mem::align_of::<T>() {
         unsafe { buf.into_vec::<T>() }
     } else {
@@ -19,16 +22,25 @@ fn decode_direct_or_wire_vec<T: WireDecode + WireEncode>(buf: FfiBuf) -> Vec<T> 
     }
 }
 
-fn encode_buf<T: WireEncode>(value: &T) -> FfiBuf {
+fn encode_buf<T: WireEncode<Home>, Home>(value: &T) -> FfiBuf {
     FfiBuf::wire_encode(value)
 }
 
-fn with_encoded<T: WireEncode, R>(value: &T, call: impl FnOnce(*const u8, usize) -> R) -> R {
+fn with_encoded<T: WireEncode<Home>, R, Home>(
+    value: &T,
+    call: impl FnOnce(*const u8, usize) -> R,
+) -> R {
     let buf = encode_buf(value);
     call(buf.as_ptr(), buf.len())
 }
 
-fn with_encoded_pair<A: WireEncode, B: WireEncode, R>(
+fn with_encoded_pair<
+    A: WireEncode<FirstHome>,
+    B: WireEncode<SecondHome>,
+    R,
+    FirstHome,
+    SecondHome,
+>(
     first: &A,
     second: &B,
     call: impl FnOnce(*const u8, usize, *const u8, usize) -> R,
@@ -40,12 +52,11 @@ fn with_encoded_pair<A: WireEncode, B: WireEncode, R>(
     })
 }
 
-fn decode_result<T, E: WireDecode>(error: FfiBuf, value: T) -> Result<T, E> {
-    if error.is_empty() {
-        Ok(value)
-    } else {
-        Err(decode_buf(error))
-    }
+fn settle<T, E: WireDecode<Home>, Home>(fallible: FfiFallible<T>) -> Result<T, E> {
+    fallible
+        .settle()
+        .expect("the call accepts its arguments")
+        .map_err(decode_buf)
 }
 
 fn assert_ok(status: FfiStatus) {
@@ -101,7 +112,9 @@ mod primitives {
         );
         assert!(unsafe { boltffi_function_13boltffi_tests6toggle(false) });
         assert_eq!(unsafe { boltffi_function_13boltffi_tests8read_ref(42) }, 42);
-        assert_ok(unsafe { boltffi_function_13boltffi_tests13bump_in_place(9) });
+        let mut bumped = 9;
+        assert_ok(unsafe { boltffi_function_13boltffi_tests13bump_in_place(&mut bumped) });
+        assert_eq!(bumped, 10);
         boltffi_function_13boltffi_tests4noop();
     }
 }
@@ -114,27 +127,30 @@ mod bytes {
         let data = vec![1u8, 2, 3, 4];
         assert_eq!(
             with_encoded(&data, |ptr, len| unsafe {
-                boltffi_function_13boltffi_tests8byte_sum(ptr, len)
+                boltffi_function_13boltffi_tests8byte_sum(FfiSpan { ptr, len })
             }),
             10
         );
         assert_eq!(
             with_encoded(&data, |ptr, len| unsafe {
-                boltffi_function_13boltffi_tests17borrowed_byte_sum(ptr, len)
+                boltffi_function_13boltffi_tests17borrowed_byte_sum(FfiSpan { ptr, len })
             }),
             10
         );
         let echoed = with_encoded(&data, |ptr, len| unsafe {
-            boltffi_function_13boltffi_tests10echo_bytes(ptr, len)
+            boltffi_function_13boltffi_tests10echo_bytes(FfiSpan { ptr, len })
         });
-        assert_eq!(decode_buf::<Vec<u8>>(echoed), data);
+        assert_eq!(decode_buf::<Vec<u8>, _>(echoed), data);
     }
 
     #[test]
     fn mutable_byte_slice_writes_into_current_buffer() {
         let mut input = vec![0u8; 6];
         let written = unsafe {
-            boltffi_function_13boltffi_tests10fill_bytes(input.as_mut_ptr(), input.len())
+            boltffi_function_13boltffi_tests10fill_bytes(FfiSpanMut {
+                ptr: input.as_mut_ptr(),
+                len: input.len(),
+            })
         };
         assert_eq!(written, 6);
         assert_eq!(input, vec![1, 4, 7, 10, 13, 16]);
@@ -147,32 +163,36 @@ mod strings {
     #[test]
     fn string_value_ref_and_mut_crossings_use_wire_bytes() {
         let shouted = with_encoded(&"hello".to_string(), |ptr, len| unsafe {
-            boltffi_function_13boltffi_tests5shout(ptr, len)
+            boltffi_function_13boltffi_tests5shout(FfiSpan { ptr, len })
         });
-        assert_eq!(decode_buf::<String>(shouted), "HELLO");
+        assert_eq!(decode_buf::<String, _>(shouted), "HELLO");
 
         let borrowed_len = with_encoded(&"hello".to_string(), |ptr, len| unsafe {
-            boltffi_function_13boltffi_tests12borrowed_len(ptr, len)
+            boltffi_function_13boltffi_tests12borrowed_len(FfiSpan { ptr, len })
         });
         assert_eq!(borrowed_len, 5);
 
-        let mut out = FfiBuf::empty();
+        let mut writeback = FfiWriteback::default();
         with_encoded_pair(
             &"base".to_string(),
             &":suffix".to_string(),
             |text_ptr, text_len, suffix_ptr, suffix_len| {
+                writeback.input = FfiSpan {
+                    ptr: text_ptr,
+                    len: text_len,
+                };
                 assert_ok(unsafe {
                     boltffi_function_13boltffi_tests7rewrite(
-                        text_ptr as *mut u8,
-                        text_len,
-                        &mut out,
-                        suffix_ptr,
-                        suffix_len,
+                        &mut writeback,
+                        FfiSpan {
+                            ptr: suffix_ptr,
+                            len: suffix_len,
+                        },
                     )
                 });
             },
         );
-        assert_eq!(decode_buf::<String>(out), "base:suffix");
+        assert_eq!(decode_buf::<String, _>(writeback.output), "base:suffix");
     }
 }
 
@@ -212,33 +232,37 @@ mod records {
             status: FixtureStatus::Completed,
         };
         let description = with_encoded(&record, |ptr, len| unsafe {
-            boltffi_function_13boltffi_tests16describe_message(ptr, len)
+            boltffi_function_13boltffi_tests16describe_message(FfiSpan { ptr, len })
         });
-        assert_eq!(decode_buf::<String>(description), "old:2:3:Completed");
+        assert_eq!(decode_buf::<String, _>(description), "old:2:3:Completed");
 
         let label_len = with_encoded(&record, |ptr, len| unsafe {
-            boltffi_function_13boltffi_tests10peek_label(ptr, len)
+            boltffi_function_13boltffi_tests10peek_label(FfiSpan { ptr, len })
         });
         assert_eq!(label_len, 3);
 
-        let mut out = FfiBuf::empty();
+        let mut writeback = FfiWriteback::default();
         with_encoded_pair(
             &record,
             &"new".to_string(),
             |record_ptr, record_len, label_ptr, label_len| {
+                writeback.input = FfiSpan {
+                    ptr: record_ptr,
+                    len: record_len,
+                };
                 assert_ok(unsafe {
                     boltffi_function_13boltffi_tests7relabel(
-                        record_ptr as *mut u8,
-                        record_len,
-                        &mut out,
-                        label_ptr,
-                        label_len,
+                        &mut writeback,
+                        FfiSpan {
+                            ptr: label_ptr,
+                            len: label_len,
+                        },
                     )
                 });
             },
         );
         assert_eq!(
-            decode_buf::<FixtureMessageRecord>(out),
+            decode_buf::<FixtureMessageRecord, _>(writeback.output),
             FixtureMessageRecord {
                 label: "new".to_string(),
                 anchor: FixturePoint { x: 2.0, y: 3.0 },
@@ -250,10 +274,10 @@ mod records {
     #[test]
     fn encoded_record_constructor_returns_expected_record() {
         let message = with_encoded(&"made".to_string(), |ptr, len| unsafe {
-            boltffi_function_13boltffi_tests12make_message(ptr, len)
+            boltffi_function_13boltffi_tests12make_message(FfiSpan { ptr, len })
         });
         assert_eq!(
-            decode_buf::<FixtureMessageRecord>(message),
+            decode_buf::<FixtureMessageRecord, _>(message),
             FixtureMessageRecord {
                 label: "made".to_string(),
                 anchor: FixturePoint { x: 5.0, y: 8.0 },
@@ -281,36 +305,59 @@ mod enums_and_options {
             height: 4.0,
         };
         let area = with_encoded(&shape, |ptr, len| unsafe {
-            boltffi_function_13boltffi_tests4area(ptr, len)
+            boltffi_function_13boltffi_tests4area(FfiSpan { ptr, len })
         });
         assert_eq!(area, 12.0);
 
         let widened = with_encoded(&FixtureShape::Line(5.0), |ptr, len| unsafe {
-            boltffi_function_13boltffi_tests5widen(ptr, len, 2.0)
+            boltffi_function_13boltffi_tests5widen(FfiSpan { ptr, len }, 2.0)
         });
-        assert_eq!(decode_buf::<FixtureShape>(widened), FixtureShape::Line(7.0));
+        assert_eq!(
+            decode_buf::<FixtureShape, _>(widened),
+            FixtureShape::Line(7.0)
+        );
+    }
+
+    #[test]
+    fn an_optional_c_style_enum_crosses_encoded_on_native() {
+        let present = with_encoded(&Some(FixtureStatus::Active), |ptr, len| unsafe {
+            boltffi_function_13boltffi_tests12status_after(FfiSpan { ptr, len })
+        });
+        let absent = with_encoded(&None::<FixtureStatus>, |ptr, len| unsafe {
+            boltffi_function_13boltffi_tests12status_after(FfiSpan { ptr, len })
+        });
+
+        assert_eq!(
+            decode_buf::<Option<FixtureStatus>, _>(present),
+            Some(FixtureStatus::Completed)
+        );
+        assert_eq!(decode_buf::<Option<FixtureStatus>, _>(absent), None);
     }
 
     #[test]
     fn options_cover_scalar_encoded_and_direct_record_shapes() {
         assert_eq!(
-            decode_buf::<Option<i32>>(unsafe {
-                boltffi_function_13boltffi_tests19simple_maybe_double(4)
-            }),
+            unsafe { boltffi_function_13boltffi_tests19simple_maybe_double(4) }.into_option(),
             Some(8)
         );
-        let doubled = with_encoded(&Some(5), |ptr, len| unsafe {
-            boltffi_function_13boltffi_tests12maybe_double(ptr, len)
-        });
-        assert_eq!(decode_buf::<Option<i32>>(doubled), Some(10));
-
-        let scaled = with_encoded(&Some(4.0), |ptr, len| unsafe {
-            boltffi_function_13boltffi_tests11maybe_scale(ptr, len)
-        });
-        assert_eq!(decode_buf::<Option<f64>>(scaled), Some(6.0));
+        assert_eq!(
+            unsafe { boltffi_function_13boltffi_tests12maybe_double(FfiOption::some(5)) }
+                .into_option(),
+            Some(10)
+        );
+        assert_eq!(
+            unsafe { boltffi_function_13boltffi_tests12maybe_double(FfiOption::none()) }
+                .into_option(),
+            None
+        );
+        assert_eq!(
+            unsafe { boltffi_function_13boltffi_tests11maybe_scale(FfiOption::some(4.0)) }
+                .into_option(),
+            Some(6.0)
+        );
 
         assert_eq!(
-            decode_buf::<Option<FixturePoint>>(unsafe {
+            decode_buf::<Option<FixturePoint>, _>(unsafe {
                 boltffi_function_13boltffi_tests11maybe_point(true)
             }),
             Some(FixturePoint { x: 2.0, y: 3.0 })
@@ -323,15 +370,15 @@ mod enums_and_options {
             height: 6.0,
         };
         let direct = with_encoded(&Some(rect), |ptr, len| unsafe {
-            boltffi_function_13boltffi_tests15point_or_origin(ptr, len)
+            boltffi_function_13boltffi_tests15point_or_origin(FfiSpan { ptr, len })
         });
         assert_eq!(direct, rect);
 
         let label = with_encoded(&Some("tag".to_string()), |ptr, len| unsafe {
-            boltffi_function_13boltffi_tests11maybe_label(ptr, len)
+            boltffi_function_13boltffi_tests11maybe_label(FfiSpan { ptr, len })
         });
         assert_eq!(
-            decode_buf::<Option<String>>(label),
+            decode_buf::<Option<String>, _>(label),
             Some("tag:seen".to_string())
         );
     }
@@ -344,15 +391,14 @@ mod vectors_and_collections {
     fn direct_and_encoded_vectors_cross_correctly() {
         let values = [1u32, 2, 3, 4];
         assert_eq!(
-            unsafe { boltffi_function_13boltffi_tests7sum_u32(values.as_ptr(), values.len()) },
+            unsafe { boltffi_function_13boltffi_tests7sum_u32(FfiSpan::of(&values)) },
             10
         );
 
         let floats = [2.0f64, 4.0, 6.0];
-        let halved =
-            unsafe { boltffi_function_13boltffi_tests9halve_f64(floats.as_ptr(), floats.len()) };
+        let halved = unsafe { boltffi_function_13boltffi_tests9halve_f64(FfiSpan::of(&floats)) };
         assert_eq!(
-            decode_direct_or_wire_vec::<f64>(halved),
+            decode_direct_or_wire_vec::<f64, _>(halved),
             vec![1.0, 2.0, 3.0]
         );
 
@@ -370,12 +416,7 @@ mod vectors_and_collections {
                 height: 5.0,
             },
         ];
-        let bounds = unsafe {
-            boltffi_function_13boltffi_tests12bounding_box(
-                rects.as_ptr().cast::<u8>(),
-                core::mem::size_of_val(&rects),
-            )
-        };
+        let bounds = unsafe { boltffi_function_13boltffi_tests12bounding_box(FfiSpan::of(&rects)) };
         assert_eq!(
             bounds,
             FixtureRect {
@@ -387,21 +428,21 @@ mod vectors_and_collections {
         );
 
         let joined = with_encoded(&vec!["a".to_string(), "b".to_string()], |ptr, len| unsafe {
-            boltffi_function_13boltffi_tests11join_labels(ptr, len)
+            boltffi_function_13boltffi_tests11join_labels(FfiSpan { ptr, len })
         });
-        assert_eq!(decode_buf::<String>(joined), "a|b");
+        assert_eq!(decode_buf::<String, _>(joined), "a|b");
 
         let split = with_encoded(&"a|b|c".to_string(), |ptr, len| unsafe {
-            boltffi_function_13boltffi_tests12split_labels(ptr, len)
+            boltffi_function_13boltffi_tests12split_labels(FfiSpan { ptr, len })
         });
         assert_eq!(
-            decode_buf::<Vec<String>>(split),
+            decode_buf::<Vec<String>, _>(split),
             vec!["a".to_string(), "b".to_string(), "c".to_string()]
         );
 
         let statuses = unsafe { boltffi_function_13boltffi_tests8statuses(4) };
         assert_eq!(
-            decode_direct_or_wire_vec::<i32>(statuses),
+            decode_direct_or_wire_vec::<i32, _>(statuses),
             vec![
                 FixtureStatus::Pending as i32,
                 FixtureStatus::Active as i32,
@@ -415,53 +456,95 @@ mod vectors_and_collections {
     fn maps_tuples_and_nested_options_cross_through_wire() {
         let labels = HashMap::from([("one".to_string(), 1), ("two".to_string(), 2)]);
         let total = with_encoded(&labels, |ptr, len| unsafe {
-            boltffi_function_13boltffi_tests5tally(ptr, len)
+            boltffi_function_13boltffi_tests5tally(FfiSpan { ptr, len })
         });
         assert_eq!(total, 3);
 
         let inverted = with_encoded(&labels, |ptr, len| unsafe {
-            boltffi_function_13boltffi_tests6invert(ptr, len)
+            boltffi_function_13boltffi_tests6invert(FfiSpan { ptr, len })
         });
         assert_eq!(
-            decode_buf::<HashMap<String, i32>>(inverted),
+            decode_buf::<HashMap<String, i32>, _>(inverted),
             HashMap::from([("eno".to_string(), -1), ("owt".to_string(), -2)])
         );
 
         let pair = with_encoded(&"label".to_string(), |ptr, len| unsafe {
-            boltffi_function_13boltffi_tests7pair_up(7, ptr, len)
+            boltffi_function_13boltffi_tests7pair_up(7, FfiSpan { ptr, len })
         });
         assert_eq!(
-            decode_buf::<(i32, String)>(pair),
+            decode_buf::<(i32, String), _>(pair),
             (14, "label:7".to_string())
         );
 
         let nested = vec![Some("ab".to_string()), None, Some("cde".to_string())];
         let length = with_encoded(&nested, |ptr, len| unsafe {
-            boltffi_function_13boltffi_tests4deep(ptr, len)
+            boltffi_function_13boltffi_tests4deep(FfiSpan { ptr, len })
         });
         assert_eq!(length, 5);
     }
 }
 
 mod custom_types {
+    use boltffi::__private::take_last_error;
+
     use super::*;
 
     #[test]
-    fn custom_type_values_options_and_vectors_use_the_declared_repr() {
-        let shifted = with_encoded(&1000_i64, |ptr, len| unsafe {
-            boltffi_function_13boltffi_tests13shift_instant(ptr, len, 250)
-        });
-        assert_eq!(decode_buf::<i64>(shifted), 1250);
+    fn a_custom_over_a_number_crosses_in_the_number_slot() {
+        let shifted = unsafe { boltffi_function_13boltffi_tests13shift_instant(1000, 250) };
 
+        assert_eq!(shifted, 1250);
+    }
+
+    #[test]
+    fn a_number_the_custom_refuses_is_rejected_and_reported() {
+        take_last_error();
+
+        let shifted = unsafe { boltffi_function_13boltffi_tests13shift_instant(-1, 250) };
+
+        assert_eq!(shifted, 0);
+        let reported = take_last_error().expect("the refused number is reported");
+        assert!(reported.starts_with("when: custom conversion failed"));
+    }
+
+    #[test]
+    fn a_borrowed_custom_crosses_as_its_encoding() {
+        let millis = with_encoded(&1000_i64, |ptr, len| unsafe {
+            boltffi_function_13boltffi_tests14instant_millis(FfiSpan { ptr, len })
+        });
+
+        assert_eq!(millis, 1000);
+    }
+
+    #[test]
+    fn a_mutably_borrowed_custom_is_written_back_as_its_encoding() {
+        let mut writeback = FfiWriteback::default();
+        with_encoded(&1000_i64, |ptr, len| {
+            writeback.input = FfiSpan { ptr, len };
+            assert_ok(unsafe {
+                boltffi_function_13boltffi_tests15advance_instant(&mut writeback, 250)
+            });
+        });
+
+        assert_eq!(decode_buf::<i64, _>(writeback.output), 1250);
+    }
+
+    #[test]
+    fn optional_and_vector_customs_carry_their_representation_encoded() {
         assert_eq!(
-            decode_buf::<Option<i64>>(unsafe {
+            decode_buf::<Option<i64>, _>(unsafe {
                 boltffi_function_13boltffi_tests13maybe_instant(true)
             }),
             Some(1234)
         );
-
         assert_eq!(
-            decode_buf::<Vec<i64>>(unsafe { boltffi_function_13boltffi_tests8instants(3) }),
+            decode_buf::<Option<i64>, _>(unsafe {
+                boltffi_function_13boltffi_tests13maybe_instant(false)
+            }),
+            None
+        );
+        assert_eq!(
+            decode_buf::<Vec<i64>, _>(unsafe { boltffi_function_13boltffi_tests8instants(3) }),
             vec![0, 1000, 2000]
         );
     }
@@ -488,7 +571,7 @@ mod asynchronous {
     #[test]
     fn async_encoded_completion_returns_value() {
         let future = with_encoded(&"Ali".to_string(), |ptr, len| unsafe {
-            boltffi_function_13boltffi_tests11async_greet(ptr, len)
+            boltffi_function_13boltffi_tests11async_greet(FfiSpan { ptr, len })
         });
         unsafe { boltffi_async_function_13boltffi_tests11async_greet_poll(future, 0, noop) };
         let mut status = FfiStatus::OK;
@@ -496,7 +579,7 @@ mod asynchronous {
             boltffi_async_function_13boltffi_tests11async_greet_complete(future, &mut status)
         };
         assert_ok(status);
-        assert_eq!(decode_buf::<String>(value), "hello Ali");
+        assert_eq!(decode_buf::<String, _>(value), "hello Ali");
         unsafe { boltffi_async_function_13boltffi_tests11async_greet_free(future) };
     }
 
@@ -539,9 +622,9 @@ mod closures {
         value + 3
     }
 
-    unsafe extern "C" fn uppercase(_: *mut c_void, ptr: *const u8, len: usize) -> FfiBuf {
-        let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
-        let text = decode_buf::<String>(FfiBuf::from_vec(bytes.to_vec()));
+    unsafe extern "C" fn uppercase(_: *mut c_void, label: FfiSpan) -> FfiBuf {
+        let bytes = unsafe { label.as_slice() };
+        let text = decode_buf::<String, _>(FfiBuf::from_vec(bytes.to_vec()));
         FfiBuf::wire_encode(&text.to_uppercase())
     }
 
@@ -549,54 +632,72 @@ mod closures {
 
     #[test]
     fn closure_parameters_call_back_into_foreign_functions() {
+        let add_three = || FfiClosure::new(add_three as _, ptr::null_mut(), release);
         assert_eq!(
-            unsafe {
-                boltffi_function_13boltffi_tests5apply(add_three, ptr::null_mut(), release, 10)
-            },
+            unsafe { boltffi_function_13boltffi_tests5apply(add_three(), 10) },
             23
         );
         assert_eq!(
-            unsafe {
-                boltffi_function_13boltffi_tests11apply_boxed(
-                    add_three,
-                    ptr::null_mut(),
-                    release,
-                    10,
-                )
-            },
+            unsafe { boltffi_function_13boltffi_tests11apply_boxed(add_three(), 10) },
             26
         );
         assert_eq!(
             unsafe {
                 boltffi_function_13boltffi_tests14apply_optional(
-                    Some(add_three),
-                    ptr::null_mut(),
-                    Some(release),
+                    FfiClosure::present(add_three()),
                     10,
                 )
             },
             13
         );
         assert_eq!(
-            unsafe {
-                boltffi_function_13boltffi_tests14apply_optional(None, ptr::null_mut(), None, 10)
-            },
+            unsafe { boltffi_function_13boltffi_tests14apply_optional(FfiClosure::absent(), 10) },
             10
         );
+    }
+
+    #[test]
+    fn returned_closures_cross_as_one_value_the_caller_releases() {
+        let (call, owner) = unsafe { boltffi_function_13boltffi_tests10make_adder(5) }
+            .into_present()
+            .expect("a returned closure is present")
+            .into_owned();
+        assert_eq!(unsafe { call(owner.context(), 7) }, 12);
+
+        let (call, owner) = unsafe { boltffi_function_13boltffi_tests16make_boxed_adder(6) }
+            .into_present()
+            .expect("a returned boxed closure is present")
+            .into_owned();
+        assert_eq!(unsafe { call(owner.context(), 8) }, 14);
+    }
+
+    #[test]
+    fn fallible_returned_closures_cross_inside_one_outcome() {
+        let adder = settle::<_, String, _>(unsafe {
+            boltffi_function_13boltffi_tests14try_make_adder(false)
+        })
+        .expect("the adder is available");
+        let (call, owner) = adder
+            .into_present()
+            .expect("a successful closure is present")
+            .into_owned();
+        assert_eq!(unsafe { call(owner.context(), 4) }, 5);
+
+        let failure = settle::<_, String, _>(unsafe {
+            boltffi_function_13boltffi_tests14try_make_adder(true)
+        });
+        assert_eq!(failure.err().as_deref(), Some("adder unavailable"));
     }
 
     #[test]
     fn encoded_closure_parameters_move_wire_values_both_directions() {
         let result = with_encoded(&"hello".to_string(), |ptr, len| unsafe {
             boltffi_function_13boltffi_tests9map_label(
-                uppercase,
-                ptr::null_mut(),
-                release,
-                ptr,
-                len,
+                FfiClosure::new(uppercase as _, ptr::null_mut(), release),
+                FfiSpan { ptr, len },
             )
         });
-        assert_eq!(decode_buf::<String>(result), "HELLO:IN");
+        assert_eq!(decode_buf::<String, _>(result), "HELLO:IN");
     }
 }
 
@@ -607,13 +708,13 @@ mod results {
 
     #[test]
     fn thiserror_record_errors_cross_the_ffi_boundary() {
-        let mut value = 0;
-        let success = unsafe { boltffi_function_13boltffi_tests11try_service(false, &mut value) };
-        assert!(success.is_empty());
-        assert_eq!(value, 42);
+        let success = unsafe { boltffi_function_13boltffi_tests11try_service(false) };
+        assert_eq!(settle::<_, FixtureServiceError, _>(success).ok(), Some(42));
 
-        let failure = unsafe { boltffi_function_13boltffi_tests11try_service(true, &mut value) };
-        let error = decode_buf::<FixtureServiceError>(failure);
+        let failure = unsafe { boltffi_function_13boltffi_tests11try_service(true) };
+        let Err(error) = settle::<_, FixtureServiceError, _>(failure) else {
+            panic!("a failing service returns its error");
+        };
         let rust_error: &dyn Error = &error;
 
         assert_eq!(error.message, "unavailable");
@@ -621,16 +722,13 @@ mod results {
     }
 
     #[test]
-    fn fallible_direct_and_encoded_success_values_use_out_pointers() {
-        let mut divided = 0;
-        let divide_error =
-            unsafe { boltffi_function_13boltffi_tests10try_divide(12, 3, &mut divided) };
-        assert_eq!(decode_result::<_, String>(divide_error, divided), Ok(4));
+    fn fallible_direct_and_encoded_success_values_share_the_result_slot() {
+        let divided = unsafe { boltffi_function_13boltffi_tests10try_divide(12, 3) };
+        assert_eq!(settle::<_, String, _>(divided), Ok(4));
 
-        let mut rect = FixtureRect::default();
-        let rect_error = unsafe { boltffi_function_13boltffi_tests8try_rect(false, &mut rect) };
+        let rect = unsafe { boltffi_function_13boltffi_tests8try_rect(false) };
         assert_eq!(
-            decode_result::<_, String>(rect_error, rect),
+            settle::<_, String, _>(rect),
             Ok(FixtureRect {
                 x: 1.0,
                 y: 2.0,
@@ -639,11 +737,9 @@ mod results {
             })
         );
 
-        let mut message = FfiBuf::empty();
-        let message_error =
-            unsafe { boltffi_function_13boltffi_tests11try_message(false, &mut message) };
+        let message = unsafe { boltffi_function_13boltffi_tests11try_message(false) };
         assert_eq!(
-            decode_result::<_, String>(message_error, decode_buf::<FixtureMessageRecord>(message)),
+            settle::<_, String, _>(message).map(decode_buf::<FixtureMessageRecord, _>),
             Ok(FixtureMessageRecord {
                 label: "ok".to_string(),
                 anchor: FixturePoint { x: 1.0, y: 1.5 },
@@ -654,27 +750,21 @@ mod results {
 
     #[test]
     fn fallible_errors_return_encoded_error_buffers() {
-        let mut direct = 0;
-        let divide_error =
-            unsafe { boltffi_function_13boltffi_tests10try_divide(12, 0, &mut direct) };
+        let divided = unsafe { boltffi_function_13boltffi_tests10try_divide(12, 0) };
         assert_eq!(
-            decode_result::<_, String>(divide_error, direct),
+            settle::<_, String, _>(divided),
             Err("divide by zero".to_string())
         );
 
-        let mut status_value = 0;
-        let status_error =
-            unsafe { boltffi_function_13boltffi_tests14try_status_err(-1, &mut status_value) };
+        let status = unsafe { boltffi_function_13boltffi_tests14try_status_err(-1) };
         assert_eq!(
-            decode_result::<_, FixtureStatus>(status_error, status_value),
+            settle::<_, FixtureStatus, _>(status),
             Err(FixtureStatus::Failed)
         );
 
-        let mut shape_value = 0;
-        let shape_error =
-            unsafe { boltffi_function_13boltffi_tests13try_shape_err(-5, &mut shape_value) };
+        let shape = unsafe { boltffi_function_13boltffi_tests13try_shape_err(-5) };
         assert_eq!(
-            decode_result::<_, FixtureShape>(shape_error, shape_value),
+            settle::<_, FixtureShape, _>(shape),
             Err(FixtureShape::Line(5.0))
         );
     }

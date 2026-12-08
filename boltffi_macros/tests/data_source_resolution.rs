@@ -21,6 +21,7 @@ fn external_module_data_resolves_imported_types_across_feature_sets() {
             .arg("--manifest-path")
             .arg(&fixture)
             .env("CARGO_TARGET_DIR", &target)
+            .env("CARGO_BUILD_BUILD_DIR", &target)
             .output()
             .expect("fixture cargo check starts");
 

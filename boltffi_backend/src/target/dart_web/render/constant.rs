@@ -24,7 +24,6 @@ impl Constant {
                 format!("const {dart_type} {name} = {literal};\n\n")
             }
             ConstantValueDecl::Accessor { .. } => return Err(unsupported("accessor constant")),
-            _ => return Err(unsupported("constant value shape")),
         };
         Ok(Self { source })
     }

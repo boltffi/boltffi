@@ -98,7 +98,6 @@ impl Constant {
                     name, symbol, callable, host, bridge, context,
                 )?)),
             }),
-            _ => Err(KotlinHost::unsupported("unknown constant value")),
         }
     }
 

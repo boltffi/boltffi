@@ -98,7 +98,6 @@ impl<'context> Sizer<'context> {
                 Identifier::known("size"),
                 [self.value(value)?].into_iter().collect::<ArgumentList>(),
             ))),
-            _ => Self::unsupported("unknown enum declaration"),
         }
     }
 }

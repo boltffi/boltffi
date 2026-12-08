@@ -26,7 +26,6 @@ impl Primitive {
             native::HandleCarrier::U64
             | native::HandleCarrier::USize
             | native::HandleCarrier::CallbackHandle => Ok(Self::Long),
-            _ => Err(Self::unsupported("Java class handle carrier")),
         }
     }
 
@@ -221,7 +220,6 @@ impl TryFrom<BindingPrimitive> for Primitive {
             | BindingPrimitive::USize => Ok(Self::Long),
             BindingPrimitive::F32 => Ok(Self::Float),
             BindingPrimitive::F64 => Ok(Self::Double),
-            _ => Err(Self::unsupported("primitive Java representation")),
         }
     }
 }

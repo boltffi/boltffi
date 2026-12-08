@@ -121,7 +121,6 @@ impl Enumeration {
                 Data::from_declaration(enumeration, bridge, native_owner, package, version, context)
                     .map(Self::Data)
             }
-            _ => Err(JavaHost::unsupported("unknown enum declaration")),
         }
     }
 
@@ -219,7 +218,6 @@ impl Enumeration {
             ))? {
             EnumDecl::CStyle(enumeration) => Primitive::try_from(enumeration.repr().primitive()),
             EnumDecl::Data(_) => Err(JavaHost::unsupported("data enum direct carrier")),
-            _ => Err(JavaHost::unsupported("unknown enum direct carrier")),
         }
     }
 
@@ -243,7 +241,6 @@ impl Enumeration {
             )),
             EnumDecl::Data(enumeration) => DataForm::classify(enumeration, version, context)?
                 .unit_variant_expression(enumeration, owner, variant_name, initialization, version),
-            _ => Err(JavaHost::unsupported("unknown enum variant value")),
         }
     }
 }
@@ -596,7 +593,6 @@ impl DataVariant {
                 .iter()
                 .map(|field| Field::from_enum_payload(field, version, context, package))
                 .collect::<Result<Vec<_>>>()?,
-            _ => return Err(JavaHost::unsupported("unknown data enum payload")),
         };
         let size = fields
             .iter()

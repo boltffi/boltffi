@@ -5,9 +5,14 @@ expression: "rendered_fixture(\"callback/callback_closure_return\")"
 ===== jni/demo.h =====
 <c abi support declarations>
 typedef struct {
+    uint32_t (*call)(void *, uint32_t);
+    void *context;
+    void (*release)(void *);
+} FfiClosure_U32ToU32;
+typedef struct {
     void (*free)(uint64_t);
     uint64_t (*clone)(uint64_t);
-    FfiStatus (*make_handler)(uint64_t, void *);
+    FfiClosure_U32ToU32 (*make_handler)(uint64_t);
 } ___ListenerVTable;
 void boltffi_register_callback_4demo8Listener(const ___ListenerVTable *vtable);
 BoltFFICallbackHandle boltffi_create_callback_4demo8Listener(uint64_t handle);
@@ -112,12 +117,12 @@ static uint64_t ___ListenerVTable_clone(uint64_t handle) {
     return (uint64_t)result;
 }
 
-static FfiStatus ___ListenerVTable_make_handler(uint64_t handle, void *return_out) {
+static FfiClosure_U32ToU32 ___ListenerVTable_make_handler(uint64_t handle) {
     JNIEnv *env = NULL;
     int attached = 0;
 
     if (!boltffi_jni_enter(&env, &attached)) {
-        return (FfiStatus){.code = 1};
+        return (FfiClosure_U32ToU32){0};
     }
 
     jlong __boltffi_return_handle = (*env)->CallStaticLongMethod(env, g____ListenerVTable_class, g____ListenerVTable_make_handler_method, (jlong)handle);
@@ -125,22 +130,11 @@ static FfiStatus ___ListenerVTable_make_handler(uint64_t handle, void *return_ou
         goto __boltffi_fail;
     }
 
-    if (return_out == NULL) {
-        boltffi_jni____closure__u32_to_u32_release((void *)(uintptr_t)__boltffi_return_handle);
-        goto __boltffi_fail;
-    }
-    typedef struct {
-        uint32_t (*invoke)(void *, uint32_t);
-        void *context;
-        void (*release)(void *);
-    } BoltFFIJniClosureReturnU32ToU32;
-    BoltFFIJniClosureReturnU32ToU32 __boltffi_return = {
-        .invoke = boltffi_jni____closure__u32_to_u32_call,
+    FfiClosure_U32ToU32 result = (FfiClosure_U32ToU32){
+        .call = boltffi_jni____closure__u32_to_u32_call,
         .context = (void *)(uintptr_t)__boltffi_return_handle,
         .release = boltffi_jni____closure__u32_to_u32_release,
     };
-    *((BoltFFIJniClosureReturnU32ToU32 *)return_out) = __boltffi_return;
-    FfiStatus result = (FfiStatus){.code = 0};
 
     boltffi_jni_exit(env, attached);
     return result;
@@ -149,7 +143,7 @@ __boltffi_fail:;
     boltffi_jni_clear_exception(env);
     boltffi_jni_exit(env, attached);
 
-    return (FfiStatus){.code = 1};
+    return (FfiClosure_U32ToU32){0};
 }
 
 static ___ListenerVTable g____ListenerVTable_vtable = {
@@ -227,7 +221,11 @@ JNIEXPORT void JNICALL JNI_OnUnload(JavaVM *vm, void *reserved) {
         if (boltffi_jni_native_class != NULL) {
             (*env)->DeleteGlobalRef(env, boltffi_jni_native_class);
         }
+        if (boltffi_jni_error_buffer_class != NULL) {
+            (*env)->DeleteGlobalRef(env, boltffi_jni_error_buffer_class);
+        }
     }
     boltffi_jni_vm = NULL;
     boltffi_jni_native_class = NULL;
+    boltffi_jni_error_buffer_class = NULL;
 }

@@ -72,11 +72,12 @@ describe("borrowed reads do not alias the payload", () => {
     writer.writeU8(2);
     writer.writeU8(3);
     writer.writeU8(4);
-    const packed = fake.pack(writer.getBytes());
-    const pointer = Number(packed & 0xffff_ffffn);
-    const length = Number(packed >> 32n);
+    const bytes = writer.getBytes();
+    const descriptor = fake.returned(bytes);
+    const pointer = new DataView(fake.memory.buffer).getUint32(descriptor, true);
+    const length = bytes.length;
 
-    const value = fake.module.readPackedBuffer(packed, (r) => r.readU8Array());
+    const value = fake.module.readBuffer(descriptor, (r) => r.readU8Array());
     fake.scribble(pointer, length);
 
     expect(Array.from(value)).toEqual([1, 2, 3, 4]);
@@ -98,19 +99,19 @@ describe("borrowed reads do not alias the payload", () => {
 describe("memory growth", () => {
   it("keeps reading the right bytes after wasm memory grows", () => {
     const fake = createFakeModule();
-    const write = (n: number): bigint => {
+    const write = (n: number): number => {
       const writer = new WireWriter();
       writer.writeU32(n);
-      return fake.pack(writer.getBytes());
+      return fake.returned(writer.getBytes());
     };
 
-    expect(fake.module.readPackedBuffer(write(11), (r) => r.readU32())).toBe(11);
+    expect(fake.module.readBuffer(write(11), (r) => r.readU32())).toBe(11);
 
     const before = fake.memory.buffer;
     fake.memory.grow(2);
     expect(fake.memory.buffer).not.toBe(before);
 
-    expect(fake.module.readPackedBuffer(write(22), (r) => r.readU32())).toBe(22);
+    expect(fake.module.readBuffer(write(22), (r) => r.readU32())).toBe(22);
   });
 
   it("detaches a reader that outlives its payload", () => {
@@ -119,7 +120,7 @@ describe("memory growth", () => {
     writer.writeU32(5);
     let escaped: WireReader | undefined;
 
-    fake.module.readPackedBuffer(fake.pack(writer.getBytes()), (r) => {
+    fake.module.readBuffer(fake.returned(writer.getBytes()), (r) => {
       escaped = r;
       return r.readU32();
     });

@@ -22,13 +22,11 @@ impl JvmMethodReturn {
             Self::Value { jni_type, .. } => Some(Expression::literal(jni_type.failure_value())),
             Self::Bytes { c_type }
             | Self::Record { c_type }
-            | Self::CallbackHandle { c_type, .. } => Some(Expression::cast(
+            | Self::Option { c_type, .. }
+            | Self::CallbackHandle { c_type, .. }
+            | Self::Closure { c_type } => Some(Expression::cast(
                 c_type.clone(),
                 Expression::literal(Literal::compound_zero()),
-            )),
-            Self::Closure { c_type } => Some(Expression::cast(
-                c_type.clone(),
-                Expression::literal(Literal::status_failure()),
             )),
         }
     }
@@ -38,7 +36,7 @@ impl JvmMethodReturn {
         match self {
             Self::Void { .. } => None,
             Self::Value { jni_type, .. } => Some(Expression::literal(jni_type.failure_value())),
-            Self::Bytes { .. } | Self::Record { .. } => {
+            Self::Bytes { .. } | Self::Record { .. } | Self::Option { .. } => {
                 Some(Expression::literal(Literal::null_pointer()))
             }
             Self::CallbackHandle { .. } | Self::Closure { .. } => {

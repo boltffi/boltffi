@@ -1,498 +1,539 @@
-use boltffi_binding::{ExecutionDecl, ExportedCallable, NativeSymbol, Receive, SourcePosition};
-use proc_macro2::TokenStream;
+use boltffi_ast::FunctionDef;
+use boltffi_binding::{
+    ExecutionDecl, ExportedCallable, ExportedMethodDecl, FunctionDecl, HandlePresence,
+    HandleTarget, IncomingParam, InitializerDecl, IntoRust, Native, NativeSymbol, ParamPlan,
+    Receive, SourcePosition, Wasm32,
+};
+use proc_macro2::{Span, TokenStream};
 use quote::quote;
+use syn::{Ident, Type, parse_quote};
 
 use crate::expansion::{
-    contract::Expansion,
+    contract::{DeclarationPair, Expansion},
     error::Error,
     rust_api,
-    wrapper::{self, names},
+    wrapper::{
+        async_call::AsyncSurface,
+        names,
+        param::{self, Parameters, Retention},
+        projection::TypeCrossing,
+        returns::{ReturnCrossing, ReturnSurface},
+    },
 };
 
-pub struct Export<'expansion, 'lowered, S: boltffi_binding::SurfaceLower> {
+pub trait ExportSurface: ReturnSurface + AsyncSurface {
+    fn call_scope() -> TokenStream;
+
+    fn handle_param(
+        input: param::handle::Input<'_, Self::HandleCarrier>,
+    ) -> Result<Parameters, Error>;
+
+    fn closure_param(input: param::closure::Input<'_, Self>) -> Result<Parameters, Error>;
+}
+
+pub struct Export<'expansion, 'lowered, S: ExportSurface> {
     symbol: &'lowered NativeSymbol,
     callable: &'lowered ExportedCallable<S>,
     source: rust_api::Callable<'lowered>,
-    rust_call: RustCall,
-    receiver: ReceiverTokens,
+    callee: Callee,
     visibility: TokenStream,
     expansion: &'expansion Expansion<'lowered, S>,
 }
 
-pub struct RustCall {
-    owner: syn::Ident,
-    target: RustCallTarget,
-}
-
-pub struct ReceiverTokens {
-    ffi_parameters: Vec<TokenStream>,
-    conversions: Vec<TokenStream>,
-    writebacks: Vec<TokenStream>,
-    requires_failure_return: bool,
-}
-
-enum RustCallTarget {
-    Constant(syn::Ident),
-    AssociatedConstant {
-        owner: TokenStream,
-        constant: syn::Ident,
+pub enum Callee {
+    Constant {
+        path: TokenStream,
+        name: Ident,
     },
-    Function(syn::Ident),
-    Associated {
-        owner: TokenStream,
-        method: syn::Ident,
+    Function {
+        path: TokenStream,
+        name: Ident,
     },
     Method {
-        receiver: syn::Ident,
-        method: syn::Ident,
-    },
-    ClassMethod {
-        class: TokenStream,
-        handle: syn::Ident,
-        receiver: ClassReceiverBinding,
-        receive: Receive,
-        method: syn::Ident,
+        owner: Box<Type>,
+        receiver: ReceiverCrossing,
+        name: Ident,
     },
 }
 
-pub enum ClassReceiverBinding {
-    Raw(TokenStream),
-    Retained(syn::Ident),
+#[derive(Clone, Copy)]
+pub enum ReceiverCrossing {
+    AsWritten,
+    Copied,
 }
 
-impl<'expansion, 'lowered> Export<'expansion, 'lowered, boltffi_binding::Native> {
+impl<'expansion, 'lowered, S: ExportSurface> Export<'expansion, 'lowered, S> {
     pub fn new(
         symbol: &'lowered NativeSymbol,
-        callable: &'lowered ExportedCallable<boltffi_binding::Native>,
+        callable: &'lowered ExportedCallable<S>,
         source: rust_api::Callable<'lowered>,
-        rust_call: RustCall,
-        receiver: ReceiverTokens,
+        callee: Callee,
         visibility: TokenStream,
-        expansion: &'expansion Expansion<'lowered, boltffi_binding::Native>,
+        expansion: &'expansion Expansion<'lowered, S>,
     ) -> Self {
         Self {
             symbol,
             callable,
             source,
-            rust_call,
-            receiver,
+            callee,
             visibility,
             expansion,
         }
     }
 
-    pub fn render(self) -> Result<TokenStream, Error> {
-        if matches!(self.callable.execution(), ExecutionDecl::Asynchronous(_)) {
-            return Err(Error::UnsupportedExpansion("async exported callable"));
-        }
-
-        let at_return = |error: Error| error.at(SourcePosition::Return);
-        let cfg = quote! { #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))] };
-        let failure = self.failure()?;
-        let wrapper_arguments =
-            wrapper::arguments::Input::new(self.callable, self.source, failure, self.expansion)
-                .render_sync()?;
-        let rust_call = self
-            .rust_call
-            .expression(wrapper_arguments.rust_arguments());
-        let has_ffi_parameters = !self.receiver.ffi_parameters.is_empty()
-            || !wrapper_arguments.ffi_parameters().is_empty();
-        let rust_invocation = wrapper::returns::RustInvocation::new(
-            self.rust_call.owner,
-            rust_call,
-            wrapper_arguments
-                .owned_values()
-                .iter()
-                .cloned()
-                .chain(self.receiver.conversions)
-                .chain(wrapper_arguments.conversions().iter().cloned())
-                .collect(),
-            wrapper_arguments
-                .writebacks()
-                .iter()
-                .cloned()
-                .chain(self.receiver.writebacks)
-                .collect(),
-            has_ffi_parameters,
-        );
-        let return_tokens = wrapper::returns::Input::new(
-            self.callable.returns(),
-            self.callable.error(),
-            self.source.returns(),
-            self.source.returns().written_type().map_err(at_return)?,
-            rust_invocation,
-            self.expansion,
-        )
-        .render()
-        .map_err(at_return)?;
-        let export_ident = names::Symbol::new(self.symbol).ident();
-        let ffi_parameters = self
-            .receiver
-            .ffi_parameters
-            .iter()
-            .chain(wrapper_arguments.ffi_parameters().iter())
-            .chain(return_tokens.ffi_parameters().iter())
-            .collect::<Vec<_>>();
-        let argument_items = wrapper_arguments.items();
-        let return_items = return_tokens.items();
-        let return_type = return_tokens.return_type();
-        let body = return_tokens.body();
-        let visibility = self.visibility;
-        let safety = (!ffi_parameters.is_empty()).then(|| quote! { unsafe });
-
-        Ok(quote! {
-            #(#argument_items)*
-            #(#return_items)*
-            #cfg
-            #[unsafe(no_mangle)]
-            #visibility #safety extern "C" fn #export_ident(#(#ffi_parameters),*) #return_type {
-                // Tracks isolate-blocked sync entries so foreign-thread Dart
-                // callback waits can fail fast instead of deadlocking. No-op
-                // when the `dart` feature is off (see boltffi::__dart_sync_ffi).
-                let _boltffi_dart_sync_ffi = ::boltffi::__dart_sync_ffi::SyncFfiScope::enter();
-                #body
-            }
-        })
-    }
-
-    fn failure(&self) -> Result<TokenStream, Error> {
-        match self
-            .callable
-            .params()
-            .iter()
-            .any(wrapper::param::native_requires_failure_return)
-            || self.receiver.requires_failure_return()
-        {
-            true => wrapper::returns::FailureInput::new(
-                self.callable.returns(),
-                self.callable.error(),
-                self.source.returns(),
-                self.expansion,
-            )
-            .render(),
-            false => Ok(TokenStream::new()),
-        }
-    }
-}
-
-impl<'expansion, 'lowered> Export<'expansion, 'lowered, boltffi_binding::Wasm32> {
-    pub fn new(
-        symbol: &'lowered NativeSymbol,
-        callable: &'lowered ExportedCallable<boltffi_binding::Wasm32>,
-        source: rust_api::Callable<'lowered>,
-        rust_call: RustCall,
-        receiver: ReceiverTokens,
-        visibility: TokenStream,
-        expansion: &'expansion Expansion<'lowered, boltffi_binding::Wasm32>,
-    ) -> Self {
-        Self {
-            symbol,
-            callable,
-            source,
-            rust_call,
-            receiver,
-            visibility,
+    pub fn function(
+        pair: DeclarationPair<'lowered, FunctionDef, FunctionDecl<S>>,
+        expansion: &'expansion Expansion<'lowered, S>,
+    ) -> Result<TokenStream, Error> {
+        let (source, function) = (pair.source(), pair.binding());
+        let name = names::source(
+            &source.name,
+            "source function name is not a Rust identifier",
+        )?;
+        Self::new(
+            function.symbol(),
+            function.callable(),
+            rust_api::Callable::function(source),
+            Callee::Function {
+                path: quote! { self::#name },
+                name,
+            },
+            rust_api::VisibilityTokens::new(&source.source.visibility).into_tokens()?,
             expansion,
-        }
+        )
+        .render()
+    }
+
+    pub fn associated(
+        owner: rust_api::CallableOwner<'lowered>,
+        rust_type: Type,
+        initializers: &'lowered [InitializerDecl<S>],
+        methods: &'lowered [ExportedMethodDecl<S, NativeSymbol>],
+        expansion: &'expansion Expansion<'lowered, S>,
+    ) -> Result<TokenStream, Error> {
+        let declarations = rust_api::MethodDeclarations::of(owner);
+        let receiver = match owner {
+            rust_api::CallableOwner::Class(_) => ReceiverCrossing::AsWritten,
+            rust_api::CallableOwner::Record(_) | rust_api::CallableOwner::Enum(_) => {
+                ReceiverCrossing::Copied
+            }
+        };
+        let initializers = initializers.iter().map(|initializer| {
+            if initializer.callable().receiver().is_some() {
+                return Err(Error::SourceSyntaxMismatch(
+                    "initializer binding unexpectedly has a receiver",
+                ));
+            }
+            Ok((
+                initializer.symbol(),
+                initializer.callable(),
+                declarations.resolve(initializer.name())?,
+            ))
+        });
+        let methods = methods.iter().map(|method| {
+            Ok((
+                method.target(),
+                method.callable(),
+                declarations.resolve(method.name())?,
+            ))
+        });
+        initializers
+            .chain(methods)
+            .map(|associated| {
+                let (symbol, callable, source) = associated?;
+                let name =
+                    names::source(&source.name, "source method name is not a Rust identifier")?;
+                let callee = match callable.receiver() {
+                    Some(_) => Callee::Method {
+                        owner: Box::new(rust_type.clone()),
+                        receiver,
+                        name,
+                    },
+                    None => Callee::Function {
+                        path: quote! { #rust_type::#name },
+                        name,
+                    },
+                };
+                Self::new(
+                    symbol,
+                    callable,
+                    rust_api::Callable::method(source, owner),
+                    callee,
+                    rust_api::VisibilityTokens::new(&source.source.visibility).into_tokens()?,
+                    expansion,
+                )
+                .render()
+                .map_err(|error| error.in_member(source.name.spelling()))
+            })
+            .collect()
     }
 
     pub fn render(self) -> Result<TokenStream, Error> {
-        if matches!(self.callable.execution(), ExecutionDecl::Asynchronous(_)) {
-            return Err(Error::UnsupportedExpansion("async exported callable"));
+        if self.callable.params().len() != self.source.parameter_count() {
+            return Err(Error::SourceSyntaxMismatch(
+                "source parameter count does not match binding parameter count",
+            ));
         }
-
-        let at_return = |error: Error| error.at(SourcePosition::Return);
-        let cfg = quote! { #[cfg(target_arch = "wasm32")] };
-        let failure = self.failure()?;
-        let wrapper_arguments =
-            wrapper::arguments::Input::new(self.callable, self.source, failure, self.expansion)
-                .render_sync()?;
-        let rust_call = self
-            .rust_call
-            .expression(wrapper_arguments.rust_arguments());
-        let has_ffi_parameters = !self.receiver.ffi_parameters.is_empty()
-            || !wrapper_arguments.ffi_parameters().is_empty();
-        let rust_invocation = wrapper::returns::RustInvocation::new(
-            self.rust_call.owner,
-            rust_call,
-            wrapper_arguments
-                .owned_values()
-                .iter()
-                .cloned()
-                .chain(self.receiver.conversions)
-                .chain(wrapper_arguments.conversions().iter().cloned())
-                .collect(),
-            wrapper_arguments
-                .writebacks()
-                .iter()
-                .cloned()
-                .chain(self.receiver.writebacks)
-                .collect(),
-            has_ffi_parameters,
-        );
-        let return_tokens = wrapper::returns::Input::new(
+        let returned = ReturnCrossing::new(
             self.callable.returns(),
             self.callable.error(),
             self.source.returns(),
-            self.source.returns().written_type().map_err(at_return)?,
-            rust_invocation,
+            self.callee.name(),
             self.expansion,
         )
-        .render()
-        .map_err(at_return)?;
-        let export_ident = names::Symbol::new(self.symbol).ident();
-        let ffi_parameters = self
-            .receiver
-            .ffi_parameters
-            .iter()
-            .chain(wrapper_arguments.ffi_parameters().iter())
-            .chain(return_tokens.ffi_parameters().iter())
-            .collect::<Vec<_>>();
-        let argument_items = wrapper_arguments.items();
-        let return_items = return_tokens.items();
-        let return_type = return_tokens.return_type();
-        let body = return_tokens.body();
-        let visibility = self.visibility;
-        let safety = (!ffi_parameters.is_empty()).then(|| quote! { unsafe });
+        .map_err(|error| error.at(SourcePosition::Return))?;
+        match self.callable.execution() {
+            ExecutionDecl::Synchronous(_) => self.synchronous(returned),
+            ExecutionDecl::Asynchronous(_) => self.asynchronous(returned),
+        }
+    }
 
-        Ok(quote! {
-            #(#argument_items)*
-            #(#return_items)*
-            #cfg
-            #[unsafe(no_mangle)]
-            #visibility #safety extern "C" fn #export_ident(#(#ffi_parameters),*) #return_type {
-                #body
+    fn synchronous(self, returned: Option<ReturnCrossing>) -> Result<TokenStream, Error> {
+        let rejection = match &returned {
+            Some(returned) => {
+                let rejected = returned.rejected();
+                quote! { return #rejected; }
             }
-        })
-    }
-
-    fn failure(&self) -> Result<TokenStream, Error> {
-        match self
-            .callable
-            .params()
-            .iter()
-            .any(wrapper::param::wasm32_requires_failure_return)
-            || self.receiver.requires_failure_return()
-        {
-            true => wrapper::returns::FailureInput::new(
-                self.callable.returns(),
-                self.callable.error(),
-                self.source.returns(),
-                self.expansion,
-            )
-            .render(),
-            false => Ok(TokenStream::new()),
-        }
-    }
-}
-
-impl RustCall {
-    pub fn constant(constant: syn::Ident) -> Self {
-        Self {
-            owner: constant.clone(),
-            target: RustCallTarget::Constant(constant),
-        }
-    }
-
-    pub fn associated_constant(owner: TokenStream, constant: syn::Ident) -> Self {
-        Self {
-            owner: constant.clone(),
-            target: RustCallTarget::AssociatedConstant { owner, constant },
-        }
-    }
-
-    pub fn function(function: syn::Ident) -> Self {
-        Self {
-            owner: function.clone(),
-            target: RustCallTarget::Function(function),
-        }
-    }
-
-    pub fn associated(owner: TokenStream, method: syn::Ident) -> Self {
-        Self {
-            owner: method.clone(),
-            target: RustCallTarget::Associated { owner, method },
-        }
-    }
-
-    pub fn method(receiver: syn::Ident, method: syn::Ident) -> Self {
-        Self {
-            owner: method.clone(),
-            target: RustCallTarget::Method { receiver, method },
-        }
-    }
-
-    pub fn class_method(
-        class: TokenStream,
-        handle: syn::Ident,
-        receiver: ClassReceiverBinding,
-        receive: Receive,
-        method: syn::Ident,
-    ) -> Result<Self, Error> {
-        match receive {
-            Receive::ByRef | Receive::ByMutRef => Ok(Self {
-                owner: method.clone(),
-                target: RustCallTarget::ClassMethod {
-                    class,
-                    handle,
-                    receiver,
-                    receive,
-                    method,
-                },
-            }),
-            Receive::ByValue => Err(Error::UnsupportedExpansion("owned class receiver")),
-            _ => Err(Error::UnsupportedExpansion("unknown class receiver mode")),
-        }
-    }
-
-    pub fn expression(&self, arguments: &[TokenStream]) -> TokenStream {
-        match &self.target {
-            RustCallTarget::Constant(constant) => {
-                debug_assert!(arguments.is_empty());
-                quote! { #constant }
-            }
-            RustCallTarget::AssociatedConstant { owner, constant } => {
-                debug_assert!(arguments.is_empty());
-                quote! { #owner::#constant }
-            }
-            RustCallTarget::Function(function) => quote! { self::#function(#(#arguments),*) },
-            RustCallTarget::Associated { owner, method } => {
-                quote! { #owner::#method(#(#arguments),*) }
-            }
-            RustCallTarget::Method { receiver, method } => {
-                quote! { #receiver.#method(#(#arguments),*) }
-            }
-            RustCallTarget::ClassMethod {
-                class,
-                handle,
-                receiver,
-                receive,
-                method,
-            } => {
-                Self::class_method_expression(*receive, class, handle, receiver, method, arguments)
-            }
-        }
-    }
-
-    pub fn awaited_expression(&self, arguments: &[TokenStream]) -> TokenStream {
-        match &self.target {
-            RustCallTarget::ClassMethod {
-                class,
-                handle,
-                receiver,
-                receive,
-                method,
-            } => Self::class_method_awaited_expression(
-                *receive, class, handle, receiver, method, arguments,
-            ),
-            _ => {
-                let expression = self.expression(arguments);
-                quote! { #expression.await }
-            }
-        }
-    }
-
-    pub fn owner(&self) -> &syn::Ident {
-        &self.owner
-    }
-
-    fn class_method_expression(
-        receive: Receive,
-        class: &TokenStream,
-        handle: &syn::Ident,
-        receiver: &ClassReceiverBinding,
-        method: &syn::Ident,
-        arguments: &[TokenStream],
-    ) -> TokenStream {
-        let receiver = receiver.access(receive, class, handle);
-        quote! {
-            {
-                #receiver
-                #handle.#method(#(#arguments),*)
-            }
-        }
-    }
-
-    fn class_method_awaited_expression(
-        receive: Receive,
-        class: &TokenStream,
-        handle: &syn::Ident,
-        receiver: &ClassReceiverBinding,
-        method: &syn::Ident,
-        arguments: &[TokenStream],
-    ) -> TokenStream {
-        let receiver = receiver.access(receive, class, handle);
-        quote! {
-            {
-                #receiver
-                #handle.#method(#(#arguments),*).await
-            }
-        }
-    }
-}
-
-impl ClassReceiverBinding {
-    fn access(&self, receive: Receive, class: &TokenStream, receiver: &syn::Ident) -> TokenStream {
-        match (self, receive) {
-            (Self::Raw(handle), Receive::ByRef) => quote! {
-                let #receiver: &#class = unsafe {
-                    #handle::shared(#receiver as usize as *mut #handle)
-                };
-            },
-            (Self::Raw(handle), Receive::ByMutRef) => quote! {
-                let #receiver: &mut #class = unsafe {
-                    #handle::mutable(#receiver as usize as *mut #handle)
-                };
-            },
-            (Self::Retained(handle), Receive::ByRef) => quote! {
-                let #receiver: &#class = #handle.shared();
-            },
-            (Self::Retained(handle), Receive::ByMutRef) => quote! {
-                let mut #handle = #handle;
-                let #receiver: &mut #class = #handle.mutable();
-            },
-            _ => unreachable!("class receiver mode is validated before RustCall construction"),
-        }
-    }
-}
-
-impl ReceiverTokens {
-    pub fn none() -> Self {
-        Self {
-            ffi_parameters: Vec::new(),
-            conversions: Vec::new(),
-            writebacks: Vec::new(),
-            requires_failure_return: false,
-        }
-    }
-
-    pub fn new(
-        ffi_parameters: Vec<TokenStream>,
-        conversions: Vec<TokenStream>,
-        writebacks: Vec<TokenStream>,
-        requires_failure_return: bool,
-    ) -> Self {
-        Self {
+            None => quote! { return ::boltffi::__private::FfiStatus::INVALID_ARG; },
+        };
+        let Parameters {
+            items,
             ffi_parameters,
-            conversions,
+            received,
+            checked,
             writebacks,
-            requires_failure_return,
+            arguments,
+            ..
+        } = self.parameters(Retention::Borrowed, &rejection)?;
+        let invocation = self.callee.invocation(&arguments)?;
+        let (return_type, call_and_hand_back) = match (&returned, ffi_parameters.is_empty()) {
+            (Some(returned), _) => {
+                let slot = returned.slot();
+                let bound = returned.bind(&invocation);
+                let sent = returned.sent();
+                (
+                    quote! { -> #slot },
+                    quote! {
+                        #bound
+                        #(#writebacks)*
+                        #sent
+                    },
+                )
+            }
+            (None, false) => (
+                quote! { -> ::boltffi::__private::FfiStatus },
+                quote! {
+                    #invocation;
+                    #(#writebacks)*
+                    ::boltffi::__private::FfiStatus::OK
+                },
+            ),
+            (None, true) => (TokenStream::new(), quote! { #invocation; }),
+        };
+        let items = items
+            .iter()
+            .chain(returned.iter().flat_map(ReturnCrossing::items));
+        let export_ident = names::symbol(self.symbol);
+        let visibility = self.visibility;
+        let safety = (!ffi_parameters.is_empty()).then(|| quote! { unsafe });
+        let scope = S::call_scope();
+
+        Ok(quote! {
+            #(#items)*
+            #[unsafe(no_mangle)]
+            #visibility #safety extern "C" fn #export_ident(#(#ffi_parameters),*) #return_type {
+                #scope
+                #(#received)*
+                #(#checked)*
+                #call_and_hand_back
+            }
+        })
+    }
+
+    fn asynchronous(self, returned: Option<ReturnCrossing>) -> Result<TokenStream, Error> {
+        let exports = S::future_exports(self.callable.execution())?;
+        self.callable
+            .params()
+            .iter()
+            .try_for_each(|param| match param.payload() {
+                IncomingParam::Value(plan) => Self::require_capturable(plan),
+                IncomingParam::Closure(_) => {
+                    Err(Error::UnsupportedExpansion("async closure parameter"))
+                }
+            })?;
+        let rust_return_type = self
+            .source
+            .returns()
+            .written_type()
+            .map_err(|error| error.at(SourcePosition::Return))?
+            .unwrap_or_else(|| parse_quote! { () });
+        let rejection = quote! {
+            return ::boltffi::__private::rustfuture::rust_future_invalid_arg::<#rust_return_type>();
+        };
+        let Parameters {
+            items,
+            ffi_parameters,
+            received,
+            checked,
+            writebacks,
+            arguments,
+            ..
+        } = self.parameters(Retention::Retained, &rejection)?;
+        if !writebacks.is_empty() {
+            return Err(Error::UnsupportedExpansion("async receiver writeback"));
+        }
+        let invocation = self.callee.invocation(&arguments)?;
+        let (completed, return_type, value, rejected) = match &returned {
+            Some(returned) => {
+                let value = returned.value();
+                let slot = returned.slot();
+                (
+                    quote! { #value },
+                    quote! { -> #slot },
+                    returned.sent(),
+                    returned.rejected(),
+                )
+            }
+            None => (
+                quote! { _ },
+                TokenStream::new(),
+                TokenStream::new(),
+                TokenStream::new(),
+            ),
+        };
+        let returned_items = returned.iter().flat_map(ReturnCrossing::items);
+        let start = names::symbol(self.symbol);
+        let poll = S::poll(&exports.poll, &self.visibility, &rust_return_type);
+        let (complete, panic_message, cancel, free) = (
+            &exports.complete,
+            &exports.panic_message,
+            &exports.cancel,
+            &exports.free,
+        );
+        let safety = (!ffi_parameters.is_empty()).then(|| quote! { unsafe });
+        let visibility = self.visibility;
+        let future = quote! { ::boltffi::__private::rustfuture };
+
+        Ok(quote! {
+            #(#items)*
+            #[unsafe(no_mangle)]
+            #visibility #safety extern "C" fn #start(#(#ffi_parameters),*) -> ::boltffi::__private::RustFutureHandle {
+                #(#received)*
+                #(#checked)*
+                #future::rust_future_new(async move {
+                    #invocation.await
+                })
+            }
+
+            #poll
+
+            #(#returned_items)*
+
+            #[unsafe(no_mangle)]
+            #visibility unsafe extern "C" fn #complete(
+                handle: ::boltffi::__private::RustFutureHandle,
+                out_status: *mut ::boltffi::__private::FfiStatus,
+            ) #return_type {
+                match unsafe { #future::rust_future_complete::<#rust_return_type>(handle) } {
+                    Ok(#completed) => {
+                        if !out_status.is_null() {
+                            unsafe {
+                                *out_status = ::boltffi::__private::FfiStatus::OK;
+                            }
+                        }
+                        #value
+                    }
+                    Err(status) => {
+                        if !out_status.is_null() {
+                            unsafe {
+                                *out_status = status;
+                            }
+                        }
+                        #rejected
+                    }
+                }
+            }
+
+            #[unsafe(no_mangle)]
+            #visibility unsafe extern "C" fn #panic_message(
+                handle: ::boltffi::__private::RustFutureHandle,
+            ) -> ::boltffi::__private::FfiBuf {
+                match unsafe { #future::rust_future_panic_message::<#rust_return_type>(handle) } {
+                    Some(message) => ::boltffi::__private::FfiBuf::wire_encode(&message),
+                    None => ::boltffi::__private::FfiBuf::empty(),
+                }
+            }
+
+            #[unsafe(no_mangle)]
+            #visibility unsafe extern "C" fn #cancel(handle: ::boltffi::__private::RustFutureHandle) {
+                unsafe { #future::rust_future_cancel::<#rust_return_type>(handle) }
+            }
+
+            #[unsafe(no_mangle)]
+            #visibility unsafe extern "C" fn #free(handle: ::boltffi::__private::RustFutureHandle) {
+                unsafe { #future::rust_future_free::<#rust_return_type>(handle) }
+            }
+        })
+    }
+
+    fn parameters(
+        &self,
+        retention: Retention,
+        rejection: &TokenStream,
+    ) -> Result<Parameters, Error> {
+        let receiver = self
+            .callee
+            .receiver(self.callable.receiver(), retention, rejection)?;
+        let params = self
+            .callable
+            .params()
+            .iter()
+            .zip(self.source.parameters())
+            .enumerate()
+            .map(|(position, (param, source))| {
+                Parameters::incoming(param, source, rejection, retention)
+                    .map_err(|error| error.at(SourcePosition::Parameter(position)))
+            });
+        receiver.into_iter().map(Ok).chain(params).collect()
+    }
+
+    fn require_capturable(plan: &ParamPlan<S, IntoRust>) -> Result<(), Error> {
+        match plan {
+            ParamPlan::Direct { receive, .. } | ParamPlan::Encoded { receive, .. } => match receive
+            {
+                Receive::ByValue | Receive::ByRef => Ok(()),
+                Receive::ByMutRef => Err(Error::UnsupportedExpansion("async reference parameter")),
+            },
+            ParamPlan::Handle {
+                target,
+                receive,
+                presence,
+                ..
+            } => match (target, receive, presence) {
+                (HandleTarget::Stream(_), _, _) => {
+                    Err(Error::UnsupportedExpansion("async handle parameter"))
+                }
+                (HandleTarget::Class(_) | HandleTarget::Callback(_), Receive::ByValue, _)
+                | (HandleTarget::Class(_), Receive::ByRef, HandlePresence::Required) => Ok(()),
+                (
+                    HandleTarget::Class(_) | HandleTarget::Callback(_),
+                    Receive::ByRef | Receive::ByMutRef,
+                    _,
+                ) => Err(Error::UnsupportedExpansion("async reference parameter")),
+            },
+            ParamPlan::Custom { representation, .. } => Self::require_capturable(representation),
+            ParamPlan::ScalarOption { .. } | ParamPlan::DirectVec { .. } => Ok(()),
+        }
+    }
+}
+
+impl Callee {
+    pub fn name(&self) -> &Ident {
+        match self {
+            Self::Constant { name, .. }
+            | Self::Function { name, .. }
+            | Self::Method { name, .. } => name,
         }
     }
 
-    fn requires_failure_return(&self) -> bool {
-        self.requires_failure_return
+    fn receiver(
+        &self,
+        receive: Option<Receive>,
+        retention: Retention,
+        rejection: &TokenStream,
+    ) -> Result<Option<Parameters>, Error> {
+        match (self, receive) {
+            (
+                Self::Method {
+                    owner, receiver, ..
+                },
+                Some(receive),
+            ) => Ok(Some(
+                receiver.projected(owner, receive, retention, rejection),
+            )),
+            (Self::Method { .. }, None) => Err(Error::SourceSyntaxMismatch(
+                "method binding has no receiver",
+            )),
+            (Self::Constant { .. } | Self::Function { .. }, Some(_)) => Err(
+                Error::SourceSyntaxMismatch("binding receiver has no source method"),
+            ),
+            (Self::Constant { .. } | Self::Function { .. }, None) => Ok(None),
+        }
     }
 
-    pub fn ffi_parameters(&self) -> &[TokenStream] {
-        &self.ffi_parameters
+    fn invocation(&self, arguments: &[TokenStream]) -> Result<TokenStream, Error> {
+        match self {
+            Self::Constant { path, .. } => Ok(quote! { #path }),
+            Self::Function { path, .. } => Ok(quote! { #path(#(#arguments),*) }),
+            Self::Method { name, .. } => {
+                let [receiver, arguments @ ..] = arguments else {
+                    return Err(Error::SourceSyntaxMismatch(
+                        "method binding has no receiver",
+                    ));
+                };
+                Ok(quote! { #receiver.#name(#(#arguments),*) })
+            }
+        }
+    }
+}
+
+impl ReceiverCrossing {
+    fn projected(
+        self,
+        owner: &Type,
+        receive: Receive,
+        retention: Retention,
+        rejection: &TokenStream,
+    ) -> Parameters {
+        let (receive, retention) = match (self, receive) {
+            (Self::Copied, Receive::ByValue | Receive::ByRef) => (Receive::ByValue, retention),
+            (Self::Copied, Receive::ByMutRef) => (Receive::ByMutRef, Retention::Borrowed),
+            (Self::AsWritten, receive) => (receive, retention),
+        };
+        Parameters::projected(
+            names::local("receiver", Span::call_site()),
+            &TypeCrossing::new(owner.clone()),
+            receive,
+            retention,
+            rejection,
+        )
+    }
+}
+
+impl ExportSurface for Native {
+    fn call_scope() -> TokenStream {
+        quote! {
+            #[allow(unexpected_cfgs)]
+            let _boltffi_dart_sync_ffi = (
+                #[cfg(boltffi_dart)]
+                ::boltffi::__dart_runtime::SyncFfiScope::enter(),
+            );
+        }
     }
 
-    pub fn conversions(&self) -> &[TokenStream] {
-        &self.conversions
+    fn handle_param(
+        input: param::handle::Input<'_, Self::HandleCarrier>,
+    ) -> Result<Parameters, Error> {
+        input.render()
     }
 
-    pub fn writebacks(&self) -> &[TokenStream] {
-        &self.writebacks
+    fn closure_param(input: param::closure::Input<'_, Self>) -> Result<Parameters, Error> {
+        input.render()
+    }
+}
+
+impl ExportSurface for Wasm32 {
+    fn call_scope() -> TokenStream {
+        TokenStream::new()
+    }
+
+    fn handle_param(
+        input: param::handle::Input<'_, Self::HandleCarrier>,
+    ) -> Result<Parameters, Error> {
+        input.render()
+    }
+
+    fn closure_param(input: param::closure::Input<'_, Self>) -> Result<Parameters, Error> {
+        input.render()
     }
 }

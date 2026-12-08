@@ -1,7 +1,12 @@
-error: cannot find macro `Listener` in this scope
- --> tests/diagnostics/undeclared_types/plain_trait_in_signature.rs:8:33
+error[E0423]: expected value, found trait `Listener`
+ --> tests/diagnostics/undeclared_types/plain_trait_in_signature.rs:7:1
   |
-8 | pub fn notify(listener: Box<dyn Listener>) {
-  |                                 ^^^^^^^^
+7 | #[boltffi::export]
+  | ^^^^^^^^^^^^^^^^^^
   |
-  = note: `Listener` is in scope, but it is a trait, not a macro
+  = note: this error originates in the attribute macro `boltffi::export` (in Nightly builds, run with -Z macro-backtrace for more info)
+help: a local variable with a similar name exists
+  |
+7 - #[boltffi::export]
+7 + listener
+  |

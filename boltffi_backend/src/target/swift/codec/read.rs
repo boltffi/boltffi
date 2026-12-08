@@ -9,7 +9,7 @@ use crate::{
         SwiftHost,
         primitive::SwiftPrimitive,
         render::SwiftType,
-        syntax::{ArgumentList, Expression, Identifier},
+        syntax::{ArgumentList, Expression, Identifier, Statement, TypeName},
     },
 };
 
@@ -34,6 +34,31 @@ impl<'context, 'bindings> Reader<'context, 'bindings> {
         Self { name, context }
     }
 
+    /// Opens this reader over the bytes `span`, an `FfiSpan`, lends.
+    pub fn over_span(&self, span: &Identifier) -> Statement {
+        Statement::var_value(
+            &self.name,
+            "WireReader",
+            Expression::call(
+                "WireReader",
+                [
+                    Expression::labeled("ptr", Expression::forced(Expression::member(span, "ptr"))),
+                    Expression::labeled(
+                        "len",
+                        Expression::call(
+                            TypeName::int(),
+                            [Expression::member(span, "len")]
+                                .into_iter()
+                                .collect::<ArgumentList>(),
+                        ),
+                    ),
+                ]
+                .into_iter()
+                .collect::<ArgumentList>(),
+            ),
+        )
+    }
+
     fn unsupported<T>(&self, shape: &'static str) -> Result<T> {
         Err(SwiftHost::unsupported(shape))
     }
@@ -50,9 +75,6 @@ impl<'context, 'bindings> Reader<'context, 'bindings> {
             Some(EnumDecl::CStyle(enumeration)) => Ok(enumeration.repr().primitive()),
             Some(EnumDecl::Data(_)) => Err(SwiftHost::unsupported(
                 "data enum where C-style enum was expected",
-            )),
-            Some(_) => Err(SwiftHost::unsupported(
-                "unknown enum where C-style enum was expected",
             )),
             None => Err(Error::BrokenBridgeContract {
                 bridge: SwiftHost::TARGET,

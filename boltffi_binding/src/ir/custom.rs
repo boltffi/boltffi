@@ -33,7 +33,6 @@ impl CustomTypeConverters {
 
 /// A Rust expression used as a custom type converter.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[non_exhaustive]
 pub enum CustomTypeConverter {
     /// A converter named by a Rust path.
     Path(CustomConverterPath),
@@ -113,7 +112,6 @@ impl CustomConverterPath {
 
 /// The root qualifier of a custom converter path.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[non_exhaustive]
 pub enum CustomConverterPathRoot {
     /// A relative path.
     Relative,

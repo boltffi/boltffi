@@ -13,12 +13,14 @@ use crate::{
     bridge::{
         c::{Expression, Identifier, TypeFragment},
         jni::{
-            BytesParameter, CallbackParameter, ClosureParameter, ContinuationParameter,
-            DirectVectorParameter, RecordParameter, ScalarParameter,
+            ByteSlots, BytesParameter, CallbackParameter, ClosureParameter, ContinuationParameter,
+            DirectVectorParameter, OptionParameter, RecordParameter, ScalarParameter,
         },
     },
-    core::Result,
+    core::{Error, Result},
 };
+
+use crate::bridge::jni::JNI_BRIDGE;
 
 /// JNI parameter accepted by one native method.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -36,6 +38,7 @@ impl NativeParameter {
     pub fn name(&self) -> &Identifier {
         match &self.kind {
             NativeParameterKind::Scalar(parameter) => parameter.name(),
+            NativeParameterKind::Option(parameter) => parameter.name(),
             NativeParameterKind::Bytes(parameter) => parameter.name(),
             NativeParameterKind::DirectVector(parameter) => parameter.name(),
             NativeParameterKind::Record(parameter) => parameter.name(),
@@ -56,27 +59,36 @@ impl NativeParameter {
             NativeParameterKind::Scalar(parameter) => {
                 parameter.c_argument().map(|value| vec![value])
             }
-            NativeParameterKind::Bytes(parameter) => Ok(vec![
-                Expression::cast(
+            NativeParameterKind::Option(parameter) => Ok(vec![parameter.c_argument()]),
+            NativeParameterKind::Bytes(parameter) => {
+                let pointer = Expression::cast(
                     TypeFragment::new("const uint8_t *"),
                     Expression::identifier(parameter.pointer().clone()),
-                ),
-                Expression::cast(
+                );
+                let length = Expression::cast(
                     TypeFragment::new("uintptr_t"),
                     Expression::identifier(parameter.length().clone()),
-                ),
-            ]
-            .into_iter()
-            .chain(parameter.writeback().map(|writeback| {
-                Expression::address_of(Expression::identifier(writeback.local().clone()))
-            }))
-            .collect()),
+                );
+                match (parameter.slots(), parameter.writeback()) {
+                    (ByteSlots::Span, None) => Ok(vec![Expression::span(pointer, length)]),
+                    (ByteSlots::SpanMut, None) => Ok(vec![Expression::span_mut(
+                        Expression::cast(
+                            TypeFragment::new("uint8_t *"),
+                            Expression::identifier(parameter.pointer().clone()),
+                        ),
+                        length,
+                    )]),
+                    (ByteSlots::Writeback, Some(writeback)) => Ok(vec![Expression::address_of(
+                        Expression::identifier(writeback.local().clone()),
+                    )]),
+                    _ => Err(Error::BrokenBridgeContract {
+                        bridge: JNI_BRIDGE,
+                        invariant: "byte parameter writeback disagrees with its C slots",
+                    }),
+                }
+            }
             NativeParameterKind::DirectVector(parameter) => Ok(parameter.c_arguments()),
-            NativeParameterKind::Record(parameter) => Ok(std::iter::once(parameter.c_argument())
-                .chain(parameter.writeback().map(|writeback| {
-                    Expression::address_of(Expression::identifier(writeback.local().clone()))
-                }))
-                .collect()),
+            NativeParameterKind::Record(parameter) => Ok(vec![parameter.c_argument()]),
             NativeParameterKind::Callback(parameter) => Ok(vec![parameter.c_argument()]),
             NativeParameterKind::Closure(parameter) => Ok(parameter.c_arguments()),
             NativeParameterKind::Continuation(parameter) => parameter.c_arguments(),
@@ -87,6 +99,7 @@ impl NativeParameter {
     pub fn bytes(&self) -> Option<&BytesParameter> {
         match &self.kind {
             NativeParameterKind::Scalar(_)
+            | NativeParameterKind::Option(_)
             | NativeParameterKind::DirectVector(_)
             | NativeParameterKind::Record(_)
             | NativeParameterKind::Callback(_)
@@ -100,6 +113,7 @@ impl NativeParameter {
     pub fn record(&self) -> Option<&RecordParameter> {
         match &self.kind {
             NativeParameterKind::Scalar(_)
+            | NativeParameterKind::Option(_)
             | NativeParameterKind::Bytes(_)
             | NativeParameterKind::DirectVector(_)
             | NativeParameterKind::Callback(_)
@@ -113,6 +127,7 @@ impl NativeParameter {
     pub fn direct_vector(&self) -> Option<&DirectVectorParameter> {
         match &self.kind {
             NativeParameterKind::Scalar(_)
+            | NativeParameterKind::Option(_)
             | NativeParameterKind::Bytes(_)
             | NativeParameterKind::Record(_)
             | NativeParameterKind::Callback(_)
@@ -139,6 +154,8 @@ impl NativeParameter {
 pub enum NativeParameterKind {
     /// A scalar JNI parameter passed directly to the C bridge.
     Scalar(ScalarParameter),
+    /// A nullable one-element JNI array read into one C option.
+    Option(OptionParameter),
     /// A direct buffer plus exact length expanded to pointer and length C bridge arguments.
     Bytes(BytesParameter),
     /// A Java primitive array expanded to pointer and length C bridge arguments.

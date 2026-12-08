@@ -9,33 +9,19 @@
 
 use super::{
     ClosureArgument, ClosureArgumentKind, ClosureBytesArgument, ClosureDirectVectorArgument,
-    ClosureHandleArgument, ClosureRecordArgument,
+    ClosureHandleArgument, ClosureOptionArgument, ClosureRecordArgument,
 };
 
-use crate::bridge::jni::SuccessOutArgument;
-
 impl ClosureArgument {
-    /// Returns the success out argument when this closure argument carries one.
-    pub fn success_out(&self) -> Option<SuccessOutArgument> {
-        match &self.kind {
-            ClosureArgumentKind::SuccessOut(argument) => Some(argument.argument().clone()),
-            ClosureArgumentKind::Scalar(_)
-            | ClosureArgumentKind::Bytes(_)
-            | ClosureArgumentKind::DirectVector(_)
-            | ClosureArgumentKind::Record(_)
-            | ClosureArgumentKind::Closure(_) => None,
-        }
-    }
-
     /// Returns the byte-array argument when the JVM receives encoded bytes.
     pub fn call_bytes(&self) -> Option<&ClosureBytesArgument> {
         match &self.kind {
             ClosureArgumentKind::Scalar(_) => None,
+            ClosureArgumentKind::Option(_) => None,
             ClosureArgumentKind::Bytes(argument) => Some(argument),
             ClosureArgumentKind::DirectVector(_) => None,
             ClosureArgumentKind::Record(_) => None,
             ClosureArgumentKind::Closure(_) => None,
-            ClosureArgumentKind::SuccessOut(_) => None,
         }
     }
 
@@ -49,10 +35,22 @@ impl ClosureArgument {
         match &self.kind {
             ClosureArgumentKind::DirectVector(argument) => Some(argument),
             ClosureArgumentKind::Scalar(_)
+            | ClosureArgumentKind::Option(_)
             | ClosureArgumentKind::Bytes(_)
             | ClosureArgumentKind::Record(_)
-            | ClosureArgumentKind::Closure(_)
-            | ClosureArgumentKind::SuccessOut(_) => None,
+            | ClosureArgumentKind::Closure(_) => None,
+        }
+    }
+
+    /// Returns the optional-scalar argument when the JVM receives a nullable array.
+    pub fn call_option(&self) -> Option<&ClosureOptionArgument> {
+        match &self.kind {
+            ClosureArgumentKind::Option(argument) => Some(argument),
+            ClosureArgumentKind::Scalar(_)
+            | ClosureArgumentKind::Bytes(_)
+            | ClosureArgumentKind::DirectVector(_)
+            | ClosureArgumentKind::Record(_)
+            | ClosureArgumentKind::Closure(_) => None,
         }
     }
 
@@ -61,10 +59,10 @@ impl ClosureArgument {
         match &self.kind {
             ClosureArgumentKind::Closure(argument) => Some(argument),
             ClosureArgumentKind::Scalar(_)
+            | ClosureArgumentKind::Option(_)
             | ClosureArgumentKind::Bytes(_)
             | ClosureArgumentKind::DirectVector(_)
-            | ClosureArgumentKind::Record(_)
-            | ClosureArgumentKind::SuccessOut(_) => None,
+            | ClosureArgumentKind::Record(_) => None,
         }
     }
 
@@ -72,10 +70,10 @@ impl ClosureArgument {
         match &self.kind {
             ClosureArgumentKind::Record(argument) => Some(argument),
             ClosureArgumentKind::Scalar(_)
+            | ClosureArgumentKind::Option(_)
             | ClosureArgumentKind::Bytes(_)
             | ClosureArgumentKind::DirectVector(_)
-            | ClosureArgumentKind::Closure(_)
-            | ClosureArgumentKind::SuccessOut(_) => None,
+            | ClosureArgumentKind::Closure(_) => None,
         }
     }
 

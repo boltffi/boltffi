@@ -35,10 +35,11 @@ final class {{ callback.proxy_name() }} implements {{ callback.name() }} {
     _finalizer.attach(this, _handle, detach: this);
   }
 
+  late final _v$clone = _vtable.clone.asFunction<int Function(int)>();
+
   _$$BoltCallbackHandle _m$cloneHandle() {
     if (_handle.handle == 0) return _k$BoltCallbackHandleNull;
-    final cloned =
-        _vtable.clone.asFunction<int Function(int)>()(_handle.handle);
+    final cloned = _v$clone(_handle.handle);
     return $$ffi.Struct.create<_$$BoltCallbackHandle>()
       ..handle = cloned
       ..vtable = _handle.vtable;

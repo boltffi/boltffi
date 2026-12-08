@@ -17,7 +17,7 @@ fn wasm_hosts_reject_encoded_mutation_without_a_writeback_channel() {
         PackageInfo::new("probe", None),
     )
     .unwrap();
-    let bindings = lower::<Wasm32>(&source).unwrap();
+    let bindings = lower::<Wasm32>(&boltffi_testing::compiled(source)).unwrap();
     let dart = DartWebHost::new("probe")
         .unwrap()
         .into_target()

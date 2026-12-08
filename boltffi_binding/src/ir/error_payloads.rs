@@ -5,8 +5,8 @@ use super::{
     CodecWrite, CustomTypeId, DataVariantPayload, Decl, DeclarationRef, DirectValueType,
     DirectVectorElementType, ElementCount, EncodedFieldDecl, EnumDecl, EnumId, ErrorChannel,
     ExportedCallable, HandlePresence, HandleTarget, ImportedCallable, IncomingParam, IntoRust,
-    MapKind, Op, OutOfRust, OutgoingParam, ParamPlanRender, Primitive, ReadPlan, Receive,
-    RecordDecl, RecordId, ReturnPlanRender, ReturnValueSlot, StreamItemPlanRender, Surface,
+    MapKind, Op, OutOfRust, OutgoingParam, ParamPlan, ParamPlanRender, Primitive, ReadPlan,
+    Receive, RecordDecl, RecordId, ReturnPlan, ReturnPlanRender, StreamItemPlanRender, Surface,
     TypeRef, TypeRefRender, ValueRef, WritePlan,
 };
 
@@ -389,7 +389,11 @@ impl<'plan, S: Surface> ParamPlanRender<'plan, S, IntoRust> for ErrorPayloadType
 
     fn scalar_option(&mut self, _: Primitive) {}
 
-    fn direct_vector(&mut self, _: &'plan DirectVectorElementType, _: Receive) {}
+    fn direct_vector(&mut self, _: &'plan DirectVectorElementType, _: S::BufferShape, _: Receive) {}
+
+    fn custom(&mut self, _: CustomTypeId, representation: &'plan ParamPlan<S, IntoRust>) {
+        representation.render_with(self);
+    }
 }
 
 impl<'plan, S: Surface> ParamPlanRender<'plan, S, OutOfRust> for ErrorPayloadTypes {
@@ -406,7 +410,11 @@ impl<'plan, S: Surface> ParamPlanRender<'plan, S, OutOfRust> for ErrorPayloadTyp
 
     fn scalar_option(&mut self, _: Primitive) {}
 
-    fn direct_vector(&mut self, _: &'plan DirectVectorElementType, _: ()) {}
+    fn direct_vector(&mut self, _: &'plan DirectVectorElementType, _: S::BufferShape, _: ()) {}
+
+    fn custom(&mut self, _: CustomTypeId, representation: &'plan ParamPlan<S, OutOfRust>) {
+        representation.render_with(self);
+    }
 }
 
 impl<'plan, S: Surface> ReturnPlanRender<'plan, S, IntoRust> for ErrorPayloadTypes {
@@ -414,27 +422,14 @@ impl<'plan, S: Surface> ReturnPlanRender<'plan, S, IntoRust> for ErrorPayloadTyp
 
     fn void(&mut self) {}
 
-    fn direct(&mut self, _: ReturnValueSlot, _: &'plan DirectValueType) {}
+    fn direct(&mut self, _: &'plan DirectValueType) {}
 
-    fn encoded(
-        &mut self,
-        _: ReturnValueSlot,
-        ty: &'plan TypeRef,
-        codec: &'plan WritePlan,
-        _: S::BufferShape,
-    ) {
+    fn encoded(&mut self, ty: &'plan TypeRef, codec: &'plan WritePlan, _: S::BufferShape) {
         self.insert_result_errors(ty);
         self.insert_write_plan(codec);
     }
 
-    fn handle(
-        &mut self,
-        _: ReturnValueSlot,
-        _: &'plan HandleTarget,
-        _: S::HandleCarrier,
-        _: HandlePresence,
-    ) {
-    }
+    fn handle(&mut self, _: &'plan HandleTarget, _: S::HandleCarrier, _: HandlePresence) {}
 
     fn scalar_option(&mut self, _: Primitive) {}
 
@@ -443,6 +438,10 @@ impl<'plan, S: Surface> ReturnPlanRender<'plan, S, IntoRust> for ErrorPayloadTyp
     fn closure(&mut self, closure: &'plan ClosureReturn<S, IntoRust>) {
         self.insert_imported_callable(closure.invoke());
     }
+
+    fn custom(&mut self, _: CustomTypeId, representation: &'plan ReturnPlan<S, IntoRust>) {
+        representation.render_with(self);
+    }
 }
 
 impl<'plan, S: Surface> ReturnPlanRender<'plan, S, OutOfRust> for ErrorPayloadTypes {
@@ -450,27 +449,14 @@ impl<'plan, S: Surface> ReturnPlanRender<'plan, S, OutOfRust> for ErrorPayloadTy
 
     fn void(&mut self) {}
 
-    fn direct(&mut self, _: ReturnValueSlot, _: &'plan DirectValueType) {}
+    fn direct(&mut self, _: &'plan DirectValueType) {}
 
-    fn encoded(
-        &mut self,
-        _: ReturnValueSlot,
-        ty: &'plan TypeRef,
-        codec: &'plan ReadPlan,
-        _: S::BufferShape,
-    ) {
+    fn encoded(&mut self, ty: &'plan TypeRef, codec: &'plan ReadPlan, _: S::BufferShape) {
         self.insert_result_errors(ty);
         self.insert_read_plan(codec);
     }
 
-    fn handle(
-        &mut self,
-        _: ReturnValueSlot,
-        _: &'plan HandleTarget,
-        _: S::HandleCarrier,
-        _: HandlePresence,
-    ) {
-    }
+    fn handle(&mut self, _: &'plan HandleTarget, _: S::HandleCarrier, _: HandlePresence) {}
 
     fn scalar_option(&mut self, _: Primitive) {}
 
@@ -478,6 +464,10 @@ impl<'plan, S: Surface> ReturnPlanRender<'plan, S, OutOfRust> for ErrorPayloadTy
 
     fn closure(&mut self, closure: &'plan ClosureReturn<S, OutOfRust>) {
         self.insert_exported_callable(closure.invoke());
+    }
+
+    fn custom(&mut self, _: CustomTypeId, representation: &'plan ReturnPlan<S, OutOfRust>) {
+        representation.render_with(self);
     }
 }
 

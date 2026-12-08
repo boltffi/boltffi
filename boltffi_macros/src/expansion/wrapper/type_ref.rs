@@ -1,11 +1,9 @@
-use boltffi_binding::{BuiltinType, Primitive};
+use boltffi_binding::Primitive;
 use proc_macro2::TokenStream;
 use quote::quote;
 
-use crate::expansion::error::Error;
-
-pub fn primitive(primitive: Primitive) -> Result<TokenStream, Error> {
-    Ok(match primitive {
+pub fn primitive(primitive: Primitive) -> TokenStream {
+    match primitive {
         Primitive::Bool => quote! { bool },
         Primitive::I8 => quote! { i8 },
         Primitive::U8 => quote! { u8 },
@@ -19,15 +17,5 @@ pub fn primitive(primitive: Primitive) -> Result<TokenStream, Error> {
         Primitive::USize => quote! { usize },
         Primitive::F32 => quote! { f32 },
         Primitive::F64 => quote! { f64 },
-        _ => return Err(Error::UnsupportedExpansion("unknown primitive")),
-    })
-}
-
-pub fn builtin(kind: BuiltinType) -> Result<TokenStream, Error> {
-    Ok(match kind {
-        BuiltinType::Duration => quote! { ::std::time::Duration },
-        BuiltinType::SystemTime => quote! { ::std::time::SystemTime },
-        BuiltinType::Uuid => quote! { ::uuid::Uuid },
-        BuiltinType::Url => quote! { ::url::Url },
-    })
+    }
 }

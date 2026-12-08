@@ -9,8 +9,10 @@
 //! responsibilities separate. Parameters prepare values for the C bridge.
 //! Returns prepare C bridge results for Java.
 
+mod option;
 mod parameter;
 mod return_value;
 
+pub use option::{OptionArray, OptionParameter};
 pub use parameter::ScalarParameter;
 pub use return_value::ScalarReturn;
