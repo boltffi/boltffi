@@ -642,9 +642,6 @@ const STREAM_RUNTIME_PROBE: &str = r#"
     import java.util.Arrays;
     import java.util.Collections;
     import java.util.List;
-    import java.util.concurrent.CountDownLatch;
-    import java.util.concurrent.TimeUnit;
-    import java.util.concurrent.atomic.AtomicBoolean;
     import java.util.concurrent.atomic.AtomicInteger;
     import java.util.concurrent.atomic.AtomicLong;
 
@@ -758,7 +755,7 @@ const STREAM_RUNTIME_PROBE: &str = r#"
         }
 
         private static void callbackCloseDuringPoll() throws Exception {
-            NativeCall call = new NativeCall();
+            StreamNativeCall call = new StreamNativeCall();
             AtomicInteger polls = new AtomicInteger();
             AtomicLong pending = new AtomicLong();
             StreamSubscription<Integer> subscription = BoltFfiStream.callback(
@@ -772,72 +769,34 @@ const STREAM_RUNTIME_PROBE: &str = r#"
                     } else if (poll == 1) {
                         pending.set(continuation);
                     } else {
-                        call.holdUntilUnsubscribed();
+                        call.holdUntilClosed();
                         BoltFfiAsync.resume(continuation, (byte) 1);
                     }
                 },
-                stream -> call.unsubscribed.set(true),
-                stream -> call.freed.set(true),
+                stream -> {},
+                stream -> call.free(),
                 item -> {}
             );
             new Thread(() -> BoltFfiAsync.resume(pending.get(), (byte) 0)).start();
-            require(call.entered.await(5, TimeUnit.SECONDS), "callback poll entered");
-            subscription.close();
-            require(call.returned.await(5, TimeUnit.SECONDS), "callback poll returned");
-            eventually(call.freed::get, "callback free after poll");
-            require(!call.freedDuringCall.get(), "callback free during poll");
+            call.close(subscription::close);
+            call.requireFreedAfterCall("callback poll");
         }
 
         private static void batchCloseDuringWait() throws Exception {
-            NativeCall call = new NativeCall();
+            StreamNativeCall call = new StreamNativeCall();
             StreamSubscription<Integer> subscription = StreamSubscription.batch(
                 11L,
                 (stream, maxCount) -> Collections.emptyList(),
                 (stream, timeout) -> {
-                    call.holdUntilUnsubscribed();
+                    call.holdUntilClosed();
                     return -1;
                 },
-                stream -> call.unsubscribed.set(true),
-                stream -> call.freed.set(true)
+                stream -> {},
+                stream -> call.free()
             );
-            Thread waiter = new Thread(() -> subscription.waitForItems(100));
-            waiter.start();
-            require(call.entered.await(5, TimeUnit.SECONDS), "batch wait entered");
-            subscription.close();
-            waiter.join(5000);
-            require(!waiter.isAlive(), "batch waiter finished");
-            require(!call.freedDuringCall.get(), "batch free during wait");
-            require(call.freed.get(), "batch free after wait");
-        }
-
-        private static final class NativeCall {
-            final AtomicBoolean unsubscribed = new AtomicBoolean();
-            final AtomicBoolean freed = new AtomicBoolean();
-            final AtomicBoolean freedDuringCall = new AtomicBoolean();
-            final CountDownLatch entered = new CountDownLatch(1);
-            final CountDownLatch returned = new CountDownLatch(1);
-
-            void holdUntilUnsubscribed() {
-                entered.countDown();
-                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-                while (!unsubscribed.get() && System.nanoTime() < deadline) Thread.yield();
-                try {
-                    Thread.sleep(50);
-                } catch (InterruptedException interrupted) {
-                    Thread.currentThread().interrupt();
-                }
-                if (freed.get()) freedDuringCall.set(true);
-                returned.countDown();
-            }
-        }
-
-        private static void eventually(java.util.function.BooleanSupplier condition, String message)
-            throws InterruptedException {
-            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-            while (!condition.getAsBoolean()) {
-                if (System.nanoTime() > deadline) fail(message);
-                Thread.sleep(1);
-            }
+            new Thread(() -> subscription.waitForItems(100)).start();
+            call.close(subscription::close);
+            call.requireFreedAfterCall("batch wait");
         }
 
         private static void directBatches() {
@@ -876,6 +835,7 @@ const STREAM_FLOW_RUNTIME_PROBE: &str = r#"
     import java.util.concurrent.Flow;
     import java.util.concurrent.TimeUnit;
     import java.util.concurrent.atomic.AtomicInteger;
+    import java.util.concurrent.atomic.AtomicReference;
 
     public final class StreamFlowRuntimeProbe {
         private StreamFlowRuntimeProbe() {}
@@ -887,37 +847,17 @@ const STREAM_FLOW_RUNTIME_PROBE: &str = r#"
         }
 
         private static void cancelDuringWaitKeepsHandleUntilWaitReturns() throws Exception {
-            java.util.concurrent.atomic.AtomicBoolean unsubscribed =
-                new java.util.concurrent.atomic.AtomicBoolean();
-            java.util.concurrent.atomic.AtomicBoolean freedDuringWait =
-                new java.util.concurrent.atomic.AtomicBoolean();
-            AtomicInteger freed = new AtomicInteger();
-            CountDownLatch waiting = new CountDownLatch(1);
-            CountDownLatch waitReturned = new CountDownLatch(1);
-            CountDownLatch released = new CountDownLatch(1);
-            java.util.concurrent.atomic.AtomicReference<Flow.Subscription> flow =
-                new java.util.concurrent.atomic.AtomicReference<>();
+            StreamNativeCall call = new StreamNativeCall();
+            AtomicReference<Flow.Subscription> flow = new AtomicReference<>();
             StreamSubscription<Integer> stream = StreamSubscription.batch(
                 23L,
                 (handle, maxCount) -> Collections.emptyList(),
                 (handle, timeout) -> {
-                    waiting.countDown();
-                    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-                    while (!unsubscribed.get() && System.nanoTime() < deadline) Thread.yield();
-                    try {
-                        Thread.sleep(50);
-                    } catch (InterruptedException interrupted) {
-                        Thread.currentThread().interrupt();
-                    }
-                    if (freed.get() != 0) freedDuringWait.set(true);
-                    waitReturned.countDown();
+                    call.holdUntilClosed();
                     return -1;
                 },
-                handle -> unsubscribed.set(true),
-                handle -> {
-                    freed.incrementAndGet();
-                    released.countDown();
-                }
+                handle -> {},
+                handle -> call.free()
             );
             stream.toPublisher().subscribe(new Flow.Subscriber<Integer>() {
                 public void onSubscribe(Flow.Subscription subscription) {
@@ -935,12 +875,8 @@ const STREAM_FLOW_RUNTIME_PROBE: &str = r#"
 
                 public void onComplete() {}
             });
-            require(waiting.await(5, TimeUnit.SECONDS), "publisher wait entered");
-            flow.get().cancel();
-            require(waitReturned.await(5, TimeUnit.SECONDS), "publisher wait returned");
-            require(released.await(5, TimeUnit.SECONDS), "publisher release after cancel");
-            require(!freedDuringWait.get(), "publisher free during wait");
-            require(freed.get() == 1, "publisher single free");
+            call.close(() -> flow.get().cancel());
+            call.requireFreedAfterCall("publisher wait");
         }
 
         private static void deliversDemandAndCompletes() throws Exception {
@@ -1021,6 +957,56 @@ const STREAM_FLOW_RUNTIME_PROBE: &str = r#"
             require(completed.await(5, TimeUnit.SECONDS), "external close completion");
             require(unsubscribed.get() == 1, "external close unsubscribe");
             require(freed.get() == 1, "external close free");
+        }
+
+        private static void require(boolean condition, String message) {
+            if (!condition) throw new AssertionError(message);
+        }
+    }
+"#;
+
+const STREAM_NATIVE_CALL: &str = r#"
+    package com.boltffi.demo;
+
+    import java.util.concurrent.CountDownLatch;
+    import java.util.concurrent.TimeUnit;
+    import java.util.concurrent.atomic.AtomicInteger;
+
+    final class StreamNativeCall {
+        private final CountDownLatch entered = new CountDownLatch(1);
+        private final CountDownLatch closeReturned = new CountDownLatch(1);
+        private final CountDownLatch returned = new CountDownLatch(1);
+        private final CountDownLatch released = new CountDownLatch(1);
+        private final AtomicInteger freed = new AtomicInteger();
+        private volatile boolean freedDuringCall;
+
+        void holdUntilClosed() {
+            entered.countDown();
+            try {
+                closeReturned.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+            freedDuringCall = freed.get() != 0;
+            returned.countDown();
+        }
+
+        void free() {
+            freed.incrementAndGet();
+            released.countDown();
+        }
+
+        void close(Runnable close) throws InterruptedException {
+            require(entered.await(5, TimeUnit.SECONDS), "native call entered");
+            close.run();
+            closeReturned.countDown();
+        }
+
+        void requireFreedAfterCall(String call) throws InterruptedException {
+            require(returned.await(5, TimeUnit.SECONDS), call + " returned");
+            require(released.await(5, TimeUnit.SECONDS), call + " released");
+            require(!freedDuringCall, call + " freed the handle while in flight");
+            require(freed.get() == 1, call + " freed once");
         }
 
         private static void require(boolean condition, String message) {
@@ -2539,10 +2525,13 @@ fn generated_stream_runtime_obeys_delivery_and_ownership_contracts() {
             JavaHost::new("com.boltffi.demo", "Demo").expect("Java host"),
         ),
         "boltffi-java-stream-runtime",
-        &[(
-            "com/boltffi/demo/StreamRuntimeProbe.java",
-            STREAM_RUNTIME_PROBE,
-        )],
+        &[
+            (
+                "com/boltffi/demo/StreamRuntimeProbe.java",
+                STREAM_RUNTIME_PROBE,
+            ),
+            ("com/boltffi/demo/StreamNativeCall.java", STREAM_NATIVE_CALL),
+        ],
         "com.boltffi.demo.StreamRuntimeProbe",
     );
 }
@@ -2567,10 +2556,13 @@ fn java_nine_stream_publisher_is_lock_free_and_compiles_when_available() {
         &compiler,
         &output,
         "boltffi-java-stream-flow",
-        &[(
-            "com/boltffi/demo/StreamFlowRuntimeProbe.java",
-            STREAM_FLOW_RUNTIME_PROBE,
-        )],
+        &[
+            (
+                "com/boltffi/demo/StreamFlowRuntimeProbe.java",
+                STREAM_FLOW_RUNTIME_PROBE,
+            ),
+            ("com/boltffi/demo/StreamNativeCall.java", STREAM_NATIVE_CALL),
+        ],
         9,
         "com.boltffi.demo.StreamFlowRuntimeProbe",
     );
