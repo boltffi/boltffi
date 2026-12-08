@@ -60,11 +60,17 @@ July on 0.27.5.
 - **Subscriber slots full.** The 33rd `subscribe()` on a `StreamProducer`
   returns a subscription that never receives an item. The only signal is an
   `eprintln!`.
+- **Subscribing while another thread pushes.** `subscribe()` frees the slot of
+  a dropped subscriber while a `push` on another thread may be reading it, so
+  that push can read freed memory.
 - **Producer dropped.** `StreamProducer` holds weak references and has no
   `Drop`. Its subscribers are never told the stream ended and wait forever.
-- **Closed with items buffered, in C#.** The pull loop ends as soon as `wait`
-  reports the close and does not read the ring again. Items pushed just before
-  the close are freed undelivered. The other targets drain first.
+- **Closed with items buffered.** `wait_for_events` and `poll` report the close
+  before they look at the ring, so each host has to read the ring once more
+  after the close. The C# pull loop and the Java publisher do not: they end as
+  soon as `wait` reports the close, and items pushed just before the close are
+  freed undelivered. #1071 fixes this in core: `wait_for_events` and `poll`
+  report buffered items first.
 - **Owner freed before registration, in C#.** A method stream passes only
   `self.Handle` to the enumerable and subscribes in the first `MoveNextAsync`.
   If the owner is finalized in between, subscribe reads a freed handle.
@@ -76,9 +82,12 @@ July on 0.27.5.
 - **No current value.** A stream delivers only what is pushed after
   registration. A consumer that shows state reads a getter and then subscribes,
   and a change between the two is lost.
-- **Two threads pushing.** `StreamProducer` is `Sync` and `push` takes `&self`,
-  but the ring is single-producer and takes no lock. Two concurrent pushes can
-  write the same slot.
+- **Two threads on one ring.** `SpscRingBuffer` is `pub` and `Sync`, with
+  `push` and `pop` on `&self`, but it is built for one producer and one
+  consumer and takes no lock. Two concurrent pushes can write the same slot.
+  Two consumers on one `Arc<EventSubscription>` can read the same slot and
+  free its item twice, which is undefined behavior from safe code. #1071 fixes
+  this on its own with a short lock on each end of the ring.
 
 ## 2. Decision
 
@@ -98,13 +107,11 @@ replaces `callbackFlow` with a `flow { }` pull loop, which has no channel:
 fun EventBus.events(): Flow<Event> = flow {
     val subscription = Native.subscribe(boltffiHandle())
     try {
-        var closed = false
         while (true) {
             val items = popBatch(subscription, 16)
             items.forEach { emit(it) }
             if (items.isNotEmpty()) continue
-            if (closed) break
-            closed = awaitPoll(subscription) == CLOSED
+            if (awaitPoll(subscription) == CLOSED) break
         }
     } finally {
         unsubscribe(subscription)
@@ -113,10 +120,33 @@ fun EventBus.events(): Flow<Event> = flow {
 }
 ```
 
-On close the loop drains the ring before it ends. Swift replaces the unbounded
-`AsyncStream` with a generated `AsyncSequence` whose iterator pops a batch and
-awaits the existing poll when the ring is empty. Dart stops draining while its
-listener is paused.
+The loop does not drain after the close. The runtime reports the close only
+when the ring is empty (rule 4), so no host has to order the two. This holds
+once step 1 of the rollout has closed the race between a push and the close.
+
+Swift keeps `AsyncStream` and builds it with `init(unfolding:onCancel:)`, which
+runs a closure once per `next()` and holds no buffer:
+
+```swift
+func events() -> AsyncStream<Event> {
+    let subscription = Subscription(subscribe(handle))  // deinit releases it
+    return AsyncStream(
+        unfolding: { await subscription.next() },  // pop, or await the poll
+        onCancel: { subscription.cancel() }
+    )
+}
+```
+
+`onCancel` unsubscribes, which wakes a waiting poll. Without it a consumer
+cancelled while it waits stays suspended. It runs only when the consumer's task
+is cancelled: a consumer that leaves the loop another way releases the
+subscription when the stream value is dropped (rule 5). Two tasks that iterate
+one stream run the closure at the same time, so the closure lets one pull
+through at a time. A fallible stream uses `AsyncThrowingStream(unfolding:)`,
+which has no `onCancel`, so its closure wraps the wait in
+`withTaskCancellationHandler`.
+
+Dart stops draining while its listener is paused.
 
 ### 2.2 Capacity and overflow are declared in Rust
 
@@ -167,6 +197,14 @@ as a method or uses `fail_on_overflow`.
 ring. It may take a short lock, held only while an item is moved in or out and
 never while a consumer runs.
 
+`StreamProducer` keeps its subscribers in a list behind a lock of its own. The
+lock is held only to read or change the list, never while an item is cloned or
+pushed or a consumer is woken, so a consumer woken by a push can subscribe or
+cancel. The number of subscribers has no limit, and `subscribe()` always
+returns a live subscription. A subscription that was dropped or has ended
+leaves the list at the next `push` or `subscribe()`. The `MAX_SUBSCRIBERS`
+parameter goes away.
+
 A stream that carries state, where only the current value matters, uses:
 
 ```rust
@@ -201,12 +239,11 @@ These rules go into `streaming.mdx` as the contract.
    counting them, and its consumer always reaches the last value pushed.
 4. **Termination.** A subscription ends exactly once: *ended* (the producer
    closed it or was dropped), *failed*, or *cancelled* by the consumer. Buffered
-   items are delivered before *ended* and *failed*.
-5. **Slot limit.** `subscribe()` on a producer with no free slot returns a
-   subscription that has already ended. `try_subscribe()` returns `Err`, so the
-   crate can report it another way. On a `latest` producer the ended
-   subscription carries no value.
-6. **Abandonment.** A stream object that becomes unreachable, whether it was
+   items are delivered before *ended* and *failed*. The runtime orders this:
+   `wait` and `poll` report buffered items before they report the close. After
+   *cancelled* nothing more is delivered: the host stops pulling when its
+   consumer cancels.
+5. **Abandonment.** A stream object that becomes unreachable, whether it was
    never iterated or was dropped between pulls, still releases its
    subscription: by `deinit` in Swift, a `Cleaner` on the JVM, a finalizer in
    C#, a `NativeFinalizer` in Dart, a `FinalizationRegistry` in TypeScript,
@@ -219,8 +256,9 @@ Rule 1 keeps a Kotlin `Flow` cold, so `repeatOnLifecycle`, `retry` and
 race starts the collector with `CoroutineStart.UNDISPATCHED`.
 
 Returning the same `Arc<EventSubscription>` from two calls gives two consumers
-one subscription, and the first to cancel ends it for both. The `Sensor`
-example in `streaming.mdx` does this today and changes to a `StreamProducer`.
+one subscription. Each item reaches one of them, and the first to cancel ends
+it for both. The `Sensor` example in `streaming.mdx` does this today and
+changes to a `StreamProducer`.
 
 ### 2.4 Conformance
 
@@ -230,16 +268,18 @@ job already makes every target either pass each case or record an
 
 ## 3. Rollout
 
-1. Loss that is already a bug: the counters and the `push` result, exact ring
-   capacity, ending subscribers when the producer drops, `try_subscribe` and
-   the ended subscription on a full producer, draining on close and keeping
-   the owner alive until registration in C#, and concurrent `push`. The
-   contract text lands here with a table of which targets meet which rule, and
-   each later step updates the table.
+1. Loss that is already a bug. #1071 is the first part: a ring that is safe
+   for several producers and consumers, and buffered items reported before the
+   close. The rest: the counters and the `push` result, exact ring capacity,
+   ending subscribers when the producer drops, the subscriber list without a
+   limit, which also removes the freed-memory read in `push`, a push that
+   races the close on another thread, and keeping the owner alive until
+   registration in C#. The contract text lands here with a table of which
+   targets meet which rule, and each later step updates the table.
 2. Kotlin moves to the `flow { }` pull loop of 2.1, and the demo tests drop
    `delay(100)`.
 3. Swift and Dart deliver at the consumer's pace, and `unbounded()` lands in the
-   same PR. This breaks Swift source (see 5).
+   same PR.
 4. `DropOldest`, and `StreamProducer::latest` built on it. `fail_on_overflow`
    follows #933.
 5. Release of abandoned subscriptions, per target.
@@ -270,8 +310,8 @@ val events = bus.events()
 repeatOnLifecycle(STARTED) { events.collect { } }
 ```
 
-A flow that is created and never collected would also hold a subscriber slot
-until it is garbage collected.
+A flow that is created and never collected would also stay subscribed until it
+is garbage collected.
 
 ### 4.3 A built-in overflow error on every stream
 
@@ -309,6 +349,20 @@ the old value until the next change. Seeding before `subscribe` misses that
 push instead. Only the producer can order the first value against its own
 pushes.
 
+### 4.7 Keep a fixed number of subscriber slots
+
+A fixed array of slots lets `push` walk the subscribers without a lock. It also
+needs a rule for the subscriber that finds no free slot, and a `try_subscribe`
+so the crate can report it. A list has no limit, so neither is needed. Its
+lock is held only to read or change the list, so a push still does not wait
+while another push delivers.
+
+### 4.8 A generated `AsyncSequence` in Swift
+
+A generated sequence type delivers the same way, but it changes the return type
+and breaks code that names `AsyncStream<T>`. `AsyncStream(unfolding:)` is
+already pull based.
+
 ## 5. Consequences
 
 - A stream delivers the same items on every target, and the Rust code that
@@ -316,18 +370,21 @@ pushes.
 - Loss is counted on the Rust side, in the `push` result and the producer's
   totals. A consumer sees it only if the crate exports the total or uses
   `fail_on_overflow`.
-- A new backend implements six rules and passes the conformance cases.
+- A new backend implements five rules and passes the conformance cases.
 - A crate can publish state as a stream, and a new consumer cannot miss a
   change made while it subscribes.
 - Swift and Dart consumers that fall behind now lose items under the default
   policy, where before they used more memory. The crate declares
   `unbounded()` to keep the old behavior.
-- The Swift return type of an async stream changes, which breaks code that
-  names `AsyncStream<T>`.
+- `StreamProducer` loses its `MAX_SUBSCRIBERS` parameter, which breaks Rust
+  code that names it, as in `StreamProducer<Event, 64>`.
 - `StreamProducer::push` returns counts instead of `()`, which breaks Rust code
   that uses it as the tail expression of a function returning `()`.
-- The ring needs new work. Today it is fixed-size, single-producer and
-  lock-free, and only the consumer moves the read index. `DropOldest` needs the
-  producer to evict, `unbounded()` needs a queue that grows, concurrent `push`
-  needs more than one producer, and `latest` needs the producer to order a
-  subscription's first value against concurrent pushes.
+- The ring is no longer lock-free. With #1071 each push and each read takes an
+  uncontended lock. Measured there, that adds about 14 ns to a push and read
+  pair on one thread, and nothing measurable when the producer and the
+  consumer run on separate threads.
+- The ring needs more work. It is fixed-size, and only a consumer moves the
+  read index. `DropOldest` needs the producer to evict, `unbounded()` needs a
+  queue that grows, and `latest` needs the producer to order a subscription's
+  first value against concurrent pushes.
