@@ -394,7 +394,7 @@ Streams can be stopped from either side. The producer can complete the stream, o
 
 ### Producer-side completion
 
-Call `unsubscribe()` on the subscription to signal that no more events will be sent. Active consumers receive a completion signal.
+Call `unsubscribe()` on the subscription to signal that no more events will be sent. Active consumers receive the events pushed before the call, then a completion signal.
 
 ```rust
 impl Sensor {
@@ -474,4 +474,4 @@ subscription.unsubscribe()`}
 
 ## How It Works
 
-Streams use a continuation-based polling mechanism similar to async functions. Each subscription has a lock-free ring buffer for events and a scheduler that coordinates between the producer and consumer. When events are pushed, the scheduler wakes any parked continuation. The consumer polls the subscription, and when events are available, they're delivered in batches for efficiency. The entire hot path is lock-free, using atomic operations for state management.
+Streams use a continuation-based polling mechanism similar to async functions. Each subscription has a ring buffer for events and a scheduler that coordinates between the producer and consumer. When events are pushed, the scheduler wakes any parked continuation. The consumer polls the subscription, and when events are available, they're delivered in batches for efficiency. Pushing and reading each take a short lock, held only while items move in or out of the buffer.

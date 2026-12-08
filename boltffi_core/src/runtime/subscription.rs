@@ -84,11 +84,18 @@ impl<T: Send + 'static> EventSubscription<T> {
         let push_succeeded = self.ring_buffer.push(event).is_ok();
 
         if push_succeeded {
+            self.let_waiter_park();
             self.notification_condvar.notify_one();
             self.continuation_scheduler.wake();
         }
 
         push_succeeded
+    }
+
+    /// A waiter holds the lock from its last look at the ring until it parks,
+    /// so a notify sent after this call cannot fall between the two.
+    fn let_waiter_park(&self) {
+        drop(self.notification_mutex.lock());
     }
 
     pub fn pop_event(&self) -> Option<T> {
@@ -99,53 +106,41 @@ impl<T: Send + 'static> EventSubscription<T> {
         self.ring_buffer.pop_batch_into(output_buffer)
     }
 
-    pub fn wait_for_events(&self, timeout_milliseconds: u32) -> WaitResult {
-        if !self.is_active() {
-            return WaitResult::Unsubscribed;
-        }
-
+    fn buffered_items_or_close(&self) -> Option<WaitResult> {
+        let is_active = self.is_active();
         if self.ring_buffer.available_count() > 0 {
-            return WaitResult::EventsAvailable;
+            return Some(WaitResult::EventsAvailable);
+        }
+        (!is_active).then_some(WaitResult::Unsubscribed)
+    }
+
+    /// Reports items already in the ring before it reports the close.
+    pub fn wait_for_events(&self, timeout_milliseconds: u32) -> WaitResult {
+        if let Some(result) = self.buffered_items_or_close() {
+            return result;
         }
 
         let notification_guard = self.notification_mutex.lock().unwrap();
         let timeout_duration = Duration::from_millis(timeout_milliseconds as u64);
 
-        let wait_result = self.notification_condvar.wait_timeout_while(
+        drop(self.notification_condvar.wait_timeout_while(
             notification_guard,
             timeout_duration,
-            |_| self.is_active() && self.ring_buffer.is_empty(),
-        );
+            |_| self.buffered_items_or_close().is_none(),
+        ));
 
-        if !self.is_active() {
-            return WaitResult::Unsubscribed;
-        }
-
-        match wait_result {
-            Ok((_, timeout_result)) if timeout_result.timed_out() => WaitResult::Timeout,
-            _ => {
-                if self.ring_buffer.available_count() > 0 {
-                    WaitResult::EventsAvailable
-                } else {
-                    WaitResult::Timeout
-                }
-            }
-        }
+        self.buffered_items_or_close()
+            .unwrap_or(WaitResult::Timeout)
     }
 
     pub fn poll(&self, callback_data: u64, callback: StreamContinuationCallback) {
-        if !self.is_active() {
-            callback(callback_data, StreamPollResult::Closed);
-            return;
+        match self.buffered_items_or_close() {
+            Some(WaitResult::Unsubscribed) => callback(callback_data, StreamPollResult::Closed),
+            Some(_) => callback(callback_data, StreamPollResult::Ready),
+            None => self
+                .continuation_scheduler
+                .store_continuation(callback, callback_data),
         }
-
-        if self.ring_buffer.available_count() > 0 {
-            callback(callback_data, StreamPollResult::Ready);
-            return;
-        }
-
-        self.continuation_scheduler
-            .store_continuation(callback, callback_data);
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -155,6 +150,7 @@ impl<T: Send + 'static> EventSubscription<T> {
 
     pub fn unsubscribe(&self) {
         self.is_active.store(false, Ordering::Release);
+        self.let_waiter_park();
         self.notification_condvar.notify_all();
         self.continuation_scheduler.cancel();
     }
@@ -456,6 +452,96 @@ mod tests {
         assert_eq!(subscription.wait_for_events(10), WaitResult::Timeout);
     }
 
+    extern "C" fn record_poll_result(callback_data: u64, result: StreamPollResult) {
+        let recorded = unsafe { &*(callback_data as usize as *const Mutex<Vec<StreamPollResult>>) };
+        recorded.lock().unwrap().push(result);
+    }
+
+    #[test]
+    fn test_wait_reports_buffered_items_before_the_close() {
+        let subscription = EventSubscription::<i32>::new(16);
+        subscription.push_event(1);
+        subscription.unsubscribe();
+
+        assert_eq!(
+            subscription.wait_for_events(10),
+            WaitResult::EventsAvailable
+        );
+        assert_eq!(subscription.pop_event(), Some(1));
+        assert_eq!(subscription.wait_for_events(10), WaitResult::Unsubscribed);
+    }
+
+    #[test]
+    fn test_blocked_wait_reports_buffered_items_before_the_close() {
+        let subscription = EventSubscription::<i32>::new(16);
+
+        let wait_result = thread::scope(|scope| {
+            let waiter = scope.spawn(|| subscription.wait_for_events(10_000));
+            thread::sleep(Duration::from_millis(50));
+            subscription.push_event(1);
+            subscription.unsubscribe();
+            waiter.join().expect("waiter thread panicked")
+        });
+
+        assert_eq!(wait_result, WaitResult::EventsAvailable);
+        assert_eq!(subscription.pop_event(), Some(1));
+        assert_eq!(subscription.wait_for_events(10), WaitResult::Unsubscribed);
+    }
+
+    #[test]
+    fn test_poll_reports_buffered_items_before_the_close() {
+        let subscription = EventSubscription::<i32>::new(16);
+        let recorded = Mutex::new(Vec::new());
+        let callback_data = &recorded as *const Mutex<Vec<StreamPollResult>> as usize as u64;
+        subscription.push_event(1);
+        subscription.unsubscribe();
+
+        subscription.poll(callback_data, record_poll_result);
+        assert_eq!(subscription.pop_event(), Some(1));
+        subscription.poll(callback_data, record_poll_result);
+
+        assert_eq!(
+            *recorded.lock().unwrap(),
+            [StreamPollResult::Ready, StreamPollResult::Closed]
+        );
+    }
+
+    #[test]
+    fn test_wait_wakes_for_an_item_pushed_as_it_starts_waiting() {
+        use std::time::Instant;
+
+        let handoff_count = if cfg!(miri) { 50 } else { 2_000 };
+        let timeout = Duration::from_secs(10);
+        let subscription = EventSubscription::<i32>::new(16);
+
+        let slept_through_a_push = thread::scope(|scope| {
+            let consumer = scope.spawn(|| {
+                (0..handoff_count).any(|_| {
+                    let wait_started = Instant::now();
+                    while subscription.wait_for_events(timeout.as_millis() as u32)
+                        != WaitResult::EventsAvailable
+                    {}
+                    subscription.pop_event();
+                    wait_started.elapsed() > timeout / 2
+                })
+            });
+
+            while !consumer.is_finished() {
+                if subscription.available_count() == 0 {
+                    subscription.push_event(0);
+                } else {
+                    thread::yield_now();
+                }
+            }
+            consumer.join().expect("consumer thread panicked")
+        });
+
+        assert!(
+            !slept_through_a_push,
+            "a wait slept until its timeout with an item in the ring"
+        );
+    }
+
     #[test]
     fn test_subscription_cross_thread() {
         use std::sync::Arc;
@@ -502,5 +588,34 @@ mod tests {
 
         assert_eq!(first.pop_event(), Some("hello".to_string()));
         assert_eq!(second.pop_event(), Some("hello".to_string()));
+    }
+
+    #[test]
+    fn test_stream_producer_concurrent_push_keeps_each_item() {
+        use std::sync::Barrier;
+
+        let items_per_thread = if cfg!(miri) { 32 } else { 32_768 };
+        let item_count = items_per_thread * 2;
+        let producer = StreamProducer::<usize>::new(item_count);
+        let subscription = producer.subscribe();
+        let start = Barrier::new(2);
+
+        thread::scope(|scope| {
+            (0..2).for_each(|thread_index| {
+                let (producer, start) = (&producer, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    (0..items_per_thread)
+                        .for_each(|item| producer.push(thread_index * items_per_thread + item));
+                });
+            });
+        });
+
+        let mut received = std::iter::from_fn(|| subscription.pop_event()).collect::<Vec<_>>();
+        received.sort_unstable();
+        assert!(
+            received.into_iter().eq(0..item_count),
+            "pushes from two threads must all reach the subscriber"
+        );
     }
 }
