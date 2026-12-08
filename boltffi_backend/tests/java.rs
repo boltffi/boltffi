@@ -642,16 +642,21 @@ const STREAM_RUNTIME_PROBE: &str = r#"
     import java.util.Arrays;
     import java.util.Collections;
     import java.util.List;
+    import java.util.concurrent.CountDownLatch;
+    import java.util.concurrent.TimeUnit;
+    import java.util.concurrent.atomic.AtomicBoolean;
     import java.util.concurrent.atomic.AtomicInteger;
     import java.util.concurrent.atomic.AtomicLong;
 
     public final class StreamRuntimeProbe {
         private StreamRuntimeProbe() {}
 
-        public static void main(String[] arguments) {
+        public static void main(String[] arguments) throws Exception {
             callbackDelivery();
             callbackFailure();
+            callbackCloseDuringPoll();
             batchLifecycle();
+            batchCloseDuringWait();
             directBatches();
         }
 
@@ -752,6 +757,89 @@ const STREAM_RUNTIME_PROBE: &str = r#"
             require(failureFree.get() == 1, "batch failure free");
         }
 
+        private static void callbackCloseDuringPoll() throws Exception {
+            NativeCall call = new NativeCall();
+            AtomicInteger polls = new AtomicInteger();
+            AtomicLong pending = new AtomicLong();
+            StreamSubscription<Integer> subscription = BoltFfiStream.callback(
+                12L,
+                16L,
+                (stream, maxCount) -> Collections.emptyList(),
+                (stream, continuation) -> {
+                    int poll = polls.getAndIncrement();
+                    if (poll == 0) {
+                        BoltFfiAsync.resume(continuation, (byte) 0);
+                    } else if (poll == 1) {
+                        pending.set(continuation);
+                    } else {
+                        call.holdUntilUnsubscribed();
+                        BoltFfiAsync.resume(continuation, (byte) 1);
+                    }
+                },
+                stream -> call.unsubscribed.set(true),
+                stream -> call.freed.set(true),
+                item -> {}
+            );
+            new Thread(() -> BoltFfiAsync.resume(pending.get(), (byte) 0)).start();
+            require(call.entered.await(5, TimeUnit.SECONDS), "callback poll entered");
+            subscription.close();
+            require(call.returned.await(5, TimeUnit.SECONDS), "callback poll returned");
+            eventually(call.freed::get, "callback free after poll");
+            require(!call.freedDuringCall.get(), "callback free during poll");
+        }
+
+        private static void batchCloseDuringWait() throws Exception {
+            NativeCall call = new NativeCall();
+            StreamSubscription<Integer> subscription = StreamSubscription.batch(
+                11L,
+                (stream, maxCount) -> Collections.emptyList(),
+                (stream, timeout) -> {
+                    call.holdUntilUnsubscribed();
+                    return -1;
+                },
+                stream -> call.unsubscribed.set(true),
+                stream -> call.freed.set(true)
+            );
+            Thread waiter = new Thread(() -> subscription.waitForItems(100));
+            waiter.start();
+            require(call.entered.await(5, TimeUnit.SECONDS), "batch wait entered");
+            subscription.close();
+            waiter.join(5000);
+            require(!waiter.isAlive(), "batch waiter finished");
+            require(!call.freedDuringCall.get(), "batch free during wait");
+            require(call.freed.get(), "batch free after wait");
+        }
+
+        private static final class NativeCall {
+            final AtomicBoolean unsubscribed = new AtomicBoolean();
+            final AtomicBoolean freed = new AtomicBoolean();
+            final AtomicBoolean freedDuringCall = new AtomicBoolean();
+            final CountDownLatch entered = new CountDownLatch(1);
+            final CountDownLatch returned = new CountDownLatch(1);
+
+            void holdUntilUnsubscribed() {
+                entered.countDown();
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (!unsubscribed.get() && System.nanoTime() < deadline) Thread.yield();
+                try {
+                    Thread.sleep(50);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+                if (freed.get()) freedDuringCall.set(true);
+                returned.countDown();
+            }
+        }
+
+        private static void eventually(java.util.function.BooleanSupplier condition, String message)
+            throws InterruptedException {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (!condition.getAsBoolean()) {
+                if (System.nanoTime() > deadline) fail(message);
+                Thread.sleep(1);
+            }
+        }
+
         private static void directBatches() {
             require(BoltFfiStreamBatches.booleans(new byte[] { 0, 1 }).equals(
                 Arrays.asList(false, true)
@@ -795,6 +883,64 @@ const STREAM_FLOW_RUNTIME_PROBE: &str = r#"
         public static void main(String[] arguments) throws Exception {
             deliversDemandAndCompletes();
             externalCloseWakesPublisher();
+            cancelDuringWaitKeepsHandleUntilWaitReturns();
+        }
+
+        private static void cancelDuringWaitKeepsHandleUntilWaitReturns() throws Exception {
+            java.util.concurrent.atomic.AtomicBoolean unsubscribed =
+                new java.util.concurrent.atomic.AtomicBoolean();
+            java.util.concurrent.atomic.AtomicBoolean freedDuringWait =
+                new java.util.concurrent.atomic.AtomicBoolean();
+            AtomicInteger freed = new AtomicInteger();
+            CountDownLatch waiting = new CountDownLatch(1);
+            CountDownLatch waitReturned = new CountDownLatch(1);
+            CountDownLatch released = new CountDownLatch(1);
+            java.util.concurrent.atomic.AtomicReference<Flow.Subscription> flow =
+                new java.util.concurrent.atomic.AtomicReference<>();
+            StreamSubscription<Integer> stream = StreamSubscription.batch(
+                23L,
+                (handle, maxCount) -> Collections.emptyList(),
+                (handle, timeout) -> {
+                    waiting.countDown();
+                    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                    while (!unsubscribed.get() && System.nanoTime() < deadline) Thread.yield();
+                    try {
+                        Thread.sleep(50);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                    if (freed.get() != 0) freedDuringWait.set(true);
+                    waitReturned.countDown();
+                    return -1;
+                },
+                handle -> unsubscribed.set(true),
+                handle -> {
+                    freed.incrementAndGet();
+                    released.countDown();
+                }
+            );
+            stream.toPublisher().subscribe(new Flow.Subscriber<Integer>() {
+                public void onSubscribe(Flow.Subscription subscription) {
+                    flow.set(subscription);
+                    subscription.request(1);
+                }
+
+                public void onNext(Integer item) {
+                    throw new AssertionError("unexpected item");
+                }
+
+                public void onError(Throwable failure) {
+                    throw new AssertionError(failure);
+                }
+
+                public void onComplete() {}
+            });
+            require(waiting.await(5, TimeUnit.SECONDS), "publisher wait entered");
+            flow.get().cancel();
+            require(waitReturned.await(5, TimeUnit.SECONDS), "publisher wait returned");
+            require(released.await(5, TimeUnit.SECONDS), "publisher release after cancel");
+            require(!freedDuringWait.get(), "publisher free during wait");
+            require(freed.get() == 1, "publisher single free");
         }
 
         private static void deliversDemandAndCompletes() throws Exception {
