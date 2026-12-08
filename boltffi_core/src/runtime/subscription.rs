@@ -84,11 +84,18 @@ impl<T: Send + 'static> EventSubscription<T> {
         let push_succeeded = self.ring_buffer.push(event).is_ok();
 
         if push_succeeded {
+            self.let_waiter_park();
             self.notification_condvar.notify_one();
             self.continuation_scheduler.wake();
         }
 
         push_succeeded
+    }
+
+    /// A waiter holds the lock from its last look at the ring until it parks,
+    /// so a notify sent after this call cannot fall between the two.
+    fn let_waiter_park(&self) {
+        drop(self.notification_mutex.lock());
     }
 
     pub fn pop_event(&self) -> Option<T> {
@@ -143,6 +150,7 @@ impl<T: Send + 'static> EventSubscription<T> {
 
     pub fn unsubscribe(&self) {
         self.is_active.store(false, Ordering::Release);
+        self.let_waiter_park();
         self.notification_condvar.notify_all();
         self.continuation_scheduler.cancel();
     }
@@ -495,6 +503,42 @@ mod tests {
         assert_eq!(
             *recorded.lock().unwrap(),
             [StreamPollResult::Ready, StreamPollResult::Closed]
+        );
+    }
+
+    #[test]
+    fn test_wait_wakes_for_an_item_pushed_as_it_starts_waiting() {
+        use std::time::Instant;
+
+        let handoff_count = if cfg!(miri) { 50 } else { 2_000 };
+        let timeout = Duration::from_secs(10);
+        let subscription = EventSubscription::<i32>::new(16);
+
+        let slept_through_a_push = thread::scope(|scope| {
+            let consumer = scope.spawn(|| {
+                (0..handoff_count).any(|_| {
+                    let wait_started = Instant::now();
+                    while subscription.wait_for_events(timeout.as_millis() as u32)
+                        != WaitResult::EventsAvailable
+                    {}
+                    subscription.pop_event();
+                    wait_started.elapsed() > timeout / 2
+                })
+            });
+
+            while !consumer.is_finished() {
+                if subscription.available_count() == 0 {
+                    subscription.push_event(0);
+                } else {
+                    thread::yield_now();
+                }
+            }
+            consumer.join().expect("consumer thread panicked")
+        });
+
+        assert!(
+            !slept_through_a_push,
+            "a wait slept until its timeout with an item in the ring"
         );
     }
 
