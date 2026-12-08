@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use boltffi_binding::{
     Bindings, CallbackDecl, CallbackId, CanonicalName, ClassDecl, ClassId, ConstantDecl,
     ConstantId, ConstantOwner, CustomTypeDecl, CustomTypeId, DeclarationId, DeclarationRef,
@@ -19,6 +21,7 @@ pub struct RenderContext<'bindings, S: Surface> {
     custom_type_mappings: ResolvedCustomTypeMappings,
     capability_analysis: Option<BindingCapabilityAnalysis>,
     coverage_mode: CoverageMode,
+    left_out: BTreeSet<DeclarationId>,
 }
 
 impl<'bindings, S: Surface> RenderContext<'bindings, S> {
@@ -34,6 +37,7 @@ impl<'bindings, S: Surface> RenderContext<'bindings, S> {
             custom_type_mappings: ResolvedCustomTypeMappings::default(),
             capability_analysis: None,
             coverage_mode,
+            left_out: BTreeSet::new(),
         }
     }
 
@@ -47,6 +51,17 @@ impl<'bindings, S: Surface> RenderContext<'bindings, S> {
     pub(crate) fn with_capability_analysis(mut self, analysis: BindingCapabilityAnalysis) -> Self {
         self.capability_analysis = Some(analysis);
         self
+    }
+
+    /// Sets the declarations this render leaves out.
+    pub(crate) fn with_left_out(mut self, left_out: BTreeSet<DeclarationId>) -> Self {
+        self.left_out = left_out;
+        self
+    }
+
+    /// Returns the declarations this render leaves out.
+    pub(crate) fn left_out(&self) -> &BTreeSet<DeclarationId> {
+        &self.left_out
     }
 
     /// Returns the binding contract being rendered.
@@ -104,19 +119,21 @@ impl<'bindings, S: Surface> RenderContext<'bindings, S> {
         self.find(DeclarationId::Constant(id), DeclarationRef::constant)
     }
 
-    /// Iterates over constants associated with the given exported type.
+    /// Iterates over the rendered constants associated with the given exported type.
     pub fn associated_constants(
         &self,
         owner: ConstantOwner,
     ) -> impl Iterator<Item = &'bindings ConstantDecl<S>> + '_ {
-        self.bindings.decls().iter().filter_map(move |declaration| {
-            match DeclarationRef::from(declaration) {
+        self.bindings
+            .decls()
+            .iter()
+            .filter(|declaration| !self.left_out.contains(&declaration.id()))
+            .filter_map(move |declaration| match DeclarationRef::from(declaration) {
                 DeclarationRef::Constant(constant) if constant.owner() == Some(owner) => {
                     Some(constant)
                 }
                 _ => None,
-            }
-        })
+            })
     }
 
     /// Returns the source name of an associated constant owner.

@@ -211,7 +211,7 @@ jobs:
           key: android-packaging-${{ matrix.os }}
           workspaces: .
       - run: cargo run -p boltffi_cli --manifest-path ../../Cargo.toml -- check --android --fix
-      - run: cargo run -p boltffi_cli --manifest-path ../../Cargo.toml -- -v pack android
+      - run: cargo run -p boltffi_cli --manifest-path ../../Cargo.toml -- -v pack android --allow-skipped
 
   demo-test-audit:
     name: Demo Test Audit

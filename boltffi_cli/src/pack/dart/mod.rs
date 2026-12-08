@@ -241,7 +241,7 @@ pub(crate) fn pack_dart(
                     &GenerateTarget::Dart,
                     &options.execution.cargo_args,
                 ),
-                deny_skipped: options.execution.deny_skipped,
+                allow_skipped: options.execution.allow_skipped,
             },
         )?;
 

@@ -119,8 +119,11 @@ pub enum Commands {
 
         #[arg(
             long,
-            help = "Fail instead of emitting a binding with declarations left out"
+            help = "Generate without the declarations a target cannot render (no effect on Swift, Dart, and KMP)"
         )]
+        allow_skipped: bool,
+
+        #[arg(long, hide = true)]
         deny_skipped: bool,
     },
 
@@ -154,8 +157,11 @@ pub enum Commands {
         #[arg(
             long,
             global = true,
-            help = "Fail instead of emitting a binding with declarations left out"
+            help = "Generate without the declarations a target cannot render (no effect on Swift, Dart, and KMP)"
         )]
+        allow_skipped: bool,
+
+        #[arg(long, global = true, hide = true)]
         deny_skipped: bool,
 
         #[command(subcommand)]
@@ -166,6 +172,12 @@ pub enum Commands {
     Release {
         #[arg(value_enum)]
         platform: Option<BuildPlatformArg>,
+
+        #[arg(
+            long,
+            help = "Generate without the declarations a target cannot render (no effect on Swift, Dart, and KMP)"
+        )]
+        allow_skipped: bool,
     },
 
     #[command(about = "Verify a generated binding file")]
@@ -547,8 +559,10 @@ pub(crate) fn execute_command(
             target,
             output,
             experimental,
+            allow_skipped,
             deny_skipped,
         } => {
+            note_deprecated_deny_skipped(allow_skipped, deny_skipped)?;
             let config = load_config(config_paths)?;
             let options = GenerateOptions {
                 target: target
@@ -570,7 +584,7 @@ pub(crate) fn execute_command(
                 output,
                 experimental,
                 cargo_args: cargo_args.clone(),
-                deny_skipped,
+                allow_skipped,
             };
             run_generate_with_output(&config, options)
         }
@@ -595,9 +609,11 @@ pub(crate) fn execute_command(
 
         Commands::Pack {
             regenerate,
+            allow_skipped,
             deny_skipped,
             target,
         } => {
+            note_deprecated_deny_skipped(allow_skipped, deny_skipped)?;
             let config = load_config(config_paths)?;
             let command = match target {
                 PackTargetArg::All {
@@ -610,7 +626,7 @@ pub(crate) fn execute_command(
                         release,
                         regenerate,
                         no_build,
-                        deny_skipped,
+                        allow_skipped,
                         cargo_args.clone(),
                     ),
                     experimental,
@@ -628,7 +644,7 @@ pub(crate) fn execute_command(
                         release,
                         regenerate,
                         no_build,
-                        deny_skipped,
+                        allow_skipped,
                         cargo_args.clone(),
                     ),
                     version,
@@ -652,7 +668,7 @@ pub(crate) fn execute_command(
                         release,
                         regenerate,
                         no_build,
-                        deny_skipped,
+                        allow_skipped,
                         cargo_args.clone(),
                     ),
                     architectures,
@@ -668,7 +684,7 @@ pub(crate) fn execute_command(
                         release,
                         regenerate,
                         no_build,
-                        deny_skipped,
+                        allow_skipped,
                         cargo_args.clone(),
                     ),
                     experimental,
@@ -678,7 +694,7 @@ pub(crate) fn execute_command(
                         release,
                         regenerate,
                         no_build,
-                        deny_skipped,
+                        allow_skipped,
                         cargo_args.clone(),
                     ),
                     require_npm_metadata: true,
@@ -688,7 +704,7 @@ pub(crate) fn execute_command(
                         release,
                         regenerate,
                         no_build,
-                        deny_skipped,
+                        allow_skipped,
                         cargo_args.clone(),
                     ),
                     experimental: false,
@@ -703,7 +719,7 @@ pub(crate) fn execute_command(
                         release,
                         regenerate,
                         no_build,
-                        deny_skipped,
+                        allow_skipped,
                         cargo_args.clone(),
                     ),
                     python_interpreters,
@@ -717,7 +733,7 @@ pub(crate) fn execute_command(
                         release,
                         regenerate,
                         no_build,
-                        deny_skipped,
+                        allow_skipped,
                         cargo_args,
                     ),
                     experimental,
@@ -731,7 +747,7 @@ pub(crate) fn execute_command(
                         release,
                         regenerate,
                         no_build,
-                        deny_skipped,
+                        allow_skipped,
                         cargo_args.clone(),
                     ),
                     experimental,
@@ -742,7 +758,7 @@ pub(crate) fn execute_command(
                             release,
                             regenerate,
                             no_build,
-                            deny_skipped,
+                            allow_skipped,
                             cargo_args,
                         ),
                     })
@@ -756,7 +772,7 @@ pub(crate) fn execute_command(
                         release,
                         regenerate,
                         no_build,
-                        deny_skipped,
+                        allow_skipped,
                         cargo_args,
                     ),
                     experimental,
@@ -771,7 +787,7 @@ pub(crate) fn execute_command(
                         release,
                         regenerate,
                         no_build,
-                        deny_skipped,
+                        allow_skipped,
                         cargo_args,
                     ),
                     experimental,
@@ -781,9 +797,12 @@ pub(crate) fn execute_command(
             run_pack(&config, command, reporter)
         }
 
-        Commands::Release { platform } => {
+        Commands::Release {
+            platform,
+            allow_skipped,
+        } => {
             let config = load_config(config_paths)?;
-            run_release(&config, platform, reporter, cargo_args)
+            run_release(&config, platform, allow_skipped, reporter, cargo_args)
         }
 
         Commands::Verify { path, json } => {
@@ -797,11 +816,24 @@ pub(crate) fn execute_command(
     }
 }
 
+fn note_deprecated_deny_skipped(allow_skipped: bool, deny_skipped: bool) -> Result<()> {
+    if allow_skipped && deny_skipped {
+        return Err(CliError::CommandFailed {
+            command: "--allow-skipped cannot be used with --deny-skipped".to_string(),
+            status: None,
+        });
+    }
+    if deny_skipped {
+        eprintln!("warning: --deny-skipped is now the default and the flag will be removed");
+    }
+    Ok(())
+}
+
 fn pack_execution_options(
     release: bool,
     regenerate: bool,
     no_build: bool,
-    deny_skipped: bool,
+    allow_skipped: bool,
     cargo_args: Vec<String>,
 ) -> PackExecutionOptions {
     PackExecutionOptions {
@@ -809,7 +841,7 @@ fn pack_execution_options(
         release,
         regenerate,
         no_build,
-        deny_skipped,
+        allow_skipped,
         cargo_args,
     }
 }
@@ -943,6 +975,7 @@ fn resolve_doctor_config(
 fn run_release(
     config: &Config,
     platform: Option<BuildPlatformArg>,
+    allow_skipped: bool,
     reporter: &reporter::Reporter,
     cargo_args: Vec<String>,
 ) -> Result<()> {
@@ -999,14 +1032,14 @@ fn run_release(
             output: None,
             experimental: false,
             cargo_args: cargo_args.clone(),
-            deny_skipped: false,
+            allow_skipped,
         },
     )?;
     println!();
 
     println!("[4/4] Packaging...");
 
-    for command in release_pack_commands(config, platform, &cargo_args) {
+    for command in release_pack_commands(config, platform, allow_skipped, &cargo_args) {
         run_pack(config, command, reporter)?;
     }
 
@@ -1019,6 +1052,7 @@ fn run_release(
 fn release_pack_commands(
     config: &Config,
     platform: Option<BuildPlatformArg>,
+    allow_skipped: bool,
     cargo_args: &[String],
 ) -> Vec<PackCommand> {
     let mut commands = Vec::new();
@@ -1031,7 +1065,7 @@ fn release_pack_commands(
                         true,
                         false,
                         true,
-                        false,
+                        allow_skipped,
                         cargo_args.to_vec(),
                     ),
                     version: None,
@@ -1048,7 +1082,7 @@ fn release_pack_commands(
                         true,
                         false,
                         true,
-                        false,
+                        allow_skipped,
                         cargo_args.to_vec(),
                     ),
                     architectures: Vec::new(),
@@ -1064,7 +1098,7 @@ fn release_pack_commands(
                         true,
                         false,
                         true,
-                        false,
+                        allow_skipped,
                         cargo_args.to_vec(),
                     ),
                     require_npm_metadata: true,
@@ -1078,7 +1112,7 @@ fn release_pack_commands(
                         true,
                         false,
                         true,
-                        false,
+                        allow_skipped,
                         cargo_args.to_vec(),
                     ),
                     experimental: true,
@@ -1092,7 +1126,7 @@ fn release_pack_commands(
                         true,
                         false,
                         true,
-                        false,
+                        allow_skipped,
                         cargo_args.to_vec(),
                     ),
                     version: None,
@@ -1107,7 +1141,7 @@ fn release_pack_commands(
                         true,
                         false,
                         true,
-                        false,
+                        allow_skipped,
                         cargo_args.to_vec(),
                     ),
                     architectures: Vec::new(),
@@ -1121,7 +1155,7 @@ fn release_pack_commands(
                         true,
                         true,
                         false,
-                        false,
+                        allow_skipped,
                         cargo_args.to_vec(),
                     ),
                     experimental: false,
@@ -1133,7 +1167,7 @@ fn release_pack_commands(
                         true,
                         false,
                         true,
-                        false,
+                        allow_skipped,
                         cargo_args.to_vec(),
                     ),
                     require_npm_metadata: true,
@@ -1145,7 +1179,7 @@ fn release_pack_commands(
                         true,
                         false,
                         false,
-                        false,
+                        allow_skipped,
                         cargo_args.to_vec(),
                     ),
                     python_interpreters: Vec::new(),
@@ -1157,7 +1191,7 @@ fn release_pack_commands(
                         true,
                         true,
                         false,
-                        false,
+                        allow_skipped,
                         cargo_args.to_vec(),
                     ),
                     experimental: false,
@@ -1170,7 +1204,7 @@ fn release_pack_commands(
                         true,
                         false,
                         false,
-                        false,
+                        allow_skipped,
                         cargo_args.to_vec(),
                     ),
                     experimental: false,
@@ -1190,7 +1224,7 @@ fn release_pack_commands(
                         true,
                         false,
                         false,
-                        false,
+                        allow_skipped,
                         cargo_args.to_vec(),
                     ),
                     experimental: false,
@@ -1203,7 +1237,7 @@ fn release_pack_commands(
                         true,
                         true,
                         false,
-                        false,
+                        allow_skipped,
                         cargo_args.to_vec(),
                     ),
                 }));
@@ -1237,8 +1271,8 @@ mod tests {
         BuildPlatformArg, Cli, Commands, ConfigPaths, GenerateTargetArg, PackTargetArg,
         configured_android_targets_for_diagnostics, configured_apple_targets_for_diagnostics,
         configured_wasm_target_triple_for_diagnostics, load_config_if_present,
-        release_pack_commands, release_requires_java_environment_validation, resolve_doctor_config,
-        resolve_init_options,
+        note_deprecated_deny_skipped, release_pack_commands,
+        release_requires_java_environment_validation, resolve_doctor_config, resolve_init_options,
     };
     use crate::commands::doctor::ConfigSummary;
     use crate::commands::pack::PackCommand;
@@ -1388,6 +1422,42 @@ triple = "wasm32-wasip1"
     }
 
     #[test]
+    fn release_passes_allow_skipped_to_every_pack_command() {
+        let config = parse_config(
+            r#"
+[package]
+name = "mylib"
+
+[targets.apple]
+enabled = true
+
+[targets.android]
+enabled = true
+
+[targets.wasm]
+enabled = true
+
+[targets.java.jvm]
+enabled = true
+"#,
+        );
+
+        let commands = release_pack_commands(&config, Some(BuildPlatformArg::All), true, &[]);
+
+        assert_eq!(commands.len(), 4);
+        assert!(
+            commands.iter().all(|command| match command {
+                PackCommand::Apple(options) => options.execution.allow_skipped,
+                PackCommand::Android(options) => options.execution.allow_skipped,
+                PackCommand::Wasm(options) => options.execution.allow_skipped,
+                PackCommand::Java(options) => options.execution.allow_skipped,
+                _ => false,
+            }),
+            "a pack step that generates again must not fail on what the generate step allowed"
+        );
+    }
+
+    #[test]
     fn release_all_includes_java_packaging_without_no_build() {
         let config = parse_config(
             r#"
@@ -1408,7 +1478,7 @@ enabled = true
 "#,
         );
 
-        let commands = release_pack_commands(&config, Some(BuildPlatformArg::All), &[]);
+        let commands = release_pack_commands(&config, Some(BuildPlatformArg::All), false, &[]);
 
         assert_eq!(commands.len(), 4);
         assert!(matches!(
@@ -1448,7 +1518,7 @@ enabled = true
 "#,
         );
 
-        let commands = release_pack_commands(&config, Some(BuildPlatformArg::Apple), &[]);
+        let commands = release_pack_commands(&config, Some(BuildPlatformArg::Apple), false, &[]);
 
         assert_eq!(commands.len(), 1);
         assert!(matches!(
@@ -1469,7 +1539,7 @@ enabled = true
 "#,
         );
 
-        let commands = release_pack_commands(&config, Some(BuildPlatformArg::All), &[]);
+        let commands = release_pack_commands(&config, Some(BuildPlatformArg::All), false, &[]);
 
         assert!(
             commands
@@ -1487,7 +1557,7 @@ enabled = true
         let config = parse_config(
             "experimental = [\"dart\", \"dart_web\"]\n[package]\nname = \"mylib\"\n[targets.dart]\nenabled = true\n[targets.dart_web]\nenabled = true\n",
         );
-        let commands = release_pack_commands(&config, Some(BuildPlatformArg::Dart), &[]);
+        let commands = release_pack_commands(&config, Some(BuildPlatformArg::Dart), false, &[]);
         assert!(
             matches!(&commands[..], [PackCommand::Dart(options)] if !options.execution.wasm_prepared)
         );
@@ -1514,7 +1584,7 @@ enabled = true
 "#,
         );
 
-        let commands = release_pack_commands(&config, Some(BuildPlatformArg::All), &[]);
+        let commands = release_pack_commands(&config, Some(BuildPlatformArg::All), false, &[]);
 
         assert!(
             commands
@@ -1542,7 +1612,7 @@ enabled = true
 "#,
         );
 
-        let commands = release_pack_commands(&config, Some(BuildPlatformArg::All), &[]);
+        let commands = release_pack_commands(&config, Some(BuildPlatformArg::All), false, &[]);
 
         assert!(
             commands
@@ -1565,7 +1635,7 @@ enabled = true
 "#,
         );
 
-        let commands = release_pack_commands(&config, Some(BuildPlatformArg::All), &[]);
+        let commands = release_pack_commands(&config, Some(BuildPlatformArg::All), false, &[]);
 
         assert!(commands.iter().any(|command| matches!(
             command,
@@ -1589,7 +1659,7 @@ enabled = true
 "#,
         );
 
-        let commands = release_pack_commands(&config, Some(BuildPlatformArg::All), &[]);
+        let commands = release_pack_commands(&config, Some(BuildPlatformArg::All), false, &[]);
 
         assert!(
             !commands
@@ -1610,7 +1680,7 @@ enabled = true
 "#,
         );
 
-        let commands = release_pack_commands(&config, Some(BuildPlatformArg::All), &[]);
+        let commands = release_pack_commands(&config, Some(BuildPlatformArg::All), false, &[]);
 
         assert!(commands.iter().any(|command| matches!(
             command,
@@ -1633,7 +1703,7 @@ enabled = true
 "#,
         );
 
-        let commands = release_pack_commands(&config, Some(BuildPlatformArg::All), &[]);
+        let commands = release_pack_commands(&config, Some(BuildPlatformArg::All), false, &[]);
 
         assert!(commands.iter().any(|command| matches!(
             command,
@@ -1689,11 +1759,8 @@ enabled = true
         ));
     }
 
-    /// `pack` is what builds the artifact, so a coverage gate that only `generate`
-    /// accepts does not guard the thing that ships. Every target takes the flag,
-    /// on either side of the subcommand, and defaults to off.
     #[test]
-    fn cli_parses_deny_skipped_on_every_pack_target() {
+    fn cli_parses_allow_skipped_on_every_pack_target() {
         for target in [
             "all", "apple", "android", "kmp", "wasm", "python", "csharp", "java", "dart", "c",
         ] {
@@ -1703,16 +1770,16 @@ enabled = true
                 matches!(
                     default.command,
                     Commands::Pack {
-                        deny_skipped: false,
+                        allow_skipped: false,
                         ..
                     }
                 ),
-                "pack {target} should default to emitting a truncated binding",
+                "pack {target} should fail on a declaration it cannot render by default",
             );
 
             for argv in [
-                vec!["boltffi", "pack", target, "--deny-skipped"],
-                vec!["boltffi", "pack", "--deny-skipped", target],
+                vec!["boltffi", "pack", target, "--allow-skipped"],
+                vec!["boltffi", "pack", "--allow-skipped", target],
             ] {
                 let cli = Cli::try_parse_from(&argv)
                     .unwrap_or_else(|error| panic!("{argv:?} should parse: {error}"));
@@ -1720,14 +1787,46 @@ enabled = true
                     matches!(
                         cli.command,
                         Commands::Pack {
-                            deny_skipped: true,
+                            allow_skipped: true,
                             ..
                         }
                     ),
-                    "{argv:?} should deny skipped declarations",
+                    "{argv:?} should allow skipped declarations",
                 );
             }
         }
+    }
+
+    #[test]
+    fn cli_still_accepts_the_deprecated_deny_skipped_flag() {
+        for argv in [
+            vec!["boltffi", "generate", "swift", "--deny-skipped"],
+            vec!["boltffi", "pack", "apple", "--deny-skipped"],
+            vec!["boltffi", "pack", "--deny-skipped", "apple"],
+        ] {
+            let cli = Cli::try_parse_from(&argv)
+                .unwrap_or_else(|error| panic!("{argv:?} should parse: {error}"));
+            assert!(
+                matches!(
+                    cli.command,
+                    Commands::Generate {
+                        allow_skipped: false,
+                        deny_skipped: true,
+                        ..
+                    } | Commands::Pack {
+                        allow_skipped: false,
+                        deny_skipped: true,
+                        ..
+                    }
+                ),
+                "{argv:?} should keep the strict default",
+            );
+        }
+
+        assert!(
+            note_deprecated_deny_skipped(true, true).is_err(),
+            "the two flags contradict each other"
+        );
     }
 
     #[test]
@@ -1870,7 +1969,7 @@ enabled = true
         assert!(matches!(
             cli.command,
             Commands::Pack {
-                deny_skipped: _,
+                allow_skipped: _,
                 target: PackTargetArg::Python { .. },
                 ..
             }
@@ -1885,7 +1984,7 @@ enabled = true
         assert!(matches!(
             cli.command,
             Commands::Pack {
-                deny_skipped: _,
+                allow_skipped: _,
                 target: PackTargetArg::Csharp { .. },
                 ..
             }
@@ -1946,7 +2045,7 @@ enabled = true
         assert!(matches!(
             cli.command,
             Commands::Pack {
-                deny_skipped: _,
+                allow_skipped: _,
                 target: PackTargetArg::Android {
                     experimental: true,
                     ..
@@ -1964,7 +2063,7 @@ enabled = true
         assert!(matches!(
             cli.command,
             Commands::Pack {
-                deny_skipped: _,
+                allow_skipped: _,
                 target: PackTargetArg::Kmp {
                     experimental: true,
                     ..
@@ -1982,7 +2081,7 @@ enabled = true
         assert!(matches!(
             cli.command,
             Commands::Pack {
-                deny_skipped: _,
+                allow_skipped: _,
                 target: PackTargetArg::Python {
                     experimental: true,
                     ..
@@ -2008,7 +2107,7 @@ enabled = true
         assert!(matches!(
             cli.command,
             Commands::Pack {
-                deny_skipped: _,
+                allow_skipped: _,
                 target: PackTargetArg::Python {
                     python_interpreters,
                     ..

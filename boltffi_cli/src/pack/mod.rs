@@ -288,7 +288,7 @@ cargo_args = ["--features=c"]
                 target,
                 output: None,
                 experimental: false,
-                deny_skipped: false,
+                allow_skipped: false,
             };
 
             assert_eq!(

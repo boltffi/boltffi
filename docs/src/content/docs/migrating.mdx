@@ -107,6 +107,16 @@ Exported symbol names changed, for example `boltffi_function_4demo7add_i32` inst
 
 `boltffi generate` builds your crate for the host, so a `build.target` in `.cargo/config.toml` no longer applies to it.
 
+## Pass --allow-skipped after 0.32
+
+This step is for a crate that a target generates with declarations left out.
+
+`boltffi generate` and `boltffi pack` now fail when a target cannot render an exported declaration. The error lists each declaration with the reason. Before, they printed the list and generated the rest.
+
+Pass `--allow-skipped` to generate without those declarations. Remove `--deny-skipped` from your calls. It is the default now, and the flag prints a warning.
+
+Swift, Dart, and Kotlin Multiplatform are not affected. They already stopped at the first declaration they cannot render, and `--allow-skipped` does not change that.
+
 ## Update a Ruby gem from 0.32
 
 This step is for a gem that BoltFFI 0.32 generated. The Ruby target is experimental.

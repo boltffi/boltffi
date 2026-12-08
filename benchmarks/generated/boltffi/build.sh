@@ -118,9 +118,9 @@ elif [[ "$PLATFORM" == "android" ]]; then
 
     echo "=== Packaging Android jniLibs ==="
     if [[ "$BUILD_MODE" == "release" ]]; then
-        "$BOLTFFI_CLI" --overlay "$BENCH_OVERLAY" pack android --release --regenerate
+        "$BOLTFFI_CLI" --overlay "$BENCH_OVERLAY" pack android --allow-skipped --release --regenerate
     else
-        "$BOLTFFI_CLI" --overlay "$BENCH_OVERLAY" pack android --regenerate
+        "$BOLTFFI_CLI" --overlay "$BENCH_OVERLAY" pack android --allow-skipped --regenerate
     fi
 
     perl -0pi -e 's/DataPointReader\.read\(buffer, 0\)/DataPoint.decode(WireReader(buffer))/g' \

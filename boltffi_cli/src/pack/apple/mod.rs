@@ -89,7 +89,7 @@ pub(crate) fn pack_apple(
             &package_root,
             &headers_dir,
             &selected_crate,
-            options.execution.deny_skipped,
+            options.execution.allow_skipped,
         )?;
         step.finish_success();
     }
@@ -235,7 +235,7 @@ fn generate_apple_bindings(
     package_root: &Path,
     header_output_directory: &Path,
     selected_crate: &BindingExpansion,
-    deny_skipped: bool,
+    allow_skipped: bool,
 ) -> Result<()> {
     let swift_output_directory = match layout {
         SpmLayout::Bundled => config
@@ -255,7 +255,7 @@ fn generate_apple_bindings(
         .render(BindgenTarget::Swift)
         .map_err(swift_generation_error)?;
 
-    print_coverage(BindgenTarget::Swift.name(), &output, deny_skipped)?;
+    print_coverage(BindgenTarget::Swift.name(), &output, allow_skipped)?;
     write_apple_binding_output(output, &swift_output_directory, header_output_directory)
 }
 

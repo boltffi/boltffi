@@ -53,7 +53,7 @@ This is an initial target slice. Kotlin/Native `cinterop` actuals for iOS/macOS 
 
 Set `targets.c.enabled = true`, then run `boltffi pack c --experimental` to build a header and native libraries for the current host. `boltffi generate c --experimental` writes only the header.
 
-C supports synchronous functions and methods, classes, records, enums with or without payloads, collections, custom types, constants, and typed results. Add `--deny-skipped` when every exported declaration must have a C binding.
+C supports synchronous functions and methods, classes, records, enums with or without payloads, collections, custom types, constants, and typed results. Generation fails when an exported declaration has no C binding. Pass `--allow-skipped` to generate without it.
 
 - Async functions, async methods and constructors, streams, and async callback traits are not generated for C.
 - Inline `Fn`, `FnMut`, and `FnOnce` parameters do not have generated C wrappers.

@@ -34,7 +34,7 @@ fi
 gemspec="$(find "$dist_directory" -maxdepth 1 -name '*.gemspec' | head -n 1)"
 if [[ -z "$gemspec" ]]; then
     printf 'No gemspec in %s\n' "$dist_directory" >&2
-    printf 'Run `boltffi pack ruby --experimental` in examples/demo first.\n' >&2
+    printf 'Run `boltffi pack ruby --experimental --allow-skipped` in examples/demo first.\n' >&2
     exit 1
 fi
 

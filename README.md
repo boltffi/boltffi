@@ -109,7 +109,7 @@ import your_crate
 d = your_crate.distance(your_crate.Point(0, 0), your_crate.Point(3, 4))  # 5.0
 ```
 
-For C, enable `[targets.c]` in `boltffi.toml`, then run `boltffi pack c --experimental --deny-skipped`. A package named `mylib` exposes:
+For C, enable `[targets.c]` in `boltffi.toml`, then run `boltffi pack c --experimental`. A package named `mylib` exposes:
 
 ```c
 #include "mylib.h"

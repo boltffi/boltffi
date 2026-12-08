@@ -111,7 +111,7 @@ pub(crate) fn pack_ruby(
         config,
         &binding_expansion,
         &output,
-        options.execution.deny_skipped,
+        options.execution.allow_skipped,
     )?;
     step.finish_success();
 

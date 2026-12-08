@@ -51,6 +51,7 @@ rm -rf "$SCRIPT_DIR/dist/java"
 "$SCRIPT_DIR/target/release/boltffi" \
     --overlay "$BENCH_OVERLAY" \
     pack java \
+    --allow-skipped \
     --release \
     --regenerate
 

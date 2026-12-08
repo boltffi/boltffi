@@ -2,6 +2,7 @@ use std::{collections::BTreeSet, marker::PhantomData};
 
 use serde::{Deserialize, Serialize};
 
+use super::reference::{DeclarationReference, DeclarationReferences};
 use crate::{
     BufferShapeRules, BuiltinType, ByteSize, CallableScope, CallbackId, CallbackProtocolIntrospect,
     CanonicalName, ClassId, CodecPlan, ConstantId, CustomTypeConverters, CustomTypeId, DeclMeta,
@@ -369,6 +370,15 @@ impl<S: Surface> Decl<S> {
     /// Returns the typed identity of this declaration.
     pub fn id(&self) -> DeclarationId {
         DeclarationRef::from(self).id()
+    }
+
+    /// Returns every declaration this one refers to, as
+    /// [`Bindings::dependency_closed`](crate::Bindings::dependency_closed) counts them.
+    pub fn referenced_declarations(&self) -> BTreeSet<DeclarationId> {
+        DeclarationReferences::from_decl(self)
+            .iter()
+            .map(DeclarationReference::id)
+            .collect()
     }
 
     /// Iterates over every Rust-implemented callable this declaration

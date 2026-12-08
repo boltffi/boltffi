@@ -160,7 +160,7 @@ pub(crate) fn pack_wasm(
                     &GenerateTarget::Typescript,
                     &options.execution.cargo_args,
                 ),
-                deny_skipped: options.execution.deny_skipped,
+                allow_skipped: options.execution.allow_skipped,
             },
         )?;
         step.finish_success();
@@ -664,7 +664,7 @@ mod tests {
             release: false,
             regenerate: false,
             no_build: false,
-            deny_skipped: false,
+            allow_skipped: false,
             cargo_args: Vec::new(),
         }
     }
