@@ -70,10 +70,11 @@ July on 0.27.5.
   after the close. The C# pull loop and the Java publisher do not: they end as
   soon as `wait` reports the close, and items pushed just before the close are
   freed undelivered.
-- **Freed while a call is in flight.** Java, Kotlin and Swift free the handle
-  on the cancelling thread while another thread is inside `wait`, `pop_batch`
-  or `poll` on it, and C# does the same in `Dispose()`. A Kotlin batch
-  subscription also accepts calls after `close()`.
+- **Freed while a call is in flight.** Java, Kotlin and Swift free the
+  subscription on the cancelling thread while another thread is inside `wait`,
+  `pop_batch` or `poll` on it, and a C# batch subscription does the same in
+  `Dispose()`. That call then reads freed memory. A Kotlin batch subscription
+  also accepts calls after `close()`.
 - **Owner freed before registration, in C#.** A method stream passes only
   `self.Handle` to the enumerable and subscribes in the first `MoveNextAsync`.
   If the owner is finalized in between, subscribe reads a freed handle.
@@ -252,11 +253,12 @@ These rules go into `streaming.mdx` as the contract.
    `__del__` in Python. A collection suspended while
    it waits for items is reachable through its pending poll. It is live, and
    only cancellation ends it.
-6. **Release.** Cancelling unsubscribes at once, which wakes a waiting `wait`
-   or `poll`. The handle is freed only when no call on it is in flight, and no
-   call starts after the free. A host either makes every call from one task, as
-   the `flow { }` loop does, or counts in-flight calls and lets the last one
-   free.
+6. **Freeing.** A subscription is freed once, after it has ended, been
+   cancelled or been abandoned, and only when no call on it is in flight. No
+   call starts after the free. Cancelling unsubscribes first, which wakes a
+   waiting `wait` or `poll`, so the free does not wait for a timeout. A host
+   gets this by making every call from one task, as the `flow { }` loop does,
+   or by counting the calls in flight and letting the last one free.
 
 Rule 1 keeps a Kotlin `Flow` cold, so `repeatOnLifecycle`, `retry` and
 `shareIn` keep working. A consumer that needs "collect, then emit" without a
@@ -273,16 +275,20 @@ Each rule becomes a `demo_case` on the demo `EventBus`. The `demo-tests audit`
 job already makes every target either pass each case or record an
 `ImplementationGap`. A target calls streams stable when these cases pass.
 
+Rule 6 is the exception. A demo case cannot make a cancel land while a call is
+inside the library, so each backend checks it with a fake native call that
+stays open until the cancel has returned.
+
 ## 3. Rollout
 
 1. Loss that is already a bug: a ring that is safe for several producers and
-   consumers, buffered items reported before the close, handles freed only
-   after in-flight calls return (rule 6), the counters and the `push` result,
-   exact ring capacity, ending subscribers when the producer drops, the
-   subscriber list without a limit, which also removes the freed-memory read
-   in `push`, a push that races the close on another thread, and keeping the
-   owner alive until registration in C#. The contract text lands here with a
-   table of which targets meet which rule, and each later step updates the
+   consumers, buffered items reported before the close, subscriptions freed
+   only after in-flight calls return (rule 6), the counters and the `push`
+   result, exact ring capacity, ending subscribers when the producer drops,
+   the subscriber list without a limit, which also removes the freed-memory
+   read in `push`, a push that races the close on another thread, and keeping
+   the owner alive until registration in C#. The contract text lands here with
+   a table of which targets meet which rule, and each later step updates the
    table.
 2. Kotlin moves to the `flow { }` pull loop of 2.1, and the demo tests drop
    `delay(100)`.
@@ -291,10 +297,11 @@ job already makes every target either pass each case or record an
 4. `DropOldest`, and `StreamProducer::latest` built on it. `fail_on_overflow`
    follows #933.
 5. Release of abandoned subscriptions, per target. A `Cleaner` or finalizer
-   gives up the owner's share under rule 6 instead of freeing the handle
-   itself. Kotlin batch subscriptions have none today.
+   follows rule 6 too: it does not free a subscription that a call is still
+   using.
 
-Each step is one PR with the conformance cases for its rules.
+Step 1 is several PRs and each later step is one. Each PR carries the
+conformance cases for its rules.
 
 ## 4. Alternatives considered
 
@@ -391,9 +398,11 @@ already pull based.
 - `StreamProducer::push` returns counts instead of `()`, which breaks Rust code
   that uses it as the tail expression of a function returning `()`.
 - The ring is no longer lock-free. Each push and each read takes an
-  uncontended lock, which adds about 14 ns to a push and read
-  pair on one thread, and nothing measurable when the producer and the
-  consumer run on separate threads.
+  uncontended lock, which adds about 14 ns to a push and read pair on one
+  thread, and nothing measurable when the producer and the consumer run on
+  separate threads.
+- Cancelling or closing a subscription can return before it is freed. A call
+  still in flight frees it when that call returns.
 - The ring needs more work. It is fixed-size, and only a consumer moves the
   read index. `DropOldest` needs the producer to evict, `unbounded()` needs a
   queue that grows, and `latest` needs the producer to order a subscription's
