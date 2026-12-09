@@ -10,13 +10,13 @@ use std::{
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
-use boltffi_ast::PackageInfo;
 use boltffi_backend::{CoverageMode, target::java::JavaHost};
-use boltffi_binding::{Native, lower};
 
 mod java_toolchain;
+mod support;
 
 use java_toolchain::JavaCompiler;
+use support::bindings;
 
 const LIBRARY_NAME: &str = "boltffi_java_runtime_test";
 const PREFERRED_LIBRARY_NAME: &str = "boltffi_java_runtime_preferred";
@@ -947,12 +947,7 @@ impl RuntimeFixture {
     }
 
     fn generate_bindings(&self, preferred_library: &str, fallback_library: &str) {
-        let file = syn::parse_str(RUST_SOURCE).expect("valid Java runtime source fixture");
-        let scanned = boltffi_test_source::scan_file(file, PackageInfo::new("demo", None))
-            .expect("Java runtime fixture should scan");
-        let bindings = lower::<Native>(&boltffi_testing::compiled(scanned))
-            .expect("Java runtime fixture should lower");
-        let host = JavaHost::new(JAVA_PACKAGE, "Demo")
+        let output = JavaHost::new(JAVA_PACKAGE, "Demo")
             .expect("Java runtime host")
             .c_header("native/boltffi.h")
             .jni_source("native/jni_glue.c")
@@ -961,63 +956,69 @@ impl RuntimeFixture {
             .desktop_jni_library(preferred_library)
             .expect("desktop JNI library name")
             .desktop_fallback_library(fallback_library)
-            .expect("desktop fallback library name");
-        let output = host
-            .render_with_coverage(&bindings, CoverageMode::Complete)
+            .expect("desktop fallback library name")
+            .render_with_coverage(&bindings(RUST_SOURCE), CoverageMode::Complete)
             .expect("Java runtime target should render");
+        let package_directory = self.package_directory();
+        let smoke_sources = [
+            ("RuntimeSmoke", JAVA_SMOKE_SOURCE),
+            ("ClassLoaderSmoke", JAVA_CLASS_LOADER_SOURCE),
+            ("UnsafeCacheSmoke", JAVA_UNSAFE_CACHE_SOURCE),
+            ("LazyFallbackSmoke", JAVA_LAZY_FALLBACK_SOURCE),
+            ("AndroidSmoke", JAVA_ANDROID_SOURCE),
+        ]
+        .map(|(name, template)| {
+            (
+                package_directory.join(format!("{name}.java")),
+                Self::java_source(template),
+            )
+        });
+        let runtime_sources = [
+            ("runtime.c", C_RUNTIME),
+            ("mixed_runtime.c", MIXED_C_RUNTIME),
+            ("fallback_runtime.c", FALLBACK_C_RUNTIME),
+        ]
+        .map(|(name, contents)| (self.root.join(name), contents.to_owned()));
 
         output
             .files()
             .iter()
-            .try_for_each(|generated| {
-                let destination = self.root.join(generated.path().as_path());
-                fs::create_dir_all(destination.parent().expect("generated file parent"))?;
-                fs::write(destination, generated.contents())
+            .map(|generated| {
+                (
+                    self.root.join(generated.path().as_path()),
+                    generated.contents().to_owned(),
+                )
             })
-            .expect("write generated Java runtime files");
-        fs::write(self.root.join("runtime.c"), C_RUNTIME).expect("write C runtime fixture");
-        fs::write(self.root.join("mixed_runtime.c"), MIXED_C_RUNTIME)
-            .expect("write mixed C runtime fixture");
-        fs::write(self.root.join("fallback_runtime.c"), FALLBACK_C_RUNTIME)
-            .expect("write fallback C runtime fixture");
-        let package_directory = self.package_directory();
-        fs::write(
-            package_directory.join("RuntimeSmoke.java"),
-            Self::java_source(JAVA_SMOKE_SOURCE),
-        )
-        .expect("write Java smoke source");
-        fs::write(
-            package_directory.join("ClassLoaderSmoke.java"),
-            Self::java_source(JAVA_CLASS_LOADER_SOURCE),
-        )
-        .expect("write Java classloader smoke source");
-        fs::write(
-            package_directory.join("UnsafeCacheSmoke.java"),
-            Self::java_source(JAVA_UNSAFE_CACHE_SOURCE),
-        )
-        .expect("write Java unsafe cache smoke source");
-        fs::write(
-            package_directory.join("LazyFallbackSmoke.java"),
-            Self::java_source(JAVA_LAZY_FALLBACK_SOURCE),
-        )
-        .expect("write Java lazy fallback smoke source");
-        fs::write(
-            package_directory.join("AndroidSmoke.java"),
-            Self::java_source(JAVA_ANDROID_SOURCE),
-        )
-        .expect("write Java Android smoke source");
+            .chain(runtime_sources)
+            .chain(smoke_sources)
+            .try_for_each(|(destination, contents)| {
+                fs::create_dir_all(destination.parent().expect("fixture file parent"))?;
+                fs::write(destination, contents)
+            })
+            .expect("write Java runtime fixture files");
     }
 
-    fn compile_native_library(&self) {
+    fn c_compiler(&self) -> Command {
         let mut compiler = Command::new("cc");
         compiler.args(["-std=c11", "-O2"]);
         self.platform.configure_compiler(&mut compiler);
+        compiler
+    }
+
+    fn jni_glue_compiler(&self) -> Command {
+        let mut compiler = self.c_compiler();
         compiler
             .arg("-I")
             .arg(self.jni_includes.common())
             .arg("-I")
             .arg(self.jni_includes.platform())
-            .arg(self.root.join("native/jni_glue.c"))
+            .arg(self.root.join("native/jni_glue.c"));
+        compiler
+    }
+
+    fn compile_native_library(&self) {
+        let mut compiler = self.jni_glue_compiler();
+        compiler
             .arg(self.root.join("runtime.c"))
             .arg("-o")
             .arg(self.native_library());
@@ -1025,9 +1026,7 @@ impl RuntimeFixture {
     }
 
     fn compile_fallback_library(&self) {
-        let mut compiler = Command::new("cc");
-        compiler.args(["-std=c11", "-O2"]);
-        self.platform.configure_compiler(&mut compiler);
+        let mut compiler = self.c_compiler();
         self.platform
             .configure_library_identity(&mut compiler, FALLBACK_LIBRARY_NAME);
         compiler
@@ -1038,17 +1037,10 @@ impl RuntimeFixture {
     }
 
     fn compile_preferred_library(&self) {
-        let mut compiler = Command::new("cc");
-        compiler.args(["-std=c11", "-O2"]);
-        self.platform.configure_compiler(&mut compiler);
+        let mut compiler = self.jni_glue_compiler();
         self.platform
             .configure_library_identity(&mut compiler, PREFERRED_LIBRARY_NAME);
         compiler
-            .arg("-I")
-            .arg(self.jni_includes.common())
-            .arg("-I")
-            .arg(self.jni_includes.platform())
-            .arg(self.root.join("native/jni_glue.c"))
             .arg(self.root.join("mixed_runtime.c"))
             .arg("-L")
             .arg(&self.native_libraries)
@@ -1070,9 +1062,11 @@ impl RuntimeFixture {
         sources.sort();
         let mut compiler = Command::new("javac");
         compiler.args(["-encoding", "UTF-8"]);
-        self.toolchain
-            .compiler()
-            .configure_java_eight(&mut compiler);
+        assert!(
+            self.toolchain
+                .compiler()
+                .configure_release(&mut compiler, 8)
+        );
         compiler.arg("-d").arg(&self.classes).args(sources);
         self.execute(&mut compiler, "Java 8 source compilation");
     }
@@ -1104,65 +1098,83 @@ impl RuntimeFixture {
         .expect("copy preferred bundled native library");
     }
 
-    fn run_system_fallback(&self) {
+    fn run(
+        &self,
+        operation: &str,
+        properties: Vec<OsString>,
+        class: &str,
+        arguments: Vec<OsString>,
+        expected: &[u8],
+    ) {
         let mut java = Command::new("java");
-        java.arg(Self::property("java.io.tmpdir", &self.temporary_files))
-            .arg(Self::property("java.library.path", &self.native_libraries))
+        java.args(properties)
             .arg("-cp")
             .arg(&self.classes)
-            .arg(Self::qualified_class("RuntimeSmoke"));
-        let output = self.execute(&mut java, "generated Java runtime execution");
+            .arg(Self::qualified_class(class))
+            .args(arguments);
 
-        assert_eq!(output.stdout, b"42");
+        assert_eq!(self.execute(&mut java, operation).stdout, expected);
     }
 
-    fn run_mixed_library_sources(&self) {
-        let mut java = Command::new("java");
-        java.arg(Self::property("java.io.tmpdir", &self.temporary_files))
-            .arg(Self::property("java.library.path", &self.native_libraries))
-            .arg("-cp")
-            .arg(&self.classes)
-            .arg(Self::qualified_class("RuntimeSmoke"));
-        let output = self.execute(&mut java, "mixed-source Java runtime execution");
-
-        assert_eq!(output.stdout, b"42");
-    }
-
-    fn run_bundled_pair(&self) {
-        let mut java = Command::new("java");
-        java.arg(Self::property("java.io.tmpdir", &self.temporary_files))
-            .arg(Self::property("java.library.path", &self.temporary_files))
-            .arg("-cp")
-            .arg(&self.classes)
-            .arg(Self::qualified_class("RuntimeSmoke"));
-        let output = self.execute(&mut java, "bundled-pair Java runtime execution");
-
-        assert_eq!(output.stdout, b"42");
+    fn run_smoke(&self, operation: &str, library_path: &Path) {
+        self.run(
+            operation,
+            vec![
+                Self::property("java.io.tmpdir", &self.temporary_files),
+                Self::property("java.library.path", library_path),
+            ],
+            "RuntimeSmoke",
+            Vec::new(),
+            b"42",
+        );
     }
 
     fn run_lazy_fallback(&self) {
-        let mut java = Command::new("java");
-        java.arg(Self::property("java.io.tmpdir", &self.temporary_files))
-            .arg(Self::property("java.library.path", &self.temporary_files))
-            .arg("-cp")
-            .arg(&self.classes)
-            .arg(Self::qualified_class("LazyFallbackSmoke"))
-            .arg(&self.classes)
-            .arg(FALLBACK_LIBRARY_NAME);
-        let output = self.execute(&mut java, "lazy fallback Java runtime execution");
-
-        assert_eq!(output.stdout, b"42");
+        self.run(
+            "lazy fallback Java runtime execution",
+            vec![
+                Self::property("java.io.tmpdir", &self.temporary_files),
+                Self::property("java.library.path", &self.temporary_files),
+            ],
+            "LazyFallbackSmoke",
+            vec![self.classes.clone().into(), FALLBACK_LIBRARY_NAME.into()],
+            b"42",
+        );
     }
 
     fn run_android_without_desktop_runtime(&self) {
-        let mut java = Command::new("java");
-        java.arg(Self::property("java.library.path", &self.native_libraries))
-            .arg("-cp")
-            .arg(&self.classes)
-            .arg(Self::qualified_class("AndroidSmoke"));
-        let output = self.execute(&mut java, "Android owner-path Java runtime execution");
+        self.run(
+            "Android owner-path Java runtime execution",
+            vec![Self::property("java.library.path", &self.native_libraries)],
+            "AndroidSmoke",
+            Vec::new(),
+            b"42",
+        );
+    }
 
-        assert_eq!(output.stdout, b"42");
+    fn run_isolated_class_loaders(&self) {
+        self.run(
+            "isolated Java classloader execution",
+            vec![Self::property("java.io.tmpdir", &self.temporary_files)],
+            "ClassLoaderSmoke",
+            vec![self.classes.clone().into()],
+            b"42:42",
+        );
+    }
+
+    fn run_with_spoofed_cache_owner(&self, operation: &str, mode: &str) {
+        self.run(
+            operation,
+            vec![
+                Self::property("java.io.tmpdir", &self.temporary_files),
+                Self::property("java.library.path", &self.temporary_files),
+                Self::property("user.name", "spoofed-cache-owner"),
+                Self::property("user.home", self.temporary_files.join("spoofed-home")),
+            ],
+            "UnsafeCacheSmoke",
+            vec![mode.into()],
+            b"42",
+        );
     }
 
     fn assert_mixed_library_sources(&self) {
@@ -1182,69 +1194,22 @@ impl RuntimeFixture {
         );
     }
 
-    fn run_isolated_class_loaders(&self) {
-        let mut java = Command::new("java");
-        java.arg(Self::property("java.io.tmpdir", &self.temporary_files))
-            .arg("-cp")
-            .arg(&self.classes)
-            .arg(Self::qualified_class("ClassLoaderSmoke"))
-            .arg(&self.classes);
-        let output = self.execute(&mut java, "isolated Java classloader execution");
-
-        assert_eq!(output.stdout, b"42:42");
-    }
-
-    fn run_with_unsafe_deterministic_path(&self) {
-        let mut java = Command::new("java");
-        java.arg(Self::property("java.io.tmpdir", &self.temporary_files))
-            .arg(Self::property("java.library.path", &self.temporary_files))
-            .arg(Self::property("user.name", "spoofed-cache-owner"))
-            .arg(Self::property(
-                "user.home",
-                self.temporary_files.join("spoofed-home"),
-            ))
-            .arg("-cp")
-            .arg(&self.classes)
-            .arg(Self::qualified_class("UnsafeCacheSmoke"))
-            .arg("permissions");
-        let output = self.execute(&mut java, "unsafe deterministic path execution");
-
-        assert_eq!(output.stdout, b"42");
-    }
-
-    fn run_with_deterministic_symlink(&self) {
-        let mut java = Command::new("java");
-        java.arg(Self::property("java.io.tmpdir", &self.temporary_files))
-            .arg(Self::property("java.library.path", &self.temporary_files))
-            .arg(Self::property("user.name", "spoofed-cache-owner"))
-            .arg(Self::property(
-                "user.home",
-                self.temporary_files.join("spoofed-home"),
-            ))
-            .arg("-cp")
-            .arg(&self.classes)
-            .arg(Self::qualified_class("UnsafeCacheSmoke"))
-            .arg("symlink");
-        let output = self.execute(&mut java, "deterministic symlink execution");
-
-        assert_eq!(output.stdout, b"42");
-    }
-
-    fn assert_unsafe_deterministic_path_was_ignored(&self) {
-        let entries = fs::read_dir(&self.temporary_files)
+    fn deterministic_cache_root(&self, directories_only: bool) -> PathBuf {
+        fs::read_dir(&self.temporary_files)
             .expect("native extraction parent should exist")
             .map(|entry| entry.expect("native extraction root entry").path())
-            .collect::<Vec<_>>();
-        let deterministic = entries
-            .iter()
             .find(|path| {
-                path.is_dir()
+                (!directories_only || path.is_dir())
                     && path
                         .file_name()
                         .and_then(|name| name.to_str())
                         .is_some_and(Self::is_deterministic_cache_root_name)
             })
-            .expect("unsafe deterministic cache path should remain occupied");
+            .expect("deterministic cache path should remain occupied")
+    }
+
+    fn assert_unsafe_deterministic_path_was_ignored(&self) {
+        let deterministic = self.deterministic_cache_root(true);
         assert_eq!(
             fs::read(deterministic.join(UNSAFE_CACHE_ENTRY))
                 .expect("read unsafe deterministic cache entry"),
@@ -1262,18 +1227,7 @@ impl RuntimeFixture {
     }
 
     fn assert_deterministic_symlink_was_ignored(&self) {
-        let entries = fs::read_dir(&self.temporary_files)
-            .expect("native extraction parent should exist")
-            .map(|entry| entry.expect("native extraction root entry").path())
-            .collect::<Vec<_>>();
-        let deterministic = entries
-            .iter()
-            .find(|path| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(Self::is_deterministic_cache_root_name)
-            })
-            .expect("deterministic cache symlink should remain occupied");
+        let deterministic = self.deterministic_cache_root(false);
         assert!(
             fs::symlink_metadata(deterministic)
                 .expect("deterministic cache symlink metadata")
@@ -1289,8 +1243,8 @@ impl RuntimeFixture {
         );
     }
 
-    #[cfg(unix)]
     fn assert_extraction_cleanup(&self) {
+        #[cfg(unix)]
         assert!(
             fs::read_dir(&self.temporary_files)
                 .expect("native extraction parent should exist")
@@ -1394,105 +1348,97 @@ impl Drop for RuntimeFixture {
     }
 }
 
+fn with_fixture(scenario: impl FnOnce(&RuntimeFixture)) {
+    if let Some(fixture) = RuntimeFixture::discover() {
+        scenario(&fixture);
+    }
+}
+
 #[test]
 fn generated_java_runtime_falls_back_from_corrupt_bundled_library() {
-    let Some(fixture) = RuntimeFixture::discover() else {
-        return;
-    };
-
-    fixture.prepare();
-    fixture.write_corrupt_bundled_library();
-    fixture.run_system_fallback();
-    #[cfg(unix)]
-    fixture.assert_extraction_cleanup();
+    with_fixture(|fixture| {
+        fixture.prepare();
+        fixture.write_corrupt_bundled_library();
+        fixture.run_smoke(
+            "generated Java runtime execution",
+            &fixture.native_libraries,
+        );
+        fixture.assert_extraction_cleanup();
+    });
 }
 
 #[test]
 fn generated_java_runtime_preserves_per_library_source_order() {
-    let Some(fixture) = RuntimeFixture::discover() else {
-        return;
-    };
-
-    fixture.prepare_mixed_libraries();
-    fixture.assert_mixed_library_sources();
-    fixture.run_mixed_library_sources();
-    #[cfg(unix)]
-    fixture.assert_extraction_cleanup();
+    with_fixture(|fixture| {
+        fixture.prepare_mixed_libraries();
+        fixture.assert_mixed_library_sources();
+        fixture.run_smoke(
+            "mixed-source Java runtime execution",
+            &fixture.native_libraries,
+        );
+        fixture.assert_extraction_cleanup();
+    });
 }
 
 #[test]
 fn generated_java_runtime_co_locates_bundled_fallback_before_preferred_retry() {
-    let Some(fixture) = RuntimeFixture::discover() else {
-        return;
-    };
-
-    fixture.prepare_bundled_pair();
-    fixture.run_bundled_pair();
-    #[cfg(unix)]
-    fixture.assert_extraction_cleanup();
+    with_fixture(|fixture| {
+        fixture.prepare_bundled_pair();
+        fixture.run_smoke(
+            "bundled-pair Java runtime execution",
+            &fixture.temporary_files,
+        );
+        fixture.assert_extraction_cleanup();
+    });
 }
 
 #[test]
 fn generated_java_runtime_does_not_touch_fallback_after_preferred_success() {
-    let Some(fixture) = RuntimeFixture::discover() else {
-        return;
-    };
-
-    fixture.prepare_lazy_fallback();
-    fixture.run_lazy_fallback();
-    #[cfg(unix)]
-    fixture.assert_extraction_cleanup();
+    with_fixture(|fixture| {
+        fixture.prepare_lazy_fallback();
+        fixture.run_lazy_fallback();
+        fixture.assert_extraction_cleanup();
+    });
 }
 
 #[test]
 fn generated_java_android_path_does_not_resolve_the_desktop_runtime() {
-    let Some(fixture) = RuntimeFixture::discover() else {
-        return;
-    };
-
-    fixture.prepare_android_without_desktop_runtime();
-    fixture.run_android_without_desktop_runtime();
+    with_fixture(|fixture| {
+        fixture.prepare_android_without_desktop_runtime();
+        fixture.run_android_without_desktop_runtime();
+    });
 }
 
 #[test]
 fn generated_java_runtime_loads_from_two_isolated_classloaders() {
-    let Some(fixture) = RuntimeFixture::discover() else {
-        return;
-    };
-
-    fixture.prepare();
-    fixture.write_valid_bundled_library();
-    fixture.run_isolated_class_loaders();
-    #[cfg(unix)]
-    fixture.assert_extraction_cleanup();
+    with_fixture(|fixture| {
+        fixture.prepare();
+        fixture.write_valid_bundled_library();
+        fixture.run_isolated_class_loaders();
+        fixture.assert_extraction_cleanup();
+    });
 }
 
 #[test]
 fn generated_java_runtime_ignores_an_unsafe_deterministic_path() {
-    let Some(fixture) = RuntimeFixture::discover() else {
-        return;
-    };
-
-    fixture.prepare();
-    fixture.write_valid_bundled_library();
-    fixture.run_with_unsafe_deterministic_path();
-    fixture.assert_unsafe_deterministic_path_was_ignored();
-    #[cfg(unix)]
-    fixture.assert_extraction_cleanup();
+    with_fixture(|fixture| {
+        fixture.prepare();
+        fixture.write_valid_bundled_library();
+        fixture.run_with_spoofed_cache_owner("unsafe deterministic path execution", "permissions");
+        fixture.assert_unsafe_deterministic_path_was_ignored();
+        fixture.assert_extraction_cleanup();
+    });
 }
 
 #[test]
 fn generated_java_runtime_ignores_a_deterministic_symlink() {
-    let Some(fixture) = RuntimeFixture::discover() else {
-        return;
-    };
-
-    fixture.prepare();
-    fixture.write_valid_bundled_library();
-    fixture.run_with_deterministic_symlink();
-    fixture.assert_deterministic_symlink_was_ignored();
-    #[cfg(unix)]
-    fixture.assert_extraction_cleanup();
+    with_fixture(|fixture| {
+        fixture.prepare();
+        fixture.write_valid_bundled_library();
+        fixture.run_with_spoofed_cache_owner("deterministic symlink execution", "symlink");
+        fixture.assert_deterministic_symlink_was_ignored();
+        fixture.assert_extraction_cleanup();
+    });
 }
 
 #[test]
