@@ -1,0 +1,179 @@
+---
+source: boltffi_backend/tests/jni.rs
+expression: snapshot
+---
+@@ -5,7 +5,9 @@
+     uint64_t (*clone)(uint64_t);
+-    uint32_t (*on_value)(uint64_t, uint32_t);
+-} ___ListenerVTable;
+-void boltffi_register_callback_4demo8Listener(const ___ListenerVTable *vtable);
+-BoltFFICallbackHandle boltffi_create_callback_4demo8Listener(uint64_t handle);
+-FfiStatus boltffi_function_4demo7install(BoltFFICallbackHandle listener);
++    void (*notify)(uint64_t, uint32_t);
++} ___NotifierVTable;
++void boltffi_register_callback_4demo8Notifier(const ___NotifierVTable *vtable);
++BoltFFICallbackHandle boltffi_create_callback_4demo8Notifier(uint64_t handle);
++void boltffi_release_class_4demo6Engine(uint64_t handle);
++uint64_t boltffi_init_class_4demo6Engine3new(BoltFFICallbackHandle notifier);
++uint32_t boltffi_method_class_4demo6Engine4ping(uint64_t receiver);
+ 
+@@ -15,3 +17,2 @@
+ <jni exception helpers>
+-<jni status helper>
+ typedef struct {
+@@ -101,8 +102,8 @@
+ 
+-static jclass g____ListenerVTable_class = NULL;
+-static jmethodID g____ListenerVTable_free_method = NULL;
+-static jmethodID g____ListenerVTable_clone_method = NULL;
+-static jmethodID g____ListenerVTable_on_value_method = NULL;
++static jclass g____NotifierVTable_class = NULL;
++static jmethodID g____NotifierVTable_free_method = NULL;
++static jmethodID g____NotifierVTable_clone_method = NULL;
++static jmethodID g____NotifierVTable_notify_method = NULL;
+ 
+-static void ___ListenerVTable_free(uint64_t handle) {
++static void ___NotifierVTable_free(uint64_t handle) {
+     JNIEnv *env = NULL;
+@@ -112,3 +113,3 @@
+     }
+-    (*env)->CallStaticVoidMethod(env, g____ListenerVTable_class, g____ListenerVTable_free_method, (jlong)handle);
++    (*env)->CallStaticVoidMethod(env, g____NotifierVTable_class, g____NotifierVTable_free_method, (jlong)handle);
+     boltffi_jni_clear_exception(env);
+@@ -117,3 +118,3 @@
+ 
+-static uint64_t ___ListenerVTable_clone(uint64_t handle) {
++static uint64_t ___NotifierVTable_clone(uint64_t handle) {
+     JNIEnv *env = NULL;
+@@ -123,3 +124,3 @@
+     }
+-    jlong result = (*env)->CallStaticLongMethod(env, g____ListenerVTable_class, g____ListenerVTable_clone_method, (jlong)handle);
++    jlong result = (*env)->CallStaticLongMethod(env, g____NotifierVTable_class, g____NotifierVTable_clone_method, (jlong)handle);
+     if (boltffi_jni_clear_exception(env)) {
+@@ -132,3 +133,3 @@
+ 
+-static uint32_t ___ListenerVTable_on_value(uint64_t handle, uint32_t value) {
++static void ___NotifierVTable_notify(uint64_t handle, uint32_t code) {
+     JNIEnv *env = NULL;
+@@ -137,6 +138,6 @@
+     if (!boltffi_jni_enter(&env, &attached)) {
+-        return 0;
++        return;
+     }
+ 
+-    uint32_t result = (uint32_t)(*env)->CallStaticIntMethod(env, g____ListenerVTable_class, g____ListenerVTable_on_value_method, (jlong)handle, (jint)value);
++    (*env)->CallStaticVoidMethod(env, g____NotifierVTable_class, g____NotifierVTable_notify_method, (jlong)handle, (jint)code);
+     if ((*env)->ExceptionCheck(env)) {
+@@ -146,3 +147,3 @@
+     boltffi_jni_exit(env, attached);
+-    return result;
++    return;
+ __boltffi_fail:;
+@@ -152,29 +153,29 @@
+ 
+-    return 0;
++    return;
+ }
+ 
+-static ___ListenerVTable g____ListenerVTable_vtable = {
+-    .free = ___ListenerVTable_free,
+-    .clone = ___ListenerVTable_clone,
+-    .on_value = ___ListenerVTable_on_value,
++static ___NotifierVTable g____NotifierVTable_vtable = {
++    .free = ___NotifierVTable_free,
++    .clone = ___NotifierVTable_clone,
++    .notify = ___NotifierVTable_notify,
+ };
+ 
+-static bool boltffi_jni_load____ListenerVTable_callbacks(JNIEnv *env) {
+-    if (!boltffi_jni_lookup_global_class_with_diagnostic(env, "com/boltffi/demo/ListenerCallbacks", "com/boltffi/demo/ListenerCallbacks", &g____ListenerVTable_class)) {
++static bool boltffi_jni_load____NotifierVTable_callbacks(JNIEnv *env) {
++    if (!boltffi_jni_lookup_global_class_with_diagnostic(env, "com/boltffi/demo/NotifierCallbacks", "com/boltffi/demo/NotifierCallbacks", &g____NotifierVTable_class)) {
+         return false;
+     }
+-    if (!boltffi_jni_lookup_static_method_with_diagnostic(env, g____ListenerVTable_class, "com/boltffi/demo/ListenerCallbacks", "free", "free", "(J)V", "(J)V", &g____ListenerVTable_free_method)) {
++    if (!boltffi_jni_lookup_static_method_with_diagnostic(env, g____NotifierVTable_class, "com/boltffi/demo/NotifierCallbacks", "free", "free", "(J)V", "(J)V", &g____NotifierVTable_free_method)) {
+         goto fail;
+     }
+-    if (!boltffi_jni_lookup_static_method_with_diagnostic(env, g____ListenerVTable_class, "com/boltffi/demo/ListenerCallbacks", "clone", "clone", "(J)J", "(J)J", &g____ListenerVTable_clone_method)) {
++    if (!boltffi_jni_lookup_static_method_with_diagnostic(env, g____NotifierVTable_class, "com/boltffi/demo/NotifierCallbacks", "clone", "clone", "(J)J", "(J)J", &g____NotifierVTable_clone_method)) {
+         goto fail;
+     }
+-    if (!boltffi_jni_lookup_static_method_with_diagnostic(env, g____ListenerVTable_class, "com/boltffi/demo/ListenerCallbacks", "on_value", "on_value", "(JI)I", "(JI)I", &g____ListenerVTable_on_value_method)) {
++    if (!boltffi_jni_lookup_static_method_with_diagnostic(env, g____NotifierVTable_class, "com/boltffi/demo/NotifierCallbacks", "notify", "notify", "(JI)V", "(JI)V", &g____NotifierVTable_notify_method)) {
+         goto fail;
+     }
+-    boltffi_register_callback_4demo8Listener(&g____ListenerVTable_vtable);
++    boltffi_register_callback_4demo8Notifier(&g____NotifierVTable_vtable);
+     return true;
+ fail:
+-    (*env)->DeleteGlobalRef(env, g____ListenerVTable_class);
+-    g____ListenerVTable_class = NULL;
++    (*env)->DeleteGlobalRef(env, g____NotifierVTable_class);
++    g____NotifierVTable_class = NULL;
+     return false;
+@@ -182,10 +183,10 @@
+ 
+-static void boltffi_jni_unload____ListenerVTable_callbacks(JNIEnv *env) {
+-    if (g____ListenerVTable_class != NULL) {
+-        (*env)->DeleteGlobalRef(env, g____ListenerVTable_class);
++static void boltffi_jni_unload____NotifierVTable_callbacks(JNIEnv *env) {
++    if (g____NotifierVTable_class != NULL) {
++        (*env)->DeleteGlobalRef(env, g____NotifierVTable_class);
+     }
+-    g____ListenerVTable_class = NULL;
+-    g____ListenerVTable_free_method = NULL;
+-    g____ListenerVTable_clone_method = NULL;
+-    g____ListenerVTable_on_value_method = NULL;
++    g____NotifierVTable_class = NULL;
++    g____NotifierVTable_free_method = NULL;
++    g____NotifierVTable_clone_method = NULL;
++    g____NotifierVTable_notify_method = NULL;
+ }
+@@ -203,4 +204,4 @@
+     }
+-    if (!boltffi_jni_load____ListenerVTable_callbacks(env)) {
+-        boltffi_jni_unload____ListenerVTable_callbacks(env);
++    if (!boltffi_jni_load____NotifierVTable_callbacks(env)) {
++        boltffi_jni_unload____NotifierVTable_callbacks(env);
+         (*env)->DeleteGlobalRef(env, boltffi_jni_native_class);
+@@ -217,3 +218,3 @@
+     if ((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) == JNI_OK) {
+-        boltffi_jni_unload____ListenerVTable_callbacks(env);
++        boltffi_jni_unload____NotifierVTable_callbacks(env);
+         if (boltffi_jni_native_class != NULL) {
+@@ -230,13 +231,27 @@
+ 
+-JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14demo7install(JNIEnv *env, jclass cls, jlong listener) {
++JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1release_1class_14demo6Engine(JNIEnv *env, jclass cls, jlong handle) {
+     (void)cls;
+ 
+-    FfiStatus __boltffi_status = boltffi_function_4demo7install(boltffi_jni_callback_parameter((uint64_t)listener, boltffi_create_callback_4demo8Listener));
++    (void)env;
++    boltffi_release_class_4demo6Engine(handle);
++
++    return;
++}
+ 
+-    if (__boltffi_status.code != 0) {
+-        boltffi_jni_throw_status(env, __boltffi_status);
+-        return;
+-    }
++JNIEXPORT jlong JNICALL Java_com_boltffi_demo_Native_boltffi_1init_1class_14demo6Engine3new(JNIEnv *env, jclass cls, jlong notifier) {
++    (void)cls;
+ 
+-    return;
++    (void)env;
++    uint64_t __boltffi_result = boltffi_init_class_4demo6Engine3new(boltffi_jni_callback_parameter((uint64_t)notifier, boltffi_create_callback_4demo8Notifier));
++
++    return (jlong)__boltffi_result;
++}
++
++JNIEXPORT jint JNICALL Java_com_boltffi_demo_Native_boltffi_1method_1class_14demo6Engine4ping(JNIEnv *env, jclass cls, jlong receiver) {
++    (void)cls;
++
++    (void)env;
++    uint32_t __boltffi_result = boltffi_method_class_4demo6Engine4ping(receiver);
++
++    return (jint)__boltffi_result;
+ }

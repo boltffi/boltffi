@@ -1,0 +1,52 @@
+---
+source: boltffi_backend/tests/jni.rs
+expression: snapshot
+---
+@@ -2,3 +2,3 @@
+ <c abi support declarations>
+-int32_t boltffi_function_4demo3add(int32_t left, int32_t right);
++FfiStatus boltffi_function_4demo9increment(FfiSpanMut values);
+ 
+@@ -6,9 +6,38 @@
+ <jni source includes>
+-JNIEXPORT jint JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14demo3add(JNIEnv *env, jclass cls, jint left, jint right) {
++<jni exception helpers>
++<jni status helper>
++JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14demo9increment(JNIEnv *env, jclass cls, jlongArray values) {
+     (void)cls;
+ 
+-    (void)env;
+-    int32_t __boltffi_result = boltffi_function_4demo3add(left, right);
++    jlong *__boltffi_values_ptr = NULL;
++    jsize __boltffi_values_len = 0;
+ 
+-    return (jint)__boltffi_result;
++    if (values == NULL) {
++        boltffi_jni_throw_illegal_argument(env, "BoltFFI array argument was null");
++        goto __boltffi_error;
++    }
++    __boltffi_values_len = (*env)->GetArrayLength(env, values);
++    __boltffi_values_ptr = (*env)->GetLongArrayElements(env, values, NULL);
++    if (__boltffi_values_ptr == NULL) {
++        goto __boltffi_error;
++    }
++
++    FfiStatus __boltffi_status = boltffi_function_4demo9increment(boltffi_span_mut((uint8_t *)__boltffi_values_ptr, (uintptr_t)__boltffi_values_len));
++
++    if (__boltffi_values_ptr != NULL) {
++        (*env)->ReleaseLongArrayElements(env, values, __boltffi_values_ptr, 0);
++        __boltffi_values_ptr = NULL;
++    }
++    if (__boltffi_status.code != 0) {
++        boltffi_jni_throw_status(env, __boltffi_status);
++        return;
++    }
++
++    return;
++__boltffi_error:
++    if (__boltffi_values_ptr != NULL) {
++        (*env)->ReleaseLongArrayElements(env, values, __boltffi_values_ptr, 0);
++        __boltffi_values_ptr = NULL;
++    }
++    return;
+ }

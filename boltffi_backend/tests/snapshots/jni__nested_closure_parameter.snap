@@ -1,0 +1,160 @@
+---
+source: boltffi_backend/tests/jni.rs
+expression: snapshot
+---
+@@ -7,3 +7,8 @@
+ } FfiClosure_U32ToU32;
+-FfiStatus boltffi_function_4demo7install(FfiClosure_U32ToU32 callback);
++typedef struct {
++    uint32_t (*call)(void *, FfiClosure_U32ToU32);
++    void *context;
++    void (*release)(void *);
++} FfiClosure_BoxClosureToU32;
++FfiStatus boltffi_function_4demo7install(FfiClosure_BoxClosureToU32 callback);
+ 
+@@ -14,2 +19,4 @@
+ <jni status helper>
++static uint32_t boltffi_jni____closure__box_closure_to_u32_call(void *user_data, FfiClosure_U32ToU32 arg0);
++static void boltffi_jni____closure__box_closure_to_u32_release(void *user_data);
+ static uint32_t boltffi_jni____closure__u32_to_u32_call(void *user_data, uint32_t arg0);
+@@ -17,2 +24,120 @@
+ 
++static FfiClosure_U32ToU32 *boltffi_jni____closure__u32_to_u32_handle_ref(jlong value) {
++    return value == 0 ? NULL : (FfiClosure_U32ToU32 *)(uintptr_t)value;
++}
++
++static void boltffi_jni____closure__u32_to_u32_handle_release(jlong value) {
++    FfiClosure_U32ToU32 *closure = boltffi_jni____closure__u32_to_u32_handle_ref(value);
++    if (closure == NULL) {
++        return;
++    }
++    if (closure->release != NULL) {
++        closure->release(closure->context);
++    }
++    free(closure);
++}
++
++static jlong boltffi_jni____closure__u32_to_u32_handle_new(JNIEnv *env, FfiClosure_U32ToU32 value) {
++    FfiClosure_U32ToU32 *closure = (FfiClosure_U32ToU32 *)malloc(sizeof(FfiClosure_U32ToU32));
++    if (closure == NULL) {
++        if (value.release != NULL) {
++            value.release(value.context);
++        }
++        boltffi_jni_throw_runtime(env, "failed to allocate BoltFFI closure handle");
++        return 0;
++    }
++    *closure = value;
++    return (jlong)(uintptr_t)closure;
++}
++
++JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1callback_1closure_1_1_1_1closure_1_1u32_1to_1u32_1release(JNIEnv *env, jclass cls, jlong value) {
++    (void)env;
++    (void)cls;
++    boltffi_jni____closure__u32_to_u32_handle_release(value);
++}
++
++JNIEXPORT jint JNICALL Java_com_boltffi_demo_Native_boltffi_1callback_1closure_1_1_1_1closure_1_1u32_1to_1u32_1call(JNIEnv *env, jclass cls, jlong value, jint arg0) {
++    (void)env;
++    (void)cls;
++    FfiClosure_U32ToU32 *closure = boltffi_jni____closure__u32_to_u32_handle_ref(value);
++    if (closure == NULL || closure->call == NULL) {
++        return 0;
++    }
++
++    uint32_t result = closure->call(closure->context, (uint32_t)arg0);
++
++    return (jint)result;
++}
++
++static jclass g____closure__box_closure_to_u32_class = NULL;
++static jmethodID g____closure__box_closure_to_u32_call_method = NULL;
++static jmethodID g____closure__box_closure_to_u32_free_method = NULL;
++static uint32_t boltffi_jni____closure__box_closure_to_u32_call(void *user_data, FfiClosure_U32ToU32 arg0) {
++    JNIEnv *env = NULL;
++    int attached = 0;
++    if (!boltffi_jni_enter(&env, &attached)) {
++        return 0;
++    }
++    jlong handle = (jlong)(uintptr_t)user_data;
++
++    jlong __boltffi_arg0_handle = 0;
++
++    __boltffi_arg0_handle = boltffi_jni____closure__u32_to_u32_handle_new(env, arg0);
++    if ((*env)->ExceptionCheck(env)) {
++        goto __boltffi_fail;
++    }
++    uint32_t result = (uint32_t)(*env)->CallStaticIntMethod(env, g____closure__box_closure_to_u32_class, g____closure__box_closure_to_u32_call_method, handle, __boltffi_arg0_handle);
++    if ((*env)->ExceptionCheck(env)) {
++        goto __boltffi_fail;
++    }
++
++    boltffi_jni____closure__u32_to_u32_handle_release(__boltffi_arg0_handle);
++    boltffi_jni_exit(env, attached);
++    return result;
++__boltffi_fail:;
++
++    boltffi_jni____closure__u32_to_u32_handle_release(__boltffi_arg0_handle);
++    boltffi_jni_clear_exception(env);
++    boltffi_jni_exit(env, attached);
++
++        return 0;
++}
++
++static void boltffi_jni____closure__box_closure_to_u32_release(void *user_data) {
++    JNIEnv *env = NULL;
++    int attached = 0;
++    if (!boltffi_jni_enter(&env, &attached)) {
++        return;
++    }
++    (*env)->CallStaticVoidMethod(env, g____closure__box_closure_to_u32_class, g____closure__box_closure_to_u32_free_method, (jlong)(uintptr_t)user_data);
++    boltffi_jni_clear_exception(env);
++    boltffi_jni_exit(env, attached);
++}
++
++static bool boltffi_jni_load____closure__box_closure_to_u32(JNIEnv *env) {
++    if (!boltffi_jni_lookup_global_class_with_diagnostic(env, "com/boltffi/demo/ClosureBoxClosureToU32Callbacks", "com/boltffi/demo/ClosureBoxClosureToU32Callbacks", &g____closure__box_closure_to_u32_class)) {
++        return false;
++    }
++    if (!boltffi_jni_lookup_static_method_with_diagnostic(env, g____closure__box_closure_to_u32_class, "com/boltffi/demo/ClosureBoxClosureToU32Callbacks", "call", "call", "(JJ)I", "(JJ)I", &g____closure__box_closure_to_u32_call_method)) {
++        goto fail;
++    }
++    if (!boltffi_jni_lookup_static_method_with_diagnostic(env, g____closure__box_closure_to_u32_class, "com/boltffi/demo/ClosureBoxClosureToU32Callbacks", "free", "free", "(J)V", "(J)V", &g____closure__box_closure_to_u32_free_method)) {
++        goto fail;
++    }
++    return true;
++fail:
++    (*env)->DeleteGlobalRef(env, g____closure__box_closure_to_u32_class);
++    g____closure__box_closure_to_u32_class = NULL;
++    return false;
++}
++
++static void boltffi_jni_unload____closure__box_closure_to_u32(JNIEnv *env) {
++    if (g____closure__box_closure_to_u32_class != NULL) {
++        (*env)->DeleteGlobalRef(env, g____closure__box_closure_to_u32_class);
++    }
++    g____closure__box_closure_to_u32_class = NULL;
++    g____closure__box_closure_to_u32_call_method = NULL;
++    g____closure__box_closure_to_u32_free_method = NULL;
++}
++
+ static jclass g____closure__u32_to_u32_class = NULL;
+@@ -91,3 +216,11 @@
+     }
++    if (!boltffi_jni_load____closure__box_closure_to_u32(env)) {
++        boltffi_jni_unload____closure__box_closure_to_u32(env);
++        boltffi_jni_unload____closure__u32_to_u32(env);
++        (*env)->DeleteGlobalRef(env, boltffi_jni_native_class);
++        boltffi_jni_native_class = NULL;
++        return JNI_ERR;
++    }
+     if (!boltffi_jni_load____closure__u32_to_u32(env)) {
++        boltffi_jni_unload____closure__box_closure_to_u32(env);
+         boltffi_jni_unload____closure__u32_to_u32(env);
+@@ -105,2 +238,3 @@
+     if ((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) == JNI_OK) {
++        boltffi_jni_unload____closure__box_closure_to_u32(env);
+         boltffi_jni_unload____closure__u32_to_u32(env);
+@@ -121,3 +255,3 @@
+ 
+-    FfiStatus __boltffi_status = boltffi_function_4demo7install((FfiClosure_U32ToU32){ .call = boltffi_jni____closure__u32_to_u32_call, .context = (void *)callback, .release = boltffi_jni____closure__u32_to_u32_release });
++    FfiStatus __boltffi_status = boltffi_function_4demo7install((FfiClosure_BoxClosureToU32){ .call = boltffi_jni____closure__box_closure_to_u32_call, .context = (void *)callback, .release = boltffi_jni____closure__box_closure_to_u32_release });

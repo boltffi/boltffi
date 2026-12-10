@@ -1,0 +1,42 @@
+---
+source: boltffi_backend/tests/kotlin.rs
+expression: snapshot
+---
+@@ -6,3 +6,29 @@
+ private object Native {
+-    @JvmStatic external fun boltffi_function_4demo7install(listener: Long): Unit
++    @JvmStatic external fun boltffi_function_4demo7install(callback: Long): Unit
++}
++
++fun interface ClosureToListener {
++    fun invoke(): Listener
++}
++
++private object ClosureToBoxDemoListenerCallbacks {
++    private val map = java.util.concurrent.ConcurrentHashMap<Long, ClosureToListener>()
++    private val counter = java.util.concurrent.atomic.AtomicLong(1L)
++
++    fun insert(value: ClosureToListener): Long {
++        val handle = counter.getAndAdd(2L)
++        map[handle] = value
++        return handle
++    }
++
++    @JvmStatic
++    fun free(handle: Long) {
++        map.remove(handle)
++    }
++
++    @JvmStatic
++    fun call(handle: Long): Long {
++        val impl = map[handle] ?: error("ClosureToBoxDemoListenerCallbacks: invalid handle $handle")
++        return ListenerBridge.create(impl.invoke())
++    }
+ }
+@@ -57,4 +83,4 @@
+ 
+-fun install(listener: Listener) {
+-    Native.boltffi_function_4demo7install(ListenerBridge.create(listener))
++fun install(callback: ClosureToListener) {
++    Native.boltffi_function_4demo7install(ClosureToBoxDemoListenerCallbacks.insert(callback))
+ }

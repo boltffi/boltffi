@@ -1,0 +1,24 @@
+---
+source: boltffi_backend/tests/jni.rs
+expression: snapshot
+---
+@@ -2,3 +2,3 @@
+ <c abi support declarations>
+-int32_t boltffi_function_4demo3add(int32_t left, int32_t right);
++FfiBuf_u8 boltffi_const_4demo5MAGIC(void);
+ 
+@@ -6,3 +6,5 @@
+ <jni source includes>
+-JNIEXPORT jint JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14demo3add(JNIEnv *env, jclass cls, jint left, jint right) {
++<jni exception helpers>
++<jni byte-array helpers>
++JNIEXPORT jbyteArray JNICALL Java_com_boltffi_demo_Native_boltffi_1const_14demo5MAGIC(JNIEnv *env, jclass cls) {
+     (void)cls;
+@@ -10,5 +12,5 @@
+     (void)env;
+-    int32_t __boltffi_result = boltffi_function_4demo3add(left, right);
++    FfiBuf_u8 __boltffi_result = boltffi_const_4demo5MAGIC();
+ 
+-    return (jint)__boltffi_result;
++    return boltffi_jni_buffer_to_byte_array(env, __boltffi_result);
+ }

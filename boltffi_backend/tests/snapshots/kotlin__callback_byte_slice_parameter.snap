@@ -1,0 +1,32 @@
+---
+source: boltffi_backend/tests/kotlin.rs
+expression: snapshot
+---
+@@ -4,9 +4,5 @@
+ package com.boltffi.demo
+-@Suppress("FunctionName")
+-private object Native {
+-    @JvmStatic external fun boltffi_function_4demo7install(listener: Long): Unit
+-}
+ 
+ fun interface Listener {
+-    fun onValue(value: UInt): UInt
++    fun onName(name: String)
+ }
+@@ -45,5 +41,7 @@
+     @JvmStatic
+-    fun on_value(handle: Long, value: Int): Int {
++    fun on_name(handle: Long, name: ByteArray) {
+         val impl = ListenerMap.get(handle) ?: error("ListenerMap: invalid handle $handle")
+-        return impl.onValue(value.toUInt()).toInt()
++        val __boltffi_name_reader = WireReader(name)
++        val __boltffi_name_value = __boltffi_name_reader.readString()
++        impl.onName(__boltffi_name_value)
+     }
+@@ -55,6 +53,2 @@
+     }
+-}
+-
+-fun install(listener: Listener) {
+-    Native.boltffi_function_4demo7install(ListenerBridge.create(listener))
+ }

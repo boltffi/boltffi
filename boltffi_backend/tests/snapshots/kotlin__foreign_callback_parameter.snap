@@ -1,0 +1,63 @@
+---
+source: boltffi_backend/tests/kotlin.rs
+expression: snapshot
+---
+@@ -6,7 +6,55 @@
+ private object Native {
+-    @JvmStatic external fun boltffi_function_4demo3add(left: Int, right: Int): Int
++    @JvmStatic external fun boltffi_function_4demo7install(listener: Long): Unit
++}
++
++fun interface Listener {
++    fun onValue(value: UInt): UInt
++}
++
++private object ListenerMap {
++    private val map = java.util.concurrent.ConcurrentHashMap<Long, Listener>()
++    private val counter = java.util.concurrent.atomic.AtomicLong(1L)
++
++    fun insert(value: Listener): Long {
++        val handle = counter.getAndAdd(2L)
++        map[handle] = value
++        return handle
++    }
++
++    fun get(handle: Long): Listener? = map[handle]
++
++    fun remove(handle: Long): Listener? = map.remove(handle)
++
++    fun clone(handle: Long): Long {
++        val value = map[handle] ?: return 0L
++        return insert(value)
++    }
++}
++
++object ListenerCallbacks {
++    @JvmStatic
++    fun free(handle: Long) {
++        ListenerMap.remove(handle)
++    }
++
++    @JvmStatic
++    fun clone(handle: Long): Long {
++        return ListenerMap.clone(handle)
++    }
++
++    @JvmStatic
++    fun on_value(handle: Long, value: Int): Int {
++        val impl = ListenerMap.get(handle) ?: error("ListenerMap: invalid handle $handle")
++        return impl.onValue(value.toUInt()).toInt()
++    }
+ }
+ 
+-fun add(left: Int, right: Int): Int {
+-    return Native.boltffi_function_4demo3add(left, right)
++object ListenerBridge {
++    fun create(value: Listener): Long {
++        return ListenerMap.insert(value)
++    }
++}
++
++fun install(listener: Listener) {
++    Native.boltffi_function_4demo7install(ListenerBridge.create(listener))
+ }

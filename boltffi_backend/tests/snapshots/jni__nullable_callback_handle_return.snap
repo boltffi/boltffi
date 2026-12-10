@@ -1,0 +1,60 @@
+---
+source: boltffi_backend/tests/jni.rs
+expression: snapshot
+---
+@@ -9,3 +9,4 @@
+ BoltFFICallbackHandle boltffi_create_callback_4demo8Listener(uint64_t handle);
+-FfiStatus boltffi_function_4demo7install(BoltFFICallbackHandle listener);
++BoltFFICallbackHandle boltffi_function_4demo23optional_boxed_listener(void);
++BoltFFICallbackHandle boltffi_function_4demo24optional_shared_listener(void);
+ 
+@@ -15,3 +16,2 @@
+ <jni exception helpers>
+-<jni status helper>
+ typedef struct {
+@@ -155,2 +155,19 @@
+ 
++JNIEXPORT jint JNICALL Java_com_boltffi_demo_Native_boltffi_1callback_1handle_14demo8Listener_1on_1value(JNIEnv *env, jclass cls, jlong __boltffi_callback, jint value) {
++    (void)cls;
++
++    BoltFFICallbackHandle *callback_handle = boltffi_jni_callback_handle_ref(__boltffi_callback);
++    const ___ListenerVTable *vtable = callback_handle == NULL ? NULL : (const ___ListenerVTable *)callback_handle->vtable;
++    if (callback_handle == NULL || callback_handle->handle == 0 || vtable == NULL || vtable->on_value == NULL) {
++        boltffi_jni_throw_runtime(env, "BoltFFI callback handle was null or invalid");
++        goto __boltffi_error;
++    }
++
++    uint32_t __boltffi_result = vtable->on_value(callback_handle->handle, value);
++
++    return (jint)__boltffi_result;
++__boltffi_error:
++    return 0;
++}
++
+ static ___ListenerVTable g____ListenerVTable_vtable = {
+@@ -230,13 +247,18 @@
+ 
+-JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14demo7install(JNIEnv *env, jclass cls, jlong listener) {
++JNIEXPORT jlong JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14demo23optional_1boxed_1listener(JNIEnv *env, jclass cls) {
+     (void)cls;
+ 
+-    FfiStatus __boltffi_status = boltffi_function_4demo7install(boltffi_jni_callback_parameter((uint64_t)listener, boltffi_create_callback_4demo8Listener));
++    (void)env;
++    BoltFFICallbackHandle __boltffi_result = boltffi_function_4demo23optional_boxed_listener();
++
++    return boltffi_jni_callback_handle_new_owned(env, __boltffi_result);
++}
++
++JNIEXPORT jlong JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14demo24optional_1shared_1listener(JNIEnv *env, jclass cls) {
++    (void)cls;
+ 
+-    if (__boltffi_status.code != 0) {
+-        boltffi_jni_throw_status(env, __boltffi_status);
+-        return;
+-    }
++    (void)env;
++    BoltFFICallbackHandle __boltffi_result = boltffi_function_4demo24optional_shared_listener();
+ 
+-    return;
++    return boltffi_jni_callback_handle_new_owned(env, __boltffi_result);
+ }

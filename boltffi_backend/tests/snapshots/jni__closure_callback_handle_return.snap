@@ -1,0 +1,113 @@
+---
+source: boltffi_backend/tests/jni.rs
+expression: snapshot
+---
+@@ -3,2 +3,7 @@
+ typedef struct {
++    BoltFFICallbackHandle (*call)(void *);
++    void *context;
++    void (*release)(void *);
++} FfiClosure_ToBoxDemoListener;
++typedef struct {
+     void (*free)(uint64_t);
+@@ -9,3 +14,3 @@
+ BoltFFICallbackHandle boltffi_create_callback_4demo8Listener(uint64_t handle);
+-FfiStatus boltffi_function_4demo7install(BoltFFICallbackHandle listener);
++FfiStatus boltffi_function_4demo7install(FfiClosure_ToBoxDemoListener callback);
+ 
+@@ -101,2 +106,69 @@
+ 
++static BoltFFICallbackHandle boltffi_jni____closure__to_box_demo_listener_call(void *user_data);
++static void boltffi_jni____closure__to_box_demo_listener_release(void *user_data);
++
++static jclass g____closure__to_box_demo_listener_class = NULL;
++static jmethodID g____closure__to_box_demo_listener_call_method = NULL;
++static jmethodID g____closure__to_box_demo_listener_free_method = NULL;
++static BoltFFICallbackHandle boltffi_jni____closure__to_box_demo_listener_call(void *user_data) {
++    JNIEnv *env = NULL;
++    int attached = 0;
++    if (!boltffi_jni_enter(&env, &attached)) {
++        return (BoltFFICallbackHandle){0};
++    }
++    jlong handle = (jlong)(uintptr_t)user_data;
++
++    jlong __boltffi_return_handle = (*env)->CallStaticLongMethod(env, g____closure__to_box_demo_listener_class, g____closure__to_box_demo_listener_call_method, handle);
++    if ((*env)->ExceptionCheck(env)) {
++        goto __boltffi_fail;
++    }
++    BoltFFICallbackHandle result = boltffi_create_callback_4demo8Listener((uint64_t)__boltffi_return_handle);
++
++    boltffi_jni_exit(env, attached);
++    return result;
++__boltffi_fail:;
++
++    boltffi_jni_clear_exception(env);
++    boltffi_jni_exit(env, attached);
++
++        return (BoltFFICallbackHandle){0};
++}
++
++static void boltffi_jni____closure__to_box_demo_listener_release(void *user_data) {
++    JNIEnv *env = NULL;
++    int attached = 0;
++    if (!boltffi_jni_enter(&env, &attached)) {
++        return;
++    }
++    (*env)->CallStaticVoidMethod(env, g____closure__to_box_demo_listener_class, g____closure__to_box_demo_listener_free_method, (jlong)(uintptr_t)user_data);
++    boltffi_jni_clear_exception(env);
++    boltffi_jni_exit(env, attached);
++}
++
++static bool boltffi_jni_load____closure__to_box_demo_listener(JNIEnv *env) {
++    if (!boltffi_jni_lookup_global_class_with_diagnostic(env, "com/boltffi/demo/ClosureToBoxDemoListenerCallbacks", "com/boltffi/demo/ClosureToBoxDemoListenerCallbacks", &g____closure__to_box_demo_listener_class)) {
++        return false;
++    }
++    if (!boltffi_jni_lookup_static_method_with_diagnostic(env, g____closure__to_box_demo_listener_class, "com/boltffi/demo/ClosureToBoxDemoListenerCallbacks", "call", "call", "(J)J", "(J)J", &g____closure__to_box_demo_listener_call_method)) {
++        goto fail;
++    }
++    if (!boltffi_jni_lookup_static_method_with_diagnostic(env, g____closure__to_box_demo_listener_class, "com/boltffi/demo/ClosureToBoxDemoListenerCallbacks", "free", "free", "(J)V", "(J)V", &g____closure__to_box_demo_listener_free_method)) {
++        goto fail;
++    }
++    return true;
++fail:
++    (*env)->DeleteGlobalRef(env, g____closure__to_box_demo_listener_class);
++    g____closure__to_box_demo_listener_class = NULL;
++    return false;
++}
++
++static void boltffi_jni_unload____closure__to_box_demo_listener(JNIEnv *env) {
++    if (g____closure__to_box_demo_listener_class != NULL) {
++        (*env)->DeleteGlobalRef(env, g____closure__to_box_demo_listener_class);
++    }
++    g____closure__to_box_demo_listener_class = NULL;
++    g____closure__to_box_demo_listener_call_method = NULL;
++    g____closure__to_box_demo_listener_free_method = NULL;
++}
++
+ static jclass g____ListenerVTable_class = NULL;
+@@ -205,2 +277,3 @@
+         boltffi_jni_unload____ListenerVTable_callbacks(env);
++        boltffi_jni_unload____closure__to_box_demo_listener(env);
+         (*env)->DeleteGlobalRef(env, boltffi_jni_native_class);
+@@ -209,2 +282,9 @@
+     }
++    if (!boltffi_jni_load____closure__to_box_demo_listener(env)) {
++        boltffi_jni_unload____ListenerVTable_callbacks(env);
++        boltffi_jni_unload____closure__to_box_demo_listener(env);
++        (*env)->DeleteGlobalRef(env, boltffi_jni_native_class);
++        boltffi_jni_native_class = NULL;
++        return JNI_ERR;
++    }
+     boltffi_jni_vm = vm;
+@@ -218,2 +298,3 @@
+         boltffi_jni_unload____ListenerVTable_callbacks(env);
++        boltffi_jni_unload____closure__to_box_demo_listener(env);
+         if (boltffi_jni_native_class != NULL) {
+@@ -230,6 +311,6 @@
+ 
+-JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14demo7install(JNIEnv *env, jclass cls, jlong listener) {
++JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14demo7install(JNIEnv *env, jclass cls, jlong callback) {
+     (void)cls;
+ 
+-    FfiStatus __boltffi_status = boltffi_function_4demo7install(boltffi_jni_callback_parameter((uint64_t)listener, boltffi_create_callback_4demo8Listener));
++    FfiStatus __boltffi_status = boltffi_function_4demo7install((FfiClosure_ToBoxDemoListener){ .call = boltffi_jni____closure__to_box_demo_listener_call, .context = (void *)callback, .release = boltffi_jni____closure__to_box_demo_listener_release });

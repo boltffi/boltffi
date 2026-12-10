@@ -1,0 +1,35 @@
+---
+source: boltffi_backend/tests/jni.rs
+expression: snapshot
+---
+@@ -2,3 +2,7 @@
+ <c abi support declarations>
+-int32_t boltffi_function_4demo3add(int32_t left, int32_t right);
++typedef uint8_t ___Mode;
++#define MODE_FAST ((___Mode)1)
++#define MODE_SLOW ((___Mode)2)
++___Mode boltffi_init_data_4demo4Mode7default(void);
++uint8_t boltffi_method_data_4demo4Mode4code(___Mode receiver);
+ 
+@@ -6,3 +10,3 @@
+ <jni source includes>
+-JNIEXPORT jint JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14demo3add(JNIEnv *env, jclass cls, jint left, jint right) {
++JNIEXPORT jbyte JNICALL Java_com_boltffi_demo_Native_boltffi_1init_1data_14demo4Mode7default(JNIEnv *env, jclass cls) {
+     (void)cls;
+@@ -10,5 +14,14 @@
+     (void)env;
+-    int32_t __boltffi_result = boltffi_function_4demo3add(left, right);
++    ___Mode __boltffi_result = boltffi_init_data_4demo4Mode7default();
+ 
+-    return (jint)__boltffi_result;
++    return (jbyte)__boltffi_result;
++}
++
++JNIEXPORT jbyte JNICALL Java_com_boltffi_demo_Native_boltffi_1method_1data_14demo4Mode4code(JNIEnv *env, jclass cls, jbyte receiver) {
++    (void)cls;
++
++    (void)env;
++    uint8_t __boltffi_result = boltffi_method_data_4demo4Mode4code((___Mode)receiver);
++
++    return (jbyte)__boltffi_result;
+ }

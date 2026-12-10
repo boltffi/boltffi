@@ -1,0 +1,52 @@
+---
+source: boltffi_backend/tests/kotlin.rs
+expression: snapshot
+---
+@@ -6,14 +6,14 @@
+ private object Native {
+-    @JvmStatic external fun boltffi_function_4demo7install(callback: Long): Unit
++    @JvmStatic external fun boltffi_function_4demo5apply(callback: Long, value: Int): Int
+ }
+ 
+-fun interface ClosureU32ToU32 {
+-    fun invoke(arg0: UInt): UInt
++fun interface ClosureI32ToResultI32ErrMathError {
++    fun invoke(arg0: Int): Int
+ }
+ 
+-private object ClosureU32ToU32Callbacks {
+-    private val map = java.util.concurrent.ConcurrentHashMap<Long, ClosureU32ToU32>()
++private object ClosureI32ToResultI32ErrDemoMathErrorCallbacks {
++    private val map = java.util.concurrent.ConcurrentHashMap<Long, ClosureI32ToResultI32ErrMathError>()
+     private val counter = java.util.concurrent.atomic.AtomicLong(1L)
+ 
+-    fun insert(value: ClosureU32ToU32): Long {
++    fun insert(value: ClosureI32ToResultI32ErrMathError): Long {
+         val handle = counter.getAndAdd(2L)
+@@ -30,4 +30,4 @@
+     fun call(handle: Long, arg0: Int): Int {
+-        val impl = map[handle] ?: error("ClosureU32ToU32Callbacks: invalid handle $handle")
+-        return impl.invoke(arg0.toUInt()).toInt()
++        val impl = map[handle] ?: error("ClosureI32ToResultI32ErrDemoMathErrorCallbacks: invalid handle $handle")
++        return try { impl.invoke(arg0) } catch (__boltffi_closure_error: MathError) { throw BoltFfiErrorBufferException(run { val __boltffi_closure_wire = WireWriterPool.acquire(4); val __boltffi_closure_writer = __boltffi_closure_wire.writer; __boltffi_closure_writer.writeI32(__boltffi_closure_error.value); val __boltffi_closure_error_bytes = __boltffi_closure_wire.bytes(); __boltffi_closure_wire.close(); __boltffi_closure_error_bytes }) }
+     }
+@@ -35,4 +35,17 @@
+ 
+-fun install(callback: ClosureU32ToU32) {
+-    Native.boltffi_function_4demo7install(ClosureU32ToU32Callbacks.insert(callback))
++
++sealed class MathError(val value: Int) : Exception() {
++    object InvalidInput : MathError(0)
++
++    companion object {
++        fun fromValue(value: Int): MathError =
++            when (value) {
++                0 -> InvalidInput
++                else -> throw IllegalArgumentException("unknown MathError value: $value")
++            }
++    }
++}
++
++fun apply(callback: ClosureI32ToResultI32ErrMathError, value: Int): Int {
++    return try { Native.boltffi_function_4demo5apply(ClosureI32ToResultI32ErrDemoMathErrorCallbacks.insert(callback), value) } catch (__boltffi_error: BoltFfiErrorBufferException) { run { val __boltffi_error_reader = WireReader(__boltffi_error.bytes); throw MathError.fromValue(__boltffi_error_reader.readI32()) } }
+ }

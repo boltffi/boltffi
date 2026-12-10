@@ -1,0 +1,33 @@
+---
+source: boltffi_backend/tests/kotlin.rs
+expression: snapshot
+---
+@@ -7,2 +7,5 @@
+     @JvmStatic external fun boltffi_function_4demo3add(left: Int, right: Int): Int
++    @JvmStatic external fun boltffi_function_4demo10echo_bytes(bytes: java.nio.ByteBuffer, __boltffi_bytes_len: Int): ByteArray?
++    @JvmStatic external fun boltffi_function_4demo7enabled(flag: Boolean): Boolean
++    @JvmStatic external fun boltffi_function_4demo7refresh(): Unit
+ }
+@@ -12 +15,22 @@
+ }
++
++fun echoBytes(bytes: ByteArray): ByteArray {
++    val __boltffi_bytes_wire = WireWriterPool.acquire(4 + bytes.size)
++    val __boltffi_bytes_writer = __boltffi_bytes_wire.writer
++    __boltffi_bytes_writer.writeBytes(bytes)
++    try {
++        val __boltffi_result = Native.boltffi_function_4demo10echo_bytes(__boltffi_bytes_wire.directBuffer(), __boltffi_bytes_wire.size()) ?: throw IllegalStateException("null buffer returned")
++        val __boltffi_reader = WireReader(__boltffi_result)
++        return __boltffi_reader.readBytes()
++    } finally {
++        __boltffi_bytes_wire.close()
++    }
++}
++
++fun enabled(flag: Boolean): Boolean {
++    return Native.boltffi_function_4demo7enabled(flag)
++}
++
++fun refresh() {
++    Native.boltffi_function_4demo7refresh()
++}

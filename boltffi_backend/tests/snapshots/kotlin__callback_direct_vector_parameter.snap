@@ -1,0 +1,30 @@
+---
+source: boltffi_backend/tests/kotlin.rs
+expression: snapshot
+---
+@@ -4,9 +4,5 @@
+ package com.boltffi.demo
+-@Suppress("FunctionName")
+-private object Native {
+-    @JvmStatic external fun boltffi_function_4demo7install(listener: Long): Unit
+-}
+ 
+ fun interface Listener {
+-    fun onValue(value: UInt): UInt
++    fun process(values: IntArray): IntArray
+ }
+@@ -45,5 +41,5 @@
+     @JvmStatic
+-    fun on_value(handle: Long, value: Int): Int {
++    fun process(handle: Long, values: IntArray): ByteArray {
+         val impl = ListenerMap.get(handle) ?: error("ListenerMap: invalid handle $handle")
+-        return impl.onValue(value.toUInt()).toInt()
++        return DirectVectorCodec.writeIntArray(impl.process(values))
+     }
+@@ -55,6 +51,2 @@
+     }
+-}
+-
+-fun install(listener: Listener) {
+-    Native.boltffi_function_4demo7install(ListenerBridge.create(listener))
+ }

@@ -1,0 +1,140 @@
+---
+source: boltffi_backend/tests/jni.rs
+expression: snapshot
+---
+@@ -2,3 +2,10 @@
+ <c abi support declarations>
+-int32_t boltffi_function_4demo3add(int32_t left, int32_t right);
++void boltffi_release_class_4demo6Engine(uint64_t handle);
++uint64_t boltffi_init_class_4demo6Engine3new(void);
++RustFutureHandle boltffi_method_class_4demo6Engine7compute(uint64_t receiver, uint32_t value);
++int8_t boltffi_async_method_class_4demo6Engine7compute_poll(RustFutureHandle handle, uint64_t callback_data, void (*callback)(uint64_t, int8_t));
++uint32_t boltffi_async_method_class_4demo6Engine7compute_complete(RustFutureHandle handle, FfiStatus *out_status);
++FfiBuf_u8 boltffi_async_method_class_4demo6Engine7compute_panic_message(RustFutureHandle handle);
++void boltffi_async_method_class_4demo6Engine7compute_cancel(RustFutureHandle handle);
++void boltffi_async_method_class_4demo6Engine7compute_free(RustFutureHandle handle);
+ 
+@@ -6,3 +13,45 @@
+ <jni source includes>
+-JNIEXPORT jint JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14demo3add(JNIEnv *env, jclass cls, jint left, jint right) {
++<jni thread runtime>
++<jni continuation helper>
++<jni exception helpers>
++<jni status helper>
++<jni byte-array helpers>
++JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
++    (void)reserved;
++    JNIEnv *env = NULL;
++    jint env_result = (*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6);
++    if (env_result != JNI_OK) {
++        fprintf(stderr, "BoltFFI JNI_OnLoad failed: GetEnv(JNI_VERSION_1_6) returned %d\n", (int)env_result);
++        return JNI_ERR;
++    }
++    if (!boltffi_jni_lookup_global_class_with_diagnostic(env, "com/boltffi/demo/Native", "com/boltffi/demo/Native", &boltffi_jni_native_class)) {
++        return JNI_ERR;
++    }
++    if (!boltffi_jni_continuation_load(env)) {
++        (*env)->DeleteGlobalRef(env, boltffi_jni_native_class);
++        boltffi_jni_native_class = NULL;
++        return JNI_ERR;
++    }
++    boltffi_jni_vm = vm;
++    return JNI_VERSION_1_6;
++}
++
++JNIEXPORT void JNICALL JNI_OnUnload(JavaVM *vm, void *reserved) {
++    (void)reserved;
++    JNIEnv *env = NULL;
++    if ((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) == JNI_OK) {
++        boltffi_jni_continuation_unload(env);
++        if (boltffi_jni_native_class != NULL) {
++            (*env)->DeleteGlobalRef(env, boltffi_jni_native_class);
++        }
++        if (boltffi_jni_error_buffer_class != NULL) {
++            (*env)->DeleteGlobalRef(env, boltffi_jni_error_buffer_class);
++        }
++    }
++    boltffi_jni_vm = NULL;
++    boltffi_jni_native_class = NULL;
++    boltffi_jni_error_buffer_class = NULL;
++}
++
++JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1release_1class_14demo6Engine(JNIEnv *env, jclass cls, jlong handle) {
+     (void)cls;
+@@ -10,5 +59,75 @@
+     (void)env;
+-    int32_t __boltffi_result = boltffi_function_4demo3add(left, right);
++    boltffi_release_class_4demo6Engine(handle);
+ 
++    return;
++}
++
++JNIEXPORT jlong JNICALL Java_com_boltffi_demo_Native_boltffi_1init_1class_14demo6Engine3new(JNIEnv *env, jclass cls) {
++    (void)cls;
++
++    (void)env;
++    uint64_t __boltffi_result = boltffi_init_class_4demo6Engine3new();
++
++    return (jlong)__boltffi_result;
++}
++
++JNIEXPORT jlong JNICALL Java_com_boltffi_demo_Native_boltffi_1method_1class_14demo6Engine7compute(JNIEnv *env, jclass cls, jlong receiver, jint value) {
++    (void)cls;
++
++    (void)env;
++    RustFutureHandle __boltffi_result = boltffi_method_class_4demo6Engine7compute(receiver, value);
++
++    return (jlong)__boltffi_result;
++}
++
++JNIEXPORT jbyte JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1method_1class_14demo6Engine7compute_1poll(JNIEnv *env, jclass cls, jlong handle, jlong callback_data) {
++    (void)cls;
++
++    (void)env;
++    int8_t __boltffi_result = boltffi_async_method_class_4demo6Engine7compute_poll((RustFutureHandle)handle, callback_data, boltffi_jni_continuation_callback);
++
++    return (jbyte)__boltffi_result;
++}
++
++JNIEXPORT jint JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1method_1class_14demo6Engine7compute_1complete(JNIEnv *env, jclass cls, jlong handle) {
++    (void)cls;
++
++    FfiStatus __boltffi_status = (FfiStatus){0};
++
++    (void)env;
++    uint32_t __boltffi_result = boltffi_async_method_class_4demo6Engine7compute_complete((RustFutureHandle)handle, &__boltffi_status);
++
++    if (__boltffi_status.code != 0) {
++        boltffi_jni_throw_status(env, __boltffi_status);
++        return 0;
++    }
++
+     return (jint)__boltffi_result;
+ }
++
++JNIEXPORT jbyteArray JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1method_1class_14demo6Engine7compute_1panic_1message(JNIEnv *env, jclass cls, jlong handle) {
++    (void)cls;
++
++    (void)env;
++    FfiBuf_u8 __boltffi_result = boltffi_async_method_class_4demo6Engine7compute_panic_message((RustFutureHandle)handle);
++
++    return boltffi_jni_buffer_to_byte_array(env, __boltffi_result);
++}
++
++JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1method_1class_14demo6Engine7compute_1cancel(JNIEnv *env, jclass cls, jlong handle) {
++    (void)cls;
++
++    (void)env;
++    boltffi_async_method_class_4demo6Engine7compute_cancel((RustFutureHandle)handle);
++
++    return;
++}
++
++JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1method_1class_14demo6Engine7compute_1free(JNIEnv *env, jclass cls, jlong handle) {
++    (void)cls;
++
++    (void)env;
++    boltffi_async_method_class_4demo6Engine7compute_free((RustFutureHandle)handle);
++
++    return;
++}
