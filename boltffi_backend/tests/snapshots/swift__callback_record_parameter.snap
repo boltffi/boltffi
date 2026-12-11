@@ -1,0 +1,44 @@
+---
+source: boltffi_backend/tests/swift.rs
+expression: snapshot
+---
+@@ -16,4 +16,22 @@
+ 
++public struct Point: Hashable, Equatable, Sendable {
++    public var x: Int32
++    public var y: Int32
++
++    public init(x: Int32, y: Int32) {
++        self.x = x
++        self.y = y
++    }
++
++    @usableFromInline init(fromC c: ___Point) {
++        self.init(x: c.x, y: c.y)
++    }
++
++    @usableFromInline var cValue: ___Point {
++        ___Point(x: x, y: y)
++    }
++}
++
+ public protocol Listener: AnyObject {
+-    func onValue(value: UInt32) -> UInt32
++    func onPoint(point: Point)
+ }
+@@ -40,6 +58,6 @@
+         },
+-        on_value: { handle, value in
++        on_point: { handle, point in
+             guard handle != 0 else { fatalError("invalid callback handle") }
+             let wrapper = Unmanaged<ListenerWrapper>.fromOpaque(UnsafeRawPointer(bitPattern: UInt(handle))!).takeUnretainedValue()
+-            return wrapper.impl.onValue(value: value)
++            wrapper.impl.onPoint(point: Point(fromC: point))
+         }
+@@ -59,6 +77,2 @@
+     }
+-}
+-
+-public func install(listener: Listener) {
+-    boltffi_function_4demo7install(ListenerBridge.create(listener))
+ }

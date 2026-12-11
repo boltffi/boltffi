@@ -1,0 +1,64 @@
+---
+source: boltffi_backend/tests/swift.rs
+expression: snapshot
+---
+@@ -16,4 +16,57 @@
+ 
+-public func add(left: Int32, right: Int32) -> Int32 {
+-    return boltffi_function_4demo3add(left, right)
++/// A point on a two-dimensional plane.
++public struct Point: Hashable, Equatable, Sendable {
++    /// The horizontal coordinate.
++    public var x: Double
++    /// The vertical coordinate.
++    public var y: Double
++
++    public init(x: Double, y: Double) {
++        self.x = x
++        self.y = y
++    }
++
++    @usableFromInline init(fromC c: ___Point) {
++        self.init(x: c.x, y: c.y)
++    }
++
++    @usableFromInline var cValue: ___Point {
++        ___Point(x: x, y: y)
++    }
++
++    /// Returns the origin point.
++    public static func origin() -> Point {
++        return Point(fromC: boltffi_init_data_4demo5Point6origin())
++    }
++
++    /// Returns the horizontal distance from another point.
++    public func distance(other: Point) -> Double {
++        return boltffi_method_data_4demo5Point8distance(self.cValue, other.cValue)
++    }
++}
++
++/// A mode selected by the caller.
++public enum Mode: UInt8, Hashable, Sendable, CaseIterable {
++    /// Favor fast work.
++    case fast = 1
++    /// Favor careful work.
++    case slow = 2
++
++    @usableFromInline init(fromC c: UInt8) {
++        self = Mode(rawValue: c)!
++    }
++
++    @usableFromInline var cValue: UInt8 {
++        rawValue
++    }
++
++    /// Returns the default mode.
++    public static func `default`() -> Mode {
++        return Mode(fromC: boltffi_init_data_4demo4Mode7default())
++    }
++
++    /// Returns the wire code for this mode.
++    public func code() -> UInt8 {
++        return boltffi_method_data_4demo4Mode4code(self.cValue)
++    }
+ }

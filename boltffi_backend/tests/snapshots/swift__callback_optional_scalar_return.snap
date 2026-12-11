@@ -1,0 +1,51 @@
+---
+source: boltffi_backend/tests/swift.rs
+expression: snapshot
+---
+@@ -16,4 +16,29 @@
+ 
++protocol BoltFFIOption {
++    associatedtype Value
++    init()
++    var is_some: Bool { get set }
++    var value: Value { get set }
++}
++
++extension BoltFFIOption {
++    init(_ optional: Value?) {
++        self.init()
++        if let optional = optional {
++            is_some = true
++            value = optional
++        }
++    }
++}
++
++extension Optional {
++    init<Carried: BoltFFIOption>(fromC carried: Carried) where Carried.Value == Wrapped {
++        self = carried.is_some ? carried.value : nil
++    }
++}
++
++extension FfiOption_uint32_t: BoltFFIOption {}
++
+ public protocol Listener: AnyObject {
+-    func onValue(value: UInt32) -> UInt32
++    func next() -> UInt32?
+ }
+@@ -40,6 +65,6 @@
+         },
+-        on_value: { handle, value in
++        next: { handle in
+             guard handle != 0 else { fatalError("invalid callback handle") }
+             let wrapper = Unmanaged<ListenerWrapper>.fromOpaque(UnsafeRawPointer(bitPattern: UInt(handle))!).takeUnretainedValue()
+-            return wrapper.impl.onValue(value: value)
++            return FfiOption_uint32_t(wrapper.impl.next())
+         }
+@@ -59,6 +84,2 @@
+     }
+-}
+-
+-public func install(listener: Listener) {
+-    boltffi_function_4demo7install(ListenerBridge.create(listener))
+ }

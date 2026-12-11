@@ -1,0 +1,19 @@
+---
+source: boltffi_backend/tests/swift.rs
+expression: "support::diff(&rendered_case(support::case(\"custom_string_type_functions\")),\n&mapped.view())"
+---
+@@ -16,4 +16,4 @@
+ 
+-public func keepEmail(value: Email) -> Email {
+-    let boltffiValueBytes = boltffiEncode { boltffiValueWriter in boltffiValueWriter.writeString(value) }
++public func keepEmail(value: URL) -> URL {
++    let boltffiValueBytes = boltffiEncode { boltffiValueWriter in boltffiValueWriter.writeString(value.absoluteString) }
+     return boltffiValueBytes.withUnsafeBufferPointer { boltffiValueBuffer in
+@@ -21,6 +21,4 @@
+         defer { boltffi_free_buf(boltffiResult) }
+-        return boltffiDecodeOwnedBuf(boltffiResult.ptr, Int(boltffiResult.len)) { boltffiReader in boltffiReader.readString() }
++        return boltffiDecodeOwnedBuf(boltffiResult.ptr, Int(boltffiResult.len)) { boltffiReader in URL(string: boltffiReader.readString())! }
+     }
+ }
+-
+-public typealias Email = String

@@ -1,0 +1,120 @@
+---
+source: boltffi_backend/tests/swift.rs
+expression: snapshot
+---
+@@ -16,4 +16,98 @@
+ 
++public protocol Child: AnyObject {
++    func onValue(value: UInt32) -> UInt32
++}
++
++private final class ChildWrapper {
++    let impl: Child
++
++    init(_ impl: Child) {
++        self.impl = impl
++    }
++}
++private protocol ChildBridgeable: Child {
++    func _boltffiRetainedCallbackHandle() -> BoltFFICallbackHandle
++}
++
++private final class ChildProxy: Child, ChildBridgeable {
++    private let handle: BoltFFICallbackHandle
++
++    init(_ handle: BoltFFICallbackHandle) {
++        self.handle = handle
++    }
++
++    deinit {
++        ChildBridge.release(handle)
++    }
++
++    func _boltffiRetainedCallbackHandle() -> BoltFFICallbackHandle {
++        ChildBridge.clone(handle)
++    }
++
++    func onValue(value: UInt32) -> UInt32 {
++        guard let vtable = self.handle.vtable?.assumingMemoryBound(to: ___ChildVTable.self),
++              let invoke = vtable.pointee.on_value else {
++            fatalError("missing callback vtable entry")
++        }
++        return invoke(self.handle.handle, value)
++    }
++}
++
++private var boltffiChildVtable: ___ChildVTable = {
++    ___ChildVTable(
++        free: { handle in
++            guard handle != 0 else { return }
++            Unmanaged<ChildWrapper>.fromOpaque(UnsafeRawPointer(bitPattern: UInt(handle))!).release()
++        },
++        clone: { handle in
++            guard handle != 0 else { return 0 }
++            let wrapper = Unmanaged<ChildWrapper>.fromOpaque(UnsafeRawPointer(bitPattern: UInt(handle))!)
++            _ = wrapper.retain()
++            return handle
++        },
++        on_value: { handle, value in
++            guard handle != 0 else { fatalError("invalid callback handle") }
++            let wrapper = Unmanaged<ChildWrapper>.fromOpaque(UnsafeRawPointer(bitPattern: UInt(handle))!).takeUnretainedValue()
++            return wrapper.impl.onValue(value: value)
++        }
++    )
++}()
++
++private enum ChildBridge {
++    private static let register: Void = {
++        boltffi_register_callback_4demo5Child(&boltffiChildVtable)
++    }()
++    static func release(_ handle: BoltFFICallbackHandle) {
++        guard handle.handle != 0,
++              let vtable = handle.vtable?.assumingMemoryBound(to: ___ChildVTable.self),
++              let free = vtable.pointee.free else { return }
++        free(handle.handle)
++    }
++
++    static func clone(_ handle: BoltFFICallbackHandle) -> BoltFFICallbackHandle {
++        guard handle.handle != 0,
++              let vtable = handle.vtable?.assumingMemoryBound(to: ___ChildVTable.self),
++              let clone = vtable.pointee.clone else {
++            return BoltFFICallbackHandle(handle: 0, vtable: nil)
++        }
++        return BoltFFICallbackHandle(handle: clone(handle.handle), vtable: handle.vtable)
++    }
++
++    static func create(_ impl: Child) -> BoltFFICallbackHandle {
++        _ = register
++        if let bridgeable = impl as? ChildBridgeable {
++            return bridgeable._boltffiRetainedCallbackHandle()
++        }
++        let wrapper = ChildWrapper(impl)
++        let handle = UInt64(UInt(bitPattern: Unmanaged.passRetained(wrapper).toOpaque()))
++        return boltffi_create_callback_4demo5Child(handle)
++    }
++    static func wrap(_ handle: BoltFFICallbackHandle) -> any Child {
++        _ = register
++        return ChildProxy(handle)
++    }
++}
++
+ public protocol Listener: AnyObject {
+-    func onValue(value: UInt32) -> UInt32
++    func onChild(child: Child)
+ }
+@@ -40,6 +134,6 @@
+         },
+-        on_value: { handle, value in
++        on_child: { handle, child in
+             guard handle != 0 else { fatalError("invalid callback handle") }
+             let wrapper = Unmanaged<ListenerWrapper>.fromOpaque(UnsafeRawPointer(bitPattern: UInt(handle))!).takeUnretainedValue()
+-            return wrapper.impl.onValue(value: value)
++            wrapper.impl.onChild(child: ChildBridge.wrap(child))
+         }
+@@ -59,6 +153,2 @@
+     }
+-}
+-
+-public func install(listener: Listener) {
+-    boltffi_function_4demo7install(ListenerBridge.create(listener))
+ }

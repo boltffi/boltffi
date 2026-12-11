@@ -1,0 +1,49 @@
+---
+source: boltffi_backend/tests/swift.rs
+expression: snapshot
+---
+@@ -16,4 +16,42 @@
+ 
+-public func add(left: Int32, right: Int32) -> Int32 {
+-    return boltffi_function_4demo3add(left, right)
++public struct DeviationConfig: Hashable, Equatable, Sendable {
++    public var maxRejoinDistance: Length
++
++    public init(maxRejoinDistance: Length = LengthFFI(meters: 1500)) {
++        self.maxRejoinDistance = maxRejoinDistance
++    }
++
++    @inlinable static func decode(from reader: inout WireReader) -> DeviationConfig {
++        DeviationConfig(maxRejoinDistance: LengthFFI.decode(from: &reader))
++    }
++
++    @inlinable func encode(to writer: inout WireWriter) {
++        self.maxRejoinDistance.encode(to: &writer)
++    }
++}
++
++public struct LengthFFI: Hashable, Equatable, Sendable {
++    public var meters: Double
++
++    public init(meters: Double) {
++        self.meters = meters
++    }
++
++    @usableFromInline init(fromC c: ___LengthFFI) {
++        self.init(meters: c.meters)
++    }
++
++    @usableFromInline var cValue: ___LengthFFI {
++        ___LengthFFI(meters: meters)
++    }
++
++    @inlinable static func decode(from reader: inout WireReader) -> LengthFFI {
++        LengthFFI(meters: reader.readF64())
++    }
++
++    @inlinable func encode(to writer: inout WireWriter) {
++        writer.writeF64(self.meters)
++    }
+ }
++
++public typealias Length = LengthFFI
