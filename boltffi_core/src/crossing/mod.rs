@@ -26,7 +26,7 @@ pub use custom::{CustomWayOf, Representation};
 pub use direct::{Direct, Number, NumberWay};
 pub use direct_enum::{DirectEnum, Discriminated, OptionalEnum};
 pub use direct_record::{
-    Choose, Copied, Decided, DeclaredRecord, DirectRecord, FieldLayout, MemoryLayout, Repr,
+    Choose, Copied, Decided, DeclaredRecord, DirectRecord, FieldLayout, MemoryLayout, Offsets, Repr,
 };
 pub use direct_vec::{DirectSlice, DirectSliceMut, DirectVec};
 pub use encoded::{Encoded, EncodedSlice};

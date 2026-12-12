@@ -209,10 +209,13 @@ fn record_crossing_tokens(record: &RecordDef) -> TokenStream {
     };
     let repr = record_repr(record);
     let id = record.id.as_str();
+    let field_count = record.fields.len();
     let crossing = quote! { #facade::__private::crossing };
     frame_tokens(
         quote! {
-            (&#facade::__private::capture::DescBuf::record_crossing(
+            (&#facade::__private::capture::DescBuf::<{
+                #facade::__private::capture::DescBuf::record_capacity(#id, #field_count)
+            }>::record_crossing(
                 #id,
                 #crossing::MemoryLayout::of(#repr, #fields),
             ))

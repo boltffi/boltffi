@@ -46,6 +46,18 @@ pub struct MemoryLayout<'fields> {
     placed: Placement,
 }
 
+/// The byte offsets of a record's fields, read in declaration order.
+///
+/// # Example
+///
+/// For `struct Point { x: f64, y: f64 }`, `next` returns `Some(0)`, then
+/// `Some(8)`, then `None`.
+#[derive(Clone, Copy, Debug)]
+pub struct Offsets<'fields> {
+    fields: &'fields [Option<FieldLayout>],
+    placed: Placement,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Placement {
     end: u64,
@@ -73,7 +85,7 @@ impl<'fields> MemoryLayout<'fields> {
     /// `None` in `fields` marks a field that is not a fixed-width number or
     /// `bool`.
     pub const fn of(repr: &[Repr], fields: &'fields [Option<FieldLayout>]) -> Option<Self> {
-        let Some(placed) = Placement::START.place_all(fields) else {
+        let Some(placed) = Placement::place_all(fields) else {
             return None;
         };
         let crosses_as_memory =
@@ -99,16 +111,42 @@ impl MemoryLayout<'_> {
         self.placed.widest_alignment
     }
 
-    /// Returns the byte offset of the field at `index`, or `None` past the
-    /// last field.
-    pub const fn offset(&self, index: usize) -> Option<u64> {
-        let Some((through, _)) = self.fields.split_at_checked(index + 1) else {
+    /// Returns the field offsets, read once from the first field to the last.
+    pub const fn offsets(&self) -> Offsets<'_> {
+        Offsets {
+            fields: self.fields,
+            placed: Placement::START,
+        }
+    }
+
+    /// Returns whether the fields sit at `offsets`, given in declaration
+    /// order, which is how a record proves its compiled layout matches the
+    /// one foreign code reads.
+    pub const fn places_fields_at(&self, offsets: &[u64]) -> bool {
+        let mut placed = self.offsets();
+        let mut index = 0;
+        while index < offsets.len() {
+            match placed.next() {
+                Some(offset) if offset == offsets[index] => index += 1,
+                _ => return false,
+            }
+        }
+        placed.next().is_none()
+    }
+}
+
+impl Offsets<'_> {
+    /// Returns the offset of the next field, or `None` after the last one.
+    pub const fn next(&mut self) -> Option<u64> {
+        let [Some(field), rest @ ..] = self.fields else {
             return None;
         };
-        match Placement::START.place_all(through) {
-            Some(placed) => Some(placed.last_offset),
-            None => None,
-        }
+        let Some(placed) = self.placed.place(*field) else {
+            return None;
+        };
+        self.fields = rest;
+        self.placed = placed;
+        Some(placed.last_offset)
     }
 }
 
@@ -153,15 +191,20 @@ impl Placement {
         last_offset: 0,
     };
 
-    const fn place_all(self, fields: &[Option<FieldLayout>]) -> Option<Self> {
-        match fields {
-            [] => Some(self),
-            [Some(field), rest @ ..] => match self.place(*field) {
-                Some(placed) => placed.place_all(rest),
-                None => None,
-            },
-            [None, ..] => None,
+    const fn place_all(fields: &[Option<FieldLayout>]) -> Option<Self> {
+        let mut placed = Self::START;
+        let mut index = 0;
+        while index < fields.len() {
+            let Some(field) = fields[index] else {
+                return None;
+            };
+            let Some(next) = placed.place(field) else {
+                return None;
+            };
+            placed = next;
+            index += 1;
         }
+        Some(placed)
     }
 
     const fn place(self, field: FieldLayout) -> Option<Self> {
@@ -195,17 +238,15 @@ mod tests {
     const U8: Option<FieldLayout> = Some(FieldLayout::scalar(1));
     const U32: Option<FieldLayout> = Some(FieldLayout::scalar(4));
 
-    fn offsets(memory: &MemoryLayout<'_>) -> Vec<u64> {
-        (0..).map_while(|index| memory.offset(index)).collect()
-    }
-
     #[test]
     fn a_record_of_numbers_crosses_as_its_memory() {
         let memory = MemoryLayout::of(&[], &[F64, F64]).expect("crosses as memory");
 
         assert_eq!(memory.size(), 16);
         assert_eq!(memory.alignment(), 8);
-        assert_eq!(offsets(&memory), [0, 8]);
+        assert!(memory.places_fields_at(&[0, 8]));
+        assert!(!memory.places_fields_at(&[0, 4]));
+        assert!(!memory.places_fields_at(&[0]));
     }
 
     #[test]
@@ -262,7 +303,7 @@ mod tests {
     fn fields_take_their_natural_offsets() {
         let memory = MemoryLayout::of(&[], &[U8, U8, U32, F64]).expect("crosses as memory");
 
-        assert_eq!(offsets(&memory), [0, 1, 4, 8]);
+        assert!(memory.places_fields_at(&[0, 1, 4, 8]));
         assert_eq!(memory.size(), 16);
     }
 
@@ -317,10 +358,7 @@ mod tests {
 
             assert_eq!(memory.is_some(), portable, "{widths:?}");
             if let Some(memory) = memory {
-                let offsets = (0..)
-                    .map_while(|index| memory.offset(index))
-                    .collect::<Vec<_>>();
-                assert_eq!(offsets, widest.offsets, "{widths:?}");
+                assert!(memory.places_fields_at(&widest.offsets), "{widths:?}");
                 assert_eq!(memory.size(), widest.size, "{widths:?}");
                 assert_eq!(memory.alignment(), widest.alignment, "{widths:?}");
             }

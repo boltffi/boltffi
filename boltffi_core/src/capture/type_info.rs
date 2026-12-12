@@ -68,20 +68,26 @@ pub const fn trait_desc<M: TraitDesc>(_marker: &M) -> DescBuf {
 /// Capacity of a [`DescBuf`]; deep nesting past this is a compile error.
 pub const DESC_CAPACITY: usize = 1024;
 
-/// A fixed-capacity const string buffer holding one composed type descriptor.
+/// A fixed-capacity const string buffer holding one composed descriptor.
+///
+/// Type descriptors use [`DESC_CAPACITY`]. A record's crossing names one
+/// offset per field, so its buffer is sized for that record alone.
 #[derive(Clone, Copy)]
-pub struct DescBuf {
-    bytes: [u8; DESC_CAPACITY],
+pub struct DescBuf<const CAPACITY: usize = DESC_CAPACITY> {
+    bytes: [u8; CAPACITY],
     len: usize,
 }
 
 impl DescBuf {
     /// Creates an empty buffer.
     pub const fn new() -> Self {
-        Self {
-            bytes: [0; DESC_CAPACITY],
-            len: 0,
-        }
+        Self::empty()
+    }
+
+    /// The capacity a record's crossing needs: its id, and up to twenty
+    /// digits and a comma for each field offset.
+    pub const fn record_capacity(record: &str, fields: usize) -> usize {
+        192 + record.len() + 21 * fields
     }
 
     /// Builds the node for a declared type from its [`TypeInfo`] constants.
@@ -116,10 +122,26 @@ impl DescBuf {
             .push(b"]}")
     }
 
+    const fn shape_open(name: &str) -> Self {
+        Self::new()
+            .push(b"{\"shape\":\"")
+            .push_str(name)
+            .push(b"\",\"args\":[")
+    }
+}
+
+impl<const CAPACITY: usize> DescBuf<CAPACITY> {
+    const fn empty() -> Self {
+        Self {
+            bytes: [0; CAPACITY],
+            len: 0,
+        }
+    }
+
     /// Builds the source fragment that carries how rustc compiled a record:
     /// its memory, when it crosses as its memory, or its encoding.
     pub const fn record_crossing(record: &str, memory: Option<MemoryLayout<'_>>) -> Self {
-        let described = Self::new()
+        let described = Self::empty()
             .push(b"{\"record_crossing\":{\"record\":\"")
             .push_str(record)
             .push(b"\",\"compiled\":");
@@ -130,22 +152,22 @@ impl DescBuf {
                 .push(b",\"alignment\":")
                 .push_u64(memory.alignment())
                 .push(b",\"offsets\":[")
-                .push_offsets(&memory, 0)
+                .push_offsets(&memory)
                 .push(b"]}}"),
             None => described.push(b"\"Encoded\""),
         };
         compiled.push(b"}}")
     }
 
-    const fn push_offsets(self, memory: &MemoryLayout<'_>, index: usize) -> Self {
-        let Some(offset) = memory.offset(index) else {
-            return self;
-        };
-        let separated = match index {
-            0 => self,
-            _ => self.push(b","),
-        };
-        separated.push_u64(offset).push_offsets(memory, index + 1)
+    const fn push_offsets(self, memory: &MemoryLayout<'_>) -> Self {
+        let mut offsets = memory.offsets();
+        let mut described = self;
+        let mut separator: &[u8] = b"";
+        while let Some(offset) = offsets.next() {
+            described = described.push(separator).push_u64(offset);
+            separator = b",";
+        }
+        described
     }
 
     const fn push_u64(self, value: u64) -> Self {
@@ -156,16 +178,9 @@ impl DescBuf {
         leading.push(&[b'0' + (value % 10) as u8])
     }
 
-    const fn shape_open(name: &str) -> Self {
-        Self::new()
-            .push(b"{\"shape\":\"")
-            .push_str(name)
-            .push(b"\",\"args\":[")
-    }
-
     const fn push(mut self, source: &[u8]) -> Self {
         assert!(
-            self.len + source.len() <= DESC_CAPACITY,
+            self.len + source.len() <= CAPACITY,
             "type descriptor exceeds the capture buffer"
         );
         let (_, free) = self.bytes.split_at_mut(self.len);
@@ -275,8 +290,10 @@ mod tests {
     #[test]
     fn a_record_of_numbers_describes_its_memory() {
         let number = Some(FieldLayout::scalar(8));
-        let described =
-            DescBuf::record_crossing("$self::Point", MemoryLayout::of(&[], &[number, number]));
+        let described = DescBuf::<DESC_CAPACITY>::record_crossing(
+            "$self::Point",
+            MemoryLayout::of(&[], &[number, number]),
+        );
 
         assert_eq!(
             described.as_str(),
@@ -286,7 +303,7 @@ mod tests {
 
     #[test]
     fn a_record_with_a_field_that_is_not_a_number_describes_its_encoding() {
-        let described = DescBuf::record_crossing("$self::Named", None);
+        let described = DescBuf::<DESC_CAPACITY>::record_crossing("$self::Named", None);
 
         assert_eq!(
             described.as_str(),

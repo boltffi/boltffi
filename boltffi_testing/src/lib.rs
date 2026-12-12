@@ -46,7 +46,10 @@ fn compile(record: &RecordDef) -> CompiledRecord {
         Some(memory) => CompiledRecord::Memory(RecordMemory {
             size: memory.size(),
             alignment: memory.alignment(),
-            offsets: (0..).map_while(|index| memory.offset(index)).collect(),
+            offsets: {
+                let mut offsets = memory.offsets();
+                std::iter::from_fn(|| offsets.next()).collect()
+            },
         }),
         None => CompiledRecord::Encoded,
     }

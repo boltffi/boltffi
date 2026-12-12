@@ -63,7 +63,6 @@ impl<'expansion, 'lowered, S: boltffi_binding::SurfaceLower> Record<'expansion, 
             .iter()
             .map(|field| names::derived(field, "used"))
             .collect::<Vec<_>>();
-        let field_positions = 0..field_idents.len();
         let declared = quote! { <#record as #crossing::DeclaredRecord> };
         Ok(quote! {
             unsafe impl #crossing::DeclaredRecord for #record {
@@ -88,16 +87,12 @@ impl<'expansion, 'lowered, S: boltffi_binding::SurfaceLower> Record<'expansion, 
                     memory.alignment() % ::core::mem::align_of::<#record>() as u64 == 0,
                     "BoltFFI: the record's memory is not aligned the way foreign code reads it"
                 );
-                #(
-                    ::core::assert!(
-                        ::core::matches!(
-                            memory.offset(#field_positions),
-                            ::core::option::Option::Some(offset)
-                                if offset == ::core::mem::offset_of!(#record, #field_idents) as u64
-                        ),
-                        "BoltFFI: a field of the record is not where foreign code reads it"
-                    );
-                )*
+                ::core::assert!(
+                    memory.places_fields_at(&[
+                        #(::core::mem::offset_of!(#record, #field_idents) as u64),*
+                    ]),
+                    "BoltFFI: a field of the record is not where foreign code reads it"
+                );
             };
 
             impl #wire::WireEncode for #record {

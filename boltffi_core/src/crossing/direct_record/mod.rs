@@ -9,7 +9,7 @@ mod wasm32;
 
 mod layout;
 
-pub use layout::{FieldLayout, MemoryLayout, Repr};
+pub use layout::{FieldLayout, MemoryLayout, Offsets, Repr};
 
 /// A record whose fields are all numbers, crossing as its own `#[repr(C)]`
 /// memory.

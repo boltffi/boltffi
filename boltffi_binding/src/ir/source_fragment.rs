@@ -1160,10 +1160,11 @@ mod tests {
 
     #[test]
     fn a_record_takes_the_crossing_rustc_compiled_for_it() {
-        let compiled = DescBuf::record_crossing(
-            &format!("{SELF_ID}::Point"),
-            MemoryLayout::of(&[], &[Some(FieldLayout::scalar(8))]),
-        );
+        let compiled =
+            DescBuf::<{ DescBuf::record_capacity("demo::geometry::Point", 1) }>::record_crossing(
+                &format!("{SELF_ID}::Point"),
+                MemoryLayout::of(&[], &[Some(FieldLayout::scalar(8))]),
+            );
         let crossing = raw("demo::geometry", &[], compiled.as_bytes().to_vec());
 
         let contract =
