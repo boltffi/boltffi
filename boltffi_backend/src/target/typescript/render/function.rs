@@ -1879,6 +1879,11 @@ impl Parameter {
         context: &RenderContext<Wasm32>,
     ) -> Result<Self> {
         match crossing {
+            Crossing::Direct(DirectValueType::Primitive(_) | DirectValueType::Enum(_))
+                if matches!(receive, Receive::ByMutRef) =>
+            {
+                Err(Function::unsupported("mutable direct parameter"))
+            }
             Crossing::Direct(ty) => match ty {
                 DirectValueType::Primitive(primitive) => Self::direct(name, *primitive),
                 DirectValueType::Enum(id) => Self::direct_enum(name, *id, context),

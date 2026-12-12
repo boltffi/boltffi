@@ -199,9 +199,10 @@ impl ReturnedRecord {
     /// The record a call returned as the value `value`.
     pub fn lift(&self, value: Expression) -> Result<Expression> {
         match &self.carrier {
-            RecordCarrier::Field { key, scalar } => {
-                Ok(Expression::object([(key.clone(), scalar.lift(value))]))
-            }
+            RecordCarrier::Field { key, scalar } => Ok(Expression::object([(
+                key.clone(),
+                scalar.lift(scalar.narrowed(value)),
+            )])),
             RecordCarrier::Memory => Err(Self::unsupported("record returned through memory")),
         }
     }

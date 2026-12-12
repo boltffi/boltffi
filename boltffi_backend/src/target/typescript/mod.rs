@@ -1895,4 +1895,48 @@ mod tests {
             .any(|file| file.contents().contains("  \"new\"(key: string)"));
         assert!(declared, "no file declared the quoted `new` member");
     }
+
+    #[test]
+    fn narrows_one_field_records_returned_as_a_bare_scalar() {
+        let source = boltffi_test_source::scan_file(
+            syn::parse_str(
+                r#"
+                #[data]
+                pub struct SignedByteBox { pub a: i8 }
+                #[data]
+                pub struct ShortBox { pub a: u16 }
+                #[data]
+                pub struct FlagBox { pub a: bool }
+                #[export]
+                pub fn signed(v: SignedByteBox) -> SignedByteBox { v }
+                #[export]
+                pub fn short(v: ShortBox) -> ShortBox { v }
+                #[export]
+                pub fn flag(v: FlagBox) -> FlagBox { v }
+                "#,
+            )
+            .expect("source parses"),
+            PackageInfo::new("demo", None),
+        )
+        .expect("source scans");
+        let bindings = lower::<Wasm32>(&boltffi_testing::compiled(source)).expect("lowers");
+        let output = TypeScriptHost::new("demo")
+            .expect("host constructs")
+            .into_target()
+            .render(&bindings)
+            .expect("target renders");
+        let module = output
+            .files()
+            .iter()
+            .find(|file| file.path().as_path().ends_with("demo.ts"))
+            .expect("browser module");
+
+        [
+            "(__boltffi_v_writer.ptr) << 24) >> 24) };",
+            "(__boltffi_v_writer.ptr) & 0xffff) };",
+            "(__boltffi_v_writer.ptr) & 0xff) !== 0 };",
+        ]
+        .into_iter()
+        .for_each(|narrowed| assert!(module.contents().contains(narrowed), "missing `{narrowed}`"));
+    }
 }

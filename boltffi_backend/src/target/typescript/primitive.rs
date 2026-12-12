@@ -58,6 +58,21 @@ impl Scalar {
         }
     }
 
+    /// The value cut to this scalar's own width.
+    ///
+    /// The wasm C ABI returns a struct holding one scalar as that scalar
+    /// without extending it, so the bits above an 8- or 16-bit field are
+    /// unspecified until they are masked or sign-extended here.
+    pub fn narrowed(self, value: Expression) -> Expression {
+        match self.primitive {
+            Primitive::Bool | Primitive::U8 => value.masked(0xff),
+            Primitive::U16 => value.masked(0xffff),
+            Primitive::I8 => value.sign_extended(8),
+            Primitive::I16 => value.sign_extended(16),
+            _ => value,
+        }
+    }
+
     /// The wasm value a public value of this scalar crosses as.
     pub fn lower(self, value: Expression) -> Expression {
         match self.primitive {
