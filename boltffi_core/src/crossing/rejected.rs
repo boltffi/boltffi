@@ -1,5 +1,4 @@
 use core::fmt;
-use core::hint::cold_path;
 
 use crate::status::set_last_error;
 use crate::types::FfiOutcome;
@@ -40,11 +39,13 @@ pub enum Invalid {
 pub fn present<Value>(found: Option<Value>, missing: Rejected) -> Result<Value, Rejected> {
     match found {
         Some(value) => Ok(value),
-        None => {
-            cold_path();
-            Err(missing)
-        }
+        None => absent(missing),
     }
+}
+
+#[cold]
+fn absent<Value>(missing: Rejected) -> Result<Value, Rejected> {
+    Err(missing)
 }
 
 impl Rejected {
