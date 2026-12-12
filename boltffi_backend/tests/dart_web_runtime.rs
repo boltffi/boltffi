@@ -57,7 +57,7 @@ fn generated_web_bindings_execute() {
         PackageInfo::new("probe", None),
     )
     .unwrap();
-    let bindings = lower::<Wasm32>(&ast).unwrap();
+    let bindings = lower::<Wasm32>(&boltffi_testing::compiled(ast)).unwrap();
     let output = DartWebHost::new("probe")
         .unwrap()
         .into_target()

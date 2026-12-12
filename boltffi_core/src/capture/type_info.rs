@@ -302,6 +302,15 @@ mod tests {
     }
 
     #[test]
+    fn a_record_of_a_thousand_numbers_describes_every_offset() {
+        const WIDE: [Option<FieldLayout>; 1000] = [Some(FieldLayout::scalar(8)); 1000];
+        const DESCRIBED: DescBuf<{ DescBuf::record_capacity("$self::Wide", 1000) }> =
+            DescBuf::record_crossing("$self::Wide", MemoryLayout::of(&[], &WIDE));
+
+        assert!(DESCRIBED.as_str().ends_with(",7984,7992]}}}}"));
+    }
+
+    #[test]
     fn a_record_with_a_field_that_is_not_a_number_describes_its_encoding() {
         let described = DescBuf::<DESC_CAPACITY>::record_crossing("$self::Named", None);
 

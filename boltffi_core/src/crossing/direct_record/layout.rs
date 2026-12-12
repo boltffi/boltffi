@@ -389,4 +389,24 @@ mod tests {
         assert_eq!(memory.alignment(), 1);
         assert_eq!(memory.size(), 3);
     }
+
+    #[test]
+    fn a_record_of_a_thousand_numbers_lays_out_in_const_evaluation() {
+        const WIDE: [Option<FieldLayout>; 1000] = [F64; 1000];
+        const OFFSETS: [u64; 1000] = {
+            let mut offsets = [0; 1000];
+            let mut index = 0;
+            while index < offsets.len() {
+                offsets[index] = index as u64 * 8;
+                index += 1;
+            }
+            offsets
+        };
+        const LAID_OUT: bool = match MemoryLayout::of(&[], &WIDE) {
+            Some(memory) => memory.size() == 8000 && memory.places_fields_at(&OFFSETS),
+            None => false,
+        };
+
+        assert!(LAID_OUT);
+    }
 }
