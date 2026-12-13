@@ -303,7 +303,8 @@ impl<T: Send + Clone + 'static, const MAX_SUBSCRIBERS: usize> StreamProducer<T, 
     }
 
     fn for_each_active_subscriber(&self, mut visit: impl FnMut(&EventSubscription<T>)) {
-        let mut inline = [const { None }; INLINE_SUBSCRIBER_SNAPSHOT_CAPACITY];
+        let mut inline: [Option<Weak<EventSubscription<T>>>; INLINE_SUBSCRIBER_SNAPSHOT_CAPACITY] =
+            [const { None }; INLINE_SUBSCRIBER_SNAPSHOT_CAPACITY];
         let mut inline_len = 0;
         let mut overflow = Vec::new();
 
@@ -317,20 +318,21 @@ impl<T: Send + Clone + 'static, const MAX_SUBSCRIBERS: usize> StreamProducer<T, 
             }
 
             for weak in subscribers.iter() {
-                if let Some(subscription) = weak.upgrade() {
+                if weak.strong_count() > 0 {
+                    let cloned = weak.clone();
                     if inline_len < inline.len() {
-                        inline[inline_len] = Some(subscription);
+                        inline[inline_len] = Some(cloned);
                         inline_len += 1;
                     } else {
-                        overflow.push(subscription);
+                        overflow.push(cloned);
                     }
                 }
             }
         }
 
-        for subscription in inline[..inline_len].iter().flatten().chain(overflow.iter()) {
-            if subscription.is_active() {
-                visit(subscription);
+        for weak in inline[..inline_len].iter().flatten().chain(overflow.iter()) {
+            if let Some(subscription) = weak.upgrade().filter(|s| s.is_active()) {
+                visit(&subscription);
             }
         }
     }
@@ -662,6 +664,54 @@ mod tests {
 
         assert_eq!(subscription.pop_event(), Some(42));
         assert_eq!(*context.observed_count.lock().unwrap(), Some(2));
+        assert_eq!(context.producer.subscriber_count(), 2);
+    }
+
+    #[test]
+    fn test_stream_producer_does_not_pin_visited_subscribers_during_broadcast() {
+        struct ReplaceContext {
+            producer: StreamProducer<i32, 2>,
+            first_subscription: Mutex<Option<Arc<EventSubscription<i32>>>>,
+            replacement_subscription: Mutex<Option<Arc<EventSubscription<i32>>>>,
+        }
+
+        extern "C" fn drop_first_and_resubscribe(callback_data: u64, result: StreamPollResult) {
+            assert_eq!(result, StreamPollResult::Ready);
+            let context = unsafe { &*(callback_data as usize as *const ReplaceContext) };
+            if let Some(first) = context.first_subscription.lock().unwrap().take() {
+                first.unsubscribe();
+                drop(first);
+            }
+            let replacement = context.producer.subscribe();
+            *context.replacement_subscription.lock().unwrap() = Some(replacement);
+        }
+
+        let context = ReplaceContext {
+            producer: StreamProducer::new(16),
+            first_subscription: Mutex::new(None),
+            replacement_subscription: Mutex::new(None),
+        };
+        let first = context.producer.subscribe();
+        let second = context.producer.subscribe();
+        *context.first_subscription.lock().unwrap() = Some(first);
+
+        let callback_data = &context as *const ReplaceContext as usize as u64;
+        second.poll(callback_data, drop_first_and_resubscribe);
+
+        context.producer.push(1);
+        assert_eq!(second.pop_event(), Some(1));
+
+        let replacement = context
+            .replacement_subscription
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("replacement subscription created")
+            .clone();
+
+        context.producer.push(2);
+        assert_eq!(second.pop_event(), Some(2));
+        assert_eq!(replacement.pop_event(), Some(2));
         assert_eq!(context.producer.subscriber_count(), 2);
     }
 }
