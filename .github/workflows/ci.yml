@@ -237,6 +237,8 @@ jobs:
     env:
       BOLTFFI_CACHE_DIR: ${{ github.workspace }}/.cache/boltffi
       DEMO_PYTHON_VERSION: '3.15.2' # renovate: datasource=python-version depName=python
+      # DemoTest targets net10.0 and restores only from the local NuGet feed.
+      DEMO_DOTNET_SDK: '10.0.x'
     steps:
       - uses: actions/checkout@v7
       - uses: actions-rust-lang/setup-rust-toolchain@v2
@@ -273,7 +275,7 @@ jobs:
           ruby-version: '4.0'
       - uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: '11.0.x'
+          dotnet-version: ${{ env.DEMO_DOTNET_SDK }}
       - run: python -m pip install --upgrade pip setuptools wheel
       - if: runner.os != 'Windows'
         run: python -m pip install meson ninja 'pkgconf>=3.0.7'
