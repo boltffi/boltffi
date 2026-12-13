@@ -1,6 +1,6 @@
 use core::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock, Weak};
 use std::time::Duration;
 use std::{marker::PhantomData, mem::MaybeUninit};
 
@@ -257,98 +257,17 @@ impl<T: Send + 'static> SubscriptionHandleAccess<T> {
     }
 }
 
-struct SubscriberSlot<T: Send + 'static> {
-    weak_ptr: AtomicPtr<()>,
-    _marker: std::marker::PhantomData<T>,
-}
-
-impl<T: Send + 'static> SubscriberSlot<T> {
-    const fn empty() -> Self {
-        Self {
-            weak_ptr: AtomicPtr::new(std::ptr::null_mut()),
-            _marker: std::marker::PhantomData,
-        }
-    }
-
-    fn try_claim(&self, subscription: &Arc<EventSubscription<T>>) -> bool {
-        let weak = Arc::downgrade(subscription);
-        let raw_ptr = Weak::into_raw(weak) as *mut ();
-
-        match self.weak_ptr.compare_exchange(
-            std::ptr::null_mut(),
-            raw_ptr,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => true,
-            Err(_) => {
-                unsafe { Weak::from_raw(raw_ptr as *const EventSubscription<T>) };
-                false
-            }
-        }
-    }
-
-    fn upgrade(&self) -> Option<Arc<EventSubscription<T>>> {
-        let ptr = self.weak_ptr.load(Ordering::Acquire);
-        if ptr.is_null() {
-            return None;
-        }
-
-        let weak = unsafe { Weak::from_raw(ptr as *const EventSubscription<T>) };
-        let strong = weak.upgrade();
-        std::mem::forget(weak);
-        strong
-    }
-
-    fn clear_if_dead(&self) {
-        let ptr = self.weak_ptr.load(Ordering::Acquire);
-        if ptr.is_null() {
-            return;
-        }
-
-        let weak = unsafe { Weak::from_raw(ptr as *const EventSubscription<T>) };
-        let is_dead = weak.strong_count() == 0;
-        std::mem::forget(weak);
-
-        let successfully_cleared = is_dead
-            && self
-                .weak_ptr
-                .compare_exchange(
-                    ptr,
-                    std::ptr::null_mut(),
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_ok();
-
-        if successfully_cleared {
-            unsafe { Weak::from_raw(ptr as *const EventSubscription<T>) };
-        }
-    }
-
-    fn is_alive(&self) -> bool {
-        self.upgrade().map(|sub| sub.is_active()).unwrap_or(false)
-    }
-}
-
-impl<T: Send + 'static> Drop for SubscriberSlot<T> {
-    fn drop(&mut self) {
-        let ptr = *self.weak_ptr.get_mut();
-        if !ptr.is_null() {
-            unsafe { Weak::from_raw(ptr as *const EventSubscription<T>) };
-        }
-    }
-}
+const INLINE_SUBSCRIBER_SNAPSHOT_CAPACITY: usize = 32;
 
 pub struct StreamProducer<T: Send + Clone + 'static, const MAX_SUBSCRIBERS: usize = 32> {
-    subscriber_slots: [SubscriberSlot<T>; MAX_SUBSCRIBERS],
+    subscribers: RwLock<Vec<Weak<EventSubscription<T>>>>,
     default_capacity: usize,
 }
 
 impl<T: Send + Clone + 'static, const MAX_SUBSCRIBERS: usize> StreamProducer<T, MAX_SUBSCRIBERS> {
     pub fn new(default_capacity: usize) -> Self {
         Self {
-            subscriber_slots: core::array::from_fn(|_| SubscriberSlot::empty()),
+            subscribers: RwLock::new(Vec::new()),
             default_capacity,
         }
     }
@@ -359,15 +278,19 @@ impl<T: Send + Clone + 'static, const MAX_SUBSCRIBERS: usize> StreamProducer<T, 
 
     pub fn subscribe_with_capacity(&self, capacity: usize) -> Arc<EventSubscription<T>> {
         let subscription = Arc::new(EventSubscription::new(capacity));
-
-        self.subscriber_slots
-            .iter()
-            .for_each(|slot| slot.clear_if_dead());
-
-        let slot_claimed = self
-            .subscriber_slots
-            .iter()
-            .any(|slot| slot.try_claim(&subscription));
+        let slot_claimed = {
+            let mut subscribers = self
+                .subscribers
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            subscribers.retain(|weak| weak.strong_count() > 0);
+            if subscribers.len() < MAX_SUBSCRIBERS {
+                subscribers.push(Arc::downgrade(&subscription));
+                true
+            } else {
+                false
+            }
+        };
 
         if !slot_claimed {
             eprintln!(
@@ -379,19 +302,49 @@ impl<T: Send + Clone + 'static, const MAX_SUBSCRIBERS: usize> StreamProducer<T, 
         subscription
     }
 
-    pub fn push(&self, event: T) {
-        self.subscriber_slots.iter().for_each(|slot| {
-            if let Some(subscription) = slot.upgrade().filter(|s| s.is_active()) {
-                subscription.push_event(event.clone());
+    fn for_each_active_subscriber(&self, mut visit: impl FnMut(&EventSubscription<T>)) {
+        let mut inline = [const { None }; INLINE_SUBSCRIBER_SNAPSHOT_CAPACITY];
+        let mut inline_len = 0;
+        let mut overflow = Vec::new();
+
+        {
+            let subscribers = self
+                .subscribers
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            if subscribers.is_empty() {
+                return;
             }
+
+            for weak in subscribers.iter() {
+                if let Some(subscription) = weak.upgrade() {
+                    if inline_len < inline.len() {
+                        inline[inline_len] = Some(subscription);
+                        inline_len += 1;
+                    } else {
+                        overflow.push(subscription);
+                    }
+                }
+            }
+        }
+
+        for subscription in inline[..inline_len].iter().flatten().chain(overflow.iter()) {
+            if subscription.is_active() {
+                visit(subscription);
+            }
+        }
+    }
+
+    pub fn push(&self, event: T) {
+        self.for_each_active_subscriber(|subscription| {
+            subscription.push_event(event.clone());
         });
     }
 
     pub fn subscriber_count(&self) -> usize {
-        self.subscriber_slots
-            .iter()
-            .filter(|slot| slot.is_alive())
-            .count()
+        let mut active_count = 0;
+        self.for_each_active_subscriber(|_| active_count += 1);
+        active_count
     }
 }
 
@@ -401,15 +354,6 @@ impl<T: Send + Clone + 'static, const MAX_SUBSCRIBERS: usize> Default
     fn default() -> Self {
         Self::new(256)
     }
-}
-
-unsafe impl<T: Send + Clone + 'static, const MAX_SUBSCRIBERS: usize> Send
-    for StreamProducer<T, MAX_SUBSCRIBERS>
-{
-}
-unsafe impl<T: Send + Clone + 'static, const MAX_SUBSCRIBERS: usize> Sync
-    for StreamProducer<T, MAX_SUBSCRIBERS>
-{
 }
 
 #[cfg(test)]
@@ -617,5 +561,107 @@ mod tests {
             received.into_iter().eq(0..item_count),
             "pushes from two threads must all reach the subscriber"
         );
+    }
+
+    #[test]
+    fn test_stream_producer_concurrent_subscribe_drop_and_push() {
+        use std::sync::Barrier;
+
+        let iterations = if cfg!(miri) { 64 } else { 20_000 };
+        let producer = StreamProducer::<usize, 4>::new(16);
+        let start = Barrier::new(3);
+
+        thread::scope(|scope| {
+            let subscriber_a = scope.spawn(|| {
+                start.wait();
+                for _ in 0..iterations {
+                    let subscription = producer.subscribe();
+                    drop(subscription);
+                }
+            });
+            let subscriber_b = scope.spawn(|| {
+                start.wait();
+                for _ in 0..iterations {
+                    let subscription = producer.subscribe();
+                    drop(subscription);
+                }
+            });
+            let pusher = scope.spawn(|| {
+                start.wait();
+                for item in 0..iterations {
+                    producer.push(item);
+                }
+            });
+
+            subscriber_a.join().expect("subscriber_a panicked");
+            subscriber_b.join().expect("subscriber_b panicked");
+            pusher.join().expect("pusher panicked");
+        });
+
+        assert_eq!(producer.subscriber_count(), 0);
+    }
+
+    #[test]
+    fn test_stream_producer_handles_more_than_inline_snapshot_subscribers() {
+        const TOTAL_SUBSCRIBERS: usize = INLINE_SUBSCRIBER_SNAPSHOT_CAPACITY + 8;
+        let producer = StreamProducer::<usize, TOTAL_SUBSCRIBERS>::new(16);
+        let mut subscriptions: Vec<_> = (0..TOTAL_SUBSCRIBERS)
+            .map(|_| producer.subscribe())
+            .collect();
+
+        assert_eq!(producer.subscriber_count(), TOTAL_SUBSCRIBERS);
+        producer.push(7);
+        for subscription in &subscriptions {
+            assert_eq!(subscription.pop_event(), Some(7));
+        }
+
+        subscriptions.truncate(TOTAL_SUBSCRIBERS - 10);
+        for _ in 0..10 {
+            subscriptions.push(producer.subscribe());
+        }
+
+        assert_eq!(producer.subscriber_count(), TOTAL_SUBSCRIBERS);
+        producer.push(99);
+        for subscription in &subscriptions {
+            assert_eq!(subscription.pop_event(), Some(99));
+        }
+    }
+
+    #[test]
+    fn test_stream_producer_is_send_and_sync_for_non_sync_items() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<StreamProducer<std::cell::Cell<i32>>>();
+    }
+
+    #[test]
+    fn test_stream_producer_reentrant_subscribe_from_poll_callback_does_not_deadlock() {
+        struct ReentrantContext {
+            producer: StreamProducer<i32>,
+            extra_subscription: Mutex<Option<Arc<EventSubscription<i32>>>>,
+            observed_count: Mutex<Option<usize>>,
+        }
+
+        extern "C" fn subscribe_reentrantly(callback_data: u64, result: StreamPollResult) {
+            assert_eq!(result, StreamPollResult::Ready);
+            let context = unsafe { &*(callback_data as usize as *const ReentrantContext) };
+            let extra = context.producer.subscribe();
+            *context.extra_subscription.lock().unwrap() = Some(extra);
+            *context.observed_count.lock().unwrap() = Some(context.producer.subscriber_count());
+        }
+
+        let context = ReentrantContext {
+            producer: StreamProducer::new(16),
+            extra_subscription: Mutex::new(None),
+            observed_count: Mutex::new(None),
+        };
+        let subscription = context.producer.subscribe();
+        let callback_data = &context as *const ReentrantContext as usize as u64;
+
+        subscription.poll(callback_data, subscribe_reentrantly);
+        context.producer.push(42);
+
+        assert_eq!(subscription.pop_event(), Some(42));
+        assert_eq!(*context.observed_count.lock().unwrap(), Some(2));
+        assert_eq!(context.producer.subscriber_count(), 2);
     }
 }
