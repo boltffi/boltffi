@@ -2,7 +2,7 @@
 source: boltffi_backend/tests/kotlin.rs
 expression: snapshot
 ---
-@@ -6,7 +6,177 @@
+@@ -6,7 +6,185 @@
  private object Native {
 -    @JvmStatic external fun boltffi_function_4demo3add(left: Int, right: Int): Int
 +    @JvmStatic external fun boltffi_init_data_4demo14PrimitiveValue3new(value: Int): ByteArray?
@@ -144,6 +144,14 @@ expression: snapshot
 +            writer.writeU32(5u)
 +            writer.writeDoubleArray(this.field0)
 +        }
++
++        override fun equals(other: kotlin.Any?): kotlin.Boolean {
++            if (this === other) return true
++            if (other !is Doubles) return false
++            return this.field0.contentEquals(other.field0)
++        }
++
++        override fun hashCode(): kotlin.Int = this.field0.contentHashCode()
 +    }
 +
 +    companion object {

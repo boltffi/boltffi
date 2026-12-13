@@ -1,11 +1,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use proc_macro2::TokenStream;
 use quote::quote;
 
 use super::Target;
+
+static CHECKS: AtomicUsize = AtomicUsize::new(0);
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -35,7 +38,11 @@ pub fn check(target: Target, modules: Vec<(&'static str, TokenStream)>) {
     let root = workspace
         .join("target")
         .join("wrapper-checks")
-        .join(format!("{target:?}-{}", std::process::id()));
+        .join(format!(
+            "{target:?}-{}-{}",
+            std::process::id(),
+            CHECKS.fetch_add(1, Ordering::Relaxed)
+        ));
     if root.exists() {
         fs::remove_dir_all(&root).expect("remove old generated crate");
     }

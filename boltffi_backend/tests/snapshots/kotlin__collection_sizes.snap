@@ -2,7 +2,7 @@
 source: boltffi_backend/tests/kotlin.rs
 expression: snapshot
 ---
-@@ -4,9 +4,147 @@
+@@ -4,9 +4,168 @@
  package com.boltffi.demo
 -@Suppress("FunctionName")
 -private object Native {
@@ -57,8 +57,31 @@ expression: snapshot
 +            return fromReader(reader)
 +        }
 +    }
-+}
 +
++    override fun equals(other: kotlin.Any?): kotlin.Boolean {
++        if (this === other) return true
++        if (other !is CollectionSizes) return false
++        return this.strings == other.strings &&
++            this.states == other.states &&
++            this.nested == other.nested &&
++            this.optional == other.optional &&
++            this.records == other.records &&
++            this.numbers.contentEquals(other.numbers)
++    }
++
++    override fun hashCode(): kotlin.Int {
++        var result = this.strings.hashCode()
++        result = 31 * result + this.states.hashCode()
++        result = 31 * result + this.nested.hashCode()
++        result = 31 * result + this.optional.hashCode()
++        result = 31 * result + this.records.hashCode()
++        result = 31 * result + this.numbers.contentHashCode()
++        return result
++    }
+ }
+ 
+-fun add(left: Int, right: Int): Int {
+-    return Native.boltffi_function_4demo3add(left, right)
 +
 +data class Label(
 +    val text: String
@@ -141,10 +164,8 @@ expression: snapshot
 +            return fromReader(reader)
 +        }
 +    }
- }
- 
--fun add(left: Int, right: Int): Int {
--    return Native.boltffi_function_4demo3add(left, right)
++}
++
 +
 +enum class State(val value: Int) {
 +    READY(0),

@@ -157,6 +157,7 @@ pub const CASES: &[Case] = &[
     Case::new(&["enums/primitive_shadow"], K),
     Case::new(&["records/collection_sizes"], K),
     Case::new(&["records/padded_direct_record"], K),
+    Case::new(&["records/array_fields"], K),
     Case::new(&["records/empty_record_methods"], K),
     Case::new(&["records/async_record_methods"], K),
     Case::new(&["associated/record_callables"], J),

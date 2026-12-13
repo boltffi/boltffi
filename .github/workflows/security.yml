@@ -9,6 +9,10 @@ jobs:
   audit:
     name: Security Audit
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+      checks: write
     steps:
       - uses: actions/checkout@v7
       - uses: actions-rust-lang/setup-rust-toolchain@v2
@@ -22,3 +26,5 @@ jobs:
           RUSTUP_TOOLCHAIN: stable
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+          # basic-toml (via askama_derive) and chrono (optional boltffi_core feature): unmaintained, no fix available
+          ignore: RUSTSEC-2026-0374,RUSTSEC-2026-0543

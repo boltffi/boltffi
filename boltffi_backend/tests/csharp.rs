@@ -1,4 +1,4 @@
-use std::{fs, path::Path, process::Command, time::UNIX_EPOCH};
+use std::{fs, path::Path, process::Command, sync::Mutex, time::UNIX_EPOCH};
 
 use boltffi_backend::{
     BackendError, FilePath, GeneratedFile, GeneratedOutput, Target, bridge::c::CBridge,
@@ -8,6 +8,8 @@ use boltffi_backend::{
 mod support;
 
 use support::{bindings, fixture};
+
+static DOTNET_BUILD_LOCK: Mutex<()> = Mutex::new(());
 
 const MODULE_RECORD: &str = r#"
         #[data]
@@ -557,6 +559,9 @@ fn programs() -> Vec<Program> {
 
 #[test]
 fn generated_csharp_compiles_with_dotnet_when_available() {
+    let _dotnet_build_guard = DOTNET_BUILD_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if Command::new("dotnet").arg("--version").output().is_err() {
         return;
     }
@@ -910,4 +915,95 @@ fn csharp_wire_codecs_step_over_direct_record_padding() {
             "missing `{expected}` in:\n{source}"
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn csharp_stream_handles_outlive_in_flight_native_calls() {
+    let _dotnet_build_guard = DOTNET_BUILD_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if Command::new("dotnet").arg("--version").output().is_err() {
+        return;
+    }
+
+    let output = target(CSharpHost::new().native_library("stream_probe_native"))
+        .render(&bindings(include_str!(
+            "fixtures/source/stream/protocol_functions.rs"
+        )))
+        .expect("streams render");
+    let directory = std::env::temp_dir().join(format!(
+        "csharp-stream-lifecycle-{}",
+        UNIX_EPOCH.elapsed().expect("system clock").as_nanos()
+    ));
+    let src = directory.join("src");
+    fs::create_dir_all(&src).expect("create stream probe src directory");
+    output
+        .files()
+        .iter()
+        .filter(|file| {
+            file.path()
+                .as_path()
+                .extension()
+                .is_some_and(|ext| ext == "cs")
+        })
+        .for_each(|file| {
+            fs::write(src.join(file.path().as_path()), file.contents())
+                .expect("write generated C# source");
+        });
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/csharp/stream_lifecycle");
+    fs::copy(fixture.join("Program.cs"), src.join("Program.cs")).expect("copy stream probe");
+    let library = directory.join(if cfg!(target_os = "macos") {
+        "libstream_probe_native.dylib"
+    } else {
+        "libstream_probe_native.so"
+    });
+    let native = Command::new("cc")
+        .args(["-shared", "-fPIC", "-o"])
+        .arg(&library)
+        .arg(fixture.join("native.c"))
+        .arg("-lpthread")
+        .output()
+        .expect("cc should execute");
+    assert!(
+        native.status.success(),
+        "stream probe native library failed to build:\n{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    fs::write(
+        directory.join("StreamProbe.csproj"),
+        format!(
+            r#"<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="{}" CopyToOutputDirectory="Always" />
+  </ItemGroup>
+</Project>
+"#,
+            library.display()
+        ),
+    )
+    .expect("write stream probe csproj");
+
+    let run = Command::new("dotnet")
+        .arg("run")
+        .arg("--project")
+        .arg(directory.join("StreamProbe.csproj"))
+        .env("APPDATA", directory.join("appdata"))
+        .env("DOTNET_ROLL_FORWARD", "Major")
+        .output()
+        .expect("dotnet run should execute");
+    assert!(
+        run.status.success(),
+        "C# stream lifecycle probe failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    fs::remove_dir_all(&directory).expect("remove stream probe directory");
 }

@@ -12,6 +12,8 @@ const generatedDeclarationPath = join(wasmRoot, "dist", "demo.d.ts");
 
 const unsupportedTopLevelFunctions = new Set([
   "async_fns/mod.rs::asyncResumedThreadName",
+  "async_fns/mod.rs::asyncBlockingValue",
+  "async_fns/mod.rs::asyncBlockingValueStarted",
 ]);
 
 const unsupportedTypeMembers = new Set();

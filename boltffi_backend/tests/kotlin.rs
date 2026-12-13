@@ -902,3 +902,59 @@ fn mutable_direct_parameters_are_refused_instead_of_losing_the_write() {
             .contains("fun readOnly(point: Point): Double")
     }));
 }
+
+#[test]
+fn kotlin_target_compares_array_fields_by_content() {
+    let rendered = rendered(&["records/array_fields"]);
+
+    [
+        "        if (other !is Blob) return false",
+        "this.payload.contentEquals(other.payload)",
+        "this.checksum.contentEquals(other.checksum)",
+        "this.ratio.equals(other.ratio)",
+        "result = 31 * result + this.samples.contentHashCode()",
+        "        if (other !is BlobError) return false",
+        "            if (other !is Data) return false",
+        "        override fun hashCode(): kotlin.Int = this.payload.contentHashCode()",
+        "this.pages[index].indices.all { index1 -> this.pages[index][index1].contentEquals(other.pages[index][index1]) }",
+        "(this.maybeChunks?.let { left -> other.maybeChunks?.let { right -> left.size == right.size",
+        "?: false } ?: (other.maybeChunks == null))",
+        "this.named.entries.fold(0) { hash, entry -> hash + entry.key.hashCode().xor(entry.value.contentHashCode()) }",
+    ]
+    .into_iter()
+    .for_each(|expected| assert!(rendered.contains(expected), "missing `{expected}`"));
+    assert!(!rendered.contains("if (other !is Label) return false"));
+    assert!(!rendered.contains("if (other !is Named) return false"));
+}
+
+#[test]
+fn kotlin_array_fields_compare_by_content_at_runtime() {
+    let Some(compiler) = kotlin_compiler() else {
+        eprintln!("Kotlin compiler is unavailable; skipping array field runtime assertions");
+        return;
+    };
+
+    run_with_generated_kotlin(
+        &compiler,
+        "array-fields",
+        files(&support::fixtures(&["records/array_fields"])),
+        "ArrayFields.kt",
+        include_str!("fixtures/kotlin/array_fields.kt"),
+    );
+}
+
+#[test]
+fn kotlin_stream_handles_outlive_in_flight_native_calls() {
+    let Some(compiler) = kotlin_compiler() else {
+        eprintln!("Kotlin compiler is unavailable; stream lifecycle coverage runs in the demo");
+        return;
+    };
+
+    run_with_generated_kotlin(
+        &compiler,
+        "stream-lifecycle",
+        files(&support::fixtures(&["stream/protocol_functions"])),
+        "StreamLifecycle.kt",
+        include_str!("fixtures/kotlin/stream_lifecycle.kt"),
+    );
+}
