@@ -719,12 +719,9 @@ mod tests {
         assert!(source.contains("internal sealed class WireWriter"));
         assert!(source.contains("internal static extern void FreeBuf(FfiBuf buffer);"));
         assert!(source.contains("internal static extern FfiBuf BufFromBytes"));
-        assert!(
-            source
-                .contains("using PinnedArray<byte> namePinned = new PinnedArray<byte>(nameBytes);")
-        );
+        assert!(source.contains("fixed (byte* pointer0 = buffer0)"));
         assert!(source.contains("FfiSpan nameSpan"));
-        assert!(source.contains("namePinned.Span"));
+        assert!(source.contains("NativeGreet(nameBytes)"));
         assert!(output.diagnostics().is_empty());
     }
 
@@ -755,25 +752,18 @@ mod tests {
 
         let source = file(&output, "Demo.cs");
         assert!(source.contains("public static int[] EchoNumbers(int[] values)"));
-        assert!(
-            source.contains("using PinnedArray<int> valuesPinned = new PinnedArray<int>(values);")
-        );
-        assert!(source.contains("NativeEchoNumbers(valuesPinned.Span)"));
+        assert!(source.contains("fixed (int* pointer0 = buffer0)"));
+        assert!(source.contains("NativeEchoNumbers(values)"));
         assert!(source.contains("return resultReader.ReadRawArray<int>();"));
         assert!(source.contains("public static bool[] EchoFlags(bool[] values)"));
-        assert!(
-            source
-                .contains("using PinnedArray<bool> valuesPinned = new PinnedArray<bool>(values);")
-        );
+        assert!(source.contains("fixed (bool* pointer0 = buffer0)"));
         assert!(!source.contains("[In] bool[] values"));
         assert!(source.contains("return resultReader.ReadRawBoolArray();"));
         assert!(source.contains(
             "public static global::Demo.Point[] EchoPoints(global::Demo.Point[] values)"
         ));
-        assert!(source.contains(
-            "using PinnedArray<global::Demo.Point> valuesPinned = new PinnedArray<global::Demo.Point>(values);"
-        ));
-        assert!(source.contains("NativeEchoPoints(valuesPinned.Span)"));
+        assert!(source.contains("fixed (global::Demo.Point* pointer0 = buffer0)"));
+        assert!(source.contains("NativeEchoPoints(values)"));
         assert!(source.contains("FfiSpan valuesSpan"));
         assert!(source.contains("return resultReader.ReadRawArray<global::Demo.Point>();"));
         assert!(output.diagnostics().is_empty());
@@ -800,18 +790,11 @@ mod tests {
 
         let source = file(&output, "Demo.cs");
         assert!(source.contains("public static void Increment(ulong[] values)"));
-        assert!(
-            source.contains(
-                "using PinnedArray<ulong> valuesPinned = new PinnedArray<ulong>(values);"
-            )
-        );
+        assert!(source.contains("fixed (ulong* pointer0 = buffer0)"));
         assert!(source.contains("FfiSpan valuesSpan"));
-        assert!(source.contains("NativeIncrement(valuesPinned.Span)"));
+        assert!(source.contains("NativeIncrement(values)"));
         assert!(source.contains("public static void Invert(bool[] values)"));
-        assert!(
-            source
-                .contains("using PinnedArray<bool> valuesPinned = new PinnedArray<bool>(values);")
-        );
+        assert!(source.contains("fixed (bool* pointer0 = buffer0)"));
         assert!(!source.contains("[In, Out]"));
         assert!(!source.contains("valuesOut"));
         assert!(output.diagnostics().is_empty());
@@ -998,11 +981,9 @@ mod tests {
         assert!(source.contains(
             "internal static extern nuint NativeEngineValuesPopBatch(ulong subscription, FfiSpan output);"
         ));
-        assert!(
-            source.contains("using PinnedArray<int> itemsPinned = new PinnedArray<int>(items);")
-        );
+        assert!(source.contains("fixed (int* pointer = items)"));
         assert!(source.contains(
-            "nuint count = NativeMethods.NativeEngineValuesPopBatch(subscription, itemsPinned.Span);"
+            "count = NativeMethods.NativeEngineValuesPopBatch(subscription, new FfiSpan { ptr = (nint)pointer, len = maxCount });"
         ));
         assert!(source.contains(
             "internal static extern FfiBuf NativeEngineMessagesPopBatch(ulong subscription, nuint maxCount);"
@@ -1437,9 +1418,7 @@ mod tests {
         assert!(profile.contains("public nuint AliasCount()"));
         assert!(profile.contains("this.Encode(boltffiReceiverWriter);"));
         assert!(profile.contains("public global::Demo.Profile ClearAliases()"));
-        assert!(profile.contains(
-            "FfiWriteback boltffiReceiverWriteback = new FfiWriteback { input = boltffiReceiverPinned.Span };"
-        ));
+        assert!(profile.contains("FfiWriteback boltffiReceiverWriteback = default;"));
         assert!(profile.contains("ref boltffiReceiverWriteback"));
         assert!(profile.contains("return global::Demo.Profile.Decode(boltffiReceiverReader);"));
 

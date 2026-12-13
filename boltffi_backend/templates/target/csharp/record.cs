@@ -7,14 +7,15 @@ using System.Runtime.InteropServices;
 
 namespace {{ record.namespace }}
 {
-{{ record.documentation }}{% for field in record.fields %}{{ field.parameter_documentation }}{% endfor %}{% if record.direct %}    [StructLayout(LayoutKind.Sequential)]
+{{ record.documentation }}{% for field in record.fields %}{{ field.parameter_documentation }}{% endfor %}{% if let Some(size) = record.explicit_size %}    [StructLayout(LayoutKind.Explicit, Size = {{ size }})]
+{% else if record.direct %}    [StructLayout(LayoutKind.Sequential)]
 {% endif %}{% if record.methods.is_empty() && !record.codec_payload %}{% if record.fields.is_empty() %}    public readonly record struct {{ record.name }};
 {% else %}    public readonly record struct {{ record.name }}(
-{% for field in record.fields %}        {% if field.marshal_i1 %}[field: MarshalAs(UnmanagedType.I1)] {% endif %}{{ field.ty }} {{ field.name }}{% if !loop.last %},{% endif %}
+{% for field in record.fields %}        {% if let Some(offset) = field.offset %}[field: FieldOffset({{ offset }})] {% endif %}{% if field.marshal_i1 %}[field: MarshalAs(UnmanagedType.I1)] {% endif %}{{ field.ty }} {{ field.name }}{% if !loop.last %},{% endif %}
 {% endfor %}    );
 {% endif %}{% else %}{% if record.fields.is_empty() %}    public readonly record struct {{ record.name }}
 {% else %}    public readonly record struct {{ record.name }}(
-{% for field in record.fields %}        {% if field.marshal_i1 %}[field: MarshalAs(UnmanagedType.I1)] {% endif %}{{ field.ty }} {{ field.name }}{% if !loop.last %},{% endif %}
+{% for field in record.fields %}        {% if let Some(offset) = field.offset %}[field: FieldOffset({{ offset }})] {% endif %}{% if field.marshal_i1 %}[field: MarshalAs(UnmanagedType.I1)] {% endif %}{{ field.ty }} {{ field.name }}{% if !loop.last %},{% endif %}
 {% endfor %}    )
 {% endif %}    {
 {% for constructor in record.default_constructors %}        public {{ record.name }}({% for parameter in constructor.parameters %}{{ parameter.ty }} {{ parameter.name }}{% if !loop.last %}, {% endif %}{% endfor %})

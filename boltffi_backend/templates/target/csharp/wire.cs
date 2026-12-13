@@ -40,44 +40,6 @@
         internal FfiBuf output;
     }
 
-    internal readonly struct PinnedArray<T> : global::System.IDisposable where T : unmanaged
-    {
-        private readonly GCHandle handle;
-        internal readonly FfiSpan Span;
-
-        internal PinnedArray(T[] values)
-        {
-            handle = GCHandle.Alloc(values, GCHandleType.Pinned);
-            Span = new FfiSpan
-            {
-                ptr = handle.AddrOfPinnedObject(),
-                len = (nuint)values.Length,
-            };
-        }
-
-        public void Dispose() => handle.Free();
-    }
-
-    internal readonly struct MarshalledArray<T> : global::System.IDisposable where T : struct
-    {
-        private readonly nint storage;
-        internal readonly FfiSpan Span;
-
-        internal MarshalledArray(T[] values)
-        {
-            int itemSize = global::System.Runtime.InteropServices.Marshal.SizeOf<T>();
-            nuint length = checked((nuint)values.Length * (nuint)itemSize);
-            storage = global::System.Runtime.InteropServices.Marshal.AllocHGlobal(checked((nint)length));
-            for (int index = 0; index < values.Length; index++)
-            {
-                global::System.Runtime.InteropServices.Marshal.StructureToPtr(values[index], storage + index * itemSize, false);
-            }
-            Span = new FfiSpan { ptr = storage, len = (nuint)values.Length };
-        }
-
-        public void Dispose() => global::System.Runtime.InteropServices.Marshal.FreeHGlobal(storage);
-    }
-
     internal sealed class WireReader
     {
         private readonly nint pointer;
@@ -182,29 +144,16 @@
             return value;
         }
 
-        internal T[] ReadRawArray<T>() where T : unmanaged
+        internal unsafe T[] ReadRawArray<T>() where T : unmanaged
         {
             int byteCount = length - position;
             if (byteCount == 0) return global::System.Array.Empty<T>();
             int elementSize = global::System.Runtime.CompilerServices.Unsafe.SizeOf<T>();
             if (byteCount % elementSize != 0)
                 throw new global::System.InvalidOperationException("corrupt direct vector: partial element");
-            byte[] bytes = new byte[byteCount];
-            Marshal.Copy(pointer + position, bytes, 0, byteCount);
-            position += byteCount;
-            return global::System.Runtime.InteropServices.MemoryMarshal.Cast<byte, T>(bytes).ToArray();
-        }
-
-        internal T[] ReadMarshalledArray<T>() where T : struct
-        {
-            int byteCount = length - position;
-            if (byteCount == 0) return global::System.Array.Empty<T>();
-            int elementSize = Marshal.SizeOf<T>();
-            if (byteCount % elementSize != 0)
-                throw new global::System.InvalidOperationException("corrupt direct vector: partial element");
             T[] values = new T[byteCount / elementSize];
-            for (int index = 0; index < values.Length; index++)
-                values[index] = Marshal.PtrToStructure<T>(pointer + position + index * elementSize);
+            new global::System.ReadOnlySpan<byte>((void*)(pointer + position), byteCount)
+                .CopyTo(MemoryMarshal.AsBytes(global::System.MemoryExtensions.AsSpan(values)));
             position += byteCount;
             return values;
         }

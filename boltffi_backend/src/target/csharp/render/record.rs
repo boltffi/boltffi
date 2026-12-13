@@ -36,6 +36,7 @@ pub(in crate::target::csharp) struct Record {
     namespace: Namespace,
     name: Identifier,
     direct: bool,
+    explicit_size: Option<u64>,
     codec_payload: bool,
     error_payload: bool,
     error_message_field: Option<Identifier>,
@@ -52,6 +53,7 @@ struct Field {
     parameter_documentation: Documentation,
     name: Identifier,
     ty: TypeFragment,
+    offset: Option<u64>,
     marshal_i1: bool,
     default: Option<Expression>,
     read: Expression,
@@ -91,6 +93,11 @@ impl Record {
             });
         }
         let padding = crate::core::direct_padding::DirectPadding::of(declaration)?;
+        let explicit_layout = declaration
+            .fields()
+            .iter()
+            .any(|field| field.ty().primitive() == Primitive::Bool)
+            .then(|| declaration.layout());
         let fields = declaration
             .fields()
             .iter()
@@ -113,7 +120,8 @@ impl Record {
                     ),
                     name: field_name(field.key())?,
                     ty: primitive_type(primitive),
-                    marshal_i1: Field::marshals_as_i1(primitive),
+                    offset: explicit_layout.map(|layout| layout.fields()[index].offset().get()),
+                    marshal_i1: primitive == Primitive::Bool,
                     default: field
                         .meta()
                         .default()
@@ -193,6 +201,7 @@ impl Record {
             namespace,
             name,
             direct: true,
+            explicit_size: explicit_layout.map(|layout| layout.size().get()),
             codec_payload: true,
             trailing_padding: padding.trailing(),
             error_payload: declaration.is_error_payload(),
@@ -241,6 +250,7 @@ impl Record {
                     ),
                     name: field_name(field.key())?,
                     ty: type_name::type_ref(field.ty(), context)?,
+                    offset: None,
                     marshal_i1: false,
                     default: field
                         .meta()
@@ -312,6 +322,7 @@ impl Record {
             namespace,
             name,
             direct: false,
+            explicit_size: None,
             trailing_padding: 0,
             codec_payload: true,
             error_payload: declaration.is_error_payload(),
@@ -358,15 +369,6 @@ impl Record {
 }
 
 impl Record {
-    pub(in crate::target::csharp) fn is_blittable(declaration: &DirectRecordDecl<Native>) -> bool {
-        declaration
-            .fields()
-            .iter()
-            .all(|field| !Field::marshals_as_i1(field.ty().primitive()))
-    }
-}
-
-impl Record {
     fn default_constructors(fields: &[Field]) -> Vec<Overload> {
         let trailing_defaults = fields
             .iter()
@@ -400,12 +402,6 @@ impl Record {
                 }
             })
             .collect()
-    }
-}
-
-impl Field {
-    fn marshals_as_i1(primitive: Primitive) -> bool {
-        matches!(primitive, Primitive::Bool)
     }
 }
 

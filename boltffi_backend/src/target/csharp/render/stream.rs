@@ -1,6 +1,6 @@
 use boltffi_binding::{
-    ByteSize, CanonicalName, DirectValueType, Native, ReadPlan, RecordDecl, StreamDecl,
-    StreamItemPlanRender, StreamMode, TypeRef, native,
+    ByteSize, CanonicalName, DirectValueType, Native, ReadPlan, StreamDecl, StreamItemPlanRender,
+    StreamMode, TypeRef, native,
 };
 
 use crate::{
@@ -14,7 +14,7 @@ use super::super::{
     syntax::{Identifier, Literal, TypeFragment},
     type_name,
 };
-use super::{Documentation, FreeBufferTemplate, Record, direct_type};
+use super::{Documentation, FreeBufferTemplate, direct_type};
 use askama::Template;
 
 pub(in crate::target::csharp) struct Stream {
@@ -311,29 +311,10 @@ impl<'plan> StreamItemPlanRender<'plan, Native> for StreamItemRenderer<'_> {
                 invariant: "C# direct stream item disagrees with the C bridge",
             });
         }
-        let blittable = match ty {
-            DirectValueType::Record(id) => match self.context.record(*id) {
-                Some(RecordDecl::Direct(record)) => Record::is_blittable(record),
-                _ => {
-                    return Err(Error::UnexpectedBindingShape {
-                        layer: "csharp stream",
-                        shape: "missing direct record declaration",
-                    });
-                }
-            },
-            _ => true,
-        };
         let ty = direct_type(ty, self.context)?;
-        let method = "NativeStreamPopBatch";
-        let read_batch = if blittable {
-            format!(
-                "if (maxCount == 0) return global::System.Array.Empty<{ty}>();\n{ty}[] items = new {ty}[checked((int)maxCount)];\nusing PinnedArray<{ty}> itemsPinned = new PinnedArray<{ty}>(items);\nnuint count = NativeMethods.{method}(subscription, itemsPinned.Span);\nif (count > maxCount) throw new global::System.InvalidOperationException(\"stream batch exceeded capacity\");\nif (count != maxCount) global::System.Array.Resize(ref items, checked((int)count));\nreturn items;"
-            )
-        } else {
-            format!(
-                "if (maxCount == 0) return global::System.Array.Empty<{ty}>();\nint itemSize = global::System.Runtime.InteropServices.Marshal.SizeOf<{ty}>();\nnuint storageLength = checked(maxCount * (nuint)itemSize);\nnint storage = global::System.Runtime.InteropServices.Marshal.AllocHGlobal(checked((nint)storageLength));\ntry\n{{\n    nuint count = NativeMethods.{method}(subscription, new FfiSpan {{ ptr = storage, len = maxCount }});\n    if (count > maxCount) throw new global::System.InvalidOperationException(\"stream batch exceeded capacity\");\n    {ty}[] items = new {ty}[checked((int)count)];\n    for (int index = 0; index < items.Length; index++) items[index] = global::System.Runtime.InteropServices.Marshal.PtrToStructure<{ty}>(storage + index * itemSize);\n    return items;\n}}\nfinally\n{{\n    global::System.Runtime.InteropServices.Marshal.FreeHGlobal(storage);\n}}"
-            )
-        };
+        let read_batch = format!(
+            "if (maxCount == 0) return global::System.Array.Empty<{ty}>();\n{ty}[] items = new {ty}[checked((int)maxCount)];\nnuint count;\nunsafe\n{{\n    fixed ({ty}* pointer = items)\n    {{\n        count = NativeMethods.NativeStreamPopBatch(subscription, new FfiSpan {{ ptr = (nint)pointer, len = maxCount }});\n    }}\n}}\nif (count > maxCount) throw new global::System.InvalidOperationException(\"stream batch exceeded capacity\");\nif (count != maxCount) global::System.Array.Resize(ref items, checked((int)count));\nreturn items;"
+        );
         Ok(StreamItem {
             ty,
             read_batch,

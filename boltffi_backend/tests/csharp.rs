@@ -761,9 +761,9 @@ fn csharp_direct_stream_batches_lend_a_pinned_span() {
                 &format!(
                     "internal static extern nuint NativeEngine{stream}PopBatch(ulong subscription, FfiSpan output);"
                 ),
-                &format!("using PinnedArray<{item}> itemsPinned = new PinnedArray<{item}>(items);"),
+                &format!("fixed ({item}* pointer = items)"),
                 &format!(
-                    "nuint count = NativeMethods.NativeEngine{stream}PopBatch(subscription, itemsPinned.Span);"
+                    "count = NativeMethods.NativeEngine{stream}PopBatch(subscription, new FfiSpan {{ ptr = (nint)pointer, len = maxCount }});"
                 ),
             ],
         );
@@ -775,37 +775,37 @@ fn csharp_direct_stream_batches_lend_a_pinned_span() {
 }
 
 #[test]
-fn csharp_direct_stream_batches_marshal_records_with_bool_fields() {
-    let sources = sources(&render(CSharpHost::new(), SWITCH_STREAM));
+fn csharp_direct_stream_batches_use_the_compiled_offsets_for_boolean_fields() {
+    let output = render(CSharpHost::new(), SWITCH_STREAM);
     assert_contains_all(
-        &sources,
+        file(&output, "Switches.cs"),
         &[
-            "[field: MarshalAs(UnmanagedType.I1)] bool First",
-            "internal static extern nuint NativePanelSwitchesPopBatch(ulong subscription, FfiSpan output);",
-            "int itemSize = global::System.Runtime.InteropServices.Marshal.SizeOf<Switches>();",
-            "nuint storageLength = checked(maxCount * (nuint)itemSize);",
-            "nint storage = global::System.Runtime.InteropServices.Marshal.AllocHGlobal(checked((nint)storageLength));",
-            "nuint count = NativeMethods.NativePanelSwitchesPopBatch(subscription, new FfiSpan { ptr = storage, len = maxCount });",
-            "items[index] = global::System.Runtime.InteropServices.Marshal.PtrToStructure<Switches>(storage + index * itemSize);",
-            "global::System.Runtime.InteropServices.Marshal.FreeHGlobal(storage);",
+            "[StructLayout(LayoutKind.Explicit, Size = 8)]",
+            "[field: FieldOffset(0)] uint Mask",
+            "[field: FieldOffset(4)] [field: MarshalAs(UnmanagedType.I1)] bool First",
+            "[field: FieldOffset(7)] [field: MarshalAs(UnmanagedType.I1)] bool Fourth",
         ],
     );
-    assert!(!sources.contains("PinnedArray<Switches>"));
+    assert_contains_all(
+        &sources(&output),
+        &[
+            "fixed (Switches* pointer = items)",
+            "NativePanelSwitchesPopBatch(subscription, new FfiSpan { ptr = (nint)pointer, len = maxCount })",
+        ],
+    );
 }
 
 #[test]
-fn csharp_record_vectors_with_bool_fields_cross_through_marshalled_memory() {
+fn csharp_record_vectors_with_bool_fields_use_bulk_transfers() {
     let sources = sources(&render(CSharpHost::new(), SWITCH_VECTORS));
     assert_contains_all(
         &sources,
         &[
-            "using MarshalledArray<global::Demo.Switches> switchesPinned = new MarshalledArray<global::Demo.Switches>(switches);",
-            "ReadMarshalledArray<global::Demo.Switches>()",
-            "FfiStatus status = NativeMethods.NativeFlipAll(ref switchesWriteback);",
+            "fixed (global::Demo.Switches* pointer0 = buffer0)",
+            "ReadRawArray<global::Demo.Switches>()",
+            "NativeFlipAll(switchesBytes, ref switchesWriteback)",
         ],
     );
-    assert!(!sources.contains("PinnedArray<global::Demo.Switches>"));
-    assert!(!sources.contains("ReadRawArray<global::Demo.Switches>"));
 }
 
 #[test]

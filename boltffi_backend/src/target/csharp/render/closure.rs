@@ -260,14 +260,11 @@ impl ClosureArgument {
                 ty: TypeFragment::new(format!("{public_type}{nullable_suffix}")),
                 default: None,
             },
-            native_parameters: vec![NativeParameter {
+            native_parameters: vec![NativeParameter::Value {
                 name: Identifier::parse(format!("{name}Closure"))?,
                 ty: TypeFragment::new("FfiClosure"),
                 modifier: "",
                 marshal_i1: false,
-                marshal_bool_array: false,
-                array_out: false,
-                byte_array: false,
             }],
             invocation_arguments: vec![Expression::new(closure_argument)],
             ownership: OwnedArgument::Closure {

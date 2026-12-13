@@ -22,8 +22,7 @@ use askama::Template;
 use boltffi_binding::{
     CanonicalName, ClassId, Crossing, DeclarationRef, DirectValueType, DirectVectorElementType,
     DocComment, Encoded, FunctionDecl, HandlePresence, HandleTarget, InitializerDecl, MethodDecl,
-    Native, NativeSymbol, Primitive, ReadPlan, Receive, RecordDecl, Signature, TypeRef, WritePlan,
-    native,
+    Native, NativeSymbol, Primitive, ReadPlan, Receive, Signature, TypeRef, WritePlan, native,
 };
 
 use crate::{
@@ -109,14 +108,78 @@ fn allocate_helper<'plan>(
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct NativeParameter {
-    name: Identifier,
-    ty: TypeFragment,
-    modifier: &'static str,
-    marshal_i1: bool,
-    marshal_bool_array: bool,
-    array_out: bool,
-    byte_array: bool,
+enum NativeParameter {
+    Value {
+        name: Identifier,
+        ty: TypeFragment,
+        modifier: &'static str,
+        marshal_i1: bool,
+    },
+    Span {
+        name: Identifier,
+        element: TypeFragment,
+    },
+    Writeback {
+        name: Identifier,
+    },
+}
+
+impl fmt::Display for NativeParameter {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Value {
+                name,
+                ty,
+                modifier,
+                marshal_i1,
+            } => {
+                if *marshal_i1 {
+                    formatter.write_str("[MarshalAs(UnmanagedType.I1)] ")?;
+                }
+                write!(formatter, "{modifier}{ty} {name}")
+            }
+            Self::Span { name, .. } => write!(formatter, "FfiSpan {name}"),
+            Self::Writeback { name } => write!(formatter, "ref FfiWriteback {name}"),
+        }
+    }
+}
+
+impl NativeParameter {
+    fn managed_declaration(&self, index: &usize) -> String {
+        match self {
+            Self::Value { ty, modifier, .. } => format!("{modifier}{ty} argument{index}"),
+            Self::Span { element, .. } => format!("{element}[] buffer{index}"),
+            Self::Writeback { .. } => {
+                format!("byte[] buffer{index}, ref FfiWriteback argument{index}")
+            }
+        }
+    }
+
+    fn fixed_statement(&self, index: &usize) -> Option<String> {
+        match self {
+            Self::Value { .. } => None,
+            Self::Span { element, .. } => {
+                Some(format!("fixed ({element}* pointer{index} = buffer{index})"))
+            }
+            Self::Writeback { .. } => Some(format!("fixed (byte* pointer{index} = buffer{index})")),
+        }
+    }
+
+    fn writes_back(&self) -> bool {
+        matches!(self, Self::Writeback { .. })
+    }
+
+    fn native_argument(&self, index: &usize) -> String {
+        match self {
+            Self::Value { modifier, .. } => format!("{modifier}argument{index}"),
+            Self::Span { .. } => Self::pinned_span(index),
+            Self::Writeback { .. } => format!("ref argument{index}"),
+        }
+    }
+
+    fn pinned_span(index: &usize) -> String {
+        format!("new FfiSpan {{ ptr = (nint)pointer{index}, len = (nuint)buffer{index}.Length }}")
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -625,14 +688,11 @@ impl Function {
                         ty: rendered_type.clone(),
                         default,
                     });
-                    native_parameters.push(NativeParameter {
+                    native_parameters.push(NativeParameter::Value {
                         name: name.clone(),
                         ty: rendered_type,
                         modifier,
                         marshal_i1,
-                        marshal_bool_array: false,
-                        array_out: false,
-                        byte_array: false,
                     });
                     invocation_arguments.push(Expression::identifier(name));
                 }
@@ -643,19 +703,8 @@ impl Function {
                         ty: render_type_ref(ty, type_namespace, context)?,
                         default,
                     });
-                    let pinned = generated_identifier(&name, "Pinned")?;
-                    let (native_type, slot, modifier, argument) = match shape {
-                        native::BufferShape::SpanMut => {
-                            setup.push(Statement::new(format!(
-                                "using PinnedArray<byte> {pinned} = new PinnedArray<byte>({name});"
-                            )));
-                            (
-                                "FfiSpan",
-                                "Span",
-                                "",
-                                Expression::new(format!("{pinned}.Span")),
-                            )
-                        }
+                    let span = generated_identifier(&name, "Span")?;
+                    let (native, argument) = match shape {
                         native::BufferShape::Writeback => {
                             if !matches!(ty, TypeRef::Sequence(_)) {
                                 return unsupported("mutable encoded non-array parameter");
@@ -664,7 +713,6 @@ impl Function {
                             let reader = generated_identifier(&name, "Reader")?;
                             let (writeback, decode) = lent_writeback(
                                 &name,
-                                &bytes,
                                 &reader,
                                 &codec.read_plan(),
                                 type_namespace,
@@ -677,35 +725,30 @@ impl Function {
                                 reader,
                                 decode,
                             });
+                            invocation_arguments.push(Expression::identifier(bytes));
                             (
-                                "FfiWriteback",
-                                "Writeback",
-                                "ref ",
+                                NativeParameter::Writeback {
+                                    name: writeback.clone(),
+                                },
                                 Expression::new(format!("ref {writeback}")),
                             )
                         }
                         _ => {
-                            let bytes = encoded_bytes(&name, codec, context, &mut setup)?;
-                            setup.push(Statement::new(format!(
-                                "using PinnedArray<byte> {pinned} = new PinnedArray<byte>({bytes});"
-                            )));
+                            let bytes = if shape == native::BufferShape::SpanMut {
+                                name
+                            } else {
+                                encoded_bytes(&name, codec, context, &mut setup)?
+                            };
                             (
-                                "FfiSpan",
-                                "Span",
-                                "",
-                                Expression::new(format!("{pinned}.Span")),
+                                NativeParameter::Span {
+                                    name: span,
+                                    element: TypeFragment::new("byte"),
+                                },
+                                Expression::identifier(bytes),
                             )
                         }
                     };
-                    native_parameters.push(NativeParameter {
-                        name: generated_identifier(&name, slot)?,
-                        ty: TypeFragment::new(native_type),
-                        modifier,
-                        marshal_i1: false,
-                        marshal_bool_array: false,
-                        array_out: false,
-                        byte_array: false,
-                    });
+                    native_parameters.push(native);
                     invocation_arguments.push(argument);
                     requires_wire_runtime = true;
                 }
@@ -769,14 +812,11 @@ impl Function {
                         ty: public_type,
                         default,
                     });
-                    native_parameters.push(NativeParameter {
+                    native_parameters.push(NativeParameter::Value {
                         name: name.clone(),
                         ty: handle_carrier_type(*carrier)?,
                         modifier: "",
                         marshal_i1: false,
-                        marshal_bool_array: false,
-                        array_out: false,
-                        byte_array: false,
                     });
                     invocation_arguments.push(Expression::new(argument));
                 }
@@ -789,14 +829,11 @@ impl Function {
                         ty: TypeFragment::new(format!("{}?", primitive_type(*primitive))),
                         default,
                     });
-                    native_parameters.push(NativeParameter {
+                    native_parameters.push(NativeParameter::Value {
                         name: name.clone(),
                         ty: callback::c_type(c_type, bridge, context)?,
                         modifier: "",
                         marshal_i1: false,
-                        marshal_bool_array: false,
-                        array_out: false,
-                        byte_array: false,
                     });
                     invocation_arguments.push(Expression::identifier(name.clone()));
                 }
@@ -808,34 +845,11 @@ impl Function {
                         ty: TypeFragment::new(format!("{element_type}[]")),
                         default,
                     });
-                    let lent_memory = match element {
-                        DirectVectorElementType::Record(id) => match context.record(*id) {
-                            Some(RecordDecl::Direct(record)) if Record::is_blittable(record) => {
-                                "PinnedArray"
-                            }
-                            Some(RecordDecl::Direct(_)) => "MarshalledArray",
-                            _ => {
-                                return broken_contract(
-                                    "direct-vector record element is not a direct record",
-                                );
-                            }
-                        },
-                        _ => "PinnedArray",
-                    };
-                    let pinned = generated_identifier(&name, "Pinned")?;
-                    setup.push(Statement::new(format!(
-                        "using {lent_memory}<{element_type}> {pinned} = new {lent_memory}<{element_type}>({name});"
-                    )));
-                    native_parameters.push(NativeParameter {
+                    native_parameters.push(NativeParameter::Span {
                         name: generated_identifier(&name, "Span")?,
-                        ty: TypeFragment::new("FfiSpan"),
-                        modifier: "",
-                        marshal_i1: false,
-                        marshal_bool_array: false,
-                        array_out: false,
-                        byte_array: false,
+                        element: element_type,
                     });
-                    invocation_arguments.push(Expression::new(format!("{pinned}.Span")));
+                    invocation_arguments.push(Expression::identifier(name));
                     requires_wire_runtime = true;
                 }
                 Crossing::Closure(declaration) => {
@@ -984,20 +998,8 @@ impl Function {
                         {
                             Expression::new(format!("{reader}.ReadRawBoolArray()"))
                         }
-                        DirectVectorElementType::Record(id) => match context.record(*id) {
-                            Some(RecordDecl::Direct(record)) if Record::is_blittable(record) => {
-                                Expression::new(format!("{reader}.ReadRawArray<{element_type}>()"))
-                            }
-                            Some(RecordDecl::Direct(_)) => Expression::new(format!(
-                                "{reader}.ReadMarshalledArray<{element_type}>()"
-                            )),
-                            _ => {
-                                return broken_contract(
-                                    "direct-vector record element is not a direct record",
-                                );
-                            }
-                        },
-                        DirectVectorElementType::Primitive(_) => {
+                        DirectVectorElementType::Record(_)
+                        | DirectVectorElementType::Primitive(_) => {
                             Expression::new(format!("{reader}.ReadRawArray<{element_type}>()"))
                         }
                     };
@@ -1225,6 +1227,16 @@ impl Function {
         })
     }
 
+    fn pins_arguments(&self) -> bool {
+        self.native_parameters
+            .iter()
+            .any(|parameter| !matches!(parameter, NativeParameter::Value { .. }))
+    }
+
+    fn returns_native_value(&self) -> bool {
+        self.native_return_type != TypeFragment::void()
+    }
+
     fn render_source(&self) -> Result<String> {
         FunctionTemplate { function: self }
             .render()
@@ -1405,23 +1417,16 @@ fn caught_error(
 
 fn lent_writeback(
     name: &Identifier,
-    bytes: impl fmt::Display,
     reader: &Identifier,
     read: &ReadPlan,
     type_namespace: Option<&Namespace>,
     context: &RenderContext<Native>,
     setup: &mut Vec<Statement>,
 ) -> Result<(Identifier, Expression)> {
-    let pinned = generated_identifier(name, "Pinned")?;
     let writeback = generated_identifier(name, "Writeback")?;
-    setup.extend([
-        Statement::new(format!(
-            "using PinnedArray<byte> {pinned} = new PinnedArray<byte>({bytes});"
-        )),
-        Statement::new(format!(
-            "FfiWriteback {writeback} = new FfiWriteback {{ input = {pinned}.Span }};"
-        )),
-    ]);
+    setup.push(Statement::new(format!(
+        "FfiWriteback {writeback} = default;"
+    )));
     let mut codec_reader = Reader::new(reader.clone(), context);
     if let Some(namespace) = type_namespace {
         codec_reader = codec_reader.qualified(namespace);
@@ -1730,14 +1735,11 @@ fn lower_receiver(
             let ty = TypeFragment::new(owner_name.to_string());
             let receiver = Identifier::parse("boltffiReceiver")?;
             Ok(LoweredReceiver {
-                native_parameters: vec![NativeParameter {
+                native_parameters: vec![NativeParameter::Value {
                     name: Identifier::parse("receiver")?,
                     ty: ty.clone(),
                     modifier: "ref ",
                     marshal_i1: false,
-                    marshal_bool_array: false,
-                    array_out: false,
-                    byte_array: false,
                 }],
                 arguments: vec![Expression::new(format!("ref {receiver}"))],
                 return_after_status: Some(Expression::identifier(receiver.clone())),
@@ -1749,14 +1751,11 @@ fn lower_receiver(
             })
         }
         (_, Receive::ByValue | Receive::ByRef) => Ok(LoweredReceiver {
-            native_parameters: vec![NativeParameter {
+            native_parameters: vec![NativeParameter::Value {
                 name: Identifier::parse("receiver")?,
                 ty: TypeFragment::new(owner_name.to_string()),
                 modifier: "",
                 marshal_i1: false,
-                marshal_bool_array: false,
-                array_out: false,
-                byte_array: false,
             }],
             arguments: vec![receiver_expression],
             return_after_status: None,
@@ -1772,14 +1771,11 @@ fn lower_receiver(
 
 fn lower_class_receiver(carrier: native::HandleCarrier) -> Result<LoweredReceiver> {
     Ok(LoweredReceiver {
-        native_parameters: vec![NativeParameter {
+        native_parameters: vec![NativeParameter::Value {
             name: Identifier::parse("receiver")?,
             ty: handle_carrier_type(carrier)?,
             modifier: "",
             marshal_i1: false,
-            marshal_bool_array: false,
-            array_out: false,
-            byte_array: false,
         }],
         arguments: vec![Expression::new("this.Handle")],
         return_after_status: None,
@@ -1805,21 +1801,12 @@ fn lower_encoded_receiver(
             context,
             &mut setup,
         )?;
-        let pinned = generated_identifier(&receiver, "Pinned")?;
-        setup.push(Statement::new(format!(
-            "using PinnedArray<byte> {pinned} = new PinnedArray<byte>({bytes});"
-        )));
         return Ok(LoweredReceiver {
-            native_parameters: vec![NativeParameter {
+            native_parameters: vec![NativeParameter::Span {
                 name: generated_identifier(&receiver, "Span")?,
-                ty: TypeFragment::new("FfiSpan"),
-                modifier: "",
-                marshal_i1: false,
-                marshal_bool_array: false,
-                array_out: false,
-                byte_array: false,
+                element: TypeFragment::new("byte"),
             }],
-            arguments: vec![Expression::new(format!("{pinned}.Span"))],
+            arguments: vec![Expression::identifier(bytes)],
             return_after_status: None,
             encoded_writeback: None,
             setup,
@@ -1838,7 +1825,6 @@ fn lower_encoded_receiver(
     let reader = Identifier::parse("boltffiReceiverReader")?;
     let (writeback, decode) = lent_writeback(
         &receiver,
-        &bytes,
         &reader,
         plan.read,
         type_namespace,
@@ -1846,16 +1832,13 @@ fn lower_encoded_receiver(
         &mut setup,
     )?;
     Ok(LoweredReceiver {
-        native_parameters: vec![NativeParameter {
+        native_parameters: vec![NativeParameter::Writeback {
             name: writeback.clone(),
-            ty: TypeFragment::new("FfiWriteback"),
-            modifier: "ref ",
-            marshal_i1: false,
-            marshal_bool_array: false,
-            array_out: false,
-            byte_array: false,
         }],
-        arguments: vec![Expression::new(format!("ref {writeback}"))],
+        arguments: vec![
+            Expression::identifier(bytes),
+            Expression::new(format!("ref {writeback}")),
+        ],
         return_after_status: None,
         encoded_writeback: Some(EncodedReturn {
             buffer: Expression::new(format!("{writeback}.output")),
