@@ -164,13 +164,19 @@ pub const CASES: &[Case] = &[
         name: "native_class_stream_expansion_uses_owned_storage_for_str_items",
         source: stream!("", "lines", String),
         target: Native,
-        expect: &[Compiles, Contains("EventSubscription < String >")],
+        expect: &[
+            Compiles,
+            Contains("EventSubscription < :: std :: string :: String >"),
+        ],
     },
     Case {
         name: "native_class_stream_expansion_uses_owned_storage_for_slice_items",
         source: stream!("", "byte_chunks", Vec<u8>),
         target: Native,
-        expect: &[Compiles, Contains("EventSubscription < Vec < u8 > >")],
+        expect: &[
+            Compiles,
+            Contains("EventSubscription < :: std :: vec :: Vec < u8 > >"),
+        ],
     },
     Case {
         name: "native_class_stream_expansion_emits_tuple_batches",
@@ -178,8 +184,8 @@ pub const CASES: &[Case] = &[
         target: Native,
         expect: &[
             Compiles,
-            Contains(batch_request!("(i32 , String)")),
-            Contains(pop_batch!("(i32 , String)")),
+            Contains(batch_request!("(i32 , :: std :: string :: String)")),
+            Contains(pop_batch!("(i32 , :: std :: string :: String)")),
         ],
     },
     Case {
@@ -413,10 +419,10 @@ pub const CASES: &[Case] = &[
         expect: &[
             Contains("fn boltffi_method_class_4demo6Engine10maybe_self"),
             Contains(
-                "-> :: boltffi :: __private :: crossing :: OutOfRustReturn < Option < Engine > , { < Option < Engine > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >",
+                "-> :: boltffi :: __private :: crossing :: OutOfRustReturn < :: core :: option :: Option < Engine > , { < :: core :: option :: Option < Engine > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >",
             ),
             Contains(
-                "< Option < Engine > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return (__boltffi_result)",
+                "< :: core :: option :: Option < Engine > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return (__boltffi_result)",
             ),
         ],
     },

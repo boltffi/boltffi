@@ -353,6 +353,9 @@ pub enum AdditionalBound {
     AutoTrait(Path),
     /// A lifetime bound such as `'static`.
     Lifetime(String),
+    /// A precise-capture bound such as `use<>`, naming the lifetimes and
+    /// type parameters an `impl Trait` may keep.
+    Captures(Vec<String>),
 }
 
 /// Which map constructor was written.

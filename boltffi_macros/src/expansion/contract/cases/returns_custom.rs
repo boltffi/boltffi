@@ -72,10 +72,14 @@ const ORIGIN: &str = concat!(
     "#[export] pub fn origin() -> Point { Point { x: 0.0 } }"
 );
 
-const COUNT_WRAPPER: &str = plain!("11maybe_count", "maybe_count", "Option < i32 >");
-const NUMBERS_WRAPPER: &str = plain!("7numbers", "numbers", "Vec < i32 >");
-const GREET_WRAPPER: &str = plain!("5greet", "greet", "String");
-const PAYLOAD_WRAPPER: &str = plain!("7payload", "payload", "Vec < u8 >");
+const COUNT_WRAPPER: &str = plain!(
+    "11maybe_count",
+    "maybe_count",
+    ":: core :: option :: Option < i32 >"
+);
+const NUMBERS_WRAPPER: &str = plain!("7numbers", "numbers", ":: std :: vec :: Vec < i32 >");
+const GREET_WRAPPER: &str = plain!("5greet", "greet", ":: std :: string :: String");
+const PAYLOAD_WRAPPER: &str = plain!("7payload", "payload", ":: std :: vec :: Vec < u8 >");
 const ORIGIN_WRAPPER: &str = plain!("6origin", "origin", "Point");
 
 pub const CASES: &[Case] = &[
@@ -131,7 +135,7 @@ pub const CASES: &[Case] = &[
         target: Native,
         expect: &[
             Contains(
-                "< :: std :: collections :: HashMap < String , Timestamp > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_param",
+                "< :: std :: collections :: HashMap < :: std :: string :: String , Timestamp > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_param",
             ),
             Lacks("timestamp_try_from_ffi"),
             Lacks("HashMap < String , i64 >"),
@@ -222,7 +226,7 @@ pub const CASES: &[Case] = &[
         target: Native,
         expect: &[
             Contains(
-                "< Vec < Option < Timestamp > > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return",
+                "< :: std :: vec :: Vec < :: core :: option :: Option < Timestamp > > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return",
             ),
             Lacks("timestamp_into_ffi"),
             Compiles,
@@ -295,10 +299,10 @@ pub const CASES: &[Case] = &[
             r#"
             #[unsafe(no_mangle)]
             pub unsafe extern "C" fn boltffi_function_4demo9set_count(
-                count: ::boltffi::__private::crossing::IntoRustParam<Option<i32>, { <Option<i32> as ::boltffi::__private::crossing::Crosses<_>>::KIND }>
+                count: ::boltffi::__private::crossing::IntoRustParam<::core::option::Option<i32>, { <::core::option::Option<i32> as ::boltffi::__private::crossing::Crosses<_>>::KIND }>
             ) -> ::boltffi::__private::FfiStatus {
                 let count = unsafe {
-                    <Option<i32> as ::boltffi::__private::crossing::Crosses<_>>::receive_param(count)
+                    <::core::option::Option<i32> as ::boltffi::__private::crossing::Crosses<_>>::receive_param(count)
                 };
                 let count = match count {
                     Ok(value) => value,
@@ -321,10 +325,10 @@ pub const CASES: &[Case] = &[
             r#"
             #[unsafe(no_mangle)]
             pub unsafe extern "C" fn boltffi_function_4demo3sum(
-                values: ::boltffi::__private::crossing::IntoRustParam<Vec<u32>, { <Vec<u32> as ::boltffi::__private::crossing::Crosses<_>>::KIND }>
+                values: ::boltffi::__private::crossing::IntoRustParam<::std::vec::Vec<u32>, { <::std::vec::Vec<u32> as ::boltffi::__private::crossing::Crosses<_>>::KIND }>
             ) -> ::boltffi::__private::crossing::OutOfRustReturn<u32, { <u32 as ::boltffi::__private::crossing::Crosses<_>>::KIND }> {
                 let values = unsafe {
-                    <Vec<u32> as ::boltffi::__private::crossing::Crosses<_>>::receive_param(values)
+                    <::std::vec::Vec<u32> as ::boltffi::__private::crossing::Crosses<_>>::receive_param(values)
                 };
                 let values = match values {
                     Ok(value) => value,
@@ -347,7 +351,7 @@ pub const CASES: &[Case] = &[
         ),
         target: Native,
         expect: &[Contains(
-            "# [unsafe (no_mangle)] pub unsafe extern \"C\" fn boltffi_function_4demo12count_points (points : :: boltffi :: __private :: crossing :: IntoRustParam < Vec < Point > , { < Vec < Point > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: crossing :: OutOfRustReturn < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > { let points = unsafe { < Vec < Point > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_param (points) } ; let points = match points { Ok (value) => value , Err (rejected) => { rejected . record (stringify ! (points)) ; return < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: rejected_return () ; } } ; let __boltffi_result = self :: count_points (points) ; < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return (__boltffi_result) }",
+            "# [unsafe (no_mangle)] pub unsafe extern \"C\" fn boltffi_function_4demo12count_points (points : :: boltffi :: __private :: crossing :: IntoRustParam < :: std :: vec :: Vec < Point > , { < :: std :: vec :: Vec < Point > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: crossing :: OutOfRustReturn < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > { let points = unsafe { < :: std :: vec :: Vec < Point > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_param (points) } ; let points = match points { Ok (value) => value , Err (rejected) => { rejected . record (stringify ! (points)) ; return < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: rejected_return () ; } } ; let __boltffi_result = self :: count_points (points) ; < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return (__boltffi_result) }",
         )],
     },
     Case {
@@ -378,7 +382,11 @@ pub const CASES: &[Case] = &[
         name: "wasm_result_string_string_expansion_returns_one_fallible_slot",
         source: "#[export] pub fn try_greet() -> Result<String, String> { Ok(String::from(\"hello\")) }",
         target: Wasm32,
-        expect: &[Equals(fallible!("9try_greet", "try_greet", "String"))],
+        expect: &[Equals(fallible!(
+            "9try_greet",
+            "try_greet",
+            ":: std :: string :: String"
+        ))],
     },
     Case {
         name: "native_option_i32_return_expansion_returns_one_option_slot",
@@ -395,7 +403,7 @@ pub const CASES: &[Case] = &[
         target: Wasm32,
         expect: &[
             Contains(
-                "< Option < Status > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return (__boltffi_result)",
+                "< :: core :: option :: Option < Status > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return (__boltffi_result)",
             ),
             Contains(
                 "impl :: boltffi :: __private :: crossing :: CrossesInOption < Status > for Status { type As = :: boltffi :: __private :: crossing :: OptionalEnum < Status > ; }",
@@ -414,10 +422,10 @@ pub const CASES: &[Case] = &[
         target: Wasm32,
         expect: &[
             Contains(
-                "extern \"C\" fn boltffi_function_4demo11maybe_ratio () -> :: boltffi :: __private :: crossing :: OutOfRustReturn < Option < f64 > , { < Option < f64 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >",
+                "extern \"C\" fn boltffi_function_4demo11maybe_ratio () -> :: boltffi :: __private :: crossing :: OutOfRustReturn < :: core :: option :: Option < f64 > , { < :: core :: option :: Option < f64 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >",
             ),
             Contains(
-                "< Option < f64 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return (__boltffi_result)",
+                "< :: core :: option :: Option < f64 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return (__boltffi_result)",
             ),
         ],
     },

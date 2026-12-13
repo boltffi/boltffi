@@ -318,7 +318,7 @@ pub unsafe extern "C" fn boltffi_function_4demo6rename(profile: ::boltffi::__pri
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn boltffi_function_4demo4open(
     engine: ::boltffi::__private::crossing::IntoRustParam<Engine, { <Engine as ::boltffi::__private::crossing::Crosses<_>>::KIND }>
-) -> ::boltffi::__private::crossing::OutOfRustReturn<Option<Engine>, { <Option<Engine> as ::boltffi::__private::crossing::Crosses<_>>::KIND }> {
+) -> ::boltffi::__private::crossing::OutOfRustReturn<::core::option::Option<Engine>, { <::core::option::Option<Engine> as ::boltffi::__private::crossing::Crosses<_>>::KIND }> {
     let engine = unsafe {
         <Engine as ::boltffi::__private::crossing::Crosses<_>>::receive_param(
             engine
@@ -328,11 +328,11 @@ pub unsafe extern "C" fn boltffi_function_4demo4open(
         Ok(value) => value,
         Err(rejected) => {
             rejected.record(stringify!(engine));
-            return <Option<Engine> as ::boltffi::__private::crossing::Crosses<_>>::rejected_return();
+            return <::core::option::Option<Engine> as ::boltffi::__private::crossing::Crosses<_>>::rejected_return();
         }
     };
     let __boltffi_result = self::open(engine);
-    <Option<Engine> as ::boltffi::__private::crossing::Crosses<_>>::send_return(
+    <::core::option::Option<Engine> as ::boltffi::__private::crossing::Crosses<_>>::send_return(
         __boltffi_result
     )
 }
@@ -349,9 +349,9 @@ pub fn grow(bytes: &mut Vec<u8>) {}
         expect: &[Equals(
             r##"
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn boltffi_function_4demo4grow(bytes: ::boltffi::__private::crossing::IntoRustMutParam<Vec<u8>, { <Vec<u8> as ::boltffi::__private::crossing::CrossesByMut<_>>::KIND }>) -> ::boltffi::__private::FfiStatus {
+pub unsafe extern "C" fn boltffi_function_4demo4grow(bytes: ::boltffi::__private::crossing::IntoRustMutParam<::std::vec::Vec<u8>, { <::std::vec::Vec<u8> as ::boltffi::__private::crossing::CrossesByMut<_>>::KIND }>) -> ::boltffi::__private::FfiStatus {
     let __boltffi_bytes_storage = unsafe {
-        <Vec<u8> as ::boltffi::__private::crossing::CrossesByMut<_>>::hold(bytes)
+        <::std::vec::Vec<u8> as ::boltffi::__private::crossing::CrossesByMut<_>>::hold(bytes)
     };
     let mut __boltffi_bytes_storage = match __boltffi_bytes_storage {
         Ok(value) => value, Err(rejected) => {
@@ -359,9 +359,9 @@ pub unsafe extern "C" fn boltffi_function_4demo4grow(bytes: ::boltffi::__private
             return ::boltffi::__private::FfiStatus::INVALID_ARG;
         }
     };
-    self::grow(<Vec<u8> as ::boltffi::__private::crossing::CrossesByMut<_>>::borrow_mut(&mut __boltffi_bytes_storage));
+    self::grow(<::std::vec::Vec<u8> as ::boltffi::__private::crossing::CrossesByMut<_>>::borrow_mut(&mut __boltffi_bytes_storage));
     unsafe {
-        <Vec<u8> as ::boltffi::__private::crossing::CrossesByMut<_>>::write_back(__boltffi_bytes_storage, bytes)
+        <::std::vec::Vec<u8> as ::boltffi::__private::crossing::CrossesByMut<_>>::write_back(__boltffi_bytes_storage, bytes)
     };
     ::boltffi::__private::FfiStatus::OK
 }
@@ -475,7 +475,7 @@ pub unsafe extern "C" fn boltffi_async_function_4demo5greet_poll(
     callback: ::boltffi::__private::RustFutureContinuationCallback,
 ) -> i8 {
     unsafe {
-        ::boltffi::__private::rustfuture::rust_future_poll::<String>(
+        ::boltffi::__private::rustfuture::rust_future_poll::<::std::string::String>(
             handle,
             callback,
             callback_data
@@ -486,15 +486,15 @@ pub unsafe extern "C" fn boltffi_async_function_4demo5greet_poll(
 pub unsafe extern "C" fn boltffi_async_function_4demo5greet_complete(
     handle: ::boltffi::__private::RustFutureHandle,
     out_status: *mut ::boltffi::__private::FfiStatus,
-) -> ::boltffi::__private::crossing::OutOfRustReturn<String, { <String as ::boltffi::__private::crossing::Crosses<_>>::KIND }> {
-    match unsafe { ::boltffi::__private::rustfuture::rust_future_complete::<String>(handle) } {
+) -> ::boltffi::__private::crossing::OutOfRustReturn<::std::string::String, { <::std::string::String as ::boltffi::__private::crossing::Crosses<_>>::KIND }> {
+    match unsafe { ::boltffi::__private::rustfuture::rust_future_complete::<::std::string::String>(handle) } {
         Ok(__boltffi_result) => {
             if !out_status.is_null() {
                 unsafe {
                     *out_status = ::boltffi::__private::FfiStatus::OK;
                 }
             }
-            <String as ::boltffi::__private::crossing::Crosses<_>>::send_return(__boltffi_result)
+            <::std::string::String as ::boltffi::__private::crossing::Crosses<_>>::send_return(__boltffi_result)
         }
         Err(status) => {
             if !out_status.is_null() {
@@ -502,7 +502,7 @@ pub unsafe extern "C" fn boltffi_async_function_4demo5greet_complete(
                     *out_status = status;
                 }
             }
-            <String as ::boltffi::__private::crossing::Crosses<_>>::rejected_return()
+            <::std::string::String as ::boltffi::__private::crossing::Crosses<_>>::rejected_return()
         }
     }
 }
@@ -510,7 +510,7 @@ pub unsafe extern "C" fn boltffi_async_function_4demo5greet_complete(
 pub unsafe extern "C" fn boltffi_async_function_4demo5greet_panic_message(
     handle: ::boltffi::__private::RustFutureHandle,
 ) -> ::boltffi::__private::FfiBuf {
-    match unsafe { ::boltffi::__private::rustfuture::rust_future_panic_message::<String>(handle) } {
+    match unsafe { ::boltffi::__private::rustfuture::rust_future_panic_message::<::std::string::String>(handle) } {
         Some(message) => ::boltffi::__private::FfiBuf::wire_encode(&message),
         None => ::boltffi::__private::FfiBuf::empty(),
     }
@@ -520,7 +520,7 @@ pub unsafe extern "C" fn boltffi_async_function_4demo5greet_cancel(
     handle: ::boltffi::__private::RustFutureHandle
 ) {
     unsafe {
-        ::boltffi::__private::rustfuture::rust_future_cancel::<String>(handle)
+        ::boltffi::__private::rustfuture::rust_future_cancel::<::std::string::String>(handle)
     }
 }
 #[unsafe(no_mangle)]
@@ -528,7 +528,7 @@ pub unsafe extern "C" fn boltffi_async_function_4demo5greet_free(
     handle: ::boltffi::__private::RustFutureHandle
 ) {
     unsafe {
-        ::boltffi::__private::rustfuture::rust_future_free::<String>(handle)
+        ::boltffi::__private::rustfuture::rust_future_free::<::std::string::String>(handle)
     }
 }
 "##,
@@ -550,12 +550,12 @@ pub async fn try_count() -> Result<i32, String> {
 self :: try_count () . await }) }
 # [unsafe (no_mangle)] pub unsafe extern "C" fn boltffi_async_function_4demo9try_count_poll (handle : :: boltffi :: __private :: RustFutureHandle , callback_data : u64 , callback : :: boltffi :: __private :: RustFutureContinuationCallback ,) -> i8 {
 unsafe {
-:: boltffi :: __private :: rustfuture :: rust_future_poll :: < Result < i32 , String > > (handle , callback , callback_data) }
+:: boltffi :: __private :: rustfuture :: rust_future_poll :: < ::core::result::Result < i32 , ::std::string::String > > (handle , callback , callback_data) }
 } # [unsafe (no_mangle)] pub unsafe extern "C" fn boltffi_async_function_4demo9try_count_complete (handle : :: boltffi :: __private :: RustFutureHandle , out_status : * mut :: boltffi :: __private :: FfiStatus ,) -> :: boltffi :: __private :: FfiFallible < :: boltffi :: __private :: crossing :: OutOfRustReturn < i32 , {
 < i32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND }
 > > {
 match unsafe {
-:: boltffi :: __private :: rustfuture :: rust_future_complete :: < Result < i32 , String > > (handle) }
+:: boltffi :: __private :: rustfuture :: rust_future_complete :: < ::core::result::Result < i32 , ::std::string::String > > (handle) }
 {
 Ok (__boltffi_result) => {
 if ! out_status . is_null () {
@@ -577,15 +577,15 @@ unsafe {
 } }
 # [unsafe (no_mangle)] pub unsafe extern "C" fn boltffi_async_function_4demo9try_count_panic_message (handle : :: boltffi :: __private :: RustFutureHandle ,) -> :: boltffi :: __private :: FfiBuf {
 match unsafe {
-:: boltffi :: __private :: rustfuture :: rust_future_panic_message :: < Result < i32 , String > > (handle) }
+:: boltffi :: __private :: rustfuture :: rust_future_panic_message :: < ::core::result::Result < i32 , ::std::string::String > > (handle) }
 {
 Some (message) => :: boltffi :: __private :: FfiBuf :: wire_encode (& message) , None => :: boltffi :: __private :: FfiBuf :: empty () , }
 } # [unsafe (no_mangle)] pub unsafe extern "C" fn boltffi_async_function_4demo9try_count_cancel (handle : :: boltffi :: __private :: RustFutureHandle) {
 unsafe {
-:: boltffi :: __private :: rustfuture :: rust_future_cancel :: < Result < i32 , String > > (handle) }
+:: boltffi :: __private :: rustfuture :: rust_future_cancel :: < ::core::result::Result < i32 , ::std::string::String > > (handle) }
 } # [unsafe (no_mangle)] pub unsafe extern "C" fn boltffi_async_function_4demo9try_count_free (handle : :: boltffi :: __private :: RustFutureHandle) {
 unsafe {
-:: boltffi :: __private :: rustfuture :: rust_future_free :: < Result < i32 , String > > (handle) }
+:: boltffi :: __private :: rustfuture :: rust_future_free :: < ::core::result::Result < i32 , ::std::string::String > > (handle) }
 }
 "##,
         )],
@@ -677,12 +677,12 @@ pub async fn name_len(name: String) -> u32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn boltffi_function_4demo8name_len(
     name: ::boltffi::__private::crossing::IntoRustParam<
-        String,
-        { <String as ::boltffi::__private::crossing::Crosses<_>>::KIND }
+        ::std::string::String,
+        { <::std::string::String as ::boltffi::__private::crossing::Crosses<_>>::KIND }
     >
 ) -> ::boltffi::__private::RustFutureHandle {
     let name = unsafe {
-        <String as ::boltffi::__private::crossing::Crosses<_>>::receive_param(name)
+        <::std::string::String as ::boltffi::__private::crossing::Crosses<_>>::receive_param(name)
     };
     let name = match name {
         Ok(value) => value,
@@ -811,10 +811,10 @@ pub fn name_len(name: String) -> u32 {
             r##"
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn boltffi_function_4demo8name_len(
-    name: ::boltffi::__private::crossing::IntoRustParam<String, { <String as ::boltffi::__private::crossing::Crosses<_>>::KIND }>
+    name: ::boltffi::__private::crossing::IntoRustParam<::std::string::String, { <::std::string::String as ::boltffi::__private::crossing::Crosses<_>>::KIND }>
 ) -> ::boltffi::__private::crossing::OutOfRustReturn<u32, { <u32 as ::boltffi::__private::crossing::Crosses<_>>::KIND }> {
     let name = unsafe {
-        <String as ::boltffi::__private::crossing::Crosses<_>>::receive_param(
+        <::std::string::String as ::boltffi::__private::crossing::Crosses<_>>::receive_param(
             name
         )
     };
@@ -907,9 +907,9 @@ pub fn set_count(count: Option<i32>) {}
         expect: &[Equals(
             r##"
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn boltffi_function_4demo9set_count(count: ::boltffi::__private::crossing::IntoRustParam<Option<i32>, { <Option<i32> as ::boltffi::__private::crossing::Crosses<_>>::KIND }>) -> ::boltffi::__private::FfiStatus {
+pub unsafe extern "C" fn boltffi_function_4demo9set_count(count: ::boltffi::__private::crossing::IntoRustParam<::core::option::Option<i32>, { <::core::option::Option<i32> as ::boltffi::__private::crossing::Crosses<_>>::KIND }>) -> ::boltffi::__private::FfiStatus {
     let count = unsafe {
-        <Option<i32> as ::boltffi::__private::crossing::Crosses<_>>::receive_param(count)
+        <::core::option::Option<i32> as ::boltffi::__private::crossing::Crosses<_>>::receive_param(count)
     };
     let count = match count {
         Ok(value) => value, Err(rejected) => {
@@ -1000,10 +1000,10 @@ pub fn vec_sum(bytes: &Vec<u8>) -> u32 {
         target: Wasm32,
         expect: &[
             Contains(
-                "< Vec < u8 > as :: boltffi :: __private :: crossing :: CrossesByRef < _ >> :: hold (bytes)",
+                "< :: std :: vec :: Vec < u8 > as :: boltffi :: __private :: crossing :: CrossesByRef < _ >> :: hold (bytes)",
             ),
             Contains(
-                "self :: vec_sum (< Vec < u8 > as :: boltffi :: __private :: crossing :: CrossesByRef < _ >> :: borrow (& __boltffi_bytes_storage))",
+                "self :: vec_sum (< :: std :: vec :: Vec < u8 > as :: boltffi :: __private :: crossing :: CrossesByRef < _ >> :: borrow (& __boltffi_bytes_storage))",
             ),
         ],
     },

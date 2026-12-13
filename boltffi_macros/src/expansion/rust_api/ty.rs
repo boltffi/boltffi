@@ -126,7 +126,7 @@ impl TypeTokens {
                 quote! { #primitive_type }
             }
             TypeExpr::Unit => quote! { () },
-            TypeExpr::String => quote! { String },
+            TypeExpr::String => quote! { ::std::string::String },
             TypeExpr::Str => quote! { str },
             TypeExpr::Builtin(kind) => match kind {
                 BuiltinType::Duration => quote! { ::std::time::Duration },
@@ -152,7 +152,7 @@ impl TypeTokens {
             }
             TypeExpr::Boxed(inner) => {
                 let inner = Self::tokens(inner)?;
-                quote! { Box<#inner> }
+                quote! { ::std::boxed::Box<#inner> }
             }
             TypeExpr::Arc(inner) => {
                 let inner = Self::tokens(inner)?;
@@ -161,7 +161,7 @@ impl TypeTokens {
             TypeExpr::FnPtr(signature) => Self::fn_pointer_tokens(signature)?,
             TypeExpr::Vec(element) => {
                 let element = Self::tokens(element)?;
-                quote! { Vec<#element> }
+                quote! { ::std::vec::Vec<#element> }
             }
             TypeExpr::Slice(element) => {
                 let element = Self::tokens(element)?;
@@ -169,12 +169,12 @@ impl TypeTokens {
             }
             TypeExpr::Option(inner) => {
                 let inner = Self::tokens(inner)?;
-                quote! { Option<#inner> }
+                quote! { ::core::option::Option<#inner> }
             }
             TypeExpr::Result { ok, err } => {
                 let ok = Self::tokens(ok)?;
                 let err = Self::tokens(err)?;
-                quote! { Result<#ok, #err> }
+                quote! { ::core::result::Result<#ok, #err> }
             }
             TypeExpr::Tuple(elements) => Self::tuple_tokens(elements)?,
             TypeExpr::Map { kind, key, value } => {
@@ -230,6 +230,12 @@ impl TypeTokens {
             AdditionalBound::Lifetime(lifetime) => parse_str::<syn::Lifetime>(lifetime)
                 .map(|lifetime| quote! { #lifetime })
                 .map_err(|_| Error::message("trait lifetime bound is not Rust syntax")),
+            AdditionalBound::Captures(params) => params
+                .iter()
+                .map(|param| parse_str::<TokenStream>(param))
+                .collect::<Result<Vec<_>, _>>()
+                .map(|params| quote! { use<#(#params),*> })
+                .map_err(|_| Error::message("precise-capture bound is not Rust syntax")),
         }
     }
 

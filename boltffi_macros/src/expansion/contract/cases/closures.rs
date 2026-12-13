@@ -155,13 +155,13 @@ pub unsafe extern "C" fn boltffi_function_4demo5apply(callback: u32) -> ::boltff
         target: Native,
         expect: &[
             Contains(
-                r##"extern "C" fn (* mut :: core :: ffi :: c_void , :: boltffi :: __private :: crossing :: OutOfRustParam < String , { < String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: crossing :: IntoRustReturn < String , { < String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"##,
+                r##"extern "C" fn (* mut :: core :: ffi :: c_void , :: boltffi :: __private :: crossing :: OutOfRustParam < :: std :: string :: String , { < :: std :: string :: String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: crossing :: IntoRustReturn < :: std :: string :: String , { < :: std :: string :: String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"##,
             ),
             Contains(
-                r##"< String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: lend (__boltffi_arg0)"##,
+                r##"< :: std :: string :: String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: lend (__boltffi_arg0)"##,
             ),
             Contains(
-                r##"< String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_return ("##,
+                r##"< :: std :: string :: String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_return ("##,
             ),
             Contains(r##"apply (callback)"##),
         ],
@@ -196,7 +196,7 @@ pub unsafe extern "C" fn boltffi_function_4demo5apply(callback: u32) -> ::boltff
             Compiles,
             Contains(r##"match __boltffi_returned . settle ()"##),
             Contains(
-                r##"< Vec < Timestamp > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_return (__boltffi_returned)"##,
+                r##"< :: std :: vec :: Vec < Timestamp > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_return (__boltffi_returned)"##,
             ),
             Lacks(r##"timestamp_try_from_ffi"##),
             Lacks(r##"Vec < i64 >"##),
@@ -212,7 +212,7 @@ pub unsafe extern "C" fn boltffi_function_4demo5apply(callback: u32) -> ::boltff
         expect: &[
             Contains(r##"match __boltffi_returned . settle ()"##),
             Contains(
-                r##"< Vec < Timestamp > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_return (__boltffi_returned)"##,
+                r##"< :: std :: vec :: Vec < Timestamp > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_return (__boltffi_returned)"##,
             ),
             Lacks(r##"timestamp_try_from_ffi"##),
             Lacks(r##"Vec < i64 >"##),
@@ -274,13 +274,13 @@ pub unsafe extern "C" fn boltffi_function_4demo5apply(callback: u32) -> ::boltff
         target: Wasm32,
         expect: &[
             Contains(
-                r##"fn __boltffi_callback_closure____closure__string_to_string_call (handle : u32 , __boltffi_ffi_arg0 : :: boltffi :: __private :: crossing :: OutOfRustParam < String , { < String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: crossing :: IntoRustReturn < String , { < String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"##,
+                r##"fn __boltffi_callback_closure____closure__string_to_string_call (handle : u32 , __boltffi_ffi_arg0 : :: boltffi :: __private :: crossing :: OutOfRustParam < :: std :: string :: String , { < :: std :: string :: String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: crossing :: IntoRustReturn < :: std :: string :: String , { < :: std :: string :: String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"##,
             ),
             Contains(
                 r##"__boltffi_callback_closure____closure__string_to_string_call (__boltffi_callback_owner . handle ()"##,
             ),
             Contains(
-                r##"< String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_return ("##,
+                r##"< :: std :: string :: String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_return ("##,
             ),
             Lacks(r##"take_packed"##),
         ],
@@ -291,10 +291,10 @@ pub unsafe extern "C" fn boltffi_function_4demo5apply(callback: u32) -> ::boltff
         target: Native,
         expect: &[
             Contains(
-                r##"extern "C" fn (* mut :: core :: ffi :: c_void) -> :: boltffi :: __private :: crossing :: IntoRustReturn < Option < i32 > , { < Option < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"##,
+                r##"extern "C" fn (* mut :: core :: ffi :: c_void) -> :: boltffi :: __private :: crossing :: IntoRustReturn < :: core :: option :: Option < i32 > , { < :: core :: option :: Option < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"##,
             ),
             Contains(
-                r##"< Option < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_return"##,
+                r##"< :: core :: option :: Option < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_return"##,
             ),
         ],
     },
@@ -304,10 +304,10 @@ pub unsafe extern "C" fn boltffi_function_4demo5apply(callback: u32) -> ::boltff
         target: Wasm32,
         expect: &[
             Contains(
-                r##"fn __boltffi_callback_closure____closure__to_opt_i32_call (handle : u32) -> :: boltffi :: __private :: crossing :: IntoRustReturn < Option < i32 > , { < Option < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"##,
+                r##"fn __boltffi_callback_closure____closure__to_opt_i32_call (handle : u32) -> :: boltffi :: __private :: crossing :: IntoRustReturn < :: core :: option :: Option < i32 > , { < :: core :: option :: Option < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"##,
             ),
             Contains(
-                r##"< Option < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_return (__boltffi_returned)"##,
+                r##"< :: core :: option :: Option < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_return (__boltffi_returned)"##,
             ),
         ],
     },
@@ -330,13 +330,13 @@ pub unsafe extern "C" fn boltffi_function_4demo5apply(callback: u32) -> ::boltff
         target: Native,
         expect: &[
             Contains(
-                r##"extern "C" fn (* mut :: core :: ffi :: c_void , :: boltffi :: __private :: crossing :: OutOfRustParam < Vec < u32 > , { < Vec < u32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: crossing :: IntoRustReturn < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"##,
+                r##"extern "C" fn (* mut :: core :: ffi :: c_void , :: boltffi :: __private :: crossing :: OutOfRustParam < :: std :: vec :: Vec < u32 > , { < :: std :: vec :: Vec < u32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: crossing :: IntoRustReturn < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"##,
             ),
             Contains(
-                r##"let ____boltffi_boltffi_arg0_lent = < Vec < u32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: lend (__boltffi_arg0) ;"##,
+                r##"let ____boltffi_boltffi_arg0_lent = < :: std :: vec :: Vec < u32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: lend (__boltffi_arg0) ;"##,
             ),
             Contains(
-                r##"__boltffi_callback_call (__boltffi_callback_owner . context () , < Vec < u32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: lent_param (& ____boltffi_boltffi_arg0_lent))"##,
+                r##"__boltffi_callback_call (__boltffi_callback_owner . context () , < :: std :: vec :: Vec < u32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: lent_param (& ____boltffi_boltffi_arg0_lent))"##,
             ),
         ],
     },
@@ -367,7 +367,7 @@ pub unsafe extern "C" fn boltffi_function_4demo5apply(callback: u32) -> ::boltff
                 r##"match __boltffi_returned . settle () { Ok (Ok (__boltffi_returned)) => Ok (())"##,
             ),
             Contains(
-                r##":: boltffi :: __private :: wire :: decode :: < String , _ > (unsafe { __boltffi_error . as_byte_slice () })"##,
+                r##":: boltffi :: __private :: wire :: decode :: < :: std :: string :: String , _ > (unsafe { __boltffi_error . as_byte_slice () })"##,
             ),
         ],
     },
@@ -384,7 +384,7 @@ pub unsafe extern "C" fn boltffi_function_4demo5apply(callback: u32) -> ::boltff
             ),
             Contains(r##"Ok (Ok (__boltffi_returned)) => Ok (())"##),
             Contains(
-                r##":: boltffi :: __private :: wire :: decode :: < String , _ > (unsafe { __boltffi_error . as_byte_slice () })"##,
+                r##":: boltffi :: __private :: wire :: decode :: < :: std :: string :: String , _ > (unsafe { __boltffi_error . as_byte_slice () })"##,
             ),
             Lacks(r##"take_packed_bytes"##),
         ],
@@ -400,7 +400,9 @@ pub unsafe extern "C" fn boltffi_function_4demo5apply(callback: u32) -> ::boltff
             Contains(
                 r##"Ok (Ok (__boltffi_returned)) => Ok (match unsafe { < i32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_return (__boltffi_returned) }"##,
             ),
-            Contains(r##":: boltffi :: __private :: wire :: decode :: < String , _ >"##),
+            Contains(
+                r##":: boltffi :: __private :: wire :: decode :: < :: std :: string :: String , _ >"##,
+            ),
         ],
     },
     Case {
@@ -409,14 +411,14 @@ pub unsafe extern "C" fn boltffi_function_4demo5apply(callback: u32) -> ::boltff
         target: Wasm32,
         expect: &[
             Contains(
-                r##"fn __boltffi_callback_closure____closure__to_result_string_err_string_call (handle : u32) -> :: boltffi :: __private :: FfiFallible < :: boltffi :: __private :: crossing :: IntoRustReturn < String , { < String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > >"##,
+                r##"fn __boltffi_callback_closure____closure__to_result_string_err_string_call (handle : u32) -> :: boltffi :: __private :: FfiFallible < :: boltffi :: __private :: crossing :: IntoRustReturn < :: std :: string :: String , { < :: std :: string :: String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > >"##,
             ),
             Contains(r##"match __boltffi_returned . settle ()"##),
             Contains(
-                r##"Ok (Ok (__boltffi_returned)) => Ok (match unsafe { < String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_return (__boltffi_returned) }"##,
+                r##"Ok (Ok (__boltffi_returned)) => Ok (match unsafe { < :: std :: string :: String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_return (__boltffi_returned) }"##,
             ),
             Contains(
-                r##":: boltffi :: __private :: wire :: decode :: < String , _ > (unsafe { __boltffi_error . as_byte_slice () })"##,
+                r##":: boltffi :: __private :: wire :: decode :: < :: std :: string :: String , _ > (unsafe { __boltffi_error . as_byte_slice () })"##,
             ),
             Lacks(r##"MaybeUninit"##),
             Lacks(r##"take_packed_bytes"##),
@@ -533,7 +535,7 @@ pub unsafe extern "C" fn boltffi_function_4demo5apply(callback: u32) -> ::boltff
                 r##"unsafe extern "C" fn __boltffi_make_runner_closure_call (__boltffi_context : * mut :: core :: ffi :: c_void , __boltffi_arg0_closure : :: boltffi :: __private :: FfiClosure < unsafe extern "C" fn (* mut :: core :: ffi :: c_void , :: boltffi :: __private :: crossing :: OutOfRustParam < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: crossing :: IntoRustReturn < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > >) -> :: boltffi :: __private :: crossing :: OutOfRustReturn < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"##,
             ),
             Contains(
-                r##"let __boltffi_arg0 : Box < dyn Fn (u32) -> u32 > = Box :: new (move | __boltffi_arg0 : u32 |"##,
+                r##"let __boltffi_arg0 : :: std :: boxed :: Box < dyn Fn (u32) -> u32 > = Box :: new (move | __boltffi_arg0 : u32 |"##,
             ),
             Contains(
                 r##"__boltffi_arg0_call (__boltffi_arg0_owner . context () , < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: lent_param (& ____boltffi_boltffi_arg0_lent))"##,
@@ -562,13 +564,13 @@ pub unsafe extern "C" fn boltffi_function_4demo5apply(callback: u32) -> ::boltff
         target: Native,
         expect: &[
             Contains(
-                r##"unsafe extern "C" fn __boltffi_make_mapper_closure_call (__boltffi_context : * mut :: core :: ffi :: c_void , __boltffi_arg0 : :: boltffi :: __private :: crossing :: IntoRustParam < String , { < String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: crossing :: OutOfRustReturn < String , { < String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"##,
+                r##"unsafe extern "C" fn __boltffi_make_mapper_closure_call (__boltffi_context : * mut :: core :: ffi :: c_void , __boltffi_arg0 : :: boltffi :: __private :: crossing :: IntoRustParam < :: std :: string :: String , { < :: std :: string :: String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: crossing :: OutOfRustReturn < :: std :: string :: String , { < :: std :: string :: String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"##,
             ),
             Contains(
-                r##"let __boltffi_arg0 = unsafe { < String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_param (__boltffi_arg0) } ;"##,
+                r##"let __boltffi_arg0 = unsafe { < :: std :: string :: String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_param (__boltffi_arg0) } ;"##,
             ),
             Contains(
-                r##"< String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return ("##,
+                r##"< :: std :: string :: String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return ("##,
             ),
         ],
     },
@@ -596,13 +598,13 @@ pub unsafe extern "C" fn boltffi_function_4demo5apply(callback: u32) -> ::boltff
         target: Wasm32,
         expect: &[
             Contains(
-                r##"# [cfg (target_arch = "wasm32")] # [unsafe (no_mangle)] pub unsafe extern "C" fn boltffi_closure_function_4demo11make_mapper_0_call (__boltffi_context : u32 , __boltffi_arg0 : :: boltffi :: __private :: crossing :: IntoRustParam < String , { < String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: crossing :: OutOfRustReturn < String , { < String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"##,
+                r##"# [cfg (target_arch = "wasm32")] # [unsafe (no_mangle)] pub unsafe extern "C" fn boltffi_closure_function_4demo11make_mapper_0_call (__boltffi_context : u32 , __boltffi_arg0 : :: boltffi :: __private :: crossing :: IntoRustParam < :: std :: string :: String , { < :: std :: string :: String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: crossing :: OutOfRustReturn < :: std :: string :: String , { < :: std :: string :: String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >"##,
             ),
             Contains(
-                r##"let __boltffi_arg0 = unsafe { < String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_param (__boltffi_arg0) } ;"##,
+                r##"let __boltffi_arg0 = unsafe { < :: std :: string :: String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_param (__boltffi_arg0) } ;"##,
             ),
             Contains(
-                r##"let __boltffi_result = __boltffi_closure (__boltffi_arg0) ; < String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return (__boltffi_result)"##,
+                r##"let __boltffi_result = __boltffi_closure (__boltffi_arg0) ; < :: std :: string :: String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return (__boltffi_result)"##,
             ),
             Lacks(r##"into_packed"##),
         ],
@@ -649,11 +651,11 @@ pub unsafe extern "C" fn boltffi_function_4demo5apply(callback: u32) -> ::boltff
         target: Wasm32,
         expect: &[
             Contains(
-                r##"# [cfg (target_arch = "wasm32")] # [unsafe (no_mangle)] pub unsafe extern "C" fn boltffi_closure_function_4demo11make_mapper_0_call (__boltffi_context : u32 ,) -> :: boltffi :: __private :: FfiFallible < :: boltffi :: __private :: crossing :: OutOfRustReturn < String , { < String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > >"##,
+                r##"# [cfg (target_arch = "wasm32")] # [unsafe (no_mangle)] pub unsafe extern "C" fn boltffi_closure_function_4demo11make_mapper_0_call (__boltffi_context : u32 ,) -> :: boltffi :: __private :: FfiFallible < :: boltffi :: __private :: crossing :: OutOfRustReturn < :: std :: string :: String , { < :: std :: string :: String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > >"##,
             ),
             Contains(r##"let __boltffi_result = __boltffi_closure () ; match __boltffi_result"##),
             Contains(
-                r##":: core :: result :: Result :: Ok (__boltffi_success) => { :: boltffi :: __private :: FfiFallible :: succeeded (< String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return (__boltffi_success)) }"##,
+                r##":: core :: result :: Result :: Ok (__boltffi_success) => { :: boltffi :: __private :: FfiFallible :: succeeded (< :: std :: string :: String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return (__boltffi_success)) }"##,
             ),
             Contains(
                 r##":: core :: result :: Result :: Err (__boltffi_error) => { :: boltffi :: __private :: FfiFallible :: failed (:: boltffi :: __private :: FfiBuf :: from_vec (:: boltffi :: __private :: wire :: WireEncode :: < _ > :: into_wire_bytes (__boltffi_error))) }"##,

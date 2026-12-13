@@ -281,6 +281,15 @@ impl<'a> Scanner<'a> {
             syn::TypeParamBound::Lifetime(lifetime) => Ok(TraitBoundPart::Additional(
                 AdditionalBound::Lifetime(lifetime.to_token_stream().to_string()),
             )),
+            syn::TypeParamBound::PreciseCapture(capture) => {
+                Ok(TraitBoundPart::Additional(AdditionalBound::Captures(
+                    capture
+                        .params
+                        .iter()
+                        .map(|param| param.to_token_stream().to_string())
+                        .collect(),
+                )))
+            }
             _ => Err(ScanError::unsupported_type(source)),
         }
     }
@@ -944,6 +953,34 @@ mod tests {
                 FnTraitKind::FnOnce,
                 FnSig::new(vec![TypeExpr::Primitive(Primitive::U32)], ReturnDef::Void)
             ))))
+        );
+    }
+
+    #[test]
+    fn keeps_precise_capture_bounds_on_returned_closures() {
+        let adder = FnTrait::new(
+            FnTraitKind::Fn,
+            FnSig::new(
+                vec![TypeExpr::Primitive(Primitive::I32)],
+                ReturnDef::Value(TypeExpr::Primitive(Primitive::I32)),
+            ),
+        );
+        assert_eq!(
+            scan("impl Fn(i32) -> i32 + use<>"),
+            Ok(impl_fn_with_bounds(
+                adder.clone(),
+                vec![AdditionalBound::Captures(Vec::new())]
+            ))
+        );
+        assert_eq!(
+            scan("impl Fn(i32) -> i32 + use<'a, T>"),
+            Ok(impl_fn_with_bounds(
+                adder,
+                vec![AdditionalBound::Captures(vec![
+                    "'a".to_owned(),
+                    "T".to_owned()
+                ])]
+            ))
         );
     }
 

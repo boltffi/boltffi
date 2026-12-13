@@ -45,7 +45,7 @@ pub const CASES: &[Case] = &[
                 "# [unsafe (no_mangle)] pub unsafe extern \"C\" fn boltffi_function_4demo6listen (listener : :: boltffi :: __private :: CallbackHandle) -> :: boltffi :: __private :: FfiStatus {",
             ),
             Contains(
-                "let __boltffi_listener_handle = listener ; if __boltffi_listener_handle . is_null () { :: boltffi :: __private :: set_last_error (concat ! (stringify ! (listener) , \": null callback handle\")) ; return :: boltffi :: __private :: FfiStatus :: INVALID_ARG ; } let listener : Box < dyn Listener > = unsafe { :: boltffi :: __private :: callback_box (Listener , __boltffi_listener_handle) as _ } ; self :: listen (listener) ; :: boltffi :: __private :: FfiStatus :: OK }",
+                "let __boltffi_listener_handle = listener ; if __boltffi_listener_handle . is_null () { :: boltffi :: __private :: set_last_error (concat ! (stringify ! (listener) , \": null callback handle\")) ; return :: boltffi :: __private :: FfiStatus :: INVALID_ARG ; } let listener : :: std :: boxed :: Box < dyn Listener > = unsafe { :: boltffi :: __private :: callback_box (Listener , __boltffi_listener_handle) as _ } ; self :: listen (listener) ; :: boltffi :: __private :: FfiStatus :: OK }",
             ),
         ],
     },
@@ -54,7 +54,7 @@ pub const CASES: &[Case] = &[
         source: BOUNDED_PARAM,
         target: Native,
         expect: &[
-            Contains("let listener : Box < dyn Listener + Send > = unsafe"),
+            Contains("let listener : :: std :: boxed :: Box < dyn Listener + Send > = unsafe"),
             Contains(":: boltffi :: __private :: callback_box (Listener ,"),
             Compiles,
         ],
@@ -166,16 +166,16 @@ pub const CASES: &[Case] = &[
         target: Wasm32,
         expect: &[
             Contains(
-                "fn __boltffi_callback_method_4demo8Listener7payload (handle : u32) -> :: boltffi :: __private :: crossing :: IntoRustReturn < Vec < u8 > , { < Vec < u8 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >",
+                "fn __boltffi_callback_method_4demo8Listener7payload (handle : u32) -> :: boltffi :: __private :: crossing :: IntoRustReturn < :: std :: vec :: Vec < u8 > , { < :: std :: vec :: Vec < u8 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >",
             ),
             Contains(
-                "let __boltffi_returned = unsafe { __boltffi_callback_method_4demo8Listener7payload (self . handle) } ; match unsafe { < Vec < u8 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_return (__boltffi_returned) }",
+                "let __boltffi_returned = unsafe { __boltffi_callback_method_4demo8Listener7payload (self . handle) } ; match unsafe { < :: std :: vec :: Vec < u8 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_return (__boltffi_returned) }",
             ),
             Contains(
-                "pub extern \"C\" fn __boltffi_local_4demo8Listener7payload (handle : u32) -> :: boltffi :: __private :: crossing :: OutOfRustReturn < Vec < u8 > , { < Vec < u8 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >",
+                "pub extern \"C\" fn __boltffi_local_4demo8Listener7payload (handle : u32) -> :: boltffi :: __private :: crossing :: OutOfRustReturn < :: std :: vec :: Vec < u8 > , { < :: std :: vec :: Vec < u8 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >",
             ),
             Contains(
-                "fn payload (& self) -> Vec < u8 > { __boltffi_local_4demo8Listener_handle_lookup (self . handle) . payload () }",
+                "fn payload (& self) -> :: std :: vec :: Vec < u8 > { __boltffi_local_4demo8Listener_handle_lookup (self . handle) . payload () }",
             ),
             Lacks("WasmCallbackOutBuf"),
             Lacks("take_packed_bytes"),
@@ -187,19 +187,19 @@ pub const CASES: &[Case] = &[
         target: Native,
         expect: &[
             Contains(
-                "pub maybe_count : extern \"C\" fn (handle : u64) -> :: boltffi :: __private :: crossing :: IntoRustReturn < Option < i32 > , { < Option < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >",
+                "pub maybe_count : extern \"C\" fn (handle : u64) -> :: boltffi :: __private :: crossing :: IntoRustReturn < :: core :: option :: Option < i32 > , { < :: core :: option :: Option < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >",
             ),
             Contains(
                 "pub numbers : extern \"C\" fn (handle : u64) -> :: boltffi :: __private :: FfiBuf",
             ),
             Contains(
-                "< Option < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_return",
+                "< :: core :: option :: Option < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_return",
             ),
             Contains(
-                "let __boltffi_result = callback . maybe_count () ; < Option < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return (__boltffi_result)",
+                "let __boltffi_result = callback . maybe_count () ; < :: core :: option :: Option < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return (__boltffi_result)",
             ),
             Contains(
-                "let __boltffi_result = callback . numbers () ; < Vec < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return (__boltffi_result)",
+                "let __boltffi_result = callback . numbers () ; < :: std :: vec :: Vec < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return (__boltffi_result)",
             ),
             Contains(
                 ":: boltffi :: __private :: crossing :: DirectVec :: < i32 > :: receive_bytes (:: boltffi :: __private :: FfiSpan { ptr : __boltffi_returned . as_ptr () , len : __boltffi_returned . len () , })",
@@ -212,22 +212,22 @@ pub const CASES: &[Case] = &[
         target: Wasm32,
         expect: &[
             Contains(
-                "fn __boltffi_callback_method_4demo8Listener11maybe_count (handle : u32) -> :: boltffi :: __private :: crossing :: IntoRustReturn < Option < i32 > , { < Option < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >",
+                "fn __boltffi_callback_method_4demo8Listener11maybe_count (handle : u32) -> :: boltffi :: __private :: crossing :: IntoRustReturn < :: core :: option :: Option < i32 > , { < :: core :: option :: Option < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >",
             ),
             Contains(
                 "fn __boltffi_callback_method_4demo8Listener7numbers (handle : u32) -> :: boltffi :: __private :: FfiBuf",
             ),
             Contains(
-                "let __boltffi_returned = unsafe { __boltffi_callback_method_4demo8Listener11maybe_count (self . handle) } ; match unsafe { < Option < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_return (__boltffi_returned) }",
+                "let __boltffi_returned = unsafe { __boltffi_callback_method_4demo8Listener11maybe_count (self . handle) } ; match unsafe { < :: core :: option :: Option < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_return (__boltffi_returned) }",
             ),
             Contains(
-                "pub extern \"C\" fn __boltffi_local_4demo8Listener11maybe_count (handle : u32) -> :: boltffi :: __private :: crossing :: OutOfRustReturn < Option < i32 > , { < Option < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >",
+                "pub extern \"C\" fn __boltffi_local_4demo8Listener11maybe_count (handle : u32) -> :: boltffi :: __private :: crossing :: OutOfRustReturn < :: core :: option :: Option < i32 > , { < :: core :: option :: Option < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >",
             ),
             Contains(
-                "pub extern \"C\" fn __boltffi_local_4demo8Listener7numbers (handle : u32) -> :: boltffi :: __private :: crossing :: OutOfRustReturn < Vec < i32 > , { < Vec < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >",
+                "pub extern \"C\" fn __boltffi_local_4demo8Listener7numbers (handle : u32) -> :: boltffi :: __private :: crossing :: OutOfRustReturn < :: std :: vec :: Vec < i32 > , { < :: std :: vec :: Vec < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >",
             ),
             Contains(
-                "let __boltffi_result = callback . numbers () ; < Vec < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return (__boltffi_result)",
+                "let __boltffi_result = callback . numbers () ; < :: std :: vec :: Vec < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return (__boltffi_result)",
             ),
             Contains(
                 ":: boltffi :: __private :: crossing :: DirectVec :: < i32 > :: receive_bytes (:: boltffi :: __private :: FfiSpan { ptr : __boltffi_returned . as_ptr () , len : __boltffi_returned . len () , })",
@@ -270,12 +270,12 @@ pub const CASES: &[Case] = &[
         target: Native,
         expect: &[
             Contains(
-                "pub on_event : extern \"C\" fn (handle : u64 , :: boltffi :: __private :: crossing :: OutOfRustParam < i32 , { < i32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > , completion : :: boltffi :: __private :: AsyncCallback < :: boltffi :: __private :: crossing :: IntoRustReturn < String , { < String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > > , completion_data : * mut :: core :: ffi :: c_void)",
+                "pub on_event : extern \"C\" fn (handle : u64 , :: boltffi :: __private :: crossing :: OutOfRustParam < i32 , { < i32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > , completion : :: boltffi :: __private :: AsyncCallback < :: boltffi :: __private :: crossing :: IntoRustReturn < :: std :: string :: String , { < :: std :: string :: String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > > , completion_data : * mut :: core :: ffi :: c_void)",
             ),
-            Contains("async fn on_event (& self , value : i32) -> String"),
+            Contains("async fn on_event (& self , value : i32) -> :: std :: string :: String"),
             Contains("__boltffi_completion_data"),
             Contains(
-                "< String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_return (__boltffi_returned)",
+                "< :: std :: string :: String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_return (__boltffi_returned)",
             ),
             Lacks("impl :: boltffi :: __private :: ArcFromCallbackHandle for dyn Listener"),
             Lacks("impl :: boltffi :: __private :: BoxFromCallbackHandle for dyn Listener"),
@@ -313,10 +313,10 @@ pub const CASES: &[Case] = &[
                 "completion : :: boltffi :: __private :: AsyncCallback < :: boltffi :: __private :: crossing :: IntoRustReturn < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > >",
             ),
             Contains(
-                "completion : :: boltffi :: __private :: AsyncCallback < :: boltffi :: __private :: crossing :: IntoRustReturn < Option < i32 > , { < Option < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > >",
+                "completion : :: boltffi :: __private :: AsyncCallback < :: boltffi :: __private :: crossing :: IntoRustReturn < :: core :: option :: Option < i32 > , { < :: core :: option :: Option < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > >",
             ),
             Contains(
-                "< Option < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_return (__boltffi_returned)",
+                "< :: core :: option :: Option < i32 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_return (__boltffi_returned)",
             ),
             Contains(
                 ":: boltffi :: __private :: crossing :: DirectVec :: < i32 > :: receive_bytes (:: boltffi :: __private :: FfiSpan { ptr : __boltffi_returned . as_ptr () , len : __boltffi_returned . len () , })",
@@ -335,7 +335,7 @@ pub const CASES: &[Case] = &[
                 "fn __boltffi_callback_async_start_4demo8Listener5count (handle : u32 , request_id : u32)",
             ),
             Contains("wire :: decode :: < u32 , _ >"),
-            Contains("wire :: decode :: < Option < i32 > , _ >"),
+            Contains("wire :: decode :: < :: core :: option :: Option < i32 > , _ >"),
             Contains("__boltffi_completion . data . as_slice ()"),
             Contains(
                 "receive_bytes (:: boltffi :: __private :: FfiSpan :: of (__boltffi_completion . data . as_slice ()))",
@@ -364,10 +364,14 @@ pub const CASES: &[Case] = &[
                 "completion : :: boltffi :: __private :: AsyncCallback < :: boltffi :: __private :: FfiFallible < :: boltffi :: __private :: crossing :: IntoRustReturn < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > > >",
             ),
             Contains(
-                "completion : :: boltffi :: __private :: AsyncCallback < :: boltffi :: __private :: FfiFallible < :: boltffi :: __private :: crossing :: IntoRustReturn < Vec < u8 > , { < Vec < u8 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > > >",
+                "completion : :: boltffi :: __private :: AsyncCallback < :: boltffi :: __private :: FfiFallible < :: boltffi :: __private :: crossing :: IntoRustReturn < :: std :: vec :: Vec < u8 > , { < :: std :: vec :: Vec < u8 > as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > > >",
             ),
-            Contains("async fn try_count (& self) -> Result < u32 , String >"),
-            Contains("async fn try_numbers (& self) -> Result < Vec < u8 > , String >"),
+            Contains(
+                "async fn try_count (& self) -> :: core :: result :: Result < u32 , :: std :: string :: String >",
+            ),
+            Contains(
+                "async fn try_numbers (& self) -> :: core :: result :: Result < :: std :: vec :: Vec < u8 > , :: std :: string :: String >",
+            ),
             Contains(
                 "ForeignCall :: < :: boltffi :: __private :: FfiFallible < :: boltffi :: __private :: crossing :: IntoRustReturn < u32 , { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > > > :: start",
             ),
@@ -375,7 +379,9 @@ pub const CASES: &[Case] = &[
             Contains(
                 "Ok (Ok (__boltffi_returned)) => Ok (match unsafe { < u32 as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_return (__boltffi_returned) }",
             ),
-            Contains(":: boltffi :: __private :: wire :: decode :: < String , _ >"),
+            Contains(
+                ":: boltffi :: __private :: wire :: decode :: < :: std :: string :: String , _ >",
+            ),
             Lacks(":: boltffi :: __private :: wire :: decode :: < u32 , _ >"),
         ],
     },
@@ -390,17 +396,21 @@ pub const CASES: &[Case] = &[
             Contains(
                 "fn __boltffi_callback_async_start_4demo8Listener11try_numbers (handle : u32 , request_id : u32)",
             ),
-            Contains("async fn try_count (& self) -> Result < u32 , String >"),
-            Contains("async fn try_numbers (& self) -> Result < Vec < u8 > , String >"),
+            Contains(
+                "async fn try_count (& self) -> :: core :: result :: Result < u32 , :: std :: string :: String >",
+            ),
+            Contains(
+                "async fn try_numbers (& self) -> :: core :: result :: Result < :: std :: vec :: Vec < u8 > , :: std :: string :: String >",
+            ),
             Contains("if __boltffi_completion . code . is_success ()"),
             Contains(
                 ":: boltffi :: __private :: wire :: decode :: < u32 , _ > (__boltffi_completion . data . as_slice ())",
             ),
             Contains(
-                ":: boltffi :: __private :: wire :: decode :: < Vec < u8 > , _ > (__boltffi_completion . data . as_slice ())",
+                ":: boltffi :: __private :: wire :: decode :: < :: std :: vec :: Vec < u8 > , _ > (__boltffi_completion . data . as_slice ())",
             ),
             Contains(
-                ":: boltffi :: __private :: wire :: decode :: < String , _ > (__boltffi_completion . data . as_slice ())",
+                ":: boltffi :: __private :: wire :: decode :: < :: std :: string :: String , _ > (__boltffi_completion . data . as_slice ())",
             ),
         ],
     },
@@ -437,10 +447,12 @@ pub const CASES: &[Case] = &[
             Contains(
                 "pub extern \"C\" fn __boltffi_local_4demo8Listener3run (handle : u32) -> :: boltffi :: __private :: FfiFallible < :: boltffi :: __private :: crossing :: OutOfRustReturn < () , { < () as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > >",
             ),
-            Contains("fn run (& self) -> Result < () , String >"),
+            Contains(
+                "fn run (& self) -> :: core :: result :: Result < () , :: std :: string :: String >",
+            ),
             Contains("Ok (Ok (__boltffi_returned)) => Ok (())"),
             Contains(
-                "fn run (& self) -> Result < () , String > { __boltffi_local_4demo8Listener_handle_lookup (self . handle) . run () }",
+                "fn run (& self) -> :: core :: result :: Result < () , :: std :: string :: String > { __boltffi_local_4demo8Listener_handle_lookup (self . handle) . run () }",
             ),
         ],
     },
@@ -463,15 +475,17 @@ pub const CASES: &[Case] = &[
         source: STRING_CLOSURE_TAKING,
         target: Native,
         expect: &[
-            Contains("fn on_render (& self , callback : impl Fn (String) -> String)"),
             Contains(
-                "extern \"C\" fn __boltffi_callback_call (__boltffi_context : * mut :: core :: ffi :: c_void , __boltffi_arg0 : :: boltffi :: __private :: crossing :: IntoRustParam < String , { < String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: crossing :: OutOfRustReturn < String , { < String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >",
+                "fn on_render (& self , callback : impl Fn (:: std :: string :: String) -> :: std :: string :: String)",
             ),
             Contains(
-                "let __boltffi_arg0 = unsafe { < String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_param (__boltffi_arg0) } ;",
+                "extern \"C\" fn __boltffi_callback_call (__boltffi_context : * mut :: core :: ffi :: c_void , __boltffi_arg0 : :: boltffi :: __private :: crossing :: IntoRustParam < :: std :: string :: String , { < :: std :: string :: String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: crossing :: OutOfRustReturn < :: std :: string :: String , { < :: std :: string :: String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >",
             ),
             Contains(
-                "< String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return (",
+                "let __boltffi_arg0 = unsafe { < :: std :: string :: String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_param (__boltffi_arg0) } ;",
+            ),
+            Contains(
+                "< :: std :: string :: String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return (",
             ),
             Lacks("impl :: boltffi :: __private :: ArcFromCallbackHandle for dyn Listener"),
         ],
@@ -481,16 +495,18 @@ pub const CASES: &[Case] = &[
         source: STRING_CLOSURE_TAKING,
         target: Wasm32,
         expect: &[
-            Contains("fn on_render (& self , callback : impl Fn (String) -> String)"),
+            Contains(
+                "fn on_render (& self , callback : impl Fn (:: std :: string :: String) -> :: std :: string :: String)",
+            ),
             Contains("pub unsafe extern \"C\" fn boltffi_closure_"),
             Contains(
-                "(__boltffi_context : u32 , __boltffi_arg0 : :: boltffi :: __private :: crossing :: IntoRustParam < String , { < String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: crossing :: OutOfRustReturn < String , { < String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >",
+                "(__boltffi_context : u32 , __boltffi_arg0 : :: boltffi :: __private :: crossing :: IntoRustParam < :: std :: string :: String , { < :: std :: string :: String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: crossing :: OutOfRustReturn < :: std :: string :: String , { < :: std :: string :: String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >",
             ),
             Contains(
-                "let __boltffi_arg0 = unsafe { < String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_param (__boltffi_arg0) } ;",
+                "let __boltffi_arg0 = unsafe { < :: std :: string :: String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_param (__boltffi_arg0) } ;",
             ),
             Contains(
-                "< String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return (",
+                "< :: std :: string :: String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return (",
             ),
             Lacks("impl :: boltffi :: __private :: ArcFromCallbackHandle for dyn Listener"),
         ],

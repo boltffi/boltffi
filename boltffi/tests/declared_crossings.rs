@@ -65,6 +65,11 @@ impl Engine {
     pub fn revolutions(&self) -> u32 {
         self.revolutions
     }
+
+    pub fn revolution_reader(&self) -> impl Fn() -> u32 + use<> {
+        let revolutions = self.revolutions;
+        move || revolutions
+    }
 }
 
 #[export(single_threaded)]
@@ -145,7 +150,12 @@ fn a_record_holding_text_crosses_encoded() {
 fn a_c_style_enum_crosses_as_its_discriminant() {
     crosses_as::<Heading, DirectEnum<Heading>, _>();
     crosses_by_mut_as::<Heading, DirectEnum<Heading>, _>();
-    crosses_as::<Option<Heading>, Encoded<Option<Heading>>, _>();
+
+    #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
+    type OptionalHeading = Encoded<Option<Heading>>;
+    #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+    type OptionalHeading = boltffi::__private::crossing::OptionalEnum<Heading>;
+    crosses_as::<Option<Heading>, OptionalHeading, _>();
 }
 
 #[test]
@@ -220,6 +230,12 @@ fn a_class_crosses_as_a_handle_to_its_instance() {
     crosses_as::<Engine, InstanceHandle<Engine>, _>();
     crosses_by_ref_as::<Engine, InstanceHandle<Engine>, _>();
     crosses_as::<Option<Engine>, OptionalInstanceHandle<Engine>, _>();
+}
+
+#[test]
+fn an_exported_closure_can_outlive_its_receiver() {
+    let read_revolutions = Engine::new(900).revolution_reader();
+    assert_eq!(read_revolutions(), 900);
 }
 
 #[test]

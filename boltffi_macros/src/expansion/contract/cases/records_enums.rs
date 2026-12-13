@@ -93,7 +93,7 @@ pub const CASES: &[Case] = &[
             ),
             Contains(":: core :: mem :: size_of :: < Point > () as u64 == memory . size ()"),
             Contains(
-                "memory . offset (0usize) , :: core :: option :: Option :: Some (offset) if offset == :: core :: mem :: offset_of ! (Point , x) as u64",
+                "memory . places_fields_at (& [:: core :: mem :: offset_of ! (Point , x) as u64])",
             ),
         ],
     },
@@ -111,7 +111,7 @@ pub const CASES: &[Case] = &[
                 ":: boltffi :: __private :: wire :: WireEncode :: < _ > :: wire_size (& self . name)",
             ),
             Contains(
-                "let (name , __boltffi_name_used) = < String as :: boltffi :: __private :: wire :: WireDecode < _ >> :: decode_from",
+                "let (name , __boltffi_name_used) = < :: std :: string :: String as :: boltffi :: __private :: wire :: WireDecode < _ >> :: decode_from",
             ),
         ],
     },
@@ -304,7 +304,7 @@ pub const CASES: &[Case] = &[
             Contains("fn boltffi_init_data_4demo7Profile9from_name"),
             Contains("Profile :: from_name (name)"),
             Contains(
-                "< String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_param (name)",
+                "< :: std :: string :: String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: receive_param (name)",
             ),
             Contains(
                 "< Profile as :: boltffi :: __private :: crossing :: Crosses < _ >> :: send_return (__boltffi_result)",
@@ -320,7 +320,7 @@ pub const CASES: &[Case] = &[
         target: Native,
         expect: &[
             Contains(
-                "fn boltffi_init_data_4demo7Profile13try_from_name (name : :: boltffi :: __private :: crossing :: IntoRustParam < String , { < String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: FfiFallible < :: boltffi :: __private :: crossing :: OutOfRustReturn < Profile , { < Profile as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > >",
+                "fn boltffi_init_data_4demo7Profile13try_from_name (name : :: boltffi :: __private :: crossing :: IntoRustParam < :: std :: string :: String , { < :: std :: string :: String as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } >) -> :: boltffi :: __private :: FfiFallible < :: boltffi :: __private :: crossing :: OutOfRustReturn < Profile , { < Profile as :: boltffi :: __private :: crossing :: Crosses < _ >> :: KIND } > >",
             ),
             Contains("return :: boltffi :: __private :: FfiFallible :: rejected () ;"),
             Contains("Profile :: try_from_name (name)"),
@@ -539,7 +539,7 @@ pub const CASES: &[Case] = &[
                 "let (__boltffi_payload0 , __boltffi_payload0_used) = < u32 as :: boltffi :: __private :: wire :: WireDecode < _ >> :: decode_from",
             ),
             Contains(
-                "let (name , __boltffi_name_used) = < String as :: boltffi :: __private :: wire :: WireDecode < _ >> :: decode_from",
+                "let (name , __boltffi_name_used) = < :: std :: string :: String as :: boltffi :: __private :: wire :: WireDecode < _ >> :: decode_from",
             ),
         ],
     },
