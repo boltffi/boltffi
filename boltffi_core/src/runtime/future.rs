@@ -4,7 +4,7 @@ use std::pin::Pin;
 use std::sync::atomic::AtomicU32;
 #[cfg(target_arch = "wasm32")]
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
 use super::continuation::{ContinuationScheduler, ContinuationSignalPolicy};
@@ -124,7 +124,7 @@ impl<T> FutureExecutionState<T> {
         )
     }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", test))]
     fn is_panicked(&self) -> bool {
         matches!(self, Self::Panicked(_))
     }
@@ -188,8 +188,18 @@ impl<T: Send + 'static> RustFuture<T> {
         Self::from_execution_state(FutureExecutionState::Failed(status))
     }
 
+    fn lock_execution_state(&self) -> MutexGuard<'_, FutureExecutionState<T>> {
+        match self.future_execution_state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                self.future_execution_state.clear_poison();
+                poisoned.into_inner()
+            }
+        }
+    }
+
     fn poll_future_once(&self, waker: &Waker) -> bool {
-        let mut execution_state_guard = self.future_execution_state.lock().unwrap();
+        let mut execution_state_guard = self.lock_execution_state();
 
         if execution_state_guard.is_finished() {
             return true;
@@ -232,7 +242,7 @@ impl<T: Send + 'static> RustFuture<T> {
     }
 
     pub fn complete(&self) -> Result<T, FfiStatus> {
-        let mut execution_state = self.future_execution_state.lock().unwrap();
+        let mut execution_state = self.lock_execution_state();
         if let Some(result) = execution_state.take_result() {
             return Ok(result);
         }
@@ -251,10 +261,7 @@ impl<T: Send + 'static> RustFuture<T> {
     }
 
     pub fn panic_message(&self) -> Option<String> {
-        self.future_execution_state
-            .lock()
-            .unwrap()
-            .take_panic_message()
+        self.lock_execution_state().take_panic_message()
     }
 
     pub fn cancel(&self) {
@@ -272,13 +279,22 @@ impl<T: Send + 'static> RustFuture<T> {
         }
 
         let waker = self.clone().create_wasm_waker();
+        self.poll_sync_with_waker(&waker)
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn poll_sync_with_waker(&self, waker: &Waker) -> WasmPollStatus {
+        if self.wake_target.is_cancelled() {
+            return WasmPollStatus::Cancelled;
+        }
+
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.poll_future_once(&waker)
+            self.poll_future_once(waker)
         }));
 
         match result {
             Ok(true) => {
-                let state = self.future_execution_state.lock().unwrap();
+                let state = self.lock_execution_state();
                 if state.is_panicked() {
                     WasmPollStatus::Panicked
                 } else {
@@ -288,8 +304,11 @@ impl<T: Send + 'static> RustFuture<T> {
             Ok(false) => WasmPollStatus::Pending,
             Err(panic_payload) => {
                 let message = panic_payload_to_string(panic_payload);
-                *self.future_execution_state.lock().unwrap() =
-                    FutureExecutionState::Panicked(message);
+                let previous_state = {
+                    let mut state = self.lock_execution_state();
+                    std::mem::replace(&mut *state, FutureExecutionState::Panicked(message))
+                };
+                drop(previous_state);
                 WasmPollStatus::Panicked
             }
         }
@@ -370,7 +389,7 @@ fn wasm_wake_target_drop(data: *const ()) {
     drop(unsafe { Arc::from_raw(data as *const FutureWakeTarget) });
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", test))]
 fn panic_payload_to_string(payload: Box<dyn std::any::Any + Send>) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
         return (*s).to_string();
@@ -603,5 +622,56 @@ mod tests {
         );
 
         unsafe { rust_future_free::<String>(handle) };
+    }
+
+    #[test]
+    fn poll_sync_records_panic_without_poisoning_execution_state() {
+        let future = RustFuture::new(async {
+            panic!("boom");
+            #[allow(unreachable_code)]
+            0i32
+        });
+
+        assert_eq!(
+            future.poll_sync_with_waker(Waker::noop()),
+            WasmPollStatus::Panicked
+        );
+        assert_eq!(
+            future.poll_sync_with_waker(Waker::noop()),
+            WasmPollStatus::Panicked
+        );
+        assert_eq!(future.complete(), Err(FfiStatus::INTERNAL_ERROR));
+        assert_eq!(future.panic_message(), Some("boom".to_string()));
+    }
+
+    #[test]
+    fn poll_sync_records_owned_string_and_unknown_panic_payloads() {
+        let owned_panic_future = RustFuture::new(async {
+            panic!("{}", "owned boom".to_string());
+            #[allow(unreachable_code)]
+            0i32
+        });
+        assert_eq!(
+            owned_panic_future.poll_sync_with_waker(Waker::noop()),
+            WasmPollStatus::Panicked
+        );
+        assert_eq!(
+            owned_panic_future.panic_message(),
+            Some("owned boom".to_string())
+        );
+
+        let non_string_panic_future = RustFuture::new(async {
+            std::panic::panic_any(42i32);
+            #[allow(unreachable_code)]
+            0i32
+        });
+        assert_eq!(
+            non_string_panic_future.poll_sync_with_waker(Waker::noop()),
+            WasmPollStatus::Panicked
+        );
+        assert_eq!(
+            non_string_panic_future.panic_message(),
+            Some("unknown panic".to_string())
+        );
     }
 }
