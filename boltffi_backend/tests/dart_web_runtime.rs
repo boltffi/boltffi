@@ -31,6 +31,17 @@ fn run(command: &mut Command) {
 
 #[test]
 fn generated_web_bindings_execute() {
+    let ast = boltffi_test_source::scan_file(
+        syn::parse_str(include_str!("fixtures/dart_web/runtime.rs")).unwrap(),
+        PackageInfo::new("probe", None),
+    )
+    .unwrap();
+    let bindings = lower::<Wasm32>(&boltffi_testing::compiled(ast)).unwrap();
+    let output = DartWebHost::new("probe")
+        .unwrap()
+        .into_target()
+        .render(&bindings)
+        .unwrap();
     if !dart()
         .arg("--version")
         .output()
@@ -52,17 +63,6 @@ fn generated_web_bindings_execute() {
             .as_nanos()
     ));
     fs::create_dir_all(&directory).unwrap();
-    let ast = boltffi_test_source::scan_file(
-        syn::parse_str(include_str!("fixtures/dart_web/runtime.rs")).unwrap(),
-        PackageInfo::new("probe", None),
-    )
-    .unwrap();
-    let bindings = lower::<Wasm32>(&boltffi_testing::compiled(ast)).unwrap();
-    let output = DartWebHost::new("probe")
-        .unwrap()
-        .into_target()
-        .render(&bindings)
-        .unwrap();
     output
         .files()
         .iter()
