@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { WireReader, WireWriter } from "../src/wire.js";
 import { createFakeModule } from "./support/fake-module.js";
 
@@ -97,21 +97,35 @@ describe("borrowed reads do not alias the payload", () => {
 });
 
 describe("memory growth", () => {
-  it("keeps reading the right bytes after wasm memory grows", () => {
-    const fake = createFakeModule();
-    const write = (n: number): number => {
-      const writer = new WireWriter();
-      writer.writeU32(n);
-      return fake.returned(writer.getBytes());
+  it("preserves UTF-8 across memory growth when the browser forbids shared encodeInto", ({ onTestFinished }) => {
+    const encodeInto = TextEncoder.prototype.encodeInto;
+    const browser = vi.spyOn(TextEncoder.prototype, "encodeInto").mockImplementation(function (value, target) {
+      if (target.buffer instanceof SharedArrayBuffer) throw new TypeError("Shared destination");
+      return encodeInto.call(this, value, target);
+    });
+    onTestFinished(() => browser.mockRestore());
+    const fake = createFakeModule({ initial: 1, maximum: 4, shared: true });
+    const street = "Kärntner Straße 🚋";
+    const writer = fake.module.allocWriter(64);
+    writer.writeString(street);
+    fake.module.exports.boltffi_wasm_alloc(fake.memory.buffer.byteLength);
+    const allocation = fake.module.allocWireString(street);
+    expect(fake.module.readerFromWriter(writer).readString()).toBe(street);
+    expect(new WireReader(fake.memory.buffer, allocation.ptr).readString()).toBe(street);
+  });
+
+  it.each([false, true])("exchanges values past the original memory (shared=%s)", (shared) => {
+    const fake = createFakeModule({ initial: 1, maximum: 4, shared });
+    const roundTrip = (value: number) => {
+      const allocation = fake.module.allocF64Array([value]);
+      const result = fake.returnedRaw(allocation.ptr, allocation.allocationSize);
+      return fake.module.readBuffer(result, (reader) => reader.readF64());
     };
 
-    expect(fake.module.readBuffer(write(11), (r) => r.readU32())).toBe(11);
-
-    const before = fake.memory.buffer;
-    fake.memory.grow(2);
-    expect(fake.memory.buffer).not.toBe(before);
-
-    expect(fake.module.readBuffer(write(22), (r) => r.readU32())).toBe(22);
+    expect(roundTrip(11)).toBe(11);
+    const originalSize = fake.memory.buffer.byteLength;
+    fake.module.exports.boltffi_wasm_alloc(originalSize);
+    expect(roundTrip(22)).toBe(22);
   });
 
   it("detaches a reader that outlives its payload", () => {

@@ -1,4 +1,4 @@
-import { WireReader, WireWriter } from "./wire.js";
+import { WireReader, WireWriter, utf8ByteCount, writeUtf8 } from "./wire.js";
 import type { WasmWireWriterAllocator } from "./wire.js";
 import { StreamPollManager } from "./stream.js";
 import type { WasmBindgenModule } from "./wasm-bindgen.js";
@@ -348,19 +348,7 @@ export class BoltFFIModule {
   private _encoder: TextEncoder;
   private _decoder: TextDecoder;
   private _writerPool: Map<number, WriterAlloc[]>;
-  private _cachedU8: Uint8Array | null = null;
-  private _cachedI8: Int8Array | null = null;
-  private _cachedI16: Int16Array | null = null;
-  private _cachedU16: Uint16Array | null = null;
-  private _cachedI32: Int32Array | null = null;
-  private _cachedU32: Uint32Array | null = null;
-  private _cachedI64: BigInt64Array | null = null;
-  private _cachedU64: BigUint64Array | null = null;
-  private _cachedF32: Float32Array | null = null;
-  private _cachedF64: Float64Array | null = null;
-  private _cachedView: DataView | null = null;
-  private _viewProbe: Uint8Array | null = null;
-  private _memoryBuffer: ArrayBuffer | null = null;
+  private _views;
   private _optionF64Storage = new ArrayBuffer(8);
   private _optionF64Bits = new BigUint64Array(this._optionF64Storage);
   private _optionF64Values = new Float64Array(this._optionF64Storage);
@@ -379,6 +367,7 @@ export class BoltFFIModule {
   ) {
     this.exports = instance.exports as BoltFFIExports;
     this._memory = this.exports.memory;
+    this._views = BoltFFIModule.memoryViews(this._memory.buffer);
     this._encoder = new TextEncoder();
     this._decoder = new TextDecoder("utf-8");
     this._writerPool = new Map();
@@ -429,7 +418,7 @@ export class BoltFFIModule {
    * Throws when the call rejected one of its arguments before it ran.
    */
   failed(at: number): boolean {
-    const outcome = this.getBytes()[at];
+    const outcome = this.views().bytes[at];
     if (outcome === FfiOutcome.Succeeded) return false;
     if (outcome === FfiOutcome.Failed) return true;
     if (outcome === FfiOutcome.Rejected) throw new Error("invalid argument");
@@ -443,13 +432,13 @@ export class BoltFFIModule {
    * is left empty rather than unwritten.
    */
   returnSuccess(at: number, error: number): void {
-    this.getBytes()[at] = FfiOutcome.Succeeded;
+    this.views().bytes[at] = FfiOutcome.Succeeded;
     this.writeBufDescriptor(error, 0, 0, 0, 1);
   }
 
   /** Marks the fallible result a callback hands back at `at` as a failure. */
   returnFailure(at: number): void {
-    this.getBytes()[at] = FfiOutcome.Failed;
+    this.views().bytes[at] = FfiOutcome.Failed;
   }
 
   /**
@@ -501,12 +490,12 @@ export class BoltFFIModule {
     if (ptr === 0) {
       throw new Error("Failed to allocate memory for status");
     }
-    this.getView().setInt32(ptr, 0, true);
+    this.views().data.setInt32(ptr, 0, true);
     return ptr;
   }
 
   private readStatus(ptr: number): number {
-    return this.getView().getInt32(ptr, true);
+    return this.views().data.getInt32(ptr, true);
   }
 
   private freeStatus(ptr: number): void {
@@ -528,135 +517,33 @@ export class BoltFFIModule {
     throw new Error(`FFI failed in async completion with code ${status}`);
   }
 
-  private getView(): DataView {
-    // `DataView.byteLength` throws when detached instead of reporting 0, so
-    // this cache cannot test itself and carries a probe.
-    const probe = this._viewProbe;
-    if (probe !== null && probe.byteLength !== 0) {
-      return this._cachedView as DataView;
-    }
-    const buffer = this._memory.buffer;
-    const remapped = new DataView(buffer);
-    this._cachedView = remapped;
-    this._viewProbe = new Uint8Array(buffer);
-    return remapped;
+  private static memoryViews(buffer: ArrayBuffer) {
+    const bytes = new Uint8Array(buffer);
+    return {
+      buffer,
+      bytes,
+      probe: buffer instanceof ArrayBuffer ? bytes : null,
+      data: new DataView(buffer),
+      i8: new Int8Array(buffer),
+      i16: new Int16Array(buffer),
+      u16: new Uint16Array(buffer),
+      i32: new Int32Array(buffer),
+      u32: new Uint32Array(buffer),
+      i64: new BigInt64Array(buffer),
+      u64: new BigUint64Array(buffer),
+      f32: new Float32Array(buffer),
+      f64: new Float64Array(buffer),
+    };
   }
 
-  /** `memory.buffer` is an accessor; this is a field read behind a cheap check. */
-  private memoryBuffer(): ArrayBuffer {
-    this.getBytes();
-    return this._memoryBuffer as ArrayBuffer;
-  }
-
-  private getBytes(): Uint8Array {
-    const cached = this._cachedU8;
-    if (cached !== null && cached.byteLength !== 0) {
-      return cached;
-    }
+  private views() {
+    const cached = this._views;
+    if (cached.probe?.byteLength) return cached;
     const buffer = this._memory.buffer;
-    const remapped = new Uint8Array(buffer);
-    this._cachedU8 = remapped;
-    this._memoryBuffer = buffer;
-    return remapped;
-  }
-
-  private getI8(): Int8Array {
-    const cached = this._cachedI8;
-    if (cached !== null && cached.byteLength !== 0) {
-      return cached;
+    if (buffer !== cached.buffer) {
+      this._views = BoltFFIModule.memoryViews(buffer);
     }
-    const buffer = this._memory.buffer;
-    const remapped = new Int8Array(buffer);
-    this._cachedI8 = remapped;
-    return remapped;
-  }
-
-  private getI16(): Int16Array {
-    const cached = this._cachedI16;
-    if (cached !== null && cached.byteLength !== 0) {
-      return cached;
-    }
-    const buffer = this._memory.buffer;
-    const remapped = new Int16Array(buffer);
-    this._cachedI16 = remapped;
-    return remapped;
-  }
-
-  private getU16(): Uint16Array {
-    const cached = this._cachedU16;
-    if (cached !== null && cached.byteLength !== 0) {
-      return cached;
-    }
-    const buffer = this._memory.buffer;
-    const remapped = new Uint16Array(buffer);
-    this._cachedU16 = remapped;
-    return remapped;
-  }
-
-  private getI32(): Int32Array {
-    const cached = this._cachedI32;
-    if (cached !== null && cached.byteLength !== 0) {
-      return cached;
-    }
-    const buffer = this._memory.buffer;
-    const remapped = new Int32Array(buffer);
-    this._cachedI32 = remapped;
-    return remapped;
-  }
-
-  private getU32(): Uint32Array {
-    const cached = this._cachedU32;
-    if (cached !== null && cached.byteLength !== 0) {
-      return cached;
-    }
-    const buffer = this._memory.buffer;
-    const remapped = new Uint32Array(buffer);
-    this._cachedU32 = remapped;
-    return remapped;
-  }
-
-  private getI64(): BigInt64Array {
-    const cached = this._cachedI64;
-    if (cached !== null && cached.byteLength !== 0) {
-      return cached;
-    }
-    const buffer = this._memory.buffer;
-    const remapped = new BigInt64Array(buffer);
-    this._cachedI64 = remapped;
-    return remapped;
-  }
-
-  private getU64(): BigUint64Array {
-    const cached = this._cachedU64;
-    if (cached !== null && cached.byteLength !== 0) {
-      return cached;
-    }
-    const buffer = this._memory.buffer;
-    const remapped = new BigUint64Array(buffer);
-    this._cachedU64 = remapped;
-    return remapped;
-  }
-
-  private getF32(): Float32Array {
-    const cached = this._cachedF32;
-    if (cached !== null && cached.byteLength !== 0) {
-      return cached;
-    }
-    const buffer = this._memory.buffer;
-    const remapped = new Float32Array(buffer);
-    this._cachedF32 = remapped;
-    return remapped;
-  }
-
-  private getF64(): Float64Array {
-    const cached = this._cachedF64;
-    if (cached !== null && cached.byteLength !== 0) {
-      return cached;
-    }
-    const buffer = this._memory.buffer;
-    const remapped = new Float64Array(buffer);
-    this._cachedF64 = remapped;
-    return remapped;
+    return this._views;
   }
 
   allocString(value: string): StringAlloc {
@@ -665,7 +552,7 @@ export class BoltFFIModule {
     if (ptr === 0 && encoded.length > 0) {
       throw new Error("Failed to allocate memory for string");
     }
-    this.getBytes().set(encoded, ptr);
+    this.views().bytes.set(encoded, ptr);
     return { ptr, len: encoded.length };
   }
 
@@ -674,50 +561,39 @@ export class BoltFFIModule {
     if (ptr === 0 && value.length > 0) {
       throw new Error("Failed to allocate owned bytes");
     }
-    this.getBytes().set(value, ptr);
+    this.views().bytes.set(value, ptr);
     return { ptr, len: value.length };
   }
 
   allocOwnedString(value: string): StringAlloc {
-    const len = value.length;
+    const len = utf8ByteCount(value);
     const ptr = this.exports.boltffi_wasm_alloc_owned_bytes(len);
     if (ptr === 0 && len > 0) {
       throw new Error("Failed to allocate owned string");
     }
     const bytes = new Uint8Array(this._memory.buffer, ptr, len);
-    const encoded = this._encoder.encodeInto(value, bytes);
-    if (encoded.read === value.length && encoded.written === len) {
-      return { ptr, len };
-    }
-    bytes.fill(0, encoded.written);
-    this.exports.boltffi_wasm_free_string_return(ptr, len);
-    return this.allocOwnedBytes(this._encoder.encode(value));
+    writeUtf8(value, bytes);
+    return { ptr, len };
   }
 
   allocOwnedWireString(value: string): StringAlloc {
     const encoded = this._encoder.encode(value);
     const allocation = this.allocOwnedBytes(new Uint8Array(4 + encoded.length));
-    this.getView().setUint32(allocation.ptr, encoded.length, true);
-    this.getBytes().set(encoded, allocation.ptr + 4);
+    this.views().data.setUint32(allocation.ptr, encoded.length, true);
+    this.views().bytes.set(encoded, allocation.ptr + 4);
     return allocation;
   }
 
   allocWireString(value: string): StringAlloc {
-    const len = 4 + value.length;
+    const byteLength = utf8ByteCount(value);
+    const len = 4 + byteLength;
     const ptr = this.exports.boltffi_wasm_alloc(len);
     if (ptr === 0) {
       throw new Error("Failed to allocate memory for wire string");
     }
-    const encoded = this._encoder.encodeInto(
-      value,
-      new Uint8Array(this._memory.buffer, ptr + 4, value.length)
-    );
-    if (encoded.read !== value.length) {
-      this.exports.boltffi_wasm_free(ptr, len);
-      return this.allocWireBytes(this._encoder.encode(value));
-    }
-    this.getView().setUint32(ptr, encoded.written, true);
-    return { ptr, len: 4 + encoded.written };
+    writeUtf8(value, new Uint8Array(this._memory.buffer, ptr + 4, byteLength));
+    this.views().data.setUint32(ptr, byteLength, true);
+    return { ptr, len };
   }
 
   allocWireBytes(value: Uint8Array): StringAlloc {
@@ -726,8 +602,8 @@ export class BoltFFIModule {
     if (ptr === 0) {
       throw new Error("Failed to allocate memory for wire value");
     }
-    this.getView().setUint32(ptr, value.length, true);
-    this.getBytes().set(value, ptr + 4);
+    this.views().data.setUint32(ptr, value.length, true);
+    this.views().bytes.set(value, ptr + 4);
     return { ptr, len };
   }
 
@@ -742,7 +618,7 @@ export class BoltFFIModule {
     if (ptr === 0 && value.length > 0) {
       throw new Error("Failed to allocate memory for bytes");
     }
-    this.getBytes().set(value, ptr);
+    this.views().bytes.set(value, ptr);
     return { ptr, len: value.length };
   }
 
@@ -764,48 +640,48 @@ export class BoltFFIModule {
   }
 
   borrowBoolArray(ptr: number, len: number): boolean[] {
-    return toBoolArray(this.getBytes().subarray(ptr, ptr + len));
+    return toBoolArray(this.views().bytes.subarray(ptr, ptr + len));
   }
 
   /** Lends a `&[u8]` / `&mut [u8]` parameter buffer without copying it. */
   borrowU8Array(ptr: number, len: number): Uint8Array {
-    return this.getBytes().subarray(ptr, ptr + len);
+    return this.views().bytes.subarray(ptr, ptr + len);
   }
 
   borrowI8Array(ptr: number, len: number): Int8Array {
-    return this.getI8().subarray(ptr, ptr + len);
+    return this.views().i8.subarray(ptr, ptr + len);
   }
 
   borrowI16Array(ptr: number, len: number): Int16Array {
-    return this.getI16().subarray(ptr >>> 1, (ptr >>> 1) + len);
+    return this.views().i16.subarray(ptr >>> 1, (ptr >>> 1) + len);
   }
 
   borrowU16Array(ptr: number, len: number): Uint16Array {
-    return this.getU16().subarray(ptr >>> 1, (ptr >>> 1) + len);
+    return this.views().u16.subarray(ptr >>> 1, (ptr >>> 1) + len);
   }
 
   borrowI32Array(ptr: number, len: number): Int32Array {
-    return this.getI32().subarray(ptr >>> 2, (ptr >>> 2) + len);
+    return this.views().i32.subarray(ptr >>> 2, (ptr >>> 2) + len);
   }
 
   borrowU32Array(ptr: number, len: number): Uint32Array {
-    return this.getU32().subarray(ptr >>> 2, (ptr >>> 2) + len);
+    return this.views().u32.subarray(ptr >>> 2, (ptr >>> 2) + len);
   }
 
   borrowI64Array(ptr: number, len: number): BigInt64Array {
-    return this.getI64().subarray(ptr >>> 3, (ptr >>> 3) + len);
+    return this.views().i64.subarray(ptr >>> 3, (ptr >>> 3) + len);
   }
 
   borrowU64Array(ptr: number, len: number): BigUint64Array {
-    return this.getU64().subarray(ptr >>> 3, (ptr >>> 3) + len);
+    return this.views().u64.subarray(ptr >>> 3, (ptr >>> 3) + len);
   }
 
   borrowF32Array(ptr: number, len: number): Float32Array {
-    return this.getF32().subarray(ptr >>> 2, (ptr >>> 2) + len);
+    return this.views().f32.subarray(ptr >>> 2, (ptr >>> 2) + len);
   }
 
   borrowF64Array(ptr: number, len: number): Float64Array {
-    return this.getF64().subarray(ptr >>> 3, (ptr >>> 3) + len);
+    return this.views().f64.subarray(ptr >>> 3, (ptr >>> 3) + len);
   }
 
   allocU8Array(value: Uint8Array | readonly number[]): PrimitiveBufferAlloc {
@@ -817,7 +693,7 @@ export class BoltFFIModule {
     if (ptr === 0 && len > 0) {
       throw new Error("Failed to allocate memory for a byte-slice parameter");
     }
-    this.getBytes().set(value, ptr);
+    this.views().bytes.set(value, ptr);
     return { ptr, len, allocationSize: len };
   }
 
@@ -825,7 +701,7 @@ export class BoltFFIModule {
     const len = value.length;
     const byteLen = len << 1;
     const ptr = this.exports.boltffi_wasm_alloc(byteLen);
-    this.getI16().set(value, ptr >>> 1);
+    this.views().i16.set(value, ptr >>> 1);
     return { ptr, len, allocationSize: byteLen };
   }
 
@@ -833,7 +709,7 @@ export class BoltFFIModule {
     const len = value.length;
     const byteLen = len << 1;
     const ptr = this.exports.boltffi_wasm_alloc(byteLen);
-    this.getU16().set(value, ptr >>> 1);
+    this.views().u16.set(value, ptr >>> 1);
     return { ptr, len, allocationSize: byteLen };
   }
 
@@ -841,7 +717,7 @@ export class BoltFFIModule {
     const len = value.length;
     const byteLen = len << 2;
     const ptr = this.exports.boltffi_wasm_alloc(byteLen);
-    this.getI32().set(value, ptr >>> 2);
+    this.views().i32.set(value, ptr >>> 2);
     return { ptr, len, allocationSize: byteLen };
   }
 
@@ -849,7 +725,7 @@ export class BoltFFIModule {
     const len = value.length;
     const byteLen = len << 2;
     const ptr = this.exports.boltffi_wasm_alloc(byteLen);
-    this.getU32().set(value, ptr >>> 2);
+    this.views().u32.set(value, ptr >>> 2);
     return { ptr, len, allocationSize: byteLen };
   }
 
@@ -857,7 +733,7 @@ export class BoltFFIModule {
     const len = value.length;
     const byteLen = len << 3;
     const ptr = this.exports.boltffi_wasm_alloc(byteLen);
-    this.getI64().set(value, ptr >>> 3);
+    this.views().i64.set(value, ptr >>> 3);
     return { ptr, len, allocationSize: byteLen };
   }
 
@@ -865,7 +741,7 @@ export class BoltFFIModule {
     const len = value.length;
     const byteLen = len << 3;
     const ptr = this.exports.boltffi_wasm_alloc(byteLen);
-    this.getU64().set(value, ptr >>> 3);
+    this.views().u64.set(value, ptr >>> 3);
     return { ptr, len, allocationSize: byteLen };
   }
 
@@ -873,7 +749,7 @@ export class BoltFFIModule {
     const len = value.length;
     const byteLen = len << 2;
     const ptr = this.exports.boltffi_wasm_alloc(byteLen);
-    this.getF32().set(value, ptr >>> 2);
+    this.views().f32.set(value, ptr >>> 2);
     return { ptr, len, allocationSize: byteLen };
   }
 
@@ -881,7 +757,7 @@ export class BoltFFIModule {
     const len = value.length;
     const byteLen = len << 3;
     const ptr = this.exports.boltffi_wasm_alloc(byteLen);
-    this.getF64().set(value, ptr >>> 3);
+    this.views().f64.set(value, ptr >>> 3);
     return { ptr, len, allocationSize: byteLen };
   }
 
@@ -906,7 +782,7 @@ export class BoltFFIModule {
     if (ptr === 0 && allocationSize > 0) {
       throw new Error("Failed to allocate memory for primitive buffer");
     }
-    const view = this.getView();
+    const view = this.views().data;
     value.forEach((entry, index) => {
       const offset = ptr + index * bytesPerElement;
       this.writePrimitiveElement(view, offset, entry, elementType);
@@ -959,36 +835,36 @@ export class BoltFFIModule {
       // `u8` only reaches this path from a `&mut [u8]` parameter. Every other
       // shape of bytes crosses as a byte buffer, which has no way back.
       case "u8":
-        (target as Uint8Array).set(this.getBytes().subarray(ptr, ptr + len));
+        (target as Uint8Array).set(this.views().bytes.subarray(ptr, ptr + len));
         return;
       case "i8":
-        (target as Int8Array).set(this.getI8().subarray(ptr, ptr + len));
+        (target as Int8Array).set(this.views().i8.subarray(ptr, ptr + len));
         return;
       case "i16":
-        (target as Int16Array).set(this.getI16().subarray(ptr >>> 1, (ptr >>> 1) + len));
+        (target as Int16Array).set(this.views().i16.subarray(ptr >>> 1, (ptr >>> 1) + len));
         return;
       case "u16":
-        (target as Uint16Array).set(this.getU16().subarray(ptr >>> 1, (ptr >>> 1) + len));
+        (target as Uint16Array).set(this.views().u16.subarray(ptr >>> 1, (ptr >>> 1) + len));
         return;
       case "i32":
       case "isize":
-        (target as Int32Array).set(this.getI32().subarray(ptr >>> 2, (ptr >>> 2) + len));
+        (target as Int32Array).set(this.views().i32.subarray(ptr >>> 2, (ptr >>> 2) + len));
         return;
       case "u32":
       case "usize":
-        (target as Uint32Array).set(this.getU32().subarray(ptr >>> 2, (ptr >>> 2) + len));
+        (target as Uint32Array).set(this.views().u32.subarray(ptr >>> 2, (ptr >>> 2) + len));
         return;
       case "i64":
-        (target as BigInt64Array).set(this.getI64().subarray(ptr >>> 3, (ptr >>> 3) + len));
+        (target as BigInt64Array).set(this.views().i64.subarray(ptr >>> 3, (ptr >>> 3) + len));
         return;
       case "u64":
-        (target as BigUint64Array).set(this.getU64().subarray(ptr >>> 3, (ptr >>> 3) + len));
+        (target as BigUint64Array).set(this.views().u64.subarray(ptr >>> 3, (ptr >>> 3) + len));
         return;
       case "f32":
-        (target as Float32Array).set(this.getF32().subarray(ptr >>> 2, (ptr >>> 2) + len));
+        (target as Float32Array).set(this.views().f32.subarray(ptr >>> 2, (ptr >>> 2) + len));
         return;
       case "f64":
-        (target as Float64Array).set(this.getF64().subarray(ptr >>> 3, (ptr >>> 3) + len));
+        (target as Float64Array).set(this.views().f64.subarray(ptr >>> 3, (ptr >>> 3) + len));
     }
   }
 
@@ -1074,7 +950,7 @@ export class BoltFFIModule {
    */
   lendSpan(ptr: number, len: number): number {
     const at = this.reserveLent(FFI_SPAN_SIZE);
-    const view = this.getView();
+    const view = this.views().data;
     view.setUint32(at, ptr, true);
     view.setUint32(at + 4, len, true);
     return at;
@@ -1086,7 +962,7 @@ export class BoltFFIModule {
    */
   lendWriteback(ptr: number, len: number): number {
     const at = this.reserveLent(FFI_WRITEBACK_SIZE);
-    const view = this.getView();
+    const view = this.views().data;
     view.setUint32(at, ptr, true);
     view.setUint32(at + 4, len, true);
     new Uint8Array(this._memory.buffer, at + FFI_SPAN_SIZE, FFI_BUF_DESCRIPTOR_SIZE).fill(0);
@@ -1136,7 +1012,7 @@ export class BoltFFIModule {
   }
 
   readerFromBuf(bufPtr: number): WireReader {
-    const view = this.getView();
+    const view = this.views().data;
     const ptr = view.getUint32(bufPtr, true);
     return new WireReader(this._memory.buffer, ptr);
   }
@@ -1150,7 +1026,7 @@ export class BoltFFIModule {
   }
 
   writeBufDescriptor(bufPtr: number, dataPtr: number, dataLen: number, dataCap: number, dataAlign: number = 1): void {
-    const view = this.getView();
+    const view = this.views().data;
     view.setUint32(bufPtr, dataPtr, true);
     view.setUint32(bufPtr + 4, dataLen, true);
     view.setUint32(bufPtr + 8, dataCap, true);
@@ -1158,7 +1034,7 @@ export class BoltFFIModule {
   }
 
   private readBufDescriptor(bufPtr: number): { ptr: number; len: number; cap: number; align: number } {
-    const view = this.getView();
+    const view = this.views().data;
     return {
       ptr: view.getUint32(bufPtr, true),
       len: view.getUint32(bufPtr + 4, true),
@@ -1168,11 +1044,11 @@ export class BoltFFIModule {
   }
 
   writeToMemory(ptr: number, data: Uint8Array): void {
-    this.getBytes().set(data, ptr);
+    this.views().bytes.set(data, ptr);
   }
 
   readFromMemory(ptr: number, len: number): Uint8Array {
-    return this.getBytes().slice(ptr, ptr + len);
+    return this.views().bytes.slice(ptr, ptr + len);
   }
 
   readerFromMemory(ptr: number, len: number): WireReader {
@@ -1181,21 +1057,23 @@ export class BoltFFIModule {
   }
 
   spanPointer(span: number): number {
-    return this.getView().getUint32(span, true);
+    return this.views().data.getUint32(span, true);
   }
 
   spanLength(span: number): number {
-    return this.getView().getUint32(span + 4, true);
+    return this.views().data.getUint32(span + 4, true);
   }
 
   readerFromSpan(span: number): WireReader {
     return this.readerFromMemory(this.spanPointer(span), this.spanLength(span));
   }
 
-  private returnedBuffer(at: number): { pointer: number; length: number; capacity: number; alignment: number } {
-    const words = this.getU32();
+  private returnedBuffer(at: number) {
+    const views = this.views();
+    const words = views.u32;
     const index = at >>> 2;
     return {
+      views,
       pointer: words[index],
       length: words[index + 1],
       capacity: words[index + 2],
@@ -1214,13 +1092,13 @@ export class BoltFFIModule {
     encodedSize: number,
     primitive: OptionalPrimitive
   ): boolean | number | bigint | null {
-    const { pointer, length, capacity, alignment } = this.returnedBuffer(at);
+    const { views, pointer, length, capacity, alignment } = this.returnedBuffer(at);
     if (pointer === 0 || length === 0) {
       this.freeReturned(pointer, capacity, alignment);
       return null;
     }
     try {
-      const view = this.getView();
+      const view = views.data;
       if (view.getUint8(pointer) === 0) {
         return null;
       }
@@ -1363,17 +1241,17 @@ export class BoltFFIModule {
   unpackOptionF64(packed: number): number | null {
     if (!Number.isNaN(packed)) return packed;
     const slotIndex = this._returnSlotAddr >>> 2;
-    return this.getU32()[slotIndex] === 0 ? null : packed;
+    return this.views().u32[slotIndex] === 0 ? null : packed;
   }
 
   takeUtf8String(at: number): string {
-    const { pointer, length, capacity, alignment } = this.returnedBuffer(at);
+    const { views, pointer, length, capacity, alignment } = this.returnedBuffer(at);
     if (pointer === 0 || length === 0) {
       this.freeReturned(pointer, capacity, alignment);
       return "";
     }
     try {
-      return this._decoder.decode(new Uint8Array(this._memory.buffer, pointer, length));
+      return this._decoder.decode(new Uint8Array(views.buffer, pointer, length));
     } finally {
       this.freeReturned(pointer, capacity, alignment);
     }
@@ -1388,13 +1266,13 @@ export class BoltFFIModule {
    * side a shift of the whole payload, which is why this shape exists.
    */
   takeBytes(at: number): Uint8Array {
-    const { pointer, length, capacity, alignment } = this.returnedBuffer(at);
+    const { views, pointer, length, capacity, alignment } = this.returnedBuffer(at);
     if (pointer === 0 || length === 0) {
       this.freeReturned(pointer, capacity, alignment);
       return new Uint8Array(0);
     }
     try {
-      const bytes = this.getBytes();
+      const bytes = views.bytes;
       if (pointer + length > bytes.length) {
         throw new Error("Invalid returned bytes length");
       }
@@ -1406,13 +1284,13 @@ export class BoltFFIModule {
   }
 
   takeWireString(at: number): string {
-    const { pointer, length, capacity, alignment } = this.returnedBuffer(at);
+    const { views, pointer, length, capacity, alignment } = this.returnedBuffer(at);
     try {
       if (pointer === 0 || length < 4) {
         throw new Error("Invalid returned wire string");
       }
-      const bytes = this.getBytes();
-      const payloadLength = this.getView().getUint32(pointer, true);
+      const bytes = views.bytes;
+      const payloadLength = views.data.getUint32(pointer, true);
       if (payloadLength !== length - 4 || pointer + length > bytes.length) {
         throw new Error("Invalid returned wire string length");
       }
@@ -1424,13 +1302,13 @@ export class BoltFFIModule {
   }
 
   takeWireBytes(at: number): Uint8Array {
-    const { pointer, length, capacity, alignment } = this.returnedBuffer(at);
+    const { views, pointer, length, capacity, alignment } = this.returnedBuffer(at);
     try {
       if (pointer === 0 || length < 4) {
         throw new Error("Invalid returned wire bytes");
       }
-      const bytes = this.getBytes();
-      const payloadLength = this.getView().getUint32(pointer, true);
+      const bytes = views.bytes;
+      const payloadLength = views.data.getUint32(pointer, true);
       if (payloadLength !== length - 4 || pointer + length > bytes.length) {
         throw new Error("Invalid returned wire bytes length");
       }
@@ -1459,9 +1337,9 @@ export class BoltFFIModule {
    * the payload is freed when `read` returns, not when the promise settles.
    */
   readBuffer<T>(at: number, read: (reader: WireReader) => T): T {
-    const { pointer, length, capacity, alignment } = this.returnedBuffer(at);
+    const { views, pointer, length, capacity, alignment } = this.returnedBuffer(at);
     const empty = pointer === 0 || length === 0;
-    const buffer = empty ? EMPTY_BUFFER : this.memoryBuffer();
+    const buffer = empty ? EMPTY_BUFFER : views.buffer;
     const start = empty ? 0 : pointer;
     const size = empty ? 0 : length;
 
@@ -1488,104 +1366,104 @@ export class BoltFFIModule {
   }
 
   takeBuffer(at: number): WireReader {
-    const { pointer, length, capacity, alignment } = this.returnedBuffer(at);
+    const { views, pointer, length, capacity, alignment } = this.returnedBuffer(at);
     if (pointer === 0 || length === 0) {
       this.freeReturned(pointer, capacity, alignment);
       return new WireReader(new ArrayBuffer(0), 0);
     }
-    const copy = new Uint8Array(this._memory.buffer, pointer, length).slice();
+    const copy = new Uint8Array(views.buffer, pointer, length).slice();
     this.freeReturned(pointer, capacity, alignment);
     return new WireReader(copy.buffer, 0);
   }
 
   /** Reads the batch of stream items returned at `at`; an empty buffer is an empty batch. */
   takeBatch<T>(at: number, read: (reader: WireReader) => T[]): T[] {
-    const empty = this.getU32()[(at >>> 2) + 1] === 0;
+    const empty = this.views().u32[(at >>> 2) + 1] === 0;
     const reader = this.takeBuffer(at);
     return empty ? [] : read(reader);
   }
 
   takeU8Array(at: number): Uint8Array {
-    const { pointer, length, capacity, alignment } = this.returnedBuffer(at);
-    const result = this.getBytes().slice(pointer, pointer + length);
+    const { views, pointer, length, capacity, alignment } = this.returnedBuffer(at);
+    const result = views.bytes.slice(pointer, pointer + length);
     this.freeReturned(pointer, capacity, alignment);
     return result;
   }
 
   takeI8Array(at: number): Int8Array {
-    const { pointer, length, capacity, alignment } = this.returnedBuffer(at);
-    const result = this.getI8().slice(pointer, pointer + length);
+    const { views, pointer, length, capacity, alignment } = this.returnedBuffer(at);
+    const result = views.i8.slice(pointer, pointer + length);
     this.freeReturned(pointer, capacity, alignment);
     return result;
   }
 
   takeI16Array(at: number): Int16Array {
-    const { pointer, length, capacity, alignment } = this.returnedBuffer(at);
+    const { views, pointer, length, capacity, alignment } = this.returnedBuffer(at);
     const start = pointer >>> 1;
-    const result = this.getI16().slice(start, start + (length >>> 1));
+    const result = views.i16.slice(start, start + (length >>> 1));
     this.freeReturned(pointer, capacity, alignment);
     return result;
   }
 
   takeU16Array(at: number): Uint16Array {
-    const { pointer, length, capacity, alignment } = this.returnedBuffer(at);
+    const { views, pointer, length, capacity, alignment } = this.returnedBuffer(at);
     const start = pointer >>> 1;
-    const result = this.getU16().slice(start, start + (length >>> 1));
+    const result = views.u16.slice(start, start + (length >>> 1));
     this.freeReturned(pointer, capacity, alignment);
     return result;
   }
 
   takeI32Array(at: number): Int32Array {
-    const { pointer, length, capacity, alignment } = this.returnedBuffer(at);
+    const { views, pointer, length, capacity, alignment } = this.returnedBuffer(at);
     const start = pointer >>> 2;
-    const result = this.getI32().slice(start, start + (length >>> 2));
+    const result = views.i32.slice(start, start + (length >>> 2));
     this.freeReturned(pointer, capacity, alignment);
     return result;
   }
 
   takeU32Array(at: number): Uint32Array {
-    const { pointer, length, capacity, alignment } = this.returnedBuffer(at);
+    const { views, pointer, length, capacity, alignment } = this.returnedBuffer(at);
     const start = pointer >>> 2;
-    const result = this.getU32().slice(start, start + (length >>> 2));
+    const result = views.u32.slice(start, start + (length >>> 2));
     this.freeReturned(pointer, capacity, alignment);
     return result;
   }
 
   takeI64Array(at: number): BigInt64Array {
-    const { pointer, length, capacity, alignment } = this.returnedBuffer(at);
+    const { views, pointer, length, capacity, alignment } = this.returnedBuffer(at);
     const start = pointer >>> 3;
-    const result = this.getI64().slice(start, start + (length >>> 3));
+    const result = views.i64.slice(start, start + (length >>> 3));
     this.freeReturned(pointer, capacity, alignment);
     return result;
   }
 
   takeU64Array(at: number): BigUint64Array {
-    const { pointer, length, capacity, alignment } = this.returnedBuffer(at);
+    const { views, pointer, length, capacity, alignment } = this.returnedBuffer(at);
     const start = pointer >>> 3;
-    const result = this.getU64().slice(start, start + (length >>> 3));
+    const result = views.u64.slice(start, start + (length >>> 3));
     this.freeReturned(pointer, capacity, alignment);
     return result;
   }
 
   takeF32Array(at: number): Float32Array {
-    const { pointer, length, capacity, alignment } = this.returnedBuffer(at);
+    const { views, pointer, length, capacity, alignment } = this.returnedBuffer(at);
     const start = pointer >>> 2;
-    const result = this.getF32().slice(start, start + (length >>> 2));
+    const result = views.f32.slice(start, start + (length >>> 2));
     this.freeReturned(pointer, capacity, alignment);
     return result;
   }
 
   takeF64Array(at: number): Float64Array {
-    const { pointer, length, capacity, alignment } = this.returnedBuffer(at);
+    const { views, pointer, length, capacity, alignment } = this.returnedBuffer(at);
     const start = pointer >>> 3;
-    const result = this.getF64().slice(start, start + (length >>> 3));
+    const result = views.f64.slice(start, start + (length >>> 3));
     this.freeReturned(pointer, capacity, alignment);
     return result;
   }
 
   takeBoolArray(at: number): boolean[] {
-    const { pointer, length, capacity, alignment } = this.returnedBuffer(at);
-    const result = toBoolArray(this.getBytes().subarray(pointer, pointer + length));
+    const { views, pointer, length, capacity, alignment } = this.returnedBuffer(at);
+    const result = toBoolArray(views.bytes.subarray(pointer, pointer + length));
     this.freeReturned(pointer, capacity, alignment);
     return result;
   }

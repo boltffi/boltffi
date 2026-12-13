@@ -25,8 +25,8 @@ export interface FakeModule {
   scribble(pointer: number, length: number): void;
 }
 
-export function createFakeModule(pages = 1): FakeModule {
-  const memory = new WebAssembly.Memory({ initial: pages });
+export function createFakeModule(descriptor: WebAssembly.MemoryDescriptor = { initial: 1 }): FakeModule {
+  const memory = new WebAssembly.Memory(descriptor);
   const freed: FakeModule["freed"] = [];
   let bump = 64; // leave the return slot at 0 alone
 
