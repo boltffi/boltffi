@@ -98,9 +98,9 @@ The bindings use a callback handshake: entry creates the handle, poll registers/
 
 When bindings call `poll`, they pass a continuation callback plus callback data. If the future is pending, BoltFFI stores that continuation. When the future wakes (I/O completes, timer fires, etc.), BoltFFI invokes the stored callback with `MaybeReady`; bindings then poll again. A `Ready` callback means polling is finished and the call should finalize.
 
-## Lock-Free Implementation
+## Synchronization
 
-Continuation scheduling uses atomic state tags and compare-and-swap transitions. Future execution state and result storage are still guarded by a mutex.
+Continuation handoff guards the state tag and stored callback pair under a short-lived mutex, releasing the lock before invoking any continuation callback. Future execution state and result storage are also guarded by a mutex.
 
 ## Cancellation
 

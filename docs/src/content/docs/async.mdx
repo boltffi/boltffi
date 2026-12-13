@@ -60,7 +60,7 @@ user = await fetch_user(42)`}
 
 ## How It Works
 
-BoltFFI uses continuation-based polling to bridge Rust futures to target languages. When you call an async function, BoltFFI creates a handle to the future and returns it immediately. The target language's async runtime then polls this handle, passing a continuation callback. When the Rust future makes progress or completes, the callback fires and the target language resumes execution. This approach is lock-free with no busy-waiting, and the target language drives the entire polling lifecycle.
+BoltFFI uses continuation-based polling to bridge Rust futures to target languages. When you call an async function, BoltFFI creates a handle to the future and returns it immediately. The target language's async runtime then polls this handle, passing a continuation callback. When the Rust future makes progress or completes, the callback fires and the target language resumes execution. There is no busy-waiting, and the target language drives the entire polling lifecycle.
 
 See [Async Internals](/docs/async-internals) for the full implementation details including the FFI protocol and sequence diagram.
 

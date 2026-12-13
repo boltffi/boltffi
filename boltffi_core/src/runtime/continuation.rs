@@ -1,7 +1,5 @@
-use std::convert::TryFrom;
 use std::marker::PhantomData;
-use std::ptr;
-use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 pub type ContinuationCallback<Signal> = extern "C" fn(u64, Signal);
 
@@ -18,47 +16,6 @@ pub trait ContinuationSignalPolicy {
     fn cancelled() -> Self::Signal;
 }
 
-/// State machine for a single continuation slot.
-///
-/// `Empty` means no continuation is parked and no wake is buffered.
-/// `Waked` means a wake arrived before a continuation was parked.
-/// `Stored` means one continuation is currently parked.
-/// `Cancelled` is terminal and rejects future stores.
-#[repr(u8)]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum ContinuationSlotState {
-    Empty = 0,
-    Waked = 1,
-    Stored = 2,
-    Cancelled = 3,
-}
-
-impl ContinuationSlotState {
-    const fn as_repr(self) -> u8 {
-        self as u8
-    }
-}
-
-impl From<ContinuationSlotState> for u8 {
-    fn from(state: ContinuationSlotState) -> Self {
-        state.as_repr()
-    }
-}
-
-impl TryFrom<u8> for ContinuationSlotState {
-    type Error = u8;
-
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        match value {
-            0 => Ok(Self::Empty),
-            1 => Ok(Self::Waked),
-            2 => Ok(Self::Stored),
-            3 => Ok(Self::Cancelled),
-            _ => Err(value),
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 struct StoredContinuation<Signal: Copy> {
     callback: ContinuationCallback<Signal>,
@@ -66,45 +23,42 @@ struct StoredContinuation<Signal: Copy> {
 }
 
 impl<Signal: Copy> StoredContinuation<Signal> {
-    fn from_raw_parts(callback_ptr: *mut (), callback_data: u64) -> Option<Self> {
-        (!callback_ptr.is_null()).then(|| Self {
-            callback: unsafe {
-                std::mem::transmute::<*mut (), ContinuationCallback<Signal>>(callback_ptr)
-            },
-            callback_data,
-        })
-    }
-
-    fn into_raw_parts(self) -> (*mut (), u64) {
-        (self.callback as *mut (), self.callback_data)
-    }
-
     fn invoke(self, signal: Signal) {
         (self.callback)(self.callback_data, signal);
     }
 }
 
-/// Lock-free handoff between one parked continuation and one buffered wake.
+/// State machine for a single continuation slot.
 ///
-/// The scheduler owns the atomic state machine and callback storage.
+/// `Empty` means no continuation is parked and no wake is buffered.
+/// `Waked` means a wake arrived before a continuation was parked.
+/// `Stored` means one continuation is currently parked.
+/// `Cancelled` is terminal and rejects future stores.
+enum ContinuationSlot<Signal: Copy> {
+    Empty,
+    Waked,
+    Stored(StoredContinuation<Signal>),
+    Cancelled,
+}
+
+/// Synchronized handoff between one parked continuation and one buffered wake.
+///
+/// The scheduler guards state transitions and callback storage together under a
+/// short-lived mutex, releasing the lock before invoking any continuation callback.
 /// Consumers supply a policy that maps scheduler events onto their own signal type.
 ///
 /// The key guarantee is that a wake is not lost if it arrives before a continuation
 /// is stored. In that case the state moves to `Waked`, and the next store receives
 /// the wake signal immediately.
 pub struct ContinuationScheduler<Policy: ContinuationSignalPolicy> {
-    state: AtomicU8,
-    callback_ptr: AtomicPtr<()>,
-    callback_data: AtomicU64,
+    slot: Mutex<ContinuationSlot<Policy::Signal>>,
     policy: PhantomData<Policy>,
 }
 
 impl<Policy: ContinuationSignalPolicy> ContinuationScheduler<Policy> {
     pub fn new() -> Self {
         Self {
-            state: AtomicU8::new(ContinuationSlotState::Empty.into()),
-            callback_ptr: AtomicPtr::new(ptr::null_mut()),
-            callback_data: AtomicU64::new(0),
+            slot: Mutex::new(ContinuationSlot::Empty),
             policy: PhantomData,
         }
     }
@@ -119,64 +73,55 @@ impl<Policy: ContinuationSignalPolicy> ContinuationScheduler<Policy> {
         callback: ContinuationCallback<Policy::Signal>,
         callback_data: u64,
     ) {
-        let stored_continuation = StoredContinuation {
+        let next = StoredContinuation {
             callback,
             callback_data,
         };
 
-        loop {
-            match self.current_state() {
-                ContinuationSlotState::Empty => {
-                    self.write_continuation(stored_continuation);
-                    if self
-                        .try_transition(ContinuationSlotState::Empty, ContinuationSlotState::Stored)
-                    {
-                        return;
-                    }
+        let pending_invocation = {
+            let mut slot = self.lock_slot();
+            match *slot {
+                ContinuationSlot::Empty => {
+                    *slot = ContinuationSlot::Stored(next);
+                    None
                 }
-                ContinuationSlotState::Waked => {
-                    if self
-                        .try_transition(ContinuationSlotState::Waked, ContinuationSlotState::Empty)
-                    {
-                        stored_continuation.invoke(Policy::wake());
-                        return;
-                    }
+                ContinuationSlot::Waked => {
+                    *slot = ContinuationSlot::Empty;
+                    Some((next, Policy::wake()))
                 }
-                ContinuationSlotState::Stored => {
-                    self.invoke_stored(Policy::displaced());
-                    self.write_continuation(stored_continuation);
-                    return;
+                ContinuationSlot::Stored(previous) => {
+                    *slot = ContinuationSlot::Stored(next);
+                    Some((previous, Policy::displaced()))
                 }
-                ContinuationSlotState::Cancelled => {
-                    stored_continuation.invoke(Policy::cancelled());
-                    return;
-                }
+                ContinuationSlot::Cancelled => Some((next, Policy::cancelled())),
             }
+        };
+
+        if let Some((continuation, signal)) = pending_invocation {
+            continuation.invoke(signal);
         }
     }
 
     /// Delivers the wake signal to the parked continuation, or buffers one wake if no
     /// continuation is currently stored.
     pub fn wake(&self) {
-        loop {
-            match self.current_state() {
-                ContinuationSlotState::Stored => {
-                    if self
-                        .try_transition(ContinuationSlotState::Stored, ContinuationSlotState::Empty)
-                    {
-                        self.invoke_stored(Policy::wake());
-                        return;
-                    }
+        let pending_invocation = {
+            let mut slot = self.lock_slot();
+            match *slot {
+                ContinuationSlot::Stored(stored) => {
+                    *slot = ContinuationSlot::Empty;
+                    Some((stored, Policy::wake()))
                 }
-                ContinuationSlotState::Empty => {
-                    if self
-                        .try_transition(ContinuationSlotState::Empty, ContinuationSlotState::Waked)
-                    {
-                        return;
-                    }
+                ContinuationSlot::Empty => {
+                    *slot = ContinuationSlot::Waked;
+                    None
                 }
-                ContinuationSlotState::Waked | ContinuationSlotState::Cancelled => return,
+                ContinuationSlot::Waked | ContinuationSlot::Cancelled => None,
             }
+        };
+
+        if let Some((continuation, signal)) = pending_invocation {
+            continuation.invoke(signal);
         }
     }
 
@@ -185,59 +130,32 @@ impl<Policy: ContinuationSignalPolicy> ContinuationScheduler<Policy> {
     /// If a continuation is parked, it is invoked once with the policy's cancelled
     /// signal. Future stores observe cancellation immediately.
     pub fn cancel(&self) {
-        loop {
-            let current_state = self.current_state();
-            match current_state {
-                ContinuationSlotState::Stored => {
-                    if self.try_transition(
-                        ContinuationSlotState::Stored,
-                        ContinuationSlotState::Cancelled,
-                    ) {
-                        self.invoke_stored(Policy::cancelled());
-                        return;
-                    }
+        let pending_invocation = {
+            let mut slot = self.lock_slot();
+            match *slot {
+                ContinuationSlot::Stored(stored) => {
+                    *slot = ContinuationSlot::Cancelled;
+                    Some((stored, Policy::cancelled()))
                 }
-                ContinuationSlotState::Empty | ContinuationSlotState::Waked => {
-                    if self.try_transition(current_state, ContinuationSlotState::Cancelled) {
-                        return;
-                    }
+                ContinuationSlot::Empty | ContinuationSlot::Waked => {
+                    *slot = ContinuationSlot::Cancelled;
+                    None
                 }
-                ContinuationSlotState::Cancelled => return,
+                ContinuationSlot::Cancelled => None,
             }
+        };
+
+        if let Some((continuation, signal)) = pending_invocation {
+            continuation.invoke(signal);
         }
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.current_state() == ContinuationSlotState::Cancelled
+        matches!(*self.lock_slot(), ContinuationSlot::Cancelled)
     }
 
-    fn current_state(&self) -> ContinuationSlotState {
-        ContinuationSlotState::try_from(self.state.load(Ordering::Acquire))
-            .unwrap_or(ContinuationSlotState::Empty)
-    }
-
-    fn try_transition(&self, from: ContinuationSlotState, to: ContinuationSlotState) -> bool {
-        self.state
-            .compare_exchange(from.into(), to.into(), Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-    }
-
-    fn write_continuation(&self, stored_continuation: StoredContinuation<Policy::Signal>) {
-        let (callback_ptr, callback_data) = stored_continuation.into_raw_parts();
-        self.callback_data.store(callback_data, Ordering::Release);
-        self.callback_ptr.store(callback_ptr, Ordering::Release);
-    }
-
-    fn load_continuation(&self) -> Option<StoredContinuation<Policy::Signal>> {
-        let callback_ptr = self.callback_ptr.load(Ordering::Acquire);
-        let callback_data = self.callback_data.load(Ordering::Acquire);
-        StoredContinuation::from_raw_parts(callback_ptr, callback_data)
-    }
-
-    fn invoke_stored(&self, signal: Policy::Signal) {
-        if let Some(stored_continuation) = self.load_continuation() {
-            stored_continuation.invoke(signal);
-        }
+    fn lock_slot(&self) -> MutexGuard<'_, ContinuationSlot<Policy::Signal>> {
+        self.slot.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -351,5 +269,147 @@ mod tests {
         scheduler.cancel();
 
         assert_eq!(take_invocations(), vec![(11, TestSignal::Cancelled)]);
+    }
+
+    #[test]
+    fn concurrent_store_and_wake_invokes_each_continuation_once_without_tearing() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::thread;
+
+        struct Entry {
+            index: usize,
+            invocations: AtomicUsize,
+            torn_mismatch: AtomicUsize,
+        }
+
+        extern "C" fn even_callback(callback_data: u64, _signal: TestSignal) {
+            let entry = unsafe { &*(callback_data as usize as *const Entry) };
+            if entry.index % 2 != 0 {
+                entry.torn_mismatch.fetch_add(1, Ordering::Relaxed);
+            }
+            entry.invocations.fetch_add(1, Ordering::Relaxed);
+        }
+
+        extern "C" fn odd_callback(callback_data: u64, _signal: TestSignal) {
+            let entry = unsafe { &*(callback_data as usize as *const Entry) };
+            if entry.index % 2 != 1 {
+                entry.torn_mismatch.fetch_add(1, Ordering::Relaxed);
+            }
+            entry.invocations.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let entries_per_storer = if cfg!(miri) { 32 } else { 20_000 };
+        let total_entries = entries_per_storer * 2;
+        let entries: Vec<Entry> = (0..total_entries)
+            .map(|index| Entry {
+                index,
+                invocations: AtomicUsize::new(0),
+                torn_mismatch: AtomicUsize::new(0),
+            })
+            .collect();
+        let scheduler = ContinuationScheduler::<TestSignalPolicy>::new();
+        let start = Barrier::new(3);
+
+        thread::scope(|scope| {
+            let storer_a = scope.spawn(|| {
+                start.wait();
+                for entry in &entries[..entries_per_storer] {
+                    let callback = if entry.index % 2 == 0 {
+                        even_callback
+                    } else {
+                        odd_callback
+                    };
+                    scheduler.store_continuation(callback, entry as *const Entry as usize as u64);
+                }
+            });
+            let storer_b = scope.spawn(|| {
+                start.wait();
+                for entry in &entries[entries_per_storer..] {
+                    let callback = if entry.index % 2 == 0 {
+                        even_callback
+                    } else {
+                        odd_callback
+                    };
+                    scheduler.store_continuation(callback, entry as *const Entry as usize as u64);
+                }
+            });
+            let waker = scope.spawn(|| {
+                start.wait();
+                for _ in 0..total_entries {
+                    scheduler.wake();
+                }
+            });
+
+            storer_a.join().expect("storer_a panicked");
+            storer_b.join().expect("storer_b panicked");
+            waker.join().expect("waker panicked");
+        });
+
+        scheduler.cancel();
+
+        let torn = entries
+            .iter()
+            .filter(|entry| entry.torn_mismatch.load(Ordering::Relaxed) > 0)
+            .count();
+        let missed = entries
+            .iter()
+            .filter(|entry| entry.invocations.load(Ordering::Relaxed) == 0)
+            .count();
+        let duplicated = entries
+            .iter()
+            .filter(|entry| entry.invocations.load(Ordering::Relaxed) > 1)
+            .count();
+
+        assert_eq!(
+            (torn, missed, duplicated),
+            (0, 0, 0),
+            "every continuation must be invoked exactly once with its paired callback"
+        );
+    }
+
+    #[test]
+    fn reentrant_callback_can_store_and_cancel_without_deadlock() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ReentrantContext {
+            scheduler: ContinuationScheduler<TestSignalPolicy>,
+            signals: Mutex<Vec<TestSignal>>,
+            second_invocations: AtomicUsize,
+        }
+
+        extern "C" fn second_callback(callback_data: u64, signal: TestSignal) {
+            let context = unsafe { &*(callback_data as usize as *const ReentrantContext) };
+            context.signals.lock().unwrap().push(signal);
+            context.second_invocations.fetch_add(1, Ordering::Relaxed);
+        }
+
+        extern "C" fn first_callback(callback_data: u64, signal: TestSignal) {
+            let context = unsafe { &*(callback_data as usize as *const ReentrantContext) };
+            context.signals.lock().unwrap().push(signal);
+            context
+                .scheduler
+                .store_continuation(second_callback, callback_data);
+            context.scheduler.cancel();
+        }
+
+        let context = ReentrantContext {
+            scheduler: ContinuationScheduler::new(),
+            signals: Mutex::new(Vec::new()),
+            second_invocations: AtomicUsize::new(0),
+        };
+        let callback_data = &context as *const ReentrantContext as usize as u64;
+
+        context
+            .scheduler
+            .store_continuation(first_callback, callback_data);
+        context.scheduler.wake();
+
+        assert_eq!(
+            *context.signals.lock().unwrap(),
+            vec![TestSignal::Ready, TestSignal::Cancelled]
+        );
+        assert_eq!(context.second_invocations.load(Ordering::Relaxed), 1);
+        assert!(context.scheduler.is_cancelled());
     }
 }
