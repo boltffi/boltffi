@@ -47,6 +47,11 @@ unsafe impl<Element: Copy + Send + 'static> Crossing for DirectVec<Element> {
     type IntoRustReturn = FfiBuf;
 
     unsafe fn receive_param(param: FfiSpan<Element>) -> Result<Vec<Element>, Rejected> {
+        // Keeping the empty case outside the copy lets LLVM elide the allocation
+        // when an exported function only reads the vector's length.
+        if param.len == 0 {
+            return Ok(Vec::new());
+        }
         unsafe { param.lent() }.map(<[Element]>::to_vec)
     }
 
@@ -147,6 +152,19 @@ mod tests {
         let received = unsafe { <DirectVec<f64> as Crossing>::receive_param(param) };
 
         assert_eq!(received.unwrap(), readings);
+    }
+
+    #[test]
+    fn an_owned_vector_checks_null_against_the_element_count() {
+        let empty = FfiSpan::<u32>::empty();
+        let received = unsafe { DirectVec::receive_param(empty) }.unwrap();
+        assert!(received.is_empty());
+
+        let missing = FfiSpan { len: 1, ..empty };
+        assert!(matches!(
+            unsafe { DirectVec::receive_param(missing) },
+            Err(Rejected::NullPointer)
+        ));
     }
 
     #[test]
