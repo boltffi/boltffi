@@ -12,6 +12,12 @@ categories = ["development-tools::ffi", "development-tools::procedural-macro-hel
 [lib]
 proc-macro = true
 
+[features]
+duration = []
+system-time = []
+url = []
+uuid = []
+
 [dependencies]
 syn = { workspace = true, features = ["printing", "visit-mut"] }
 quote.workspace = true

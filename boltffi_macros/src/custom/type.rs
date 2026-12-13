@@ -65,6 +65,16 @@ impl Parse for CustomTypeSpec {
         let try_from_ffi = try_from_ffi
             .ok_or_else(|| input.error("custom_type!: missing `try_from_ffi = ...`"))?;
 
+        if crosses_already(&remote) {
+            return Err(syn::Error::new_spanned(
+                &remote,
+                format!(
+                    "custom_type!: `{}` already crosses on its own, so it cannot also be a custom type; wrap it in a newtype and declare the newtype instead",
+                    quote!(#remote).to_string().replace(' ', "")
+                ),
+            ));
+        }
+
         Ok(Self {
             name,
             remote,
@@ -73,6 +83,19 @@ impl Parse for CustomTypeSpec {
             into_ffi,
             try_from_ffi,
         })
+    }
+}
+
+fn crosses_already(remote: &syn::Type) -> bool {
+    match boltffi_scan::known_type(remote) {
+        Some(boltffi_scan::KnownType::Always) => true,
+        Some(boltffi_scan::KnownType::Builtin(builtin)) => match builtin {
+            boltffi_ast::BuiltinType::Duration => cfg!(feature = "duration"),
+            boltffi_ast::BuiltinType::SystemTime => cfg!(feature = "system-time"),
+            boltffi_ast::BuiltinType::Uuid => cfg!(feature = "uuid"),
+            boltffi_ast::BuiltinType::Url => cfg!(feature = "url"),
+        },
+        None => false,
     }
 }
 

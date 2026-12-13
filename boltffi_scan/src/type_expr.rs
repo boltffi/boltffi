@@ -468,6 +468,37 @@ impl<'a> Scanner<'a> {
 /// canonical qualified forms `std::primitive::i64` / `core::primitive::i64`.
 /// Any other qualified path may name a user type that shares the leaf
 /// spelling, so it does not resolve.
+/// What BoltFFI already crosses a type as without a declaration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KnownType {
+    /// A primitive, `String`, a tuple, or a standard container, which cross
+    /// in every build.
+    Always,
+    /// A builtin that crosses only while its feature is enabled.
+    Builtin(BuiltinType),
+}
+
+/// What BoltFFI already crosses `ty` as, or `None` for a type it only
+/// learns from a declaration such as `#[data]` or `custom_type!`.
+pub fn known_type(ty: &syn::Type) -> Option<KnownType> {
+    let path = match unwrapped(ty) {
+        syn::Type::Tuple(_) => return Some(KnownType::Always),
+        syn::Type::Path(type_path) if type_path.qself.is_none() => &type_path.path,
+        _ => return None,
+    };
+    if primitive_path(path).is_some() {
+        return Some(KnownType::Always);
+    }
+    let standard = StandardType::from_leaf(&path.segments.last()?.ident.to_string())?;
+    if !standard.accepts_path(&path_without_arguments(path)) {
+        return None;
+    }
+    Some(match standard {
+        StandardType::Builtin(builtin) => KnownType::Builtin(builtin),
+        _ => KnownType::Always,
+    })
+}
+
 pub fn primitive_path(path: &syn::Path) -> Option<Primitive> {
     if path
         .segments
