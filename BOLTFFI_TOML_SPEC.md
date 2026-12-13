@@ -671,23 +671,13 @@ generation, so a failed copy leaves the earlier gem sources as they are.
 The install build names the host target with `--target`. A `build.target` or
 a `CARGO_BUILD_TARGET` on the install machine then has no effect on the gem.
 
-An export can name a type through a Rust `type` alias or a remote path. The
-macro expands such an export from the BoltFFI record store. The install build
-runs in a new folder with a new build directory, which holds no store. So
-`pack ruby` writes a portable store into the crate copy as
-`boltffi-records.json`, and `extconf.rb` names that file in the
-`BOLTFFI_RECORD_STORE` variable for the build. The portable store lists only the
-crates inside the crate folder, as relative paths, so it names no folder of the
-pack machine.
-
-One limit applies. The store keeps each export type as the pack machine
-resolved it, and the install build checks each type against the store. Some
-aliases resolve to a different type on another target. For example,
-`std::ffi::c_char` is `i8` on macOS arm64 and `u8` on Linux arm64. If the
-install target resolves such a type differently, the install fails with a
-compile error that names the type. Pack the gem on a machine with the same
-type sizes as the install target, or name a fixed-size type such as `i8` in
-the export signature.
+An export can name a type through a Rust `type` alias or a path into another
+crate. During installation, rustc resolves those names when it compiles the
+packaged Rust source. The generated Ruby extension uses the layouts from the
+pack target. For a gem that supports several install targets, use types with
+the same layout on each one. For example, use `i8` for an exported signed
+byte. If an exported layout varies by target, generate and package the gem
+for each target separately.
 
 The file list of the copy comes from `cargo package --list --allow-dirty` for
 the crate and for each path dependency inside the crate folder. The list
