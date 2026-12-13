@@ -392,7 +392,7 @@ mod tests {
 
     #[test]
     fn a_record_of_a_thousand_numbers_lays_out_in_const_evaluation() {
-        const WIDE: [Option<FieldLayout>; 1000] = [F64; 1000];
+        static WIDE: [Option<FieldLayout>; 1000] = [F64; 1000];
         const OFFSETS: [u64; 1000] = {
             let mut offsets = [0; 1000];
             let mut index = 0;
@@ -407,6 +407,6 @@ mod tests {
             None => false,
         };
 
-        assert!(LAID_OUT);
+        const { assert!(LAID_OUT) };
     }
 }

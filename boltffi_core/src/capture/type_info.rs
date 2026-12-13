@@ -303,7 +303,7 @@ mod tests {
 
     #[test]
     fn a_record_of_a_thousand_numbers_describes_every_offset() {
-        const WIDE: [Option<FieldLayout>; 1000] = [Some(FieldLayout::scalar(8)); 1000];
+        static WIDE: [Option<FieldLayout>; 1000] = [Some(FieldLayout::scalar(8)); 1000];
         const DESCRIBED: DescBuf<{ DescBuf::record_capacity("$self::Wide", 1000) }> =
             DescBuf::record_crossing("$self::Wide", MemoryLayout::of(&[], &WIDE));
 
