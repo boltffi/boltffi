@@ -8,7 +8,7 @@ export default defineConfig({
   projects: ["chromium", "firefox", "webkit"].map((browserName) => ({ name: browserName, use: { browserName } })),
   webServer: [
     {
-      command: "python3 -m http.server 4175 --bind 127.0.0.1 --directory ../../..",
+      command: "vite preview ../../.. --outDir . --host 127.0.0.1 --port 4175 --strictPort",
       url: "http://127.0.0.1:4175/examples/platforms/wasm/browser/raw.html",
     },
     {
