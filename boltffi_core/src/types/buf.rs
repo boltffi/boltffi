@@ -21,10 +21,38 @@ impl FfiBuf {
         }
     }
 
+    /// Converts a `Vec<T>` into an FFI-owned buffer without copying its bytes.
+    ///
+    /// Because [`FfiBuf`] frees only the raw backing allocation on drop and does
+    /// not run element destructors, `T` must not require `Drop` and must not be
+    /// zero-sized.
+    ///
+    /// ```compile_fail
+    /// use boltffi_core::FfiBuf;
+    /// let _ = FfiBuf::from_vec(vec![String::from("leak")]);
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use boltffi_core::FfiBuf;
+    /// let _ = FfiBuf::from_vec(vec![(), ()]);
+    /// ```
     pub fn from_vec<T: Send + 'static>(vec: Vec<T>) -> Self {
+        const {
+            assert!(
+                !mem::needs_drop::<T>(),
+                "FfiBuf::from_vec requires elements that do not need Drop"
+            );
+            assert!(
+                mem::size_of::<T>() > 0,
+                "FfiBuf::from_vec does not support zero-sized types"
+            );
+        }
         let mut vec = ManuallyDrop::new(vec);
         let len = vec.len() * mem::size_of::<T>();
         let cap = vec.capacity() * mem::size_of::<T>();
+        if cap == 0 {
+            return Self::empty();
+        }
         let align = mem::align_of::<T>();
         let ptr = vec.as_mut_ptr() as *mut u8;
         Self {
@@ -46,6 +74,8 @@ impl FfiBuf {
     pub fn wire_encode_owned_bytes(value: impl Into<Vec<u8>>) -> Self {
         let mut value = value.into();
         let byte_count = value.len();
+        let wire_len = u32::try_from(byte_count)
+            .expect("wire_encode_owned_bytes payload exceeds u32::MAX bytes");
         value.reserve_exact(core::mem::size_of::<u32>());
         unsafe {
             value.set_len(byte_count + core::mem::size_of::<u32>());
@@ -55,7 +85,7 @@ impl FfiBuf {
                 byte_count,
             );
         }
-        value[..core::mem::size_of::<u32>()].copy_from_slice(&(byte_count as u32).to_le_bytes());
+        value[..core::mem::size_of::<u32>()].copy_from_slice(&wire_len.to_le_bytes());
         Self::from_vec(value)
     }
 
@@ -92,10 +122,18 @@ impl FfiBuf {
     }
 
     pub unsafe fn into_vec<T>(self) -> Vec<T> {
-        if self.ptr.is_null() {
+        const {
+            assert!(
+                mem::size_of::<T>() > 0,
+                "FfiBuf::into_vec does not support zero-sized types"
+            );
+        }
+        if self.ptr.is_null() || self.cap == 0 {
             return Vec::new();
         }
         debug_assert_eq!(self.align, mem::align_of::<T>());
+        debug_assert_eq!(self.len % mem::size_of::<T>(), 0);
+        debug_assert_eq!(self.cap % mem::size_of::<T>(), 0);
         let elem_len = self.len / mem::size_of::<T>();
         let elem_cap = self.cap / mem::size_of::<T>();
         let ptr = self.ptr as *mut T;
@@ -297,6 +335,27 @@ mod tests {
         let decoded = boltffi_buf_into_string(encoded);
 
         assert_eq!(decoded.as_str(), Some("not NUL-terminated"));
+    }
+
+    #[test]
+    fn buf_from_empty_zero_capacity_vec_normalizes_to_null_empty() {
+        let buf = FfiBuf::from_vec(Vec::<i32>::new());
+        assert!(buf.is_empty());
+        assert_eq!(buf.cap(), 0);
+        assert!(buf.as_ptr().is_null());
+        let recovered: Vec<u8> = unsafe { buf.into_vec() };
+        assert!(recovered.is_empty());
+    }
+
+    #[test]
+    fn buf_from_empty_reserved_vec_preserves_allocation_and_roundtrips() {
+        let buf = FfiBuf::from_vec(Vec::<i32>::with_capacity(4));
+        assert!(buf.is_empty());
+        assert!(buf.cap() >= 16);
+        assert!(!buf.as_ptr().is_null());
+        let recovered: Vec<i32> = unsafe { buf.into_vec() };
+        assert!(recovered.is_empty());
+        assert!(recovered.capacity() >= 4);
     }
 
     #[test]
