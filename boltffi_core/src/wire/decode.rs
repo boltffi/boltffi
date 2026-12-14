@@ -1157,6 +1157,24 @@ mod tests {
         }
 
         #[test]
+        fn blittable_zero_sized_slice_roundtrips() {
+            #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+            struct Marker;
+
+            unsafe impl crate::wire::Blittable for Marker {}
+
+            let input = [Marker, Marker];
+            let mut buf = [0u8; 4];
+            let written = crate::wire::Blittable::encode_slice(&input, &mut buf);
+            assert_eq!(written, 4);
+            assert_eq!(buf, 2u32.to_le_bytes());
+
+            let decoded = <Marker as crate::wire::Blittable>::decode_slice(&buf)
+                .expect("zero-sized blittable slice should decode");
+            assert_eq!(decoded, vec![Marker, Marker]);
+        }
+
+        #[test]
         #[should_panic(expected = "buffer too small for Blittable::encode_value")]
         fn blittable_encode_value_panics_on_short_buffer() {
             let mut buf = [0u8; 2];

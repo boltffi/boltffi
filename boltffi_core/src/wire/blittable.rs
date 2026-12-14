@@ -46,9 +46,6 @@ pub unsafe trait Blittable: Copy + Sized {
         }
 
         let element_size = std::mem::size_of::<Self>();
-        if element_size == 0 {
-            return None;
-        }
         let byte_count = count.checked_mul(element_size)?;
         let required_len = VEC_COUNT_SIZE.checked_add(byte_count)?;
         if buf.len() < required_len {
