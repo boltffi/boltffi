@@ -5,7 +5,7 @@ pub const WASM_ABI_VERSION: u32 = 3;
 
 #[cfg(any(test, target_arch = "wasm32"))]
 use std::alloc::{Layout, alloc, dealloc};
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(test, target_arch = "wasm32"))]
 use std::mem;
 #[cfg(any(test, target_arch = "wasm32"))]
 use std::ptr;
@@ -145,6 +145,67 @@ pub fn write_option_f64_presence(present: bool) {
     unsafe { core::ptr::write_volatile(&raw mut RETURN_SLOT[0], u32::from(present)) }
 }
 
+#[cfg(any(test, target_arch = "wasm32"))]
+struct WasmAllocGuard {
+    pointer: *mut u8,
+    capacity: usize,
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+impl Drop for WasmAllocGuard {
+    fn drop(&mut self) {
+        boltffi_wasm_free_impl(self.pointer, self.capacity);
+    }
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+unsafe fn take_return_slot_vec_from_parts<T>(
+    pointer: *mut u8,
+    length: usize,
+    capacity: usize,
+    alignment: usize,
+) -> Vec<T> {
+    // The JS host allocates callback return-slot buffers via `boltffi_wasm_alloc`
+    // (8-byte alignment, byte capacity not necessarily a multiple of `size_of::<T>()`),
+    // so always release the raw buffer through `boltffi_wasm_free_impl` instead of
+    // handing it to `Vec::from_raw_parts` with `Layout::array::<T>(...)`.
+    let _guard = WasmAllocGuard { pointer, capacity };
+    if pointer.is_null() || length == 0 {
+        return Vec::new();
+    }
+    let elem_size = mem::size_of::<T>();
+    assert!(
+        elem_size > 0,
+        "take_return_slot_vec does not support zero-sized types"
+    );
+    assert!(
+        length <= capacity,
+        "return slot byte length ({length}) exceeds capacity ({capacity})"
+    );
+    assert_eq!(
+        length % elem_size,
+        0,
+        "return slot byte length ({length}) is not a multiple of element size ({elem_size})"
+    );
+    assert_eq!(
+        alignment,
+        mem::align_of::<T>(),
+        "return slot alignment ({alignment}) does not match element alignment ({})",
+        mem::align_of::<T>()
+    );
+    let count = length / elem_size;
+    let mut result = Vec::<T>::with_capacity(count);
+    unsafe {
+        ptr::copy_nonoverlapping(
+            pointer as *const u8,
+            result.as_mut_ptr().cast::<u8>(),
+            length,
+        );
+        result.set_len(count);
+    }
+    result
+}
+
 #[cfg(target_arch = "wasm32")]
 pub unsafe fn take_return_slot_vec<T>() -> Vec<T> {
     let pointer = unsafe { core::ptr::read_volatile(&raw const RETURN_SLOT[0]) };
@@ -152,17 +213,12 @@ pub unsafe fn take_return_slot_vec<T>() -> Vec<T> {
     let capacity = unsafe { core::ptr::read_volatile(&raw const RETURN_SLOT[2]) };
     let alignment = unsafe { core::ptr::read_volatile(&raw const RETURN_SLOT[3]) };
     write_return_slot(0, 0, 0, 0);
-    if pointer == 0 || length == 0 {
-        return Vec::new();
-    }
-    debug_assert_eq!(alignment as usize, mem::align_of::<T>());
-    debug_assert_eq!((length as usize) % mem::size_of::<T>(), 0);
-    debug_assert_eq!((capacity as usize) % mem::size_of::<T>(), 0);
     unsafe {
-        Vec::from_raw_parts(
-            pointer as *mut T,
-            length as usize / mem::size_of::<T>(),
-            capacity as usize / mem::size_of::<T>(),
+        take_return_slot_vec_from_parts::<T>(
+            pointer as *mut u8,
+            length as usize,
+            capacity as usize,
+            alignment as usize,
         )
     }
 }
@@ -241,7 +297,7 @@ mod tests {
     use super::{
         WASM_ABI_VERSION, boltffi_wasm_alloc_impl, boltffi_wasm_alloc_owned_bytes_impl,
         boltffi_wasm_free_buf_impl, boltffi_wasm_free_impl, boltffi_wasm_free_string_return_impl,
-        boltffi_wasm_realloc_impl,
+        boltffi_wasm_realloc_impl, take_return_slot_vec_from_parts,
     };
 
     #[test]
@@ -330,5 +386,96 @@ mod tests {
         assert!(!pointer.is_null());
         unsafe { core::ptr::write_bytes(pointer, 0, len) };
         unsafe { boltffi_wasm_free_string_return_impl(pointer, len) };
+    }
+
+    #[test]
+    fn take_return_slot_vec_round_trips_primitive_and_non_multiple_record_capacity() {
+        #[repr(C)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        struct Point3 {
+            x: i32,
+            y: i32,
+            z: i32,
+        }
+
+        // Mirrors JS `allocWriter(count * 12)` which allocates a 64-byte buffer
+        // with 8-byte alignment even though `size_of::<Point3>() == 12` and
+        // `align_of::<Point3>() == 4`.
+        let expected = [Point3 { x: 1, y: 2, z: 3 }, Point3 { x: -4, y: 5, z: 6 }];
+        let byte_len = std::mem::size_of_val(&expected);
+        let capacity = 64usize;
+        let pointer = boltffi_wasm_alloc_impl(capacity);
+        assert!(!pointer.is_null());
+        unsafe {
+            ptr::copy_nonoverlapping(expected.as_ptr().cast::<u8>(), pointer, byte_len);
+        }
+
+        let actual = unsafe {
+            take_return_slot_vec_from_parts::<Point3>(
+                pointer,
+                byte_len,
+                capacity,
+                std::mem::align_of::<Point3>(),
+            )
+        };
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn take_return_slot_vec_frees_non_null_empty_buffer() {
+        let capacity = 64usize;
+        let pointer = boltffi_wasm_alloc_impl(capacity);
+        assert!(!pointer.is_null());
+
+        let actual = unsafe {
+            take_return_slot_vec_from_parts::<i32>(
+                pointer,
+                0,
+                capacity,
+                std::mem::align_of::<i32>(),
+            )
+        };
+        assert!(actual.is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "not a multiple of element size")]
+    fn take_return_slot_vec_rejects_unaligned_byte_length() {
+        let capacity = 16usize;
+        let pointer = boltffi_wasm_alloc_impl(capacity);
+        assert!(!pointer.is_null());
+        let _ = unsafe {
+            take_return_slot_vec_from_parts::<i32>(
+                pointer,
+                6,
+                capacity,
+                std::mem::align_of::<i32>(),
+            )
+        };
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds capacity")]
+    fn take_return_slot_vec_rejects_length_exceeding_capacity() {
+        let capacity = 8usize;
+        let pointer = boltffi_wasm_alloc_impl(capacity);
+        assert!(!pointer.is_null());
+        let _ = unsafe {
+            take_return_slot_vec_from_parts::<i32>(
+                pointer,
+                12,
+                capacity,
+                std::mem::align_of::<i32>(),
+            )
+        };
+    }
+
+    #[test]
+    #[should_panic(expected = "does not match element alignment")]
+    fn take_return_slot_vec_rejects_mismatched_alignment() {
+        let capacity = 8usize;
+        let pointer = boltffi_wasm_alloc_impl(capacity);
+        assert!(!pointer.is_null());
+        let _ = unsafe { take_return_slot_vec_from_parts::<i32>(pointer, 8, capacity, 1) };
     }
 }
