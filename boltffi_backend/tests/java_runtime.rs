@@ -447,7 +447,24 @@ public final class RuntimeSmoke {
 
         verifyWireArrays();
         verifyWireMaps();
+        verifyWirePoolKeepsReleasedLease();
         System.out.print(42);
+    }
+
+    private static void verifyWirePoolKeepsReleasedLease() {
+        WireWriterPoolState pool = new WireWriterPoolState();
+        WireLease[] small = new WireLease[4];
+        for (int index = 0; index < small.length; index += 1) {
+            small[index] = pool.acquire(8);
+        }
+        for (WireLease lease : small) {
+            lease.close();
+        }
+        WireLease large = pool.acquire(1024);
+        large.close();
+        WireLease reused = pool.acquire(1024);
+        reused.close();
+        verify(reused == large, "wire pool reuses a released lease when full");
     }
 
     private static void verifyWireArrays() {

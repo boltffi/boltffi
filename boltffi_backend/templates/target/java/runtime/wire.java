@@ -452,9 +452,10 @@ final class WireWriterPoolState {
     }
 
     void release(WireLease lease) {
-        if (leases.size() < CACHE_SIZE) {
-            leases.addFirst(lease);
+        if (leases.size() == CACHE_SIZE) {
+            leases.pollLast();
         }
+        leases.addFirst(lease);
     }
 }
 
