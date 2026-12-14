@@ -72,7 +72,7 @@ pub fn run_check(options: CheckOptions) -> Result<bool> {
             && check.tools.xcodebuild
             && (!apple_targets_require_lipo(&options.apple_targets) || check.tools.lipo));
 
-    let all_good = !check.has_missing_targets()
+    let all_good = (options.fix || !check.has_missing_targets())
         && apple_tools_ready
         && (!options.android || check.is_ready_for_android());
 

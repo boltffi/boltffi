@@ -476,9 +476,12 @@ pub(crate) fn execute_command(
             android,
             wasm,
         } => {
-            let explicit_target_selected = apple || android || wasm;
             let config = load_config_if_present(config_paths)?;
-            let check_wasm = if explicit_target_selected { wasm } else { true };
+            let (check_apple, check_android, check_wasm) = if apple || android || wasm {
+                (apple, android, wasm)
+            } else {
+                default_check_platforms(config.as_ref(), cfg!(target_os = "macos"))
+            };
             let wasm_target_triple = if check_wasm {
                 configured_wasm_target_triple_for_diagnostics(config.as_ref())
             } else {
@@ -486,22 +489,17 @@ pub(crate) fn execute_command(
             };
             let options = CheckOptions {
                 fix,
-                apple: if explicit_target_selected {
-                    apple
-                } else {
-                    true
-                },
+                apple: check_apple,
                 apple_targets: configured_apple_targets_for_diagnostics(config.as_ref()),
-                android: if explicit_target_selected {
-                    android
-                } else {
-                    true
-                },
+                android: check_android,
                 android_targets: configured_android_targets_for_diagnostics(config.as_ref()),
                 wasm: check_wasm,
                 wasm_target_triple,
             };
-            run_check(options).map(|_| ())
+            if !run_check(options)? {
+                return Err(CliError::EnvironmentCheckFailed);
+            }
+            Ok(())
         }
 
         Commands::Doctor {
@@ -868,6 +866,14 @@ fn load_config_if_present(config_paths: &ConfigPaths) -> Result<Option<Config>> 
     .map_err(Into::into)
 }
 
+fn default_check_platforms(config: Option<&Config>, host_is_macos: bool) -> (bool, bool, bool) {
+    (
+        host_is_macos && config.is_none_or(Config::is_apple_enabled),
+        config.is_none_or(Config::is_android_enabled),
+        config.is_none_or(Config::is_wasm_enabled),
+    )
+}
+
 fn configured_apple_targets_for_diagnostics(
     config: Option<&Config>,
 ) -> Vec<crate::target::RustTarget> {
@@ -962,8 +968,7 @@ fn run_release(
     let env_ok = run_check(check_options)?;
 
     if !env_ok {
-        println!("Environment check failed. Run 'boltffi check --fix' to install missing targets.");
-        return Ok(());
+        return Err(CliError::EnvironmentCheckFailed);
     }
 
     if release_requires_java_environment_validation(config, platform)
@@ -1236,9 +1241,9 @@ mod tests {
     use super::{
         BuildPlatformArg, Cli, Commands, ConfigPaths, GenerateTargetArg, PackTargetArg,
         configured_android_targets_for_diagnostics, configured_apple_targets_for_diagnostics,
-        configured_wasm_target_triple_for_diagnostics, load_config_if_present,
-        release_pack_commands, release_requires_java_environment_validation, resolve_doctor_config,
-        resolve_init_options,
+        configured_wasm_target_triple_for_diagnostics, default_check_platforms,
+        load_config_if_present, release_pack_commands,
+        release_requires_java_environment_validation, resolve_doctor_config, resolve_init_options,
     };
     use crate::commands::doctor::ConfigSummary;
     use crate::commands::pack::PackCommand;
@@ -2019,6 +2024,36 @@ enabled = true
     }
 
     #[test]
+    fn default_check_skips_apple_off_macos_and_when_disabled() {
+        let apple_disabled = parse_config(
+            r#"
+[package]
+name = "mylib"
+
+[targets.apple]
+enabled = false
+"#,
+        );
+        let defaults = parse_config(
+            r#"
+[package]
+name = "mylib"
+"#,
+        );
+
+        assert_eq!(default_check_platforms(None, true), (true, true, true));
+        assert_eq!(default_check_platforms(None, false), (false, true, true));
+        assert_eq!(
+            default_check_platforms(Some(&defaults), false),
+            (false, true, true)
+        );
+        assert_eq!(
+            default_check_platforms(Some(&apple_disabled), true),
+            (false, true, true)
+        );
+    }
+
+    #[test]
     fn release_all_requires_java_environment_validation_when_enabled() {
         let config = parse_config(
             r#"
@@ -2111,6 +2146,9 @@ pub enum CliError {
 
     #[error("unsupported language: {0}")]
     UnsupportedLanguage(String),
+
+    #[error("environment check failed")]
+    EnvironmentCheckFailed,
 
     #[error("verification error: {0}")]
     VerifyError(String),
