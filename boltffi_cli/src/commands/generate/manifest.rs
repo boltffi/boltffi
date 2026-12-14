@@ -300,12 +300,40 @@ fn write_single_generated_file(path: &Path, contents: &str) -> Result<()> {
         path: parent.to_path_buf(),
         source,
     })?;
-    write_atomic_file(parent, path, contents.as_bytes())
+    write_generated_file_bytes(parent, path, contents.as_bytes())
+}
+
+#[cfg(unix)]
+fn write_generated_file_bytes(parent: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let existing = fs::symlink_metadata(path)
+        .ok()
+        .filter(|metadata| !metadata.file_type().is_symlink() && metadata.is_file());
+
+    if let Some(metadata) = existing
+        && metadata.nlink() == 1
+    {
+        // Replacing a single-linked regular file in place preserves POSIX
+        // ACLs, extended attributes, owner/group, and mode confidentiality
+        // without creating a wider temporary file.
+        return fs::write(path, bytes).map_err(|source| CliError::WriteFailed {
+            path: path.to_path_buf(),
+            source,
+        });
+    }
+
+    write_atomic_file(parent, path, bytes)
+}
+
+#[cfg(not(unix))]
+fn write_generated_file_bytes(parent: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
+    write_atomic_file(parent, path, bytes)
 }
 
 #[cfg(unix)]
 fn write_atomic_file(parent: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::os::unix::fs::{MetadataExt, fchown};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, fchown};
 
     static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -326,18 +354,20 @@ fn write_atomic_file(parent: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
         .ok()
         .filter(|metadata| !metadata.file_type().is_symlink() && metadata.is_file());
 
-    // Create the sibling temporary file via `OpenOptions::create_new` so new
-    // outputs receive normal umask-controlled permissions (unlike `mkstemp`'s
-    // owner-only 0600) while atomic `rename` avoids truncating hard links.
+    // Keep replacement temporaries private (`0600`) until destination metadata
+    // is copied so replacing a restricted file never exposes new contents via
+    // a wider umask; brand-new files inherit the normal process umask.
+    let mut open_options = fs::OpenOptions::new();
+    open_options.write(true).create_new(true);
+    if existing_metadata.is_some() {
+        open_options.mode(0o600);
+    }
+
     let pid = std::process::id();
     let (temp_path, mut file) = loop {
         let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
         let candidate = parent.join(format!(".boltffi-tmp-{pid}-{seq}"));
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
+        match open_options.open(&candidate) {
             Ok(file) => break (candidate, file),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(source) => {
@@ -1596,6 +1626,7 @@ mod tests {
         };
         fs::set_permissions(&existing_path, fs::Permissions::from_mode(0o640))
             .expect("set 0640 mode");
+        let original_ino = fs::metadata(&existing_path).expect("original meta").ino();
 
         write_manifest_managed_output(
             output_with(&[
@@ -1615,6 +1646,11 @@ mod tests {
             replaced_meta.gid(),
             expected_gid,
             "existing file group ownership must be preserved"
+        );
+        assert_eq!(
+            replaced_meta.ino(),
+            original_ino,
+            "single-linked existing file must be updated in place to preserve ACLs and metadata"
         );
 
         let created_mode =
