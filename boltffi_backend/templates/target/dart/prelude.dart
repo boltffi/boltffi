@@ -1252,6 +1252,7 @@ final class _$$BoltStreamCtx {
     final handle = subscribe();
     var active = true;
     var released = false;
+    var pollPending = false;
     late final $$ffi.NativeCallable<
       $$ffi.Void Function($$ffi.Uint64, $$ffi.Int8)
     >
@@ -1264,17 +1265,26 @@ final class _$$BoltStreamCtx {
       freeFn(handle);
     }
 
+    void requestPoll() {
+      pollPending = true;
+      pollFn(handle, 0, streamCallbackCallable.nativeFunction);
+    }
+
     final controller = $$async.StreamController<O>(
       onCancel: () {
         if (!active) return;
         active = false;
         unsubscribeFn(handle);
-        release();
+        if (!pollPending) release();
       },
     );
 
     void streamCallback(int data, int res) {
-      if (!active) return;
+      pollPending = false;
+      if (!active) {
+        release();
+        return;
+      }
       switch (res) {
         case _k$StreamPollResult$Ready:
           var batches = 0;
@@ -1292,7 +1302,7 @@ final class _$$BoltStreamCtx {
             // yielding this turn so other microtasks/timers get a chance.
             $$async.scheduleMicrotask(() => streamCallback(data, res));
           } else {
-            pollFn(handle, 0, streamCallbackCallable.nativeFunction);
+            requestPoll();
           }
         case _k$StreamPollResult$Closed:
           while (onReady(handle, _k$defaultBatchSize, itemSize, controller)) {}
@@ -1305,7 +1315,7 @@ final class _$$BoltStreamCtx {
 
     streamCallbackCallable = $$ffi.NativeCallable.listener(streamCallback);
 
-    pollFn(handle, 0, streamCallbackCallable.nativeFunction);
+    requestPoll();
 
     return controller.stream;
   }

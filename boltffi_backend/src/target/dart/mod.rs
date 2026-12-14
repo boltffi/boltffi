@@ -1328,7 +1328,7 @@ mod tests {
             source.contains("} finally {\n          _f$boltffi_free_buf(_l$buffer);\n        }")
         );
         assert!(source.contains("unsubscribeFn(handle);"));
-        assert!(source.contains("release();"));
+        assert!(source.contains("if (!pollPending) release();"));
         assert!(output.diagnostics().is_empty());
     }
 
