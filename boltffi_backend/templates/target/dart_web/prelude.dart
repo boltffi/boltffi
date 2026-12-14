@@ -149,22 +149,83 @@ final class $$BoltStreamPopBatchHandle<T> {
 Stream<T> _boltffiStream<T>(JSObject Function(JSFunction) start, T Function(JSAny?) decode) {
   late final StreamController<T> controller;
   JSObject? subscription;
+  var cancelled = false;
+  var jsCancelled = false;
+  var paused = false;
+
+  void cancelSubscription() {
+    cancelled = true;
+    if (jsCancelled || subscription == null) return;
+    jsCancelled = true;
+    subscription?.callMethodVarArgs('cancel'.toJS, []);
+  }
+
+  void fail(Object error, StackTrace stack) {
+    final alreadyCancelled = cancelled;
+    cancelled = true;
+    try {
+      cancelSubscription();
+    } finally {
+      if (!controller.isClosed) {
+        if (!alreadyCancelled) {
+          controller.addError(error, stack);
+        }
+        controller.close();
+      }
+    }
+  }
+
   controller = StreamController<T>(
     onListen: () {
       try {
-        subscription = start(((JSAny? item) { controller.add(decode(item)); }).toJS);
-        (subscription!.getProperty('done'.toJS) as JSPromise).toDart.then(
-          (_) { controller.close(); },
-          onError: (Object error, StackTrace stack) { controller.addError(error, stack); controller.close(); },
+        final started = start(((JSAny? item) {
+          if (cancelled || controller.isClosed) return;
+          try {
+            controller.add(decode(item));
+          } catch (error, stack) {
+            fail(error, stack);
+          }
+        }).toJS);
+        subscription = started;
+        (started.getProperty('done'.toJS) as JSPromise).toDart.then(
+          (_) {
+            if (!controller.isClosed) {
+              controller.close();
+            }
+          },
+          onError: (Object error, StackTrace stack) {
+            if (!cancelled && !controller.isClosed) {
+              controller.addError(error, stack);
+            }
+            if (!controller.isClosed) {
+              controller.close();
+            }
+          },
         );
+        if (cancelled) {
+          cancelSubscription();
+        } else if (paused) {
+          started.callMethodVarArgs('pause'.toJS, []);
+        }
       } catch (error, stack) {
-        controller.addError(error, stack);
-        controller.close();
+        fail(error, stack);
       }
     },
-    onPause: () { subscription?.callMethodVarArgs('pause'.toJS, []); },
-    onResume: () { subscription?.callMethodVarArgs('resume'.toJS, []); },
-    onCancel: () { subscription?.callMethodVarArgs('cancel'.toJS, []); },
+    onPause: () {
+      paused = true;
+      if (!cancelled) {
+        subscription?.callMethodVarArgs('pause'.toJS, []);
+      }
+    },
+    onResume: () {
+      paused = false;
+      if (!cancelled) {
+        subscription?.callMethodVarArgs('resume'.toJS, []);
+      }
+    },
+    onCancel: () {
+      cancelSubscription();
+    },
   );
   return controller.stream;
 }
