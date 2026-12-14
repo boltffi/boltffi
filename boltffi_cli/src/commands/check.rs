@@ -27,6 +27,39 @@ impl Default for CheckOptions {
 }
 
 pub fn run_check(options: CheckOptions) -> Result<bool> {
+    run_check_with(
+        options,
+        EnvironmentCheck::run_with_required_triples,
+        install_missing_targets,
+    )
+}
+
+fn run_check_with<CheckFn, InstallFn>(
+    options: CheckOptions,
+    mut run_env_check: CheckFn,
+    mut install_targets: InstallFn,
+) -> Result<bool>
+where
+    CheckFn: FnMut(&[String]) -> EnvironmentCheck,
+    InstallFn: FnMut(&[String]) -> Result<()>,
+{
+    let required_triples = required_triples(&options);
+    let mut check = run_env_check(&required_triples);
+
+    print_environment_status(&check, &options);
+
+    if options.fix && check.has_missing_targets() {
+        println!();
+        println!("Installing missing targets...");
+        install_targets(&check.missing_targets)?;
+        println!("Done!");
+        check = run_env_check(&required_triples);
+    }
+
+    Ok(evaluate_environment_readiness(&check, &options))
+}
+
+fn required_triples(options: &CheckOptions) -> Vec<String> {
     let mut required_triples = Vec::new();
 
     if options.apple {
@@ -56,27 +89,19 @@ pub fn run_check(options: CheckOptions) -> Result<bool> {
         );
     }
 
-    let check = EnvironmentCheck::run_with_required_triples(&required_triples);
+    required_triples
+}
 
-    print_environment_status(&check, &options);
-
-    if options.fix && check.has_missing_targets() {
-        println!();
-        println!("Installing missing targets...");
-        install_missing_targets(&check.missing_targets)?;
-        println!("Done!");
-    }
-
+fn evaluate_environment_readiness(check: &EnvironmentCheck, options: &CheckOptions) -> bool {
     let apple_tools_ready = !options.apple
         || (check.tools.xcode_cli
             && check.tools.xcodebuild
             && (!apple_targets_require_lipo(&options.apple_targets) || check.tools.lipo));
 
-    let all_good = !check.has_missing_targets()
+    check.rust_version.is_some()
+        && !check.has_missing_targets()
         && apple_tools_ready
-        && (!options.android || check.is_ready_for_android());
-
-    Ok(all_good)
+        && (!options.android || check.is_ready_for_android())
 }
 
 pub(crate) fn apple_targets_require_lipo(apple_targets: &[RustTarget]) -> bool {
@@ -208,8 +233,28 @@ fn print_apple_target_group(
 
 #[cfg(test)]
 mod tests {
-    use super::apple_targets_require_lipo;
+    use super::{
+        CheckOptions, apple_targets_require_lipo, evaluate_environment_readiness, run_check_with,
+    };
+    use crate::check::{EnvironmentCheck, ToolsCheck};
     use crate::target::RustTarget;
+
+    fn ready_check(
+        installed_targets: Vec<String>,
+        missing_targets: Vec<String>,
+    ) -> EnvironmentCheck {
+        EnvironmentCheck {
+            rust_version: Some("rustc 1.97.1".to_string()),
+            installed_targets,
+            missing_targets,
+            tools: ToolsCheck {
+                xcode_cli: true,
+                lipo: true,
+                xcodebuild: true,
+                android_ndk: Some("/ndk".to_string()),
+            },
+        }
+    }
 
     #[test]
     fn requires_lipo_for_multi_slice_simulator_targets() {
@@ -234,5 +279,62 @@ mod tests {
             RustTarget::IOS_SIM_ARM64,
             RustTarget::MACOS_ARM64,
         ]));
+    }
+
+    #[test]
+    fn fix_rechecks_environment_after_installing_missing_targets() {
+        let wasm_triple = RustTarget::WASM32_UNKNOWN_UNKNOWN.triple().to_string();
+        let options = CheckOptions {
+            fix: true,
+            apple: false,
+            apple_targets: Vec::new(),
+            android: false,
+            android_targets: Vec::new(),
+            wasm: true,
+            wasm_target_triple: Some(wasm_triple.clone()),
+        };
+
+        let installed = std::cell::Cell::new(false);
+        let mut installed_calls = Vec::new();
+        let check_passed = run_check_with(
+            options,
+            |required| {
+                assert_eq!(required, std::slice::from_ref(&wasm_triple));
+                if installed.get() {
+                    ready_check(vec![wasm_triple.clone()], Vec::new())
+                } else {
+                    ready_check(Vec::new(), vec![wasm_triple.clone()])
+                }
+            },
+            |targets| {
+                installed_calls.extend_from_slice(targets);
+                installed.set(true);
+                Ok(())
+            },
+        )
+        .expect("check with --fix should succeed");
+
+        assert!(check_passed);
+        assert_eq!(installed_calls, vec![wasm_triple]);
+    }
+
+    #[test]
+    fn missing_rustc_fails_environment_readiness() {
+        let mut check = ready_check(
+            vec![RustTarget::WASM32_UNKNOWN_UNKNOWN.triple().to_string()],
+            Vec::new(),
+        );
+        check.rust_version = None;
+        let options = CheckOptions {
+            fix: false,
+            apple: false,
+            apple_targets: Vec::new(),
+            android: false,
+            android_targets: Vec::new(),
+            wasm: true,
+            wasm_target_triple: Some(RustTarget::WASM32_UNKNOWN_UNKNOWN.triple().to_string()),
+        };
+
+        assert!(!evaluate_environment_readiness(&check, &options));
     }
 }

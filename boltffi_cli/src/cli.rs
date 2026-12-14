@@ -501,7 +501,10 @@ pub(crate) fn execute_command(
                 wasm: check_wasm,
                 wasm_target_triple,
             };
-            run_check(options).map(|_| ())
+            if !run_check(options)? {
+                return Err(CliError::EnvironmentCheckFailed);
+            }
+            Ok(())
         }
 
         Commands::Doctor {
@@ -948,22 +951,13 @@ fn run_release(
 ) -> Result<()> {
     reporter.section("🚀", "Running full release pipeline");
 
-    let check_options = CheckOptions {
-        fix: false,
-        apple: config.is_apple_enabled(),
-        apple_targets: config.apple_targets(),
-        android: config.is_android_enabled(),
-        android_targets: config.android_targets(),
-        wasm: config.is_wasm_enabled(),
-        wasm_target_triple: Some(config.wasm_triple().to_string()),
-    };
+    let check_options = release_check_options(config, platform);
 
     println!("[1/4] Checking environment...");
     let env_ok = run_check(check_options)?;
 
     if !env_ok {
-        println!("Environment check failed. Run 'boltffi check --fix' to install missing targets.");
-        return Ok(());
+        return Err(CliError::EnvironmentCheckFailed);
     }
 
     if release_requires_java_environment_validation(config, platform)
@@ -1223,6 +1217,36 @@ fn release_pack_commands(
     commands
 }
 
+fn release_check_options(config: &Config, platform: Option<BuildPlatformArg>) -> CheckOptions {
+    let (apple, android, wasm) = match platform {
+        Some(BuildPlatformArg::Apple) => (config.is_apple_enabled(), false, false),
+        Some(BuildPlatformArg::Android) => (false, config.is_android_enabled(), false),
+        Some(BuildPlatformArg::Wasm) => (false, false, config.is_wasm_enabled()),
+        Some(BuildPlatformArg::Dart) => (
+            false,
+            false,
+            config.is_dart_enabled() && config.is_dart_web_enabled(),
+        ),
+        Some(BuildPlatformArg::All) | None => (
+            config.is_apple_enabled(),
+            config.is_android_enabled(),
+            config.is_wasm_enabled()
+                || (config.is_dart_enabled() && config.is_dart_web_enabled())
+                || config.should_process(Target::DartWeb, false),
+        ),
+    };
+
+    CheckOptions {
+        fix: false,
+        apple,
+        apple_targets: config.apple_targets(),
+        android,
+        android_targets: config.android_targets(),
+        wasm,
+        wasm_target_triple: wasm.then(|| config.wasm_triple().to_string()),
+    }
+}
+
 fn release_requires_java_environment_validation(
     config: &Config,
     platform: Option<BuildPlatformArg>,
@@ -1237,8 +1261,8 @@ mod tests {
         BuildPlatformArg, Cli, Commands, ConfigPaths, GenerateTargetArg, PackTargetArg,
         configured_android_targets_for_diagnostics, configured_apple_targets_for_diagnostics,
         configured_wasm_target_triple_for_diagnostics, load_config_if_present,
-        release_pack_commands, release_requires_java_environment_validation, resolve_doctor_config,
-        resolve_init_options,
+        release_check_options, release_pack_commands, release_requires_java_environment_validation,
+        resolve_doctor_config, resolve_init_options,
     };
     use crate::commands::doctor::ConfigSummary;
     use crate::commands::pack::PackCommand;
@@ -2062,6 +2086,87 @@ enabled = true
             Some(BuildPlatformArg::Wasm)
         ));
     }
+
+    #[test]
+    fn release_check_options_scope_to_requested_platform() {
+        let config = parse_config(
+            r#"
+[package]
+name = "mylib"
+
+[targets.apple]
+enabled = true
+
+[targets.android]
+enabled = true
+
+[targets.wasm]
+enabled = true
+
+[targets.dart]
+enabled = true
+
+[targets.dart_web]
+enabled = false
+"#,
+        );
+
+        let wasm_check = release_check_options(&config, Some(BuildPlatformArg::Wasm));
+        assert!(!wasm_check.apple);
+        assert!(!wasm_check.android);
+        assert!(wasm_check.wasm);
+
+        let android_check = release_check_options(&config, Some(BuildPlatformArg::Android));
+        assert!(!android_check.apple);
+        assert!(android_check.android);
+        assert!(!android_check.wasm);
+
+        let apple_check = release_check_options(&config, Some(BuildPlatformArg::Apple));
+        assert!(apple_check.apple);
+        assert!(!apple_check.android);
+        assert!(!apple_check.wasm);
+
+        let dart_check = release_check_options(&config, Some(BuildPlatformArg::Dart));
+        assert!(!dart_check.apple);
+        assert!(!dart_check.android);
+        assert!(!dart_check.wasm);
+
+        let all_check = release_check_options(&config, None);
+        assert!(all_check.apple);
+        assert!(all_check.android);
+        assert!(all_check.wasm);
+    }
+
+    #[test]
+    fn release_check_options_include_wasm_for_unified_dart_web() {
+        let config = parse_config(
+            r#"
+[package]
+name = "mylib"
+
+[targets.apple]
+enabled = false
+
+[targets.android]
+enabled = false
+
+[targets.wasm]
+enabled = false
+
+[targets.dart]
+enabled = true
+
+[targets.dart_web]
+enabled = true
+"#,
+        );
+
+        let dart_check = release_check_options(&config, Some(BuildPlatformArg::Dart));
+        assert!(!dart_check.apple);
+        assert!(!dart_check.android);
+        assert!(dart_check.wasm);
+        assert!(dart_check.wasm_target_triple.is_some());
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -2074,6 +2179,9 @@ pub enum CliError {
 
     #[error("config file not found: {0}")]
     ConfigNotFound(PathBuf),
+
+    #[error("environment check failed")]
+    EnvironmentCheckFailed,
 
     #[error("command failed: {command}")]
     CommandFailed {

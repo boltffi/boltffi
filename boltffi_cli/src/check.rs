@@ -70,10 +70,12 @@ fn get_rust_version() -> Option<String> {
         .arg("--version")
         .output()
         .ok()
+        .filter(|output| output.status.success())
         .and_then(|output| {
             String::from_utf8(output.stdout)
                 .ok()
                 .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
         })
 }
 
@@ -82,6 +84,7 @@ fn get_installed_targets() -> Vec<String> {
         .args(["target", "list", "--installed"])
         .output()
         .ok()
+        .filter(|output| output.status.success())
         .and_then(|output| {
             String::from_utf8(output.stdout).ok().map(|s| {
                 s.lines()
