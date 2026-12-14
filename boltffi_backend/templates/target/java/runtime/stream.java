@@ -136,7 +136,7 @@ final class BoltFfiStream {
                     handle.release();
                 }
                 if (!result.isDone()) {
-                    result.whenComplete(this::finishPoll);
+                    result.whenComplete(this::finishAsyncPoll);
                     return;
                 }
                 byte pollResult;
@@ -151,6 +151,14 @@ final class BoltFfiStream {
             finalizeIfIdle();
         }
 
+        private void finishAsyncPoll(Byte pollResult, Throwable failure) {
+            try {
+                finishPoll(pollResult, failure);
+            } catch (Throwable uncaught) {
+                reportUncaught(uncaught);
+            }
+        }
+
         private void finishPoll(Byte pollResult, Throwable failure) {
             if (failure != null) {
                 try {
@@ -161,6 +169,16 @@ final class BoltFfiStream {
                 throw BoltFfiStream.failure(failure);
             }
             if (processPoll(pollResult)) drive();
+        }
+
+        private static void reportUncaught(Throwable failure) {
+            Thread thread = Thread.currentThread();
+            Thread.UncaughtExceptionHandler handler = thread.getUncaughtExceptionHandler();
+            if (handler != null) {
+                handler.uncaughtException(thread, failure);
+            } else {
+                failure.printStackTrace();
+            }
         }
 
         private boolean processPoll(byte pollResult) {

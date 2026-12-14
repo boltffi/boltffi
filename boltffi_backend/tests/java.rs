@@ -651,6 +651,7 @@ const STREAM_RUNTIME_PROBE: &str = r#"
         public static void main(String[] arguments) throws Exception {
             callbackDelivery();
             callbackFailure();
+            callbackAsyncFailure();
             callbackCloseDuringPoll();
             batchLifecycle();
             batchCloseDuringWait();
@@ -712,6 +713,46 @@ const STREAM_RUNTIME_PROBE: &str = r#"
             }
             require(unsubscribed.get() == 1, "failure unsubscribe");
             require(freed.get() == 1, "failure free");
+        }
+
+        private static void callbackAsyncFailure() throws Exception {
+            AtomicInteger unsubscribed = new AtomicInteger();
+            AtomicInteger freed = new AtomicInteger();
+            AtomicLong pending = new AtomicLong();
+            java.util.concurrent.atomic.AtomicReference<Throwable> uncaught =
+                new java.util.concurrent.atomic.AtomicReference<>();
+            java.util.concurrent.CountDownLatch reported =
+                new java.util.concurrent.CountDownLatch(1);
+            StreamSubscription<Integer> subscription = BoltFfiStream.callback(
+                13L,
+                16L,
+                (stream, maxCount) -> Arrays.asList(19),
+                (stream, continuation) -> pending.set(continuation),
+                stream -> unsubscribed.incrementAndGet(),
+                stream -> freed.incrementAndGet(),
+                item -> { throw new IllegalStateException("async callback"); }
+            );
+            Thread resumeThread = new Thread(
+                () -> BoltFfiAsync.resume(pending.get(), (byte) 0)
+            );
+            resumeThread.setUncaughtExceptionHandler((thread, error) -> {
+                uncaught.set(error);
+                reported.countDown();
+            });
+            resumeThread.start();
+            resumeThread.join(5000L);
+            require(
+                reported.await(5, java.util.concurrent.TimeUnit.SECONDS),
+                "async callback failure reported"
+            );
+            require(
+                uncaught.get() instanceof IllegalStateException
+                    && "async callback".equals(uncaught.get().getMessage()),
+                "async callback failure value"
+            );
+            require(unsubscribed.get() == 1, "async failure unsubscribe");
+            require(freed.get() == 1, "async failure free");
+            subscription.close();
         }
 
         private static void batchLifecycle() {
