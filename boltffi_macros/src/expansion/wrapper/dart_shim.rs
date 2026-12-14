@@ -225,10 +225,7 @@ fn render_method_shim(prefix: &str, hooks_ident: &Ident, method: &DartShimMethod
                     return;
                 };
                 unsafe { (hooks.#listener_field)(handle, #(#args,)* pending.raw()) };
-                let status = pending.wait();
-                if !matches!(status, ::boltffi::__dart_runtime::CallStatus::Ok) {
-                    ::core::panic!("Dart callback failed on a foreign thread");
-                }
+                let _ = pending.wait();
             }
         }
     } else if listener_has_out {
@@ -280,5 +277,41 @@ fn render_method_shim(prefix: &str, hooks_ident: &Ident, method: &DartShimMethod
                 unsafe { ::core::mem::zeroed() }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use quote::{format_ident, quote};
+
+    use super::{DartShimMethod, render};
+
+    #[test]
+    fn void_method_shim_does_not_panic_across_extern_c() {
+        let method = DartShimMethod {
+            slot: format_ident!("on_event"),
+            fast_field: format_ident!("on_event_fast"),
+            listener_field: format_ident!("on_event_listener"),
+            fast_fn_type: quote! { unsafe extern "C" fn(u64, i32) },
+            listener_fn_type: quote! { unsafe extern "C" fn(u64, i32, *mut ::core::ffi::c_void) },
+            params: vec![quote! { p0: i32 }],
+            args: vec![quote! { p0 }],
+            is_void_return: true,
+            listener_has_out: false,
+            return_type: quote! { () },
+        };
+
+        let rendered = render(
+            "boltffi_register_callback_listener",
+            &format_ident!("Listener"),
+            &[method],
+        )
+        .to_string();
+
+        assert!(rendered.contains("pending . wait ()"));
+        assert!(
+            !rendered.contains("panic !"),
+            "void extern \"C\" Dart callback shim must not panic across FFI: {rendered}"
+        );
     }
 }

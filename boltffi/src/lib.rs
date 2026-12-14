@@ -44,13 +44,13 @@ pub mod __dart_sync_ffi {
     pub use boltffi_dart_runtime::SyncFfiScope;
 
     #[cfg(not(feature = "dart"))]
-    pub struct SyncFfiScope;
+    pub struct SyncFfiScope(core::marker::PhantomData<*const ()>);
 
     #[cfg(not(feature = "dart"))]
     impl SyncFfiScope {
         #[inline(always)]
         pub fn enter() -> Self {
-            Self
+            Self(core::marker::PhantomData)
         }
     }
 }

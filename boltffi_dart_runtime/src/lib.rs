@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::marker::PhantomData;
 use std::sync::{Arc, Condvar, LazyLock, Mutex, Weak};
 
 thread_local! {
@@ -23,7 +24,18 @@ static SYNC_FFI_BY_THREAD: LazyLock<Mutex<HashMap<usize, usize>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Marks the duration of a sync BoltFFI export entered from the Dart isolate.
-pub struct SyncFfiScope;
+///
+/// `!Send` because the scope tracks synchronous FFI nesting depth on the
+/// entering thread.
+///
+/// ```compile_fail
+/// fn assert_send<T: Send>() {}
+/// assert_send::<boltffi_dart_runtime::SyncFfiScope>();
+/// ```
+pub struct SyncFfiScope {
+    key: usize,
+    _not_send: PhantomData<*const ()>,
+}
 
 impl SyncFfiScope {
     #[inline]
@@ -31,18 +43,20 @@ impl SyncFfiScope {
         let key = current_thread_key();
         let mut map = SYNC_FFI_BY_THREAD.lock().unwrap();
         *map.entry(key).or_insert(0) += 1;
-        Self
+        Self {
+            key,
+            _not_send: PhantomData,
+        }
     }
 }
 
 impl Drop for SyncFfiScope {
     fn drop(&mut self) {
-        let key = current_thread_key();
         let mut map = SYNC_FFI_BY_THREAD.lock().unwrap();
-        match map.get_mut(&key) {
+        match map.get_mut(&self.key) {
             Some(depth) if *depth > 1 => *depth -= 1,
             Some(_) => {
-                map.remove(&key);
+                map.remove(&self.key);
             }
             None => {}
         }
@@ -435,5 +449,22 @@ mod tests {
         unsafe { signal_gate_ok(gate.raw()) };
         drop(gate);
         assert_eq!(header.outstanding(), 0);
+    }
+
+    #[test]
+    fn sync_ffi_scope_cleans_up_nested_depth() {
+        let _lock = WAIT_TESTS.lock().unwrap();
+        let key = current_thread_key();
+        assert!(!owner_blocked_in_sync_ffi(key));
+        {
+            let _outer = SyncFfiScope::enter();
+            assert!(owner_blocked_in_sync_ffi(key));
+            {
+                let _inner = SyncFfiScope::enter();
+                assert!(owner_blocked_in_sync_ffi(key));
+            }
+            assert!(owner_blocked_in_sync_ffi(key));
+        }
+        assert!(!owner_blocked_in_sync_ffi(key));
     }
 }
