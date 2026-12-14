@@ -100,4 +100,33 @@ describe("BoltFFIModule writer pool", () => {
     expect(next.ptr).not.toBe(ptr);
     module.freeWriter(next);
   });
+
+  it("keeps allocCompositeBuffer capacities exact for stride-aligned record returns", () => {
+    const { module, allocated, freed } = createPoolHarness();
+
+    // Seed a pooled 128-byte writer to verify allocCompositeBuffer does not
+    // pull a power-of-two bucketed buffer whose capacity is not divisible by 24.
+    const pooled = module.allocWriter(72);
+    expect(pooled.capacity).toBe(128);
+    module.freeWriter(pooled);
+    allocated.length = 0;
+
+    const records = [1, 2, 3];
+    const writer = module.allocCompositeBuffer(records, 24, (target, value) => {
+      target.writeF64(value);
+      target.writeF64(value * 2);
+      target.writeF64(value * 3);
+    });
+
+    expect(writer.len).toBe(72);
+    expect(writer.capacity).toBe(72);
+    expect(writer.capacity % 24).toBe(0);
+    expect(allocated).toEqual([[writer.ptr, 72]]);
+
+    // When freed on a host parameter path, a non-bucketed exact allocation is
+    // released directly instead of entering the power-of-two writer pool.
+    const ptr = writer.ptr;
+    module.freeWriter(writer);
+    expect(freed).toContainEqual([ptr, 72]);
+  });
 });

@@ -904,7 +904,10 @@ export class BoltFFIModule {
     elementSize: number,
     writeElement: (writer: WriterAlloc, value: T) => void
   ): WriterAlloc {
-    const writer = this.allocWriter(value.length * elementSize);
+    // Direct record vectors returned via `writeWriterReturnSlot` transfer ownership
+    // to `take_return_slot_vec<T>`, which requires `capacity` to be a multiple of
+    // `elementSize`. Keep the allocation exact rather than applying power-of-two pooling.
+    const writer = this.allocExactWriter(value.length * elementSize);
     value.forEach((entry) => writeElement(writer, entry));
     return writer;
   }
@@ -977,6 +980,25 @@ export class BoltFFIModule {
     }
   }
 
+  private writerAllocator(): WasmWireWriterAllocator {
+    let allocator = this._writerAllocator;
+    if (allocator === null) {
+      allocator = {
+        alloc: (allocationSize) => this.exports.boltffi_wasm_alloc(allocationSize),
+        realloc: (ptr, oldSize, newSize) =>
+          this.exports.boltffi_wasm_realloc(ptr, oldSize, newSize),
+        free: (ptr, allocationSize) => this.exports.boltffi_wasm_free(ptr, allocationSize),
+        buffer: () => this._memory.buffer,
+      };
+      this._writerAllocator = allocator;
+    }
+    return allocator;
+  }
+
+  private allocExactWriter(size: number): WriterAlloc {
+    return WireWriter.withWasmAllocation(size, this.writerAllocator());
+  }
+
   allocWriter(size: number): WriterAlloc {
     const requestedCapacity = writerBucketCapacity(size);
     if (requestedCapacity <= MAX_POOLED_WRITER_CAPACITY) {
@@ -991,18 +1013,7 @@ export class BoltFFIModule {
       }
     }
 
-    let allocator = this._writerAllocator;
-    if (allocator === null) {
-      allocator = {
-        alloc: (allocationSize) => this.exports.boltffi_wasm_alloc(allocationSize),
-        realloc: (ptr, oldSize, newSize) =>
-          this.exports.boltffi_wasm_realloc(ptr, oldSize, newSize),
-        free: (ptr, allocationSize) => this.exports.boltffi_wasm_free(ptr, allocationSize),
-        buffer: () => this._memory.buffer,
-      };
-      this._writerAllocator = allocator;
-    }
-    return WireWriter.withWasmAllocation(requestedCapacity, allocator);
+    return WireWriter.withWasmAllocation(requestedCapacity, this.writerAllocator());
   }
 
   allocOwnedWriter(size: number): WriterAlloc {
