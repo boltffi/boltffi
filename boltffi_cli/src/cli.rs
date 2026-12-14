@@ -68,7 +68,7 @@ pub enum Commands {
 
     #[command(
         about = "Check toolchain + required rust targets",
-        long_about = "Check toolchain + required rust targets.\n\nIf no platform flags are provided, boltffi checks Apple, Android, and WASM.\n\nExamples:\n  boltffi check\n  boltffi check --apple\n  boltffi check --android\n  boltffi check --wasm\n  boltffi check --fix\n"
+        long_about = "Check toolchain + required rust targets.\n\nWithout platform flags, boltffi checks the targets enabled in boltffi.toml (all of them when there is no boltffi.toml); Apple is checked only on macOS. Platform flags narrow the check to those platforms.\n\nExamples:\n  boltffi check\n  boltffi check --apple\n  boltffi check --android\n  boltffi check --wasm\n  boltffi check --fix\n"
     )]
     Check {
         #[arg(long, help = "Install missing rust targets")]
@@ -480,6 +480,7 @@ pub(crate) fn execute_command(
             let (check_apple, check_android, check_wasm) = if apple || android || wasm {
                 (apple, android, wasm)
             } else {
+                note_apple_skipped_off_macos(config.as_ref(), cfg!(target_os = "macos"));
                 default_check_platforms(config.as_ref(), cfg!(target_os = "macos"))
             };
             let wasm_target_triple = if check_wasm {
@@ -874,13 +875,22 @@ fn default_check_platforms(config: Option<&Config>, host_is_macos: bool) -> (boo
     )
 }
 
+fn note_apple_skipped_off_macos(config: Option<&Config>, host_is_macos: bool) {
+    if !host_is_macos && config.is_none_or(Config::is_apple_enabled) {
+        println!("Apple: skipped (requires macOS)");
+    }
+}
+
 fn release_check_platforms(
     config: &Config,
     platform: Option<BuildPlatformArg>,
     host_is_macos: bool,
 ) -> (bool, bool, bool) {
     match platform {
-        None | Some(BuildPlatformArg::All) => default_check_platforms(Some(config), host_is_macos),
+        None | Some(BuildPlatformArg::All) => {
+            note_apple_skipped_off_macos(Some(config), host_is_macos);
+            default_check_platforms(Some(config), host_is_macos)
+        }
         Some(BuildPlatformArg::Apple) => (config.is_apple_enabled(), false, false),
         Some(BuildPlatformArg::Android) => (false, config.is_android_enabled(), false),
         Some(BuildPlatformArg::Wasm) => (false, false, config.is_wasm_enabled()),
@@ -2235,7 +2245,9 @@ pub enum CliError {
     #[error("unsupported language: {0}")]
     UnsupportedLanguage(String),
 
-    #[error("environment check failed")]
+    #[error(
+        "environment check failed; fix the [missing] items above (`boltffi check --fix` installs missing Rust targets)"
+    )]
     EnvironmentCheckFailed,
 
     #[error("verification error: {0}")]
