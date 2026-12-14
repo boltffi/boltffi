@@ -874,6 +874,24 @@ fn default_check_platforms(config: Option<&Config>, host_is_macos: bool) -> (boo
     )
 }
 
+fn release_check_platforms(
+    config: &Config,
+    platform: Option<BuildPlatformArg>,
+    host_is_macos: bool,
+) -> (bool, bool, bool) {
+    match platform {
+        None | Some(BuildPlatformArg::All) => default_check_platforms(Some(config), host_is_macos),
+        Some(BuildPlatformArg::Apple) => (config.is_apple_enabled(), false, false),
+        Some(BuildPlatformArg::Android) => (false, config.is_android_enabled(), false),
+        Some(BuildPlatformArg::Wasm) => (false, false, config.is_wasm_enabled()),
+        Some(BuildPlatformArg::Dart) => (
+            false,
+            false,
+            config.is_dart_enabled() && config.is_dart_web_enabled(),
+        ),
+    }
+}
+
 fn configured_apple_targets_for_diagnostics(
     config: Option<&Config>,
 ) -> Vec<crate::target::RustTarget> {
@@ -954,13 +972,15 @@ fn run_release(
 ) -> Result<()> {
     reporter.section("🚀", "Running full release pipeline");
 
+    let (apple, android, wasm) =
+        release_check_platforms(config, platform, cfg!(target_os = "macos"));
     let check_options = CheckOptions {
         fix: false,
-        apple: config.is_apple_enabled(),
+        apple,
         apple_targets: config.apple_targets(),
-        android: config.is_android_enabled(),
+        android,
         android_targets: config.android_targets(),
-        wasm: config.is_wasm_enabled(),
+        wasm,
         wasm_target_triple: Some(config.wasm_triple().to_string()),
     };
 
@@ -1242,7 +1262,7 @@ mod tests {
         BuildPlatformArg, Cli, Commands, ConfigPaths, GenerateTargetArg, PackTargetArg,
         configured_android_targets_for_diagnostics, configured_apple_targets_for_diagnostics,
         configured_wasm_target_triple_for_diagnostics, default_check_platforms,
-        load_config_if_present, release_pack_commands,
+        load_config_if_present, release_check_platforms, release_pack_commands,
         release_requires_java_environment_validation, resolve_doctor_config, resolve_init_options,
     };
     use crate::commands::doctor::ConfigSummary;
@@ -2092,6 +2112,33 @@ enabled = false
 
         assert!(default_check_platforms(Some(&dart_web_only), true).2);
         assert!(!default_check_platforms(Some(&dart_without_web), true).2);
+    }
+
+    #[test]
+    fn release_checks_only_the_requested_platform() {
+        let config = parse_config(
+            r#"
+[package]
+name = "mylib"
+"#,
+        );
+
+        assert_eq!(
+            release_check_platforms(&config, Some(BuildPlatformArg::Android), false),
+            (false, true, false)
+        );
+        assert_eq!(
+            release_check_platforms(&config, Some(BuildPlatformArg::Apple), true),
+            (true, false, false)
+        );
+        assert_eq!(
+            release_check_platforms(&config, None, false),
+            (false, true, true)
+        );
+        assert_eq!(
+            release_check_platforms(&config, Some(BuildPlatformArg::All), true),
+            (true, true, true)
+        );
     }
 
     #[test]
