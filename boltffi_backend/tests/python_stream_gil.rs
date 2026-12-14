@@ -86,7 +86,8 @@ fn python_stream_wait_releases_gil_and_defers_free_until_wait_exits() {
     assert!(extension.contains("boltffi_python_stream_wait_begin("));
     assert!(extension.contains("boltffi_python_stream_wait_end("));
     assert!(extension.contains("boltffi_python_stream_defer_free("));
-    assert!(extension.contains("boltffi_python_stream_is_closing("));
+    assert!(extension.contains("size_t pending_frees;"));
+    assert!(extension.contains("while (pending_frees > 0)"));
 }
 
 #[test]
@@ -211,14 +212,17 @@ void boltffi_clear_last_error(void) {{}}
 uint64_t {sym_new}(void) {{ return 1; }}
 void {sym_release}(uint64_t h) {{ (void)h; }}
 
-uint64_t {sym_subscribe}(uint64_t receiver) {{
-    (void)receiver;
+void mock_reset_sub(void) {{
     pthread_mutex_lock(&g_sub.mu);
     g_sub.waiting = 0;
     g_sub.unsubscribed = 0;
     g_sub.freed_while_waiting = 0;
     g_sub.free_count = 0;
     pthread_mutex_unlock(&g_sub.mu);
+}}
+
+uint64_t {sym_subscribe}(uint64_t receiver) {{
+    (void)receiver;
     return (uint64_t)(uintptr_t)&g_sub;
 }}
 
@@ -356,6 +360,7 @@ import stream_demo
 mock = ctypes.CDLL({so:?})
 
 counter = stream_demo.Counter()
+mock.mock_reset_sub()
 sub = counter.values()
 
 wait_result = []
@@ -378,6 +383,36 @@ assert elapsed < 1.5, f"unsubscribe took too long ({{elapsed:.3f}}s)"
 assert wait_result == [2], f"unexpected wait_result: {{wait_result}}"
 assert mock.mock_get_freed_while_waiting() == 0, "native free() ran while wait() was still in flight (UAF!)"
 assert mock.mock_get_free_count() == 1, f"expected free_count == 1, got {{mock.mock_get_free_count()}}"
+
+# Aliased Arc subscriptions sharing the same native handle: freeing two aliases
+# while a third waits must not block unsubscribe on the surviving alias and must
+# replay every deferred native free once the wait exits.
+import gc
+mock.mock_reset_sub()
+alias1 = counter.values()
+alias2 = counter.values()
+alias3 = counter.values()
+
+alias_wait_result = []
+def alias_waiter():
+    alias_wait_result.append(alias1.wait(5000))
+
+t2 = threading.Thread(target=alias_waiter)
+t2.start()
+assert mock.mock_wait_until_waiting() == 1, "aliased wait() did not release the GIL"
+
+del alias2
+del alias3
+gc.collect()
+assert mock.mock_get_freed_while_waiting() == 0, "deferred alias free ran while wait() was in flight"
+assert mock.mock_get_free_count() == 0, f"expected 0 frees during wait, got {{mock.mock_get_free_count()}}"
+
+alias1.unsubscribe()
+t2.join(timeout=2.0)
+assert not t2.is_alive(), "aliased waiter thread hung"
+assert alias_wait_result == [2], f"unexpected aliased wait_result: {{alias_wait_result}}"
+assert mock.mock_get_freed_while_waiting() == 0, "native free() ran while aliased wait() was still in flight"
+assert mock.mock_get_free_count() == 3, f"expected all 3 Arc drops replayed, got {{mock.mock_get_free_count()}}"
 print("PYTHON_STREAM_GIL_OK")
 "#,
         root = temp.path().to_str().unwrap(),

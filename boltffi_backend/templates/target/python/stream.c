@@ -51,10 +51,6 @@ static PyObject *{{ pop_batch.wrapper }}(PyObject *self, PyObject *const *args, 
     if (!{{ stream_handle_parser }}(args[0], &subscription)) {
         goto done;
     }
-    if (boltffi_python_stream_is_closing((uint64_t)subscription)) {
-        PyErr_SetString(PyExc_RuntimeError, "stream subscription is closed");
-        goto done;
-    }
     if (!boltffi_python_parse_usize(args[1], &output_capacity)) {
         goto done;
     }
@@ -106,7 +102,7 @@ static PyObject *{{ wait.wrapper }}(PyObject *self, PyObject *const *args, Py_ss
     uint32_t timeout_milliseconds = 0;
     BoltFfiPythonStreamWaitState *wait_state = NULL;
     long wait_status = 0;
-    int should_free = 0;
+    size_t pending_frees = 0;
     (void)self;
     if (nargs != 2) {
         PyErr_Format(PyExc_TypeError, "{{ wait.python_name }}() takes 2 positional arguments but %zd were given", nargs);
@@ -129,9 +125,12 @@ static PyObject *{{ wait.wrapper }}(PyObject *self, PyObject *const *args, Py_ss
     Py_BEGIN_ALLOW_THREADS
     wait_status = (long){{ wait.storage }}(subscription, timeout_milliseconds);
     Py_END_ALLOW_THREADS
-    should_free = boltffi_python_stream_wait_end(wait_state);
-    if (should_free && {{ free.storage }} != NULL) {
-        {{ free.storage }}(subscription);
+    pending_frees = boltffi_python_stream_wait_end(wait_state);
+    if ({{ free.storage }} != NULL) {
+        while (pending_frees > 0) {
+            {{ free.storage }}(subscription);
+            pending_frees -= 1;
+        }
     }
     return PyLong_FromLong(wait_status);
 }
@@ -148,10 +147,6 @@ static PyObject *{{ unsubscribe.wrapper }}(PyObject *self, PyObject *const *args
         return NULL;
     }
     if (!{{ stream_handle_parser }}(args[0], &subscription)) {
-        return NULL;
-    }
-    if (boltffi_python_stream_is_closing((uint64_t)subscription)) {
-        PyErr_SetString(PyExc_RuntimeError, "stream subscription is closed");
         return NULL;
     }
     {{ unsubscribe.storage }}(subscription);
