@@ -31,6 +31,32 @@ const MIN_WRITER_CAPACITY = 64;
 const MAX_POOLED_WRITER_CAPACITY = 64 * 1024;
 const MAX_WRITERS_PER_BUCKET = 8;
 const MAX_POOLED_WRITER_BYTES = 256 * 1024;
+const MODULE_ASCII_DECODE_LIMIT = 16;
+const MODULE_ASCII_SCRATCH: number[] = [];
+
+function writeAsciiInto(value: string, target: Uint8Array, offset: number): boolean {
+  const len = value.length;
+  for (let index = 0; index < len; index++) {
+    const code = value.charCodeAt(index);
+    if (code >= 0x80) {
+      return false;
+    }
+    target[offset + index] = code;
+  }
+  return true;
+}
+
+function decodeShortAscii(bytes: Uint8Array, start: number, length: number): string | null {
+  for (let index = 0; index < length; index++) {
+    const byte = bytes[start + index];
+    if (byte >= 0x80) {
+      return null;
+    }
+    MODULE_ASCII_SCRATCH[index] = byte;
+  }
+  MODULE_ASCII_SCRATCH.length = length;
+  return String.fromCharCode(...MODULE_ASCII_SCRATCH);
+}
 
 function writerBucketCapacity(size: number): number {
   if (size <= MIN_WRITER_CAPACITY) {
@@ -583,13 +609,25 @@ export class BoltFFIModule {
   }
 
   allocString(value: string): StringAlloc {
-    const encoded = this._encoder.encode(value);
-    const ptr = this.exports.boltffi_wasm_alloc(encoded.length);
-    if (ptr === 0 && encoded.length > 0) {
+    const len = value.length;
+    if (len === 0) {
+      return { ptr: 0, len: 0 };
+    }
+    const ptr = this.exports.boltffi_wasm_alloc(len);
+    if (ptr === 0) {
       throw new Error("Failed to allocate memory for string");
     }
-    this.getBytes().set(encoded, ptr);
-    return { ptr, len: encoded.length };
+    if (writeAsciiInto(value, this.getBytes(), ptr)) {
+      return { ptr, len };
+    }
+    this.exports.boltffi_wasm_free(ptr, len);
+    const encoded = this._encoder.encode(value);
+    const utf8Ptr = this.exports.boltffi_wasm_alloc(encoded.length);
+    if (utf8Ptr === 0 && encoded.length > 0) {
+      throw new Error("Failed to allocate memory for string");
+    }
+    this.getBytes().set(encoded, utf8Ptr);
+    return { ptr: utf8Ptr, len: encoded.length };
   }
 
   allocOwnedBytes(value: Uint8Array): StringAlloc {
@@ -603,26 +641,41 @@ export class BoltFFIModule {
 
   allocOwnedString(value: string): StringAlloc {
     const len = value.length;
+    if (len === 0) {
+      return { ptr: 0, len: 0 };
+    }
     const ptr = this.exports.boltffi_wasm_alloc_owned_bytes(len);
-    if (ptr === 0 && len > 0) {
+    if (ptr === 0) {
       throw new Error("Failed to allocate owned string");
     }
-    const bytes = new Uint8Array(this._memory.buffer, ptr, len);
-    const encoded = this._encoder.encodeInto(value, bytes);
-    if (encoded.read === value.length && encoded.written === len) {
+    if (writeAsciiInto(value, this.getBytes(), ptr)) {
       return { ptr, len };
     }
-    bytes.fill(0, encoded.written);
     this.exports.boltffi_wasm_free_string_return(ptr, len);
     return this.allocOwnedBytes(this._encoder.encode(value));
   }
 
   allocOwnedWireString(value: string): StringAlloc {
+    const len = value.length;
+    const totalLen = 4 + len;
+    const ptr = this.exports.boltffi_wasm_alloc_owned_bytes(totalLen);
+    if (ptr === 0) {
+      throw new Error("Failed to allocate owned wire string");
+    }
+    if (writeAsciiInto(value, this.getBytes(), ptr + 4)) {
+      this.getView().setUint32(ptr, len, true);
+      return { ptr, len: totalLen };
+    }
+    this.exports.boltffi_wasm_free_string_return(ptr, totalLen);
     const encoded = this._encoder.encode(value);
-    const allocation = this.allocOwnedBytes(new Uint8Array(4 + encoded.length));
-    this.getView().setUint32(allocation.ptr, encoded.length, true);
-    this.getBytes().set(encoded, allocation.ptr + 4);
-    return allocation;
+    const utf8TotalLen = 4 + encoded.length;
+    const utf8Ptr = this.exports.boltffi_wasm_alloc_owned_bytes(utf8TotalLen);
+    if (utf8Ptr === 0) {
+      throw new Error("Failed to allocate owned wire string");
+    }
+    this.getView().setUint32(utf8Ptr, encoded.length, true);
+    this.getBytes().set(encoded, utf8Ptr + 4);
+    return { ptr: utf8Ptr, len: utf8TotalLen };
   }
 
   allocWireString(value: string): StringAlloc {
@@ -631,16 +684,12 @@ export class BoltFFIModule {
     if (ptr === 0) {
       throw new Error("Failed to allocate memory for wire string");
     }
-    const encoded = this._encoder.encodeInto(
-      value,
-      new Uint8Array(this._memory.buffer, ptr + 4, value.length)
-    );
-    if (encoded.read !== value.length) {
-      this.exports.boltffi_wasm_free(ptr, len);
-      return this.allocWireBytes(this._encoder.encode(value));
+    if (writeAsciiInto(value, this.getBytes(), ptr + 4)) {
+      this.getView().setUint32(ptr, value.length, true);
+      return { ptr, len };
     }
-    this.getView().setUint32(ptr, encoded.written, true);
-    return { ptr, len: 4 + encoded.written };
+    this.exports.boltffi_wasm_free(ptr, len);
+    return this.allocWireBytes(this._encoder.encode(value));
   }
 
   allocWireBytes(value: Uint8Array): StringAlloc {
@@ -1342,9 +1391,18 @@ export class BoltFFIModule {
     if (pointer === 0 || length === 0) {
       return "";
     }
-    const bytes = new Uint8Array(this._memory.buffer, pointer, length);
     try {
-      return this._decoder.decode(bytes);
+      const bytes = this.getBytes();
+      if (pointer + length > bytes.length) {
+        throw new RangeError("Invalid packed UTF-8 string length");
+      }
+      if (length <= MODULE_ASCII_DECODE_LIMIT) {
+        const ascii = decodeShortAscii(bytes, pointer, length);
+        if (ascii !== null) {
+          return ascii;
+        }
+      }
+      return this._decoder.decode(bytes.subarray(pointer, pointer + length));
     } finally {
       this.freePacked(pointer, length);
     }
@@ -1387,6 +1445,15 @@ export class BoltFFIModule {
         throw new Error("Invalid packed wire string length");
       }
       const start = pointer + 4;
+      if (payloadLength === 0) {
+        return "";
+      }
+      if (payloadLength <= MODULE_ASCII_DECODE_LIMIT) {
+        const ascii = decodeShortAscii(bytes, start, payloadLength);
+        if (ascii !== null) {
+          return ascii;
+        }
+      }
       return this._decoder.decode(bytes.subarray(start, start + payloadLength));
     } finally {
       this.freePacked(pointer, length);

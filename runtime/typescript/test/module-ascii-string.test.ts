@@ -1,0 +1,115 @@
+import { describe, expect, it } from "vitest";
+import { AsyncFutureManager, BoltFFIModule } from "../src/module.js";
+import { StreamPollManager } from "../src/stream.js";
+
+function createStringHarness() {
+  const memory = new WebAssembly.Memory({ initial: 4 });
+  let bump = 64;
+  const freed: Array<[number, number]> = [];
+  const freedOwned: Array<[number, number]> = [];
+
+  const exports = {
+    memory,
+    boltffi_wasm_return_slot_addr: () => 0,
+    boltffi_wasm_alloc: (size: number) => {
+      if (size === 0) return 0;
+      const ptr = bump;
+      bump = (bump + size + 7) & ~7;
+      if (bump > memory.buffer.byteLength) {
+        memory.grow(Math.ceil((bump - memory.buffer.byteLength) / 65536) + 1);
+      }
+      return ptr;
+    },
+    boltffi_wasm_free: (ptr: number, size: number) => {
+      freed.push([ptr, size]);
+    },
+    boltffi_wasm_alloc_owned_bytes: (size: number) => exports.boltffi_wasm_alloc(size),
+    boltffi_wasm_free_string_return: (ptr: number, size: number) => {
+      freedOwned.push([ptr, size]);
+    },
+  };
+
+  const module = new BoltFFIModule(
+    { exports } as unknown as WebAssembly.Instance,
+    new AsyncFutureManager(),
+    new StreamPollManager()
+  );
+
+  const pack = (ptr: number, len: number): bigint =>
+    (BigInt(len) << 32n) | BigInt(ptr);
+
+  return { module, memory, freed, freedOwned, pack };
+}
+
+describe("BoltFFIModule string ASCII fast paths and UTF-8 fallbacks", () => {
+  const cases = [
+    "",
+    "a",
+    "boltffi",
+    "a".repeat(16),
+    "b".repeat(17),
+    "x".repeat(64),
+    "y".repeat(65),
+    "café",
+    "prefix-" + "🔥".repeat(8),
+    "日本語テスト",
+    "lone-surrogate-\ud800-tail",
+  ];
+
+  it("round-trips allocString across empty, ASCII, multi-byte UTF-8, and unpaired surrogates", () => {
+    const { module, freed } = createStringHarness();
+    const decoder = new TextDecoder("utf-8");
+    const encoder = new TextEncoder();
+
+    for (const input of cases) {
+      const alloc = module.allocString(input);
+      const expected = encoder.encode(input);
+      expect(alloc.len).toBe(expected.length);
+      if (expected.length === 0) {
+        expect(alloc.ptr).toBe(0);
+      } else {
+        const bytes = module.readFromMemory(alloc.ptr, alloc.len);
+        expect(Array.from(bytes)).toEqual(Array.from(expected));
+        expect(decoder.decode(bytes)).toBe(decoder.decode(expected));
+      }
+      module.freeAlloc(alloc);
+    }
+
+    // Every non-ASCII case freed its speculative ASCII allocation too.
+    expect(freed.length).toBeGreaterThan(0);
+  });
+
+  it("round-trips allocOwnedString + takePackedUtf8String", () => {
+    const { module, pack } = createStringHarness();
+    const decoder = new TextDecoder("utf-8");
+    const encoder = new TextEncoder();
+
+    for (const input of cases) {
+      const alloc = module.allocOwnedString(input);
+      const decoded = module.takePackedUtf8String(pack(alloc.ptr, alloc.len));
+      expect(decoded).toBe(decoder.decode(encoder.encode(input)));
+    }
+  });
+
+  it("round-trips allocOwnedWireString and allocWireString + takePackedWireString", () => {
+    const { module, pack } = createStringHarness();
+    const decoder = new TextDecoder("utf-8");
+    const encoder = new TextEncoder();
+
+    for (const input of cases) {
+      const expected = decoder.decode(encoder.encode(input));
+
+      const ownedWire = module.allocOwnedWireString(input);
+      expect(module.takePackedWireString(pack(ownedWire.ptr, ownedWire.len))).toBe(expected);
+
+      const wire = module.allocWireString(input);
+      expect(module.takePackedWireString(pack(wire.ptr, wire.len))).toBe(expected);
+    }
+  });
+
+  it("rejects out-of-bounds packed UTF-8 strings", () => {
+    const { module, memory, pack } = createStringHarness();
+    const pointer = memory.buffer.byteLength - 4;
+    expect(() => module.takePackedUtf8String(pack(pointer, 16))).toThrow(RangeError);
+  });
+});
