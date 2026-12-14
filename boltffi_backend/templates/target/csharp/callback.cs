@@ -12,21 +12,25 @@ namespace {{ callback.namespace }}
 
     public sealed class {{ callback.proxy_name }} : {{ callback.name }}, global::System.IDisposable
     {
+        private readonly object handleLock = new();
         private BoltFFICallbackHandle handle;
         private {{ callback.bridge_name }}.VTable vtable;
 
         internal {{ callback.proxy_name }}(BoltFFICallbackHandle handle)
         {
-            this.handle = handle;
             vtable = global::System.Runtime.InteropServices.Marshal.PtrToStructure<{{ callback.bridge_name }}.VTable>(handle.vtable);
+            this.handle = handle;
         }
 
         internal BoltFFICallbackHandle CloneHandle()
         {
-            if (handle.IsNull) return BoltFFICallbackHandle.Null;
-            var clone = global::System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<{{ callback.bridge_name }}.CloneFn>(vtable.clone);
-            ulong cloned = clone(handle.handle);
-            return cloned == 0 ? BoltFFICallbackHandle.Null : new BoltFFICallbackHandle { handle = cloned, vtable = handle.vtable };
+            lock (handleLock)
+            {
+                if (handle.IsNull || vtable.clone == 0) return BoltFFICallbackHandle.Null;
+                var clone = global::System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<{{ callback.bridge_name }}.CloneFn>(vtable.clone);
+                ulong cloned = clone(handle.handle);
+                return cloned == 0 ? BoltFFICallbackHandle.Null : new BoltFFICallbackHandle { handle = cloned, vtable = handle.vtable };
+            }
         }
 
 {% for method in callback.methods %}        public {% if method.asynchronous %}global::System.Threading.Tasks.Task{% if !method.returns_void %}<{{ method.public_return_type }}>{% endif %}{% else %}{{ method.public_return_type }}{% endif %} {{ method.name }}({% for parameter in method.parameters %}{{ parameter.ty }} {{ parameter.name }}{% if !loop.last %}, {% endif %}{% endfor %})
@@ -36,11 +40,20 @@ namespace {{ callback.namespace }}
 
 {% endfor %}        private void Release()
         {
-            if (handle.IsNull) return;
-            var free = global::System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<{{ callback.bridge_name }}.FreeFn>(vtable.free);
-            ulong released = handle.handle;
-            handle = BoltFFICallbackHandle.Null;
-            free(released);
+            ulong released;
+            nint freePtr;
+            lock (handleLock)
+            {
+                if (handle.IsNull) return;
+                released = handle.handle;
+                freePtr = vtable.free;
+                handle = BoltFFICallbackHandle.Null;
+            }
+            if (freePtr != 0)
+            {
+                var free = global::System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<{{ callback.bridge_name }}.FreeFn>(freePtr);
+                free(released);
+            }
         }
 
         ~{{ callback.proxy_name }}() => Release();
@@ -66,9 +79,27 @@ namespace {{ callback.namespace }}
                 clone = global::System.Runtime.InteropServices.Marshal.GetFunctionPointerForDelegate(CloneDelegate),
 {% for method in callback.methods %}                {{ method.slot_name }} = global::System.Runtime.InteropServices.Marshal.GetFunctionPointerForDelegate({{ method.name }}Delegate){% if !loop.last %},{% endif %}
 {% endfor %}            };
-            VTablePointer = global::System.Runtime.InteropServices.Marshal.AllocHGlobal(global::System.Runtime.InteropServices.Marshal.SizeOf<VTable>());
-            global::System.Runtime.InteropServices.Marshal.StructureToPtr(table, VTablePointer, false);
-            RegisterNative(VTablePointer);
+            nint pointer = global::System.Runtime.InteropServices.Marshal.AllocHGlobal(global::System.Runtime.InteropServices.Marshal.SizeOf<VTable>());
+            try
+            {
+                global::System.Runtime.InteropServices.Marshal.StructureToPtr(table, pointer, false);
+                RegisterNative(pointer);
+                VTablePointer = pointer;
+            }
+            catch
+            {
+                global::System.Runtime.InteropServices.Marshal.FreeHGlobal(pointer);
+                throw;
+            }
+        }
+
+        private static ulong RegisterHandle({{ callback.name }} implementation)
+        {
+            while (true)
+            {
+                ulong handle = unchecked((ulong)global::System.Threading.Interlocked.Add(ref nextHandle, 2));
+                if (handle != 0 && Handles.TryAdd(handle, implementation)) return handle;
+            }
         }
 
         internal static BoltFFICallbackHandle Create({{ callback.name }}? implementation)
@@ -76,9 +107,21 @@ namespace {{ callback.namespace }}
             _ = VTablePointer;
             if (implementation is null) return BoltFFICallbackHandle.Null;
             if (implementation is {{ callback.proxy_name }} proxy) return proxy.CloneHandle();
-            ulong handle = unchecked((ulong)global::System.Threading.Interlocked.Add(ref nextHandle, 2));
-            Handles[handle] = implementation;
-            return CreateNative(handle);
+            ulong handle = RegisterHandle(implementation);
+            try
+            {
+                BoltFFICallbackHandle nativeHandle = CreateNative(handle);
+                if (nativeHandle.IsNull)
+                {
+                    Handles.TryRemove(handle, out _);
+                }
+                return nativeHandle;
+            }
+            catch
+            {
+                Handles.TryRemove(handle, out _);
+                throw;
+            }
         }
 
         internal static {{ callback.proxy_name }} Wrap(BoltFFICallbackHandle handle)
@@ -92,9 +135,7 @@ namespace {{ callback.namespace }}
         private static ulong Clone(ulong handle)
         {
             if (!Handles.TryGetValue(handle, out var implementation)) return 0;
-            ulong cloned = unchecked((ulong)global::System.Threading.Interlocked.Add(ref nextHandle, 2));
-            Handles[cloned] = implementation;
-            return cloned;
+            return RegisterHandle(implementation);
         }
 
 {% for method in callback.methods %}        private static {% if method.asynchronous %}async {% endif %}{{ method.native_return_type }} {{ method.name }}({{ method.native_parameters }})
