@@ -155,4 +155,64 @@ describe("BoltFFIModule string ASCII fast paths and UTF-8 fallbacks", () => {
       expect(snapshot.every((byte) => byte === 0)).toBe(true);
     }
   });
+
+  it("refreshes cached views after shared WebAssembly.Memory growth", () => {
+    const memory = new WebAssembly.Memory({ initial: 1, maximum: 4, shared: true });
+    let bump = 64;
+
+    const exports = {
+      memory,
+      boltffi_wasm_return_slot_addr: () => 0,
+      boltffi_wasm_alloc: (size: number) => {
+        if (size === 0) return 0;
+        const ptr = bump;
+        bump = (bump + size + 7) & ~7;
+        if (bump > memory.buffer.byteLength) {
+          memory.grow(Math.ceil((bump - memory.buffer.byteLength) / 65536));
+        }
+        return ptr;
+      },
+      boltffi_wasm_free: () => {},
+      boltffi_wasm_alloc_owned_bytes: (size: number) => exports.boltffi_wasm_alloc(size),
+      boltffi_wasm_free_string_return: () => {},
+    };
+
+    const module = new BoltFFIModule(
+      { exports } as unknown as WebAssembly.Instance,
+      new AsyncFutureManager(),
+      new StreamPollManager()
+    );
+
+    const pack = (ptr: number, len: number): bigint =>
+      (BigInt(len) << 32n) | BigInt(ptr);
+
+    // Populate cached Uint8Array and DataView before growth.
+    const initial = module.allocOwnedWireString("before");
+    expect(module.takePackedWireString(pack(initial.ptr, initial.len))).toBe("before");
+
+    // Force allocations into a newly grown shared-memory page.
+    bump = memory.buffer.byteLength + 64;
+
+    const ownedAscii = module.allocOwnedString("callback");
+    expect(ownedAscii.ptr).toBeGreaterThanOrEqual(65536);
+    expect(module.takePackedUtf8String(pack(ownedAscii.ptr, ownedAscii.len))).toBe("callback");
+
+    const ownedUtf8 = module.allocOwnedString("café-callback-日本語");
+    expect(module.takePackedUtf8String(pack(ownedUtf8.ptr, ownedUtf8.len))).toBe(
+      "café-callback-日本語"
+    );
+
+    const ownedWire = module.allocOwnedWireString("callback");
+    expect(module.takePackedWireString(pack(ownedWire.ptr, ownedWire.len))).toBe("callback");
+
+    const wireUtf8 = module.allocWireString("callback-🔥-wire");
+    expect(module.takePackedWireString(pack(wireUtf8.ptr, wireUtf8.len))).toBe(
+      "callback-🔥-wire"
+    );
+
+    const paramAscii = module.allocString("callback");
+    expect(new TextDecoder("utf-8").decode(module.readFromMemory(paramAscii.ptr, paramAscii.len))).toBe(
+      "callback"
+    );
+  });
 });

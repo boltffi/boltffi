@@ -295,6 +295,9 @@ export class BoltFFIModule {
         this._regionAllocator = null;
         this.exports = instance.exports;
         this._memory = this.exports.memory;
+        this._isSharedMemory =
+            typeof SharedArrayBuffer !== "undefined" &&
+                this._memory.buffer instanceof SharedArrayBuffer;
         this._encoder = new TextEncoder();
         this._decoder = new TextDecoder("utf-8");
         this._writerPool = new Map();
@@ -364,6 +367,19 @@ export class BoltFFIModule {
         throw new Error(`FFI failed in async completion with code ${status}`);
     }
     getView() {
+        if (this._isSharedMemory) {
+            // Growing a shared memory replaces `memory.buffer` without detaching
+            // the previous `SharedArrayBuffer`, so check buffer identity instead of
+            // detached byteLength.
+            const buffer = this._memory.buffer;
+            const cached = this._cachedView;
+            if (cached !== null && cached.buffer === buffer) {
+                return cached;
+            }
+            const remapped = new DataView(buffer);
+            this._cachedView = remapped;
+            return remapped;
+        }
         // `DataView.byteLength` throws when detached instead of reporting 0, so
         // this cache cannot test itself and carries a probe.
         const probe = this._viewProbe;
@@ -383,7 +399,8 @@ export class BoltFFIModule {
     }
     getBytes() {
         const cached = this._cachedU8;
-        if (cached !== null && cached.byteLength !== 0) {
+        if (cached !== null &&
+            (this._isSharedMemory ? cached.buffer === this._memory.buffer : cached.byteLength !== 0)) {
             return cached;
         }
         const buffer = this._memory.buffer;
@@ -394,7 +411,8 @@ export class BoltFFIModule {
     }
     getI8() {
         const cached = this._cachedI8;
-        if (cached !== null && cached.byteLength !== 0) {
+        if (cached !== null &&
+            (this._isSharedMemory ? cached.buffer === this._memory.buffer : cached.byteLength !== 0)) {
             return cached;
         }
         const buffer = this._memory.buffer;
@@ -404,7 +422,8 @@ export class BoltFFIModule {
     }
     getI16() {
         const cached = this._cachedI16;
-        if (cached !== null && cached.byteLength !== 0) {
+        if (cached !== null &&
+            (this._isSharedMemory ? cached.buffer === this._memory.buffer : cached.byteLength !== 0)) {
             return cached;
         }
         const buffer = this._memory.buffer;
@@ -414,7 +433,8 @@ export class BoltFFIModule {
     }
     getU16() {
         const cached = this._cachedU16;
-        if (cached !== null && cached.byteLength !== 0) {
+        if (cached !== null &&
+            (this._isSharedMemory ? cached.buffer === this._memory.buffer : cached.byteLength !== 0)) {
             return cached;
         }
         const buffer = this._memory.buffer;
@@ -424,7 +444,8 @@ export class BoltFFIModule {
     }
     getI32() {
         const cached = this._cachedI32;
-        if (cached !== null && cached.byteLength !== 0) {
+        if (cached !== null &&
+            (this._isSharedMemory ? cached.buffer === this._memory.buffer : cached.byteLength !== 0)) {
             return cached;
         }
         const buffer = this._memory.buffer;
@@ -434,7 +455,8 @@ export class BoltFFIModule {
     }
     getU32() {
         const cached = this._cachedU32;
-        if (cached !== null && cached.byteLength !== 0) {
+        if (cached !== null &&
+            (this._isSharedMemory ? cached.buffer === this._memory.buffer : cached.byteLength !== 0)) {
             return cached;
         }
         const buffer = this._memory.buffer;
@@ -444,7 +466,8 @@ export class BoltFFIModule {
     }
     getI64() {
         const cached = this._cachedI64;
-        if (cached !== null && cached.byteLength !== 0) {
+        if (cached !== null &&
+            (this._isSharedMemory ? cached.buffer === this._memory.buffer : cached.byteLength !== 0)) {
             return cached;
         }
         const buffer = this._memory.buffer;
@@ -454,7 +477,8 @@ export class BoltFFIModule {
     }
     getU64() {
         const cached = this._cachedU64;
-        if (cached !== null && cached.byteLength !== 0) {
+        if (cached !== null &&
+            (this._isSharedMemory ? cached.buffer === this._memory.buffer : cached.byteLength !== 0)) {
             return cached;
         }
         const buffer = this._memory.buffer;
@@ -464,7 +488,8 @@ export class BoltFFIModule {
     }
     getF32() {
         const cached = this._cachedF32;
-        if (cached !== null && cached.byteLength !== 0) {
+        if (cached !== null &&
+            (this._isSharedMemory ? cached.buffer === this._memory.buffer : cached.byteLength !== 0)) {
             return cached;
         }
         const buffer = this._memory.buffer;
@@ -474,7 +499,8 @@ export class BoltFFIModule {
     }
     getF64() {
         const cached = this._cachedF64;
-        if (cached !== null && cached.byteLength !== 0) {
+        if (cached !== null &&
+            (this._isSharedMemory ? cached.buffer === this._memory.buffer : cached.byteLength !== 0)) {
             return cached;
         }
         const buffer = this._memory.buffer;
@@ -1206,7 +1232,9 @@ export class BoltFFIModule {
                     return ascii;
                 }
             }
-            return this._decoder.decode(bytes.subarray(pointer, pointer + length));
+            return this._decoder.decode(this._isSharedMemory
+                ? bytes.slice(pointer, pointer + length)
+                : bytes.subarray(pointer, pointer + length));
         }
         finally {
             this.freePacked(pointer, length);
@@ -1258,7 +1286,9 @@ export class BoltFFIModule {
                     return ascii;
                 }
             }
-            return this._decoder.decode(bytes.subarray(start, start + payloadLength));
+            return this._decoder.decode(this._isSharedMemory
+                ? bytes.slice(start, start + payloadLength)
+                : bytes.subarray(start, start + payloadLength));
         }
         finally {
             this.freePacked(pointer, length);
