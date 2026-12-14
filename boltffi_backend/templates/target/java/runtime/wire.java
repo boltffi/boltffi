@@ -81,7 +81,7 @@ final class WireReader {
 
     <T> java.util.List<T> readSequence(WireRead<T> read) {
         int length = readCount();
-        java.util.ArrayList<T> values = new java.util.ArrayList<>(length);
+        java.util.ArrayList<T> values = new java.util.ArrayList<>(Math.min(length, buffer.remaining()));
         int index = 0;
         while (index < length) {
             values.add(read.read());
@@ -92,7 +92,7 @@ final class WireReader {
 
     <K, V> java.util.Map<K, V> readMap(WireRead<K> readKey, WireRead<V> readValue) {
         int length = readCount();
-        java.util.HashMap<K, V> values = new java.util.HashMap<>(mapCapacity(length));
+        java.util.HashMap<K, V> values = new java.util.HashMap<>(mapCapacity(Math.min(length, buffer.remaining())));
         int index = 0;
         while (index < length) {
             K key = readKey.read();
@@ -106,7 +106,7 @@ final class WireReader {
     }
 
     java.util.List<String> readStringSequence() {
-        int length = readCount();
+        int length = readArrayLength(4);
         java.util.ArrayList<String> values = new java.util.ArrayList<>(length);
         int index = 0;
         while (index < length) {
@@ -117,7 +117,7 @@ final class WireReader {
     }
 
     boolean[] readBooleanArray() {
-        int length = readCount();
+        int length = readArrayLength(1);
         boolean[] values = new boolean[length];
         int index = 0;
         while (index < length) {
@@ -437,6 +437,7 @@ final class WireLease implements AutoCloseable {
 
 final class WireWriterPoolState {
     private static final int CACHE_SIZE = 4;
+    private static final int MAX_RETAINED_CAPACITY = 1 << 20;
     private final java.util.ArrayDeque<WireLease> leases = new java.util.ArrayDeque<>(CACHE_SIZE);
 
     WireLease acquire(int capacity) {
@@ -452,9 +453,13 @@ final class WireWriterPoolState {
     }
 
     void release(WireLease lease) {
-        if (leases.size() < CACHE_SIZE) {
-            leases.addFirst(lease);
+        if (lease.capacity() > MAX_RETAINED_CAPACITY) {
+            return;
         }
+        if (leases.size() >= CACHE_SIZE) {
+            leases.pollLast();
+        }
+        leases.addFirst(lease);
     }
 }
 
