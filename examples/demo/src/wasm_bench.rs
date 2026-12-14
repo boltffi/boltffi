@@ -14,6 +14,7 @@ use crate::classes::unsafe_single_threaded::{
 use crate::enums::data_enum::TaskStatus;
 use crate::records::blittable::{DataPoint, Location};
 use crate::records::with_collections::BenchmarkUserProfile;
+use crate::records::with_strings::{Address, Person};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -110,6 +111,59 @@ impl From<DataPointPayload> for DataPoint {
             x: point.x,
             y: point.y,
             timestamp: point.timestamp,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PersonPayload {
+    name: String,
+    age: u32,
+}
+
+impl From<Person> for PersonPayload {
+    fn from(person: Person) -> Self {
+        Self {
+            name: person.name,
+            age: person.age,
+        }
+    }
+}
+
+impl From<PersonPayload> for Person {
+    fn from(person: PersonPayload) -> Self {
+        Self {
+            name: person.name,
+            age: person.age,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AddressPayload {
+    street: String,
+    city: String,
+    zip: String,
+}
+
+impl From<Address> for AddressPayload {
+    fn from(address: Address) -> Self {
+        Self {
+            street: address.street,
+            city: address.city,
+            zip: address.zip,
+        }
+    }
+}
+
+impl From<AddressPayload> for Address {
+    fn from(address: AddressPayload) -> Self {
+        Self {
+            street: address.street,
+            city: address.city,
+            zip: address.zip,
         }
     }
 }
@@ -391,4 +445,33 @@ pub fn get_status_progress(status: JsValue) -> i32 {
 pub fn is_status_complete(status: JsValue) -> bool {
     let status: TaskStatusPayload = deserialize_js(status, "task status");
     crate::is_status_complete(status.into())
+}
+
+#[benchmark_candidate(function, wasm_bindgen)]
+pub fn safe_divide(a: i32, b: i32) -> Result<i32, JsValue> {
+    crate::safe_divide(a, b).map_err(JsValue::from)
+}
+
+#[benchmark_candidate(function, wasm_bindgen)]
+pub fn parse_int(input: String) -> Result<i32, JsValue> {
+    crate::parse_int(input).map_err(JsValue::from)
+}
+
+#[benchmark_candidate(function, wasm_bindgen)]
+pub fn validate_name(name: String) -> Result<String, JsValue> {
+    crate::validate_name(name).map_err(JsValue::from)
+}
+
+#[benchmark_candidate(function, wasm_bindgen)]
+pub fn echo_person(person: JsValue) -> JsValue {
+    let payload: PersonPayload = deserialize_js(person, "person");
+    let echoed = PersonPayload::from(crate::echo_person(payload.into()));
+    serialize_js(&echoed, "person")
+}
+
+#[benchmark_candidate(function, wasm_bindgen)]
+pub fn echo_address(address: JsValue) -> JsValue {
+    let payload: AddressPayload = deserialize_js(address, "address");
+    let echoed = AddressPayload::from(crate::echo_address(payload.into()));
+    serialize_js(&echoed, "address")
 }

@@ -359,6 +359,11 @@ function makeDataProvider(count) {
   };
 }
 
+const string64 = 'x'.repeat(64);
+const string200 = 'x'.repeat(200);
+const personName = 'Alice Smith';
+const personSample = { name: personName, age: 30 };
+const addressSample = { street: '123 Main Street', city: 'San Francisco', zip: '94105' };
 const taskStatusInProgress = { tag: 'InProgress', progress: 50 };
 const taskStatusCompleted = { tag: 'Completed', result: 100 };
 const boltffiUsers100 = boltffi.generateUserProfiles(100);
@@ -395,8 +400,33 @@ const benchmarkCases = [
     wasmbindgen: () => wasmbindgen.inc_u64_value(0n),
   },
   { name: 'echo_string_small', boltffi: () => boltffi.echoString('hello'), wasmbindgen: () => wasmbindgen.echo_string('hello') },
+  { name: 'echo_string_64', boltffi: () => boltffi.echoString(string64), wasmbindgen: () => wasmbindgen.echo_string(string64) },
+  { name: 'echo_string_200', boltffi: () => boltffi.echoString(string200), wasmbindgen: () => wasmbindgen.echo_string(string200) },
   { name: 'echo_string_1k', boltffi: () => boltffi.echoString('x'.repeat(1000)), wasmbindgen: () => wasmbindgen.echo_string('x'.repeat(1000)) },
+  { name: 'generate_string_64', boltffi: () => boltffi.generateString(64), wasmbindgen: () => wasmbindgen.generate_string(64) },
   { name: 'generate_string_1k', boltffi: () => boltffi.generateString(1000), wasmbindgen: () => wasmbindgen.generate_string(1000) },
+  { name: 'safe_divide_ok', boltffi: () => boltffi.safeDivide(100, 7), wasmbindgen: () => wasmbindgen.safe_divide(100, 7) },
+  { name: 'parse_int_ok', boltffi: () => boltffi.parseInt('123456'), wasmbindgen: () => wasmbindgen.parse_int('123456') },
+  {
+    name: 'parse_int_err',
+    boltffi: () => {
+      try {
+        return boltffi.parseInt('not-a-number');
+      } catch (error) {
+        return error;
+      }
+    },
+    wasmbindgen: () => {
+      try {
+        return wasmbindgen.parse_int('not-a-number');
+      } catch (error) {
+        return error;
+      }
+    },
+  },
+  { name: 'validate_name_ok', boltffi: () => boltffi.validateName('alice'), wasmbindgen: () => wasmbindgen.validate_name('alice') },
+  { name: 'echo_person', boltffi: () => boltffi.echoPerson(personSample), wasmbindgen: () => wasmbindgen.echo_person(personSample) },
+  { name: 'echo_address', boltffi: () => boltffi.echoAddress(addressSample), wasmbindgen: () => wasmbindgen.echo_address(addressSample) },
   { name: 'echo_bytes_64k', boltffi: () => boltffi.echoBytes(echoBytes64k), wasmbindgen: () => wasmbindgen.echo_bytes(echoBytes64k) },
   { name: 'echo_vec_i32_10k', boltffi: () => boltffi.echoVecI32(echoVecI32Values10k), wasmbindgen: () => wasmbindgen.echo_vec_i32(echoVecI32Values10k) },
   { name: 'generate_locations_1k', boltffi: () => boltffi.generateLocations(1000), wasmbindgen: () => wasmbindgen.generate_locations(1000) },

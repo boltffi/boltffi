@@ -28,11 +28,26 @@ def case_to_source_exports(case_name: str) -> tuple[str, ...]:
     if case_name in {"noop", "echo_i32", "echo_f64", "add", "multiply"}:
         return (f"primitives::scalars::{case_name}",)
 
-    if case_name in {"echo_string_small", "echo_string_200", "echo_string_1k"}:
+    if case_name in {"echo_string_small", "echo_string_64", "echo_string_200", "echo_string_1k"}:
         return ("primitives::strings::echo_string",)
 
-    if case_name == "generate_string_1k":
+    if case_name in {"generate_string_64", "generate_string_1k"}:
         return ("primitives::strings::generate_string",)
+
+    if case_name == "safe_divide_ok":
+        return ("results::basic::safe_divide",)
+
+    if case_name in {"parse_int_ok", "parse_int_err"}:
+        return ("results::basic::parse_int",)
+
+    if case_name == "validate_name_ok":
+        return ("results::basic::validate_name",)
+
+    if case_name == "echo_person":
+        return ("records::with_strings::echo_person",)
+
+    if case_name == "echo_address":
+        return ("records::with_strings::echo_address",)
 
     if case_name == "generate_bytes_64k":
         return ("bytes::generate_bytes",)
