@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { WireReader, WireWriter, writeUnexpectedCallbackError } from "../src/wire.js";
+import { AsyncFutureManager, BoltFFIModule } from "../src/module.js";
+import { StreamPollManager } from "../src/stream.js";
+import {
+  WireReader,
+  WireWriter,
+  writeOwnedUnexpectedCallbackError,
+  writeUnexpectedCallbackError,
+} from "../src/wire.js";
 
 const MARKER = "BOLTFFI_CALLBACK";
 
@@ -71,5 +78,47 @@ describe("writeUnexpectedCallbackError", () => {
     const bytes = bytesOf(writer);
     expect(bytes.length).toBeGreaterThan(0);
     expect(classify(bytes)).toBe("");
+  });
+
+  it("writeOwnedUnexpectedCallbackError allocates exact owned bytes on BoltFFIModule", () => {
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    let bump = 64;
+    const allocSizes: number[] = [];
+    const ownedAllocSizes: number[] = [];
+
+    const exports = {
+      memory,
+      boltffi_wasm_return_slot_addr: () => 0,
+      boltffi_wasm_alloc: (size: number) => {
+        allocSizes.push(size);
+        const ptr = bump;
+        bump = (bump + size + 7) & ~7;
+        return ptr;
+      },
+      boltffi_wasm_free: () => {},
+      boltffi_wasm_realloc: () => 0,
+      boltffi_wasm_alloc_owned_bytes: (size: number) => {
+        ownedAllocSizes.push(size);
+        const ptr = bump;
+        bump = (bump + size + 7) & ~7;
+        return ptr;
+      },
+      boltffi_wasm_free_string_return: () => {},
+    };
+
+    const module = new BoltFFIModule(
+      { exports } as unknown as WebAssembly.Instance,
+      new AsyncFutureManager(),
+      new StreamPollManager()
+    );
+
+    // 16 ("BOLTFFI_CALLBACK") + 1 (version) + 4 (len) + 79 = 100 bytes (not a power of two).
+    const message = "x".repeat(79);
+    const writer = writeOwnedUnexpectedCallbackError(module, new Error(message));
+    expect(writer.len).toBe(100);
+    expect(writer.capacity).toBe(100);
+    expect(ownedAllocSizes).toEqual([100]);
+    expect(allocSizes).toEqual([]);
+    expect(classify(bytesOf(writer))).toBe(message);
   });
 });

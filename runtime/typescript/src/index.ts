@@ -10,6 +10,7 @@ export {
   wireOptionalSize,
   wireResultSize,
   wireStringSize,
+  writeOwnedUnexpectedCallbackError,
   writeUnexpectedCallbackError,
 } from "./wire.js";
 export type {
@@ -17,6 +18,7 @@ export type {
   WireOk,
   WireErr,
   WireResult,
+  OwnedUnexpectedCallbackErrorAllocator,
   UnexpectedCallbackErrorAllocator,
   WasmWireWriterAllocator,
   WireCodec,

@@ -60,7 +60,7 @@ _callbackImports[{{ clone_import }}] = (handle: number): number => {
 {% when None %}{{ body_indent }}return {{ method.invocation }};
 {% endmatch %}
 {% endif %}{% endmatch %}{% if method.fallible.is_some() %}  } catch (error) {
-    const errorWriter = writeUnexpectedCallbackError(_module, error);
+    const errorWriter = writeOwnedUnexpectedCallbackError(_module, error);
     return (BigInt(errorWriter.len) << 32n) | BigInt(errorWriter.ptr >>> 0);
 {% endif %}{% if method.transfers_classes() %}  } finally {
     if (!__boltffiClassesDelivered) {

@@ -674,6 +674,15 @@ export function wireResultSize(value, ok, err) {
 const UNEXPECTED_CALLBACK_ERROR_MARKER = "BOLTFFI_CALLBACK";
 /** Envelope format understood by the Rust side. */
 const UNEXPECTED_CALLBACK_ERROR_VERSION = 1;
+function encodeUnexpectedCallbackError(message, alloc) {
+    const writer = alloc(UNEXPECTED_CALLBACK_ERROR_MARKER.length + 1 + 4 + utf8ByteCount(message));
+    for (let index = 0; index < UNEXPECTED_CALLBACK_ERROR_MARKER.length; index++) {
+        writer.writeU8(UNEXPECTED_CALLBACK_ERROR_MARKER.charCodeAt(index));
+    }
+    writer.writeU8(UNEXPECTED_CALLBACK_ERROR_VERSION);
+    writer.writeString(message);
+    return writer;
+}
 /**
  * Encodes a host error a callback threw, so Rust can tell it apart from the
  * error type that callback declared.
@@ -688,12 +697,15 @@ const UNEXPECTED_CALLBACK_ERROR_VERSION = 1;
  */
 export function writeUnexpectedCallbackError(allocator, error) {
     const message = error instanceof Error ? error.message : String(error);
-    const writer = allocator.allocWriter(UNEXPECTED_CALLBACK_ERROR_MARKER.length + 1 + 4 + utf8ByteCount(message));
-    for (let index = 0; index < UNEXPECTED_CALLBACK_ERROR_MARKER.length; index++) {
-        writer.writeU8(UNEXPECTED_CALLBACK_ERROR_MARKER.charCodeAt(index));
-    }
-    writer.writeU8(UNEXPECTED_CALLBACK_ERROR_VERSION);
-    writer.writeString(message);
-    return writer;
+    return encodeUnexpectedCallbackError(message, (size) => allocator.allocWriter(size));
+}
+/**
+ * Encodes a host error into an exact-sized owned byte buffer for synchronous
+ * callbacks and closures that return packed `(len << 32) | ptr` values to
+ * Rust's `take_packed_bytes` (`Vec::from_raw_parts(ptr, len, len)`).
+ */
+export function writeOwnedUnexpectedCallbackError(allocator, error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return encodeUnexpectedCallbackError(message, (size) => allocator.allocOwnedWriter(size));
 }
 //# sourceMappingURL=wire.js.map

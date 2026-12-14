@@ -25,6 +25,7 @@ const MIN_WRITER_CAPACITY = 64;
 const MAX_POOLED_WRITER_CAPACITY = 64 * 1024;
 const MAX_WRITERS_PER_BUCKET = 8;
 const MAX_POOLED_WRITER_BYTES = 256 * 1024;
+const MODULE_ASCII_ENCODE_LIMIT = 32;
 const MODULE_ASCII_DECODE_LIMIT = 16;
 const MODULE_ASCII_SCRATCH = [];
 function writeAsciiInto(value, target, offset) {
@@ -481,6 +482,14 @@ export class BoltFFIModule {
         this._cachedF64 = remapped;
         return remapped;
     }
+    encodeExactLengthInto(value, offset) {
+        const len = value.length;
+        if (len <= MODULE_ASCII_ENCODE_LIMIT) {
+            return writeAsciiInto(value, this.getBytes(), offset);
+        }
+        const encoded = this._encoder.encodeInto(value, new Uint8Array(this._memory.buffer, offset, len));
+        return encoded.read === len && encoded.written === len;
+    }
     allocString(value) {
         const len = value.length;
         if (len === 0) {
@@ -490,7 +499,7 @@ export class BoltFFIModule {
         if (ptr === 0) {
             throw new Error("Failed to allocate memory for string");
         }
-        if (writeAsciiInto(value, this.getBytes(), ptr)) {
+        if (this.encodeExactLengthInto(value, ptr)) {
             return { ptr, len };
         }
         this.exports.boltffi_wasm_free(ptr, len);
@@ -519,7 +528,7 @@ export class BoltFFIModule {
         if (ptr === 0) {
             throw new Error("Failed to allocate owned string");
         }
-        if (writeAsciiInto(value, this.getBytes(), ptr)) {
+        if (this.encodeExactLengthInto(value, ptr)) {
             return { ptr, len };
         }
         this.exports.boltffi_wasm_free_string_return(ptr, len);
@@ -532,7 +541,7 @@ export class BoltFFIModule {
         if (ptr === 0) {
             throw new Error("Failed to allocate owned wire string");
         }
-        if (writeAsciiInto(value, this.getBytes(), ptr + 4)) {
+        if (this.encodeExactLengthInto(value, ptr + 4)) {
             this.getView().setUint32(ptr, len, true);
             return { ptr, len: totalLen };
         }
@@ -553,7 +562,7 @@ export class BoltFFIModule {
         if (ptr === 0) {
             throw new Error("Failed to allocate memory for wire string");
         }
-        if (writeAsciiInto(value, this.getBytes(), ptr + 4)) {
+        if (this.encodeExactLengthInto(value, ptr + 4)) {
             this.getView().setUint32(ptr, value.length, true);
             return { ptr, len };
         }

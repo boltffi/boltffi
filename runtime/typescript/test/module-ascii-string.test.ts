@@ -50,8 +50,11 @@ describe("BoltFFIModule string ASCII fast paths and UTF-8 fallbacks", () => {
     "b".repeat(17),
     "x".repeat(64),
     "y".repeat(65),
+    "z".repeat(4096),
+    "w".repeat(65536),
     "café",
     "prefix-" + "🔥".repeat(8),
+    "a".repeat(128) + "🔥",
     "日本語テスト",
     "lone-surrogate-\ud800-tail",
   ];

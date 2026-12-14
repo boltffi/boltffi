@@ -27,7 +27,7 @@ _callbackImports[{{ call_import }}] = (handle: number{% for parameter in paramet
 {% endfor %}      return (BigInt(resultWriter.len) << 32n) | BigInt(resultWriter.ptr >>> 0);
     });
   } catch (error) {
-    const errorWriter = writeUnexpectedCallbackError(_module, error);
+    const errorWriter = writeOwnedUnexpectedCallbackError(_module, error);
     return (BigInt(errorWriter.len) << 32n) | BigInt(errorWriter.ptr >>> 0);
   }
 {% when None %}{% if returns_void %}  {{ invocation }};
