@@ -102,6 +102,16 @@ pub fn process_vec(processor: impl VecProcessor, values: Vec<i32>) -> Vec<i32> {
 }
 
 #[export]
+pub trait PointVecProcessor {
+    fn process(&self, points: Vec<Point>) -> Vec<Point>;
+}
+
+#[export]
+pub fn process_points(processor: impl PointVecProcessor, points: Vec<Point>) -> Vec<Point> {
+    processor.process(points)
+}
+
+#[export]
 pub trait MessageFormatter {
     fn format_message(&self, scope: &str, message: &str) -> String;
 }
