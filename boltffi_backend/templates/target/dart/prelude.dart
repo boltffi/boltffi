@@ -1280,6 +1280,7 @@ final class _$$BoltStreamCtx {
     var active = true;
     var released = false;
     var pollPending = false;
+    final releaseCompleter = $$async.Completer<void>();
     late final $$ffi.NativeCallable<
       $$ffi.Void Function($$ffi.Uint64, $$ffi.Int8)
     >
@@ -1290,7 +1291,13 @@ final class _$$BoltStreamCtx {
       released = true;
       _$$boltProcessListeners.remove(streamCallbackCallable);
       streamCallbackCallable.close();
-      freeFn(handle);
+      try {
+        freeFn(handle);
+      } finally {
+        if (!releaseCompleter.isCompleted) {
+          releaseCompleter.complete();
+        }
+      }
     }
 
     void requestPoll() {
@@ -1306,12 +1313,16 @@ final class _$$BoltStreamCtx {
 
     final controller = $$async.StreamController<O>(
       onCancel: () {
-        if (!active) return;
+        if (!active) {
+          return released ? null : releaseCompleter.future;
+        }
         active = false;
         unsubscribeFn(handle);
         if (!pollPending) {
           release();
+          return null;
         }
+        return releaseCompleter.future;
       },
     );
 

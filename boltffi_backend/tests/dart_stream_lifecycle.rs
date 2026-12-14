@@ -41,6 +41,7 @@ impl Feed {
         .contents();
 
     assert!(dart_file.contains("var pollPending = false;"));
+    assert!(dart_file.contains("final releaseCompleter = $$async.Completer<void>();"));
     assert!(dart_file.contains("_$$boltProcessListeners.remove(streamCallbackCallable);"));
     assert!(
         dart_file.contains(
@@ -49,8 +50,16 @@ impl Feed {
         "stream listener callable must be tracked for shutdown"
     );
     assert!(
-        dart_file.contains("if (!pollPending) {\n          release();\n        }"),
-        "onCancel must defer closing NativeCallable and freeing native handle while a poll is pending"
+        dart_file.contains(
+            "if (!pollPending) {\n          release();\n          return null;\n        }\n        return releaseCompleter.future;"
+        ),
+        "onCancel must return a future that completes when deferred release() finishes"
+    );
+    assert!(
+        dart_file.contains(
+            "if (!releaseCompleter.isCompleted) {\n          releaseCompleter.complete();\n        }"
+        ),
+        "release() must complete releaseCompleter"
     );
     assert!(
         dart_file.contains("void streamCallback(int data, int res) {\n      pollPending = false;\n      drainAndContinue(data, res);\n    }"),
