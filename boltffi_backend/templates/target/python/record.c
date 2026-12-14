@@ -49,7 +49,8 @@ static PyObject *{{ prefix }}_new(PyTypeObject *cls, PyObject *args, PyObject *k
             while (PyDict_Next(kwargs, &position, &key, &unused)) {
                 int known = 0;
                 for (Py_ssize_t index = 0; index < {{ fields.len() }}; index++) {
-                    known |= PyUnicode_CompareWithASCIIString(key, field_names[index]) == 0;
+                    known |= PyUnicode_Check(key)
+                        && PyUnicode_CompareWithASCIIString(key, field_names[index]) == 0;
                 }
                 if (!known) {
                     PyErr_Format(PyExc_TypeError, "{{ class_name }}() got an unexpected keyword argument %R", key);
@@ -194,6 +195,7 @@ static int {{ type_setup }}(PyObject *module) {
         return 0;
     }
     if (PyModule_AddObjectRef(module, "{{ class_name }}", {{ type_object }}) < 0) {
+        Py_CLEAR({{ type_object }});
         return 0;
     }
     return 1;

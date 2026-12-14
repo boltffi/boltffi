@@ -440,6 +440,21 @@ static PyObject *{{ owned_decoder }}_read(boltffi_python_wire_reader *reader) {
             PyErr_SetString(PyExc_OverflowError, "native sequence is too large");
             goto done;
         }
+{%- match sequence.item() %}
+{%- when EncodedCodecNode::Primitive(primitive) %}
+        if ((uintptr_t)count > (reader->len - reader->offset) / {{ primitive.wire_size() }}) {
+            PyErr_SetString(PyExc_ValueError, "truncated BoltFFI wire bytes");
+            goto done;
+        }
+{%- when EncodedCodecNode::String %}
+        if ((uintptr_t)count > (reader->len - reader->offset) / 4) {
+            PyErr_SetString(PyExc_ValueError, "truncated BoltFFI wire bytes");
+            goto done;
+        }
+{%- when EncodedCodecNode::Sequence(_) %}
+        PyErr_SetString(PyExc_TypeError, "nested sequence field is unsupported");
+        goto done;
+{%- endmatch %}
         values[{{ loop.index0 }}] = PyList_New((Py_ssize_t)count);
         if (values[{{ loop.index0 }}] == NULL) {
             goto done;
