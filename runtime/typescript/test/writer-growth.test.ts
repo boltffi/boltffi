@@ -81,10 +81,56 @@ describe("WireWriter over wasm memory that grows", () => {
     writer.writeU32(7); // seed the cache
     memory.grow(1);
     writer.writeBytes(Uint8Array.from([9, 8, 7, 6]));
+    writer.writeBytes(new Uint8Array(0));
 
     const reader = new WireReader(memory.buffer, writer.ptr);
     expect(reader.readU32()).toBe(7);
     expect([...reader.readBytes()]).toEqual([9, 8, 7, 6]);
+    expect([...reader.readBytes()]).toEqual([]);
+  });
+
+  it("refreshes the cached byte view for ASCII and UTF-8 writeString after growth", () => {
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    const writer = WireWriter.withWasmAllocation(256, wasmBackedAllocator(memory));
+
+    writer.writeString("before-growth");
+    memory.grow(1);
+    writer.writeString("after-growth-ascii");
+    writer.writeString("after-growth-utf8-🎉");
+
+    const reader = new WireReader(memory.buffer, writer.ptr);
+    expect(reader.readString()).toBe("before-growth");
+    expect(reader.readString()).toBe("after-growth-ascii");
+    expect(reader.readString()).toBe("after-growth-utf8-🎉");
+  });
+
+  it("handles realloc and memory growth when non-ASCII writeString expands past initial capacity", () => {
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    let bump = 64;
+    const allocator: WasmWireWriterAllocator = {
+      alloc: (size) => {
+        const ptr = bump;
+        bump = (bump + size + 7) & ~7;
+        return ptr;
+      },
+      realloc: (ptr, oldSize, newSize) => {
+        memory.grow(1);
+        const next = memory.buffer.byteLength - 4096;
+        new Uint8Array(memory.buffer).copyWithin(next, ptr, ptr + oldSize);
+        return next;
+      },
+      free: () => {},
+      buffer: () => memory.buffer,
+    };
+
+    // Capacity fits `4 + value.length` (4 + 6 = 10) for the optimistic ASCII scan,
+    // but must reallocate once the trailing multi-byte UTF-8 sequence expands it.
+    const writer = WireWriter.withWasmAllocation(10, allocator);
+    const value = "abcde🎉";
+    writer.writeString(value);
+
+    const reader = new WireReader(memory.buffer, writer.ptr);
+    expect(reader.readString()).toBe(value);
   });
 
   it("a region-bound writer sharing one allocator also refreshes", () => {

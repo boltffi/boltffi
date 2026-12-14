@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { WireReader, WireWriter } from "../src/wire.js";
+import { WireReader, WireWriter, wireStringSize } from "../src/wire.js";
 
 /**
  * Short ASCII strings take a fast path that builds the string from its char
@@ -81,5 +81,17 @@ describe("readString", () => {
 
     reader.reset(secondBytes.buffer, secondBytes.byteOffset, secondBytes.byteLength, false);
     expect(reader.readString()).toBe("second");
+  });
+
+  it("writes ASCII and UTF-8 strings into an exact-sized fixed wasm region", () => {
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    for (const value of ["", "hello", "tbc1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzs", "abcde🎉", "日本語"]) {
+      const size = wireStringSize(value);
+      const writer = WireWriter.withWasmRegion(128, size, () => memory.buffer);
+      writer.writeString(value);
+      expect(writer.len).toBe(size);
+      const reader = new WireReader(memory.buffer, 128, false, size);
+      expect(reader.readString()).toBe(value);
+    }
   });
 });

@@ -429,12 +429,14 @@ export class WireWriter {
    */
   private localBuffer: ArrayBuffer | null;
   private localView: DataView | null;
+  private localBytes: Uint8Array | null;
   private wasmAllocator: WasmWireWriterAllocator | null;
   private wasmPtr: number;
   private allocationSize: number;
   private offset: number;
   private cachedWasmView: DataView | null;
   private cachedWasmBuffer: ArrayBuffer | null;
+  private cachedWasmBytes: Uint8Array | null;
   /**
    * Detachment probe for the two caches above. `allocator.buffer()` reads the
    * `WebAssembly.Memory.prototype.buffer` *accessor*, and every scalar write
@@ -451,12 +453,14 @@ export class WireWriter {
     this.localBuffer = allocateLocal ? new ArrayBuffer(normalizedSize) : null;
     this.localView =
       this.localBuffer === null ? null : new DataView(this.localBuffer);
+    this.localBytes = null;
     this.wasmAllocator = null;
     this.wasmPtr = 0;
     this.allocationSize = normalizedSize;
     this.offset = 0;
     this.cachedWasmView = null;
     this.cachedWasmBuffer = null;
+    this.cachedWasmBytes = null;
     this.wasmProbe = null;
   }
 
@@ -469,7 +473,7 @@ export class WireWriter {
     if (pointer === 0 && normalizedSize > 0) {
       throw new Error("Failed to allocate memory for writer");
     }
-    const writer = new WireWriter(1);
+    const writer = new WireWriter(1, false);
     writer.wasmAllocator = allocator;
     writer.wasmPtr = pointer;
     writer.allocationSize = normalizedSize;
@@ -531,6 +535,7 @@ export class WireWriter {
       buffer = new ArrayBuffer(Math.max(this.allocationSize, 1));
       this.localBuffer = buffer;
       this.localView = new DataView(buffer);
+      this.localBytes = null;
     }
     return buffer;
   }
@@ -544,6 +549,8 @@ export class WireWriter {
     const buffer = this.wasmAllocator!.buffer();
     this.cachedWasmBuffer = buffer;
     this.cachedWasmView = new DataView(buffer);
+    const bytes = new Uint8Array(buffer);
+    this.cachedWasmBytes = bytes;
     // Growing a *shared* memory replaces `memory.buffer` without detaching the
     // old `SharedArrayBuffer`, so a probe over it would stay nonzero and the
     // stale view would be reused — and if `realloc` moved the allocation past
@@ -554,7 +561,7 @@ export class WireWriter {
       typeof SharedArrayBuffer !== "undefined" &&
       buffer instanceof SharedArrayBuffer
         ? null
-        : new Uint8Array(buffer);
+        : bytes;
     return buffer;
   }
 
@@ -580,6 +587,24 @@ export class WireWriter {
     }
     this.refreshWasmCaches();
     return this.cachedWasmView as DataView;
+  }
+
+  private currentBytes(): Uint8Array {
+    if (this.wasmAllocator === null) {
+      const buffer = this.ensureLocalBuffer();
+      let bytes = this.localBytes;
+      if (bytes === null) {
+        bytes = new Uint8Array(buffer);
+        this.localBytes = bytes;
+      }
+      return bytes;
+    }
+    const probe = this.wasmProbe;
+    if (probe !== null && probe.byteLength !== 0) {
+      return probe;
+    }
+    this.refreshWasmCaches();
+    return this.cachedWasmBytes as Uint8Array;
   }
 
   private writePosition(): number {
@@ -608,9 +633,11 @@ export class WireWriter {
       return;
     }
     const newBuffer = new ArrayBuffer(newSize);
-    new Uint8Array(newBuffer).set(new Uint8Array(this.ensureLocalBuffer()));
+    const newBytes = new Uint8Array(newBuffer);
+    newBytes.set(this.localBytes ?? new Uint8Array(this.ensureLocalBuffer()));
     this.localBuffer = newBuffer;
     this.localView = new DataView(newBuffer);
+    this.localBytes = newBytes;
     this.allocationSize = newSize;
   }
 
@@ -712,28 +739,53 @@ export class WireWriter {
   }
 
   writeString(value: string): void {
-    const byteLength = utf8ByteCount(value);
-    // Reserve length prefix and payload together so a realloc cannot happen
-    // between taking the view and writing into it.
-    this.ensureCapacity(4 + byteLength);
-    this.writeU32(byteLength);
-    if (byteLength > 0) {
-      const target = new Uint8Array(this.currentBuffer(), this.writePosition(), byteLength);
-      const { written } = UTF8_ENCODER.encodeInto(value, target);
-      if (written !== byteLength) {
-        // encodeInto may stop short on an exactly sized buffer for some
-        // non-ASCII inputs; fall back to the allocating path.
-        target.set(UTF8_ENCODER.encode(value));
-      }
+    const len = value.length;
+    if (len === 0) {
+      this.writeU32(0);
+      return;
     }
-    this.offset += byteLength;
+    // Every UTF-16 code unit encodes to at least 1 UTF-8 byte, so reserving
+    // `4 + len` never over-allocates or triggers a spurious realloc on fixed
+    // regions. Pure ASCII writes in one pass directly into the cached byte view.
+    this.ensureCapacity(4 + len);
+    const bytes = this.currentBytes();
+    const start = this.writePosition();
+    const dataStart = start + 4;
+    let index = 0;
+    for (; index < len; index++) {
+      const code = value.charCodeAt(index);
+      if (code >= 0x80) {
+        break;
+      }
+      bytes[dataStart + index] = code;
+    }
+    if (index === len) {
+      this.currentView().setUint32(start, len, true);
+      this.offset += 4 + len;
+      return;
+    }
+    const byteLength = index + utf8ByteCountFrom(value, index);
+    this.ensureCapacity(4 + byteLength);
+    const finalPos = this.writePosition();
+    this.currentView().setUint32(finalPos, byteLength, true);
+    const target = new Uint8Array(this.currentBuffer(), finalPos + 4, byteLength);
+    const { written } = UTF8_ENCODER.encodeInto(value, target);
+    if (written !== byteLength) {
+      // encodeInto may stop short on an exactly sized buffer for some
+      // non-ASCII inputs; fall back to the allocating path.
+      target.set(UTF8_ENCODER.encode(value));
+    }
+    this.offset += 4 + byteLength;
   }
 
   writeBytes(value: Uint8Array): void {
-    this.writeU32(value.length);
-    this.ensureCapacity(value.length);
-    new Uint8Array(this.currentBuffer()).set(value, this.writePosition());
-    this.offset += value.length;
+    this.ensureCapacity(4 + value.length);
+    const pos = this.writePosition();
+    this.currentView().setUint32(pos, value.length, true);
+    if (value.length > 0) {
+      this.currentBytes().set(value, pos + 4);
+    }
+    this.offset += 4 + value.length;
   }
 
   writeOptional<T>(value: T | null, writeValue: (v: T) => void): void {
@@ -746,9 +798,10 @@ export class WireWriter {
   }
 
   writeArray<T>(values: ArrayLike<T> & Iterable<T>, writeElement: (v: T) => void): void {
-    this.writeU32(values.length);
-    for (const v of values) {
-      writeElement(v);
+    const len = values.length;
+    this.writeU32(len);
+    for (let index = 0; index < len; index++) {
+      writeElement(values[index]!);
     }
   }
 
@@ -819,8 +872,12 @@ export function wireStringSize(value: string): number {
  * Unpaired surrogates count as 3 bytes, matching TextEncoder's U+FFFD output.
  */
 export function utf8ByteCount(value: string): number {
+  return utf8ByteCountFrom(value, 0);
+}
+
+function utf8ByteCountFrom(value: string, start: number): number {
   let bytes = 0;
-  for (let index = 0; index < value.length; index += 1) {
+  for (let index = start; index < value.length; index += 1) {
     const code = value.charCodeAt(index);
     if (code < 0x80) {
       bytes += 1;
