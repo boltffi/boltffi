@@ -29,18 +29,8 @@ use crate::toolchain::{AndroidToolchain, NativeHostToolchain};
 use super::{
     GenerateOptions, GenerateTarget,
     java::{Output as JavaOutput, Plan as JavaPlan, Platform as JavaPlatform, TargetGeneration},
+    manifest::{CSHARP_MANIFEST_FILE, KMP_MANIFEST_FILE, write_manifest_managed_output},
 };
-
-const KMP_MANAGED_GENERATED_PATHS: &[&str] = &[
-    "settings.gradle.kts",
-    "build.gradle.kts",
-    KMP_SUPPORT_REPORT_FILE,
-    "src/commonMain/kotlin",
-    "src/jvmMain/kotlin",
-    "src/androidMain/kotlin",
-    "src/jvmMain/c",
-    "src/androidMain/c",
-];
 
 struct RenderedJava {
     target: String,
@@ -466,9 +456,7 @@ fn generate_csharp(config: &Config, options: &GenerateOptions) -> Result<()> {
         .map_err(|error| generation_error(Target::CSharp.name(), error))
         .and_then(|output| {
             print_coverage(Target::CSharp.name(), &output, options.deny_skipped)?;
-            Generation::write_output(output, &output_directory)
-                .map(drop)
-                .map_err(|error| generation_error(Target::CSharp.name(), error))
+            write_csharp_output(output, &output_directory)
         })
 }
 
@@ -889,9 +877,7 @@ pub fn run_csharp_generation(
         .map_err(|error| generation_error(Target::CSharp.name(), error))
         .and_then(|output| {
             print_coverage(Target::CSharp.name(), &output, deny_skipped)?;
-            Generation::write_output(output, &output_directory)
-                .map(drop)
-                .map_err(|error| generation_error(Target::CSharp.name(), error))
+            write_csharp_output(output, &output_directory)
         })
 }
 
@@ -1019,26 +1005,17 @@ fn write_kmp(
     write_kmp_output(output, &output_directory)
 }
 
+fn write_csharp_output(output: GeneratedOutput, output_directory: &Path) -> Result<()> {
+    write_manifest_managed_output(
+        output,
+        output_directory,
+        CSHARP_MANIFEST_FILE,
+        Target::CSharp.name(),
+    )
+}
+
 fn write_kmp_output(output: GeneratedOutput, output_directory: &Path) -> Result<()> {
-    prepare_kmp_output_directory(output_directory)?;
-    Generation::write_output(output, output_directory)
-        .map(drop)
-        .map_err(|error| generation_error("kmp", error))
-}
-
-fn prepare_kmp_output_directory(output_directory: &Path) -> Result<()> {
-    fs::create_dir_all(output_directory).map_err(|source| CliError::CreateDirectoryFailed {
-        path: output_directory.to_path_buf(),
-        source,
-    })?;
-    remove_stale_kmp_generated_paths(output_directory)
-}
-
-fn remove_stale_kmp_generated_paths(output_directory: &Path) -> Result<()> {
-    KMP_MANAGED_GENERATED_PATHS
-        .iter()
-        .map(|relative_path| output_directory.join(relative_path))
-        .try_for_each(remove_stale_generated_path)
+    write_manifest_managed_output(output, output_directory, KMP_MANIFEST_FILE, "kmp")
 }
 
 fn remove_stale_generated_path(path: PathBuf) -> Result<()> {
@@ -1121,8 +1098,8 @@ fn target_label(target: &GenerateTarget) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        GenerateOptions, GenerateTarget, generation_cargo_args, prepare_kmp_output_directory,
-        ruby_feature_arguments, run_generation, run_java_generations, write_kmp_output,
+        GenerateOptions, GenerateTarget, generation_cargo_args, ruby_feature_arguments,
+        run_generation, run_java_generations, write_csharp_output, write_kmp_output,
         write_ruby_output,
     };
     use crate::{
@@ -1224,33 +1201,75 @@ cargo_args = ["--features=kotlin"]
     }
 
     #[test]
-    fn kmp_prepare_output_removes_managed_paths_and_preserves_native_outputs() {
-        let output_directory = unique_temp_dir("boltffi-ir-kmp-generated-cleanup-test");
-        let stale_common = output_directory.join("src/commonMain/kotlin/com/old/Old.kt");
-        let stale_jvm_c = output_directory.join("src/jvmMain/c/jni_glue.c");
-        let stale_report = output_directory.join("boltffi-kmp-support.json");
+    fn kmp_write_output_prunes_stale_manifest_files_and_preserves_handwritten_and_native_outputs() {
+        let output_directory = unique_temp_dir("boltffi-ir-kmp-manifest-cleanup-test");
+        let handwritten_kotlin =
+            output_directory.join("src/commonMain/kotlin/com/user/Handwritten.kt");
         let native_resource = output_directory.join("src/jvmMain/resources/native/current/lib.so");
         let android_jnilib = output_directory.join("src/androidMain/jniLibs/arm64-v8a/libdemo.so");
 
-        for path in [
-            &stale_common,
-            &stale_jvm_c,
-            &stale_report,
-            &native_resource,
-            &android_jnilib,
-        ] {
+        for path in [&handwritten_kotlin, &native_resource, &android_jnilib] {
             fs::create_dir_all(path.parent().expect("test path has parent"))
                 .expect("create test directory");
-            fs::write(path, []).expect("write test file");
+            fs::write(path, "keep").expect("write test file");
         }
-        fs::write(output_directory.join("build.gradle.kts"), []).expect("write stale gradle file");
 
-        prepare_kmp_output_directory(&output_directory).expect("cleanup should succeed");
+        let first_output = GeneratedOutput::new(
+            vec![
+                GeneratedFile::new(
+                    FilePath::new("src/commonMain/kotlin/com/old/Old.kt").expect("valid file path"),
+                    "old",
+                ),
+                GeneratedFile::new(
+                    FilePath::new("src/jvmMain/c/jni_glue.c").expect("valid file path"),
+                    "old-c",
+                ),
+                GeneratedFile::new(
+                    FilePath::new("boltffi-kmp-support.json").expect("valid file path"),
+                    "{}",
+                ),
+                GeneratedFile::new(
+                    FilePath::new("build.gradle.kts").expect("valid file path"),
+                    "old-gradle",
+                ),
+            ],
+            Vec::new(),
+        );
+        write_kmp_output(first_output, &output_directory).expect("first KMP write should succeed");
 
-        assert!(!stale_common.exists());
-        assert!(!stale_jvm_c.exists());
-        assert!(!stale_report.exists());
+        let second_output = GeneratedOutput::new(
+            vec![GeneratedFile::new(
+                FilePath::new("src/commonMain/kotlin/com/new/New.kt").expect("valid file path"),
+                "current",
+            )],
+            Vec::new(),
+        );
+        write_kmp_output(second_output, &output_directory)
+            .expect("second KMP write should prune stale tracked files");
+
+        assert!(
+            !output_directory
+                .join("src/commonMain/kotlin/com/old/Old.kt")
+                .exists()
+        );
+        assert!(
+            !output_directory
+                .join("src/commonMain/kotlin/com/old")
+                .exists()
+        );
+        assert!(!output_directory.join("src/jvmMain/c/jni_glue.c").exists());
+        assert!(!output_directory.join("src/jvmMain/c").exists());
+        assert!(!output_directory.join("boltffi-kmp-support.json").exists());
         assert!(!output_directory.join("build.gradle.kts").exists());
+        assert_eq!(
+            fs::read_to_string(output_directory.join("src/commonMain/kotlin/com/new/New.kt"))
+                .expect("read new common"),
+            "current"
+        );
+        assert_eq!(
+            fs::read_to_string(&handwritten_kotlin).expect("read handwritten kotlin"),
+            "keep"
+        );
         assert!(native_resource.exists());
         assert!(android_jnilib.exists());
 
@@ -1258,34 +1277,49 @@ cargo_args = ["--features=kotlin"]
     }
 
     #[test]
-    fn kmp_write_output_cleans_managed_paths_before_writing_files() {
-        let output_directory = unique_temp_dir("boltffi-ir-kmp-write-cleanup-test");
-        let stale_common = output_directory.join("src/commonMain/kotlin/com/old/Old.kt");
-        let new_common = output_directory.join("src/commonMain/kotlin/com/new/New.kt");
-        let native_resource = output_directory.join("src/jvmMain/resources/native/current/lib.so");
-        fs::create_dir_all(stale_common.parent().expect("test path has parent"))
-            .expect("create stale common directory");
-        fs::write(&stale_common, "stale").expect("write stale common");
-        fs::create_dir_all(native_resource.parent().expect("test path has parent"))
-            .expect("create native resource directory");
-        fs::write(&native_resource, "native").expect("write native resource");
+    fn csharp_write_output_prunes_stale_generated_files_and_preserves_handwritten_files() {
+        let output_directory = unique_temp_dir("boltffi-ir-csharp-manifest-cleanup-test");
+        let handwritten = output_directory.join("CustomExtensions.cs");
+        fs::create_dir_all(&output_directory).expect("create output directory");
+        fs::write(&handwritten, "// author code").expect("write handwritten C# file");
 
-        let output = GeneratedOutput::new(
+        let first_output = GeneratedOutput::new(
+            vec![
+                GeneratedFile::new(
+                    FilePath::new("OldApi.cs").expect("valid file path"),
+                    "// old api",
+                ),
+                GeneratedFile::new(
+                    FilePath::new("Nested/Removed.cs").expect("valid file path"),
+                    "// removed",
+                ),
+            ],
+            Vec::new(),
+        );
+        write_csharp_output(first_output, &output_directory)
+            .expect("first C# write should succeed");
+
+        let second_output = GeneratedOutput::new(
             vec![GeneratedFile::new(
-                FilePath::new("src/commonMain/kotlin/com/new/New.kt").expect("valid file path"),
-                "current",
+                FilePath::new("NewApi.cs").expect("valid file path"),
+                "// new api",
             )],
             Vec::new(),
         );
+        write_csharp_output(second_output, &output_directory)
+            .expect("second C# write should prune stale C# files");
 
-        write_kmp_output(output, &output_directory).expect("write should clean and emit");
-
-        assert!(!stale_common.exists());
+        assert!(!output_directory.join("OldApi.cs").exists());
+        assert!(!output_directory.join("Nested/Removed.cs").exists());
+        assert!(!output_directory.join("Nested").exists());
         assert_eq!(
-            fs::read_to_string(new_common).expect("read new common"),
-            "current"
+            fs::read_to_string(output_directory.join("NewApi.cs")).expect("read new api"),
+            "// new api"
         );
-        assert!(native_resource.exists());
+        assert_eq!(
+            fs::read_to_string(&handwritten).expect("read handwritten C#"),
+            "// author code"
+        );
 
         fs::remove_dir_all(output_directory).expect("cleanup temp output");
     }

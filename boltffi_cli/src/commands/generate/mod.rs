@@ -1,5 +1,6 @@
 pub(crate) mod bindings;
 pub(crate) mod java;
+pub(crate) mod manifest;
 
 use std::path::{Path, PathBuf};
 
@@ -479,11 +480,25 @@ enabled = true
     fn kotlin_multiplatform_generate_writes_kmp_sources() {
         let output_directory = unique_temp_dir("boltffi-kmp-generate-test");
         let stale_common_path = output_directory.join("src/commonMain/kotlin/com/old/Stale.kt");
+        let handwritten_path =
+            output_directory.join("src/commonMain/kotlin/com/user/Handwritten.kt");
         let staged_native_path =
             output_directory.join("src/jvmMain/resources/native/current/libdemo.so");
         fs::create_dir_all(stale_common_path.parent().expect("stale path has parent"))
             .expect("create stale source directory");
         fs::write(&stale_common_path, "package com.old\n").expect("write stale source");
+        fs::create_dir_all(
+            handwritten_path
+                .parent()
+                .expect("handwritten path has parent"),
+        )
+        .expect("create handwritten source directory");
+        fs::write(&handwritten_path, "package com.user\n").expect("write handwritten source");
+        fs::write(
+            output_directory.join(super::manifest::KMP_MANIFEST_FILE),
+            r#"{"version":1,"files":["src/commonMain/kotlin/com/old/Stale.kt"]}"#,
+        )
+        .expect("write prior KMP manifest");
         fs::create_dir_all(staged_native_path.parent().expect("native path has parent"))
             .expect("create native resource directory");
         fs::write(&staged_native_path, []).expect("write native resource");
@@ -571,6 +586,7 @@ Email = { type = "java.net.URI", conversion = "url_string" }
         assert!(settings_gradle.contains("gradlePluginPortal()"));
         assert!(settings_gradle.contains("RepositoriesMode.FAIL_ON_PROJECT_REPOS"));
         assert!(!stale_common_path.exists());
+        assert!(handwritten_path.exists());
         assert!(staged_native_path.exists());
 
         fs::remove_dir_all(output_directory).expect("cleanup generated output");
