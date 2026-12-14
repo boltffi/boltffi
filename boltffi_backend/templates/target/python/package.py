@@ -104,8 +104,10 @@ class _BoltFfiNativeFuture:
         handle = self._handle
         if handle is not None:
             self._handle = None
-            self._cancel(handle)
-            self._free(handle)
+            try:
+                self._cancel(handle)
+            finally:
+                self._free(handle)
 
     def release(self) -> None:
         handle = self._handle
@@ -862,8 +864,10 @@ class {{ stream.subscription_class }}:
     def unsubscribe(self) -> None:
         handle = self._require_handle()
         self._handle = None
-        _native.{{ stream.unsubscribe_method }}(handle)
-        _native.{{ stream.free_method }}(handle)
+        try:
+            _native.{{ stream.unsubscribe_method }}(handle)
+        finally:
+            _native.{{ stream.free_method }}(handle)
 
     def _require_handle(self) -> int:
         handle = self._handle

@@ -116,6 +116,7 @@ static PyObject *{{ loader_function }}(PyObject *self, PyObject *library_path) {
         return NULL;
     }
     if (!boltffi_python_bind_host_state()) {
+        boltffi_python_unload_library();
         return NULL;
     }
     Py_RETURN_NONE;
