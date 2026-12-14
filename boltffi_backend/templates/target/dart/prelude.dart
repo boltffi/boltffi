@@ -1279,6 +1279,7 @@ final class _$$BoltStreamCtx {
     final handle = subscribe();
     var active = true;
     var released = false;
+    var pollPending = false;
     late final $$ffi.NativeCallable<
       $$ffi.Void Function($$ffi.Uint64, $$ffi.Int8)
     >
@@ -1287,8 +1288,20 @@ final class _$$BoltStreamCtx {
     void release() {
       if (released) return;
       released = true;
+      _$$boltProcessListeners.remove(streamCallbackCallable);
       streamCallbackCallable.close();
       freeFn(handle);
+    }
+
+    void requestPoll() {
+      if (!active || pollPending) return;
+      pollPending = true;
+      try {
+        pollFn(handle, 0, streamCallbackCallable.nativeFunction);
+      } catch (_) {
+        pollPending = false;
+        rethrow;
+      }
     }
 
     final controller = $$async.StreamController<O>(
@@ -1296,43 +1309,98 @@ final class _$$BoltStreamCtx {
         if (!active) return;
         active = false;
         unsubscribeFn(handle);
-        release();
+        if (!pollPending) {
+          release();
+        }
       },
     );
 
-    void streamCallback(int data, int res) {
-      if (!active) return;
+    void drainAndContinue(int data, int res) {
+      if (!active) {
+        if (!pollPending) {
+          release();
+        }
+        return;
+      }
       switch (res) {
         case _k$StreamPollResult$Ready:
           var batches = 0;
           var more = true;
-          while (active &&
-              more &&
-              batches < _k$maxBatchesPerWake) {
-            more = onReady(handle, _k$defaultBatchSize, itemSize, controller);
-            batches++;
+          try {
+            while (active &&
+                more &&
+                batches < _k$maxBatchesPerWake) {
+              more = onReady(handle, _k$defaultBatchSize, itemSize, controller);
+              batches++;
+            }
+          } catch (error, stackTrace) {
+            active = false;
+            unsubscribeFn(handle);
+            controller.addError(error, stackTrace);
+            if (!pollPending) {
+              release();
+            }
+            controller.close();
+            return;
           }
-          if (!active) break;
+          if (!active) {
+            if (!pollPending) {
+              release();
+            }
+            return;
+          }
           if (more) {
             // More is likely already buffered -- keep draining without
             // paying for another native poll round-trip, but only after
             // yielding this turn so other microtasks/timers get a chance.
-            $$async.scheduleMicrotask(() => streamCallback(data, res));
+            $$async.scheduleMicrotask(() => drainAndContinue(data, res));
           } else {
-            pollFn(handle, 0, streamCallbackCallable.nativeFunction);
+            try {
+              requestPoll();
+            } catch (error, stackTrace) {
+              active = false;
+              unsubscribeFn(handle);
+              controller.addError(error, stackTrace);
+              if (!pollPending) {
+                release();
+              }
+              controller.close();
+            }
           }
         case _k$StreamPollResult$Closed:
-          while (onReady(handle, _k$defaultBatchSize, itemSize, controller)) {}
-          active = false;
-          unsubscribeFn(handle);
-          release();
-          controller.close();
+          try {
+            while (active &&
+                onReady(handle, _k$defaultBatchSize, itemSize, controller)) {}
+          } catch (error, stackTrace) {
+            controller.addError(error, stackTrace);
+          } finally {
+            active = false;
+            unsubscribeFn(handle);
+            if (!pollPending) {
+              release();
+            }
+            controller.close();
+          }
       }
     }
 
-    streamCallbackCallable = $$ffi.NativeCallable.listener(streamCallback);
+    void streamCallback(int data, int res) {
+      pollPending = false;
+      drainAndContinue(data, res);
+    }
 
-    pollFn(handle, 0, streamCallbackCallable.nativeFunction);
+    streamCallbackCallable = _$$boltTrackListener(
+      $$ffi.NativeCallable.listener(streamCallback),
+    );
+
+    try {
+      requestPoll();
+    } catch (_) {
+      active = false;
+      unsubscribeFn(handle);
+      release();
+      rethrow;
+    }
 
     return controller.stream;
   }
