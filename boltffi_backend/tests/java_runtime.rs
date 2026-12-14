@@ -448,6 +448,7 @@ public final class RuntimeSmoke {
         verifyWireArrays();
         verifyWireMaps();
         verifyWirePoolKeepsReleasedLease();
+        verifyWirePoolDropsOversizedLease();
         System.out.print(42);
     }
 
@@ -465,6 +466,16 @@ public final class RuntimeSmoke {
         WireLease reused = pool.acquire(1024);
         reused.close();
         verify(reused == large, "wire pool reuses a released lease when full");
+    }
+
+    private static void verifyWirePoolDropsOversizedLease() {
+        WireWriterPoolState pool = new WireWriterPoolState();
+        int oversized = 1024 * 1024 + 1;
+        WireLease large = pool.acquire(oversized);
+        large.close();
+        WireLease next = pool.acquire(oversized);
+        next.close();
+        verify(next != large, "wire pool drops an oversized lease on release");
     }
 
     private static void verifyWireArrays() {
