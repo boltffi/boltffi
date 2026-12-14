@@ -30,6 +30,7 @@ pub enum InvalidWireValue {
     DateTimeUtc,
     CustomConversion,
     DuplicateMapKey,
+    Utf8,
 }
 
 impl std::fmt::Display for InvalidWireValue {
@@ -46,6 +47,7 @@ impl std::fmt::Display for InvalidWireValue {
             Self::DateTimeUtc => write!(formatter, "DateTimeUtc"),
             Self::CustomConversion => write!(formatter, "CustomConversion"),
             Self::DuplicateMapKey => write!(formatter, "DuplicateMapKey"),
+            Self::Utf8 => write!(formatter, "Utf8"),
         }
     }
 }
@@ -97,6 +99,11 @@ impl<'buffer> WireReader<'buffer> {
     }
 
     #[inline]
+    fn remaining(&self) -> usize {
+        self.buffer.len().saturating_sub(self.offset)
+    }
+
+    #[inline]
     fn read_array<const N: usize>(&mut self) -> Result<[u8; N], DecodeError> {
         self.read_exact(N)?
             .try_into()
@@ -131,7 +138,10 @@ impl<'buffer> WireReader<'buffer> {
                 .get(self.offset..)
                 .ok_or(DecodeError::BufferTooSmall)?,
         )?;
-        self.offset += used;
+        self.offset = self
+            .offset
+            .checked_add(used)
+            .ok_or(DecodeError::BufferTooSmall)?;
         Ok(value)
     }
 
@@ -256,7 +266,9 @@ impl WireDecode for String {
     fn decode_from(buf: &[u8]) -> DecodeResult<Self> {
         let mut reader = WireReader::new(buf);
         let string_bytes = reader.read_length_prefixed_bytes()?;
-        let string = unsafe { core::str::from_utf8_unchecked(string_bytes) }.to_owned();
+        let string = core::str::from_utf8(string_bytes)
+            .map_err(|_| DecodeError::InvalidValue(InvalidWireValue::Utf8))?
+            .to_owned();
         reader.finish(string)
     }
 }
@@ -388,9 +400,11 @@ impl<T: WireDecode + WireEncode> WireDecode for Vec<T> {
         }
 
         match T::ENCODING_KIND {
-            WireEncodingKind::Blittable => {
+            WireEncodingKind::Blittable if core::mem::size_of::<T>() > 0 => {
                 let element_size = core::mem::size_of::<T>();
-                let data_size = count * element_size;
+                let data_size = count
+                    .checked_mul(element_size)
+                    .ok_or(DecodeError::BufferTooSmall)?;
                 let element_bytes = reader.read_exact(data_size)?;
                 let mut result = Vec::<MaybeUninit<T>>::with_capacity(count);
                 unsafe {
@@ -406,13 +420,15 @@ impl<T: WireDecode + WireEncode> WireDecode for Vec<T> {
                     return reader.finish(initialized_values);
                 }
             }
-            WireEncodingKind::General => {}
+            WireEncodingKind::Blittable | WireEncodingKind::General => {}
         }
 
-        let values = (0..count).try_fold(Vec::with_capacity(count), |mut values, _| {
-            values.push(reader.read_value::<T>()?);
-            Ok(values)
-        })?;
+        let initial_capacity = count.min(reader.remaining());
+        let values =
+            (0..count).try_fold(Vec::with_capacity(initial_capacity), |mut values, _| {
+                values.push(reader.read_value::<T>()?);
+                Ok(values)
+            })?;
 
         reader.finish(values)
     }
@@ -426,14 +442,16 @@ where
     fn decode_from(buf: &[u8]) -> DecodeResult<Self> {
         let mut reader = WireReader::new(buf);
         let count = reader.read_value::<u32>()? as usize;
-        let values = (0..count).try_fold(HashMap::with_capacity(count), |mut values, _| {
-            let key = reader.read_value::<K>()?;
-            let value = reader.read_value::<V>()?;
-            if values.insert(key, value).is_some() {
-                return Err(DecodeError::InvalidValue(InvalidWireValue::DuplicateMapKey));
-            }
-            Ok::<_, DecodeError>(values)
-        })?;
+        let initial_capacity = count.min(reader.remaining());
+        let values =
+            (0..count).try_fold(HashMap::with_capacity(initial_capacity), |mut values, _| {
+                let key = reader.read_value::<K>()?;
+                let value = reader.read_value::<V>()?;
+                if values.insert(key, value).is_some() {
+                    return Err(DecodeError::InvalidValue(InvalidWireValue::DuplicateMapKey));
+                }
+                Ok::<_, DecodeError>(values)
+            })?;
         reader.finish(values)
     }
 }
@@ -1077,6 +1095,93 @@ mod tests {
                 i32::decode_from(&buf),
                 Err(DecodeError::BufferTooSmall)
             ));
+        }
+
+        #[test]
+        fn string_rejects_invalid_utf8() {
+            let mut buf = [0u8; 6];
+            buf[..4].copy_from_slice(&2u32.to_le_bytes());
+            buf[4] = 0xff;
+            buf[5] = 0xfe;
+
+            assert_eq!(
+                String::decode_from(&buf),
+                Err(DecodeError::InvalidValue(InvalidWireValue::Utf8))
+            );
+        }
+
+        #[test]
+        fn vec_bool_rejects_invalid_discriminant() {
+            let mut buf = [0u8; 6];
+            buf[..4].copy_from_slice(&2u32.to_le_bytes());
+            buf[4] = 1;
+            buf[5] = 2;
+
+            assert_eq!(
+                Vec::<bool>::decode_from(&buf),
+                Err(DecodeError::InvalidValue(InvalidWireValue::Bool))
+            );
+        }
+
+        #[test]
+        fn vec_usize_and_isize_roundtrip() {
+            let usize_values = vec![0usize, 1, 42, u32::MAX as usize];
+            let encoded = crate::wire::encode(&usize_values);
+            assert_eq!(encoded.len(), 4 + usize_values.len() * 8);
+            let decoded: Vec<usize> = crate::wire::decode(&encoded).unwrap();
+            assert_eq!(decoded, usize_values);
+
+            let isize_values = vec![i32::MIN as isize, -1, 0, 1, i32::MAX as isize];
+            let encoded = crate::wire::encode(&isize_values);
+            assert_eq!(encoded.len(), 4 + isize_values.len() * 8);
+            let decoded: Vec<isize> = crate::wire::decode(&encoded).unwrap();
+            assert_eq!(decoded, isize_values);
+        }
+
+        #[test]
+        fn hostile_vec_and_map_counts_do_not_oom() {
+            let buf = u32::MAX.to_le_bytes();
+
+            assert_eq!(
+                Vec::<String>::decode_from(&buf),
+                Err(DecodeError::BufferTooSmall)
+            );
+            assert_eq!(
+                Vec::<i64>::decode_from(&buf),
+                Err(DecodeError::BufferTooSmall)
+            );
+            assert_eq!(
+                HashMap::<String, i32>::decode_from(&buf),
+                Err(DecodeError::BufferTooSmall)
+            );
+        }
+
+        #[test]
+        #[should_panic(expected = "buffer too small for Blittable::encode_value")]
+        fn blittable_encode_value_panics_on_short_buffer() {
+            let mut buf = [0u8; 2];
+            crate::wire::Blittable::encode_value(&42i32, &mut buf);
+        }
+
+        #[test]
+        #[should_panic(expected = "buffer too small for Blittable::encode_slice")]
+        fn blittable_encode_slice_panics_on_short_buffer() {
+            let mut buf = [0u8; 6];
+            crate::wire::Blittable::encode_slice(&[1i32, 2i32], &mut buf);
+        }
+
+        #[test]
+        #[should_panic(expected = "buffer too small for Vec<T>::encode_to")]
+        fn vec_blittable_encode_to_panics_on_short_buffer() {
+            let mut buf = [0u8; 6];
+            vec![1i32, 2i32].encode_to(&mut buf);
+        }
+
+        #[test]
+        #[should_panic(expected = "buffer too small for [T]::encode_to")]
+        fn slice_blittable_encode_to_panics_on_short_buffer() {
+            let mut buf = [0u8; 6];
+            [1i32, 2i32].as_slice().encode_to(&mut buf);
         }
     }
 }

@@ -76,13 +76,15 @@ impl<'buffer> WireWriter<'buffer> {
 
     #[inline]
     fn write_length_prefixed_bytes(&mut self, value: &[u8]) {
-        self.write_bytes(&(value.len() as u32).to_le_bytes());
+        let len = u32::try_from(value.len()).expect("wire byte slice length exceeds u32::MAX");
+        self.write_bytes(&len.to_le_bytes());
         self.write_bytes(value);
     }
 
     #[inline]
     fn write_count(&mut self, count: usize) {
-        self.write_bytes(&(count as u32).to_le_bytes());
+        let count = u32::try_from(count).expect("wire collection length exceeds u32::MAX");
+        self.write_bytes(&count.to_le_bytes());
     }
 
     #[inline]
@@ -129,8 +131,6 @@ macro_rules! impl_casted_wire_encode {
     ($($ty:ty => $repr:ty),* $(,)?) => {
         $(
             impl WireEncode for $ty {
-                const ENCODING_KIND: WireEncodingKind = WireEncodingKind::Blittable;
-
                 #[inline]
                 fn is_fixed_size() -> bool {
                     <$ty as WireShape>::LAYOUT.is_fixed_size()
@@ -160,8 +160,6 @@ macro_rules! impl_casted_wire_encode {
 impl_casted_wire_encode!(isize => i64, usize => u64);
 
 impl WireEncode for bool {
-    const ENCODING_KIND: WireEncodingKind = WireEncodingKind::Blittable;
-
     #[inline]
     fn is_fixed_size() -> bool {
         <bool as WireShape>::LAYOUT.is_fixed_size()
@@ -385,7 +383,19 @@ impl<T: WireEncode> WireEncode for Vec<T> {
 
         match T::ENCODING_KIND {
             WireEncodingKind::Blittable => {
-                let byte_count = self.len() * core::mem::size_of::<T>();
+                let byte_count = self
+                    .len()
+                    .checked_mul(core::mem::size_of::<T>())
+                    .expect("wire byte length overflow");
+                let required_len = writer
+                    .offset
+                    .checked_add(byte_count)
+                    .expect("wire buffer offset overflow");
+                assert!(
+                    writer.buffer.len() >= required_len,
+                    "buffer too small for Vec<T>::encode_to: need {required_len}, got {}",
+                    writer.buffer.len()
+                );
                 unsafe {
                     core::ptr::copy_nonoverlapping(
                         self.as_ptr() as *const u8,
@@ -393,7 +403,7 @@ impl<T: WireEncode> WireEncode for Vec<T> {
                         byte_count,
                     );
                 }
-                writer.offset += byte_count;
+                writer.offset = required_len;
                 writer.finish()
             }
             WireEncodingKind::General => {
@@ -427,6 +437,15 @@ impl<T: WireEncode> WireEncode for [T] {
         match T::ENCODING_KIND {
             WireEncodingKind::Blittable => {
                 let byte_count = core::mem::size_of_val(self);
+                let required_len = writer
+                    .offset
+                    .checked_add(byte_count)
+                    .expect("wire buffer offset overflow");
+                assert!(
+                    writer.buffer.len() >= required_len,
+                    "buffer too small for [T]::encode_to: need {required_len}, got {}",
+                    writer.buffer.len()
+                );
                 unsafe {
                     core::ptr::copy_nonoverlapping(
                         self.as_ptr() as *const u8,
@@ -434,7 +453,7 @@ impl<T: WireEncode> WireEncode for [T] {
                         byte_count,
                     );
                 }
-                writer.offset += byte_count;
+                writer.offset = required_len;
                 writer.finish()
             }
             WireEncodingKind::General => {

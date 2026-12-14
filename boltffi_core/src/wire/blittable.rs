@@ -3,14 +3,22 @@ use crate::wire::constants::VEC_COUNT_SIZE;
 pub unsafe trait Blittable: Copy + Sized {
     #[inline]
     fn encode_slice(slice: &[Self], buf: &mut [u8]) -> usize {
-        let count = slice.len() as u32;
+        let count = u32::try_from(slice.len()).expect("slice length exceeds u32::MAX");
+        let byte_count = std::mem::size_of_val(slice);
+        let required_len = VEC_COUNT_SIZE
+            .checked_add(byte_count)
+            .expect("slice wire size overflow");
+        assert!(
+            buf.len() >= required_len,
+            "buffer too small for Blittable::encode_slice: need {required_len}, got {}",
+            buf.len()
+        );
         buf[..VEC_COUNT_SIZE].copy_from_slice(&count.to_le_bytes());
 
         if slice.is_empty() {
             return VEC_COUNT_SIZE;
         }
 
-        let byte_count = std::mem::size_of_val(slice);
         unsafe {
             std::ptr::copy_nonoverlapping(
                 slice.as_ptr() as *const u8,
@@ -18,7 +26,7 @@ pub unsafe trait Blittable: Copy + Sized {
                 byte_count,
             );
         }
-        VEC_COUNT_SIZE + byte_count
+        required_len
     }
 
     #[inline]
@@ -37,8 +45,12 @@ pub unsafe trait Blittable: Copy + Sized {
             return Some(Vec::new());
         }
 
-        let byte_count = count * std::mem::size_of::<Self>();
-        let required_len = VEC_COUNT_SIZE + byte_count;
+        let element_size = std::mem::size_of::<Self>();
+        if element_size == 0 {
+            return None;
+        }
+        let byte_count = count.checked_mul(element_size)?;
+        let required_len = VEC_COUNT_SIZE.checked_add(byte_count)?;
         if buf.len() < required_len {
             return None;
         }
@@ -58,6 +70,11 @@ pub unsafe trait Blittable: Copy + Sized {
     #[inline]
     fn encode_value(value: &Self, buf: &mut [u8]) -> usize {
         let size = std::mem::size_of::<Self>();
+        assert!(
+            buf.len() >= size,
+            "buffer too small for Blittable::encode_value: need {size}, got {}",
+            buf.len()
+        );
         unsafe {
             std::ptr::copy_nonoverlapping(
                 value as *const Self as *const u8,
@@ -85,6 +102,4 @@ macro_rules! impl_blittable_primitives {
     };
 }
 
-impl_blittable_primitives!(
-    i8, i16, i32, i64, u8, u16, u32, u64, f32, f64, bool, isize, usize
-);
+impl_blittable_primitives!(i8, i16, i32, i64, u8, u16, u32, u64, f32, f64);
