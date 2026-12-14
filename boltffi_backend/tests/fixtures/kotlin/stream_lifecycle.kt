@@ -92,8 +92,88 @@ private fun callbackCloseDuringPoll() {
     call.requireFreedAfterCall("callback poll")
 }
 
+private fun callbackDrainFailureTerminatesAndFreesHandle() {
+    val unsubscribed = AtomicInteger()
+    val freed = AtomicInteger()
+    val finished = AtomicInteger()
+    val released = CountDownLatch(1)
+    val caught = java.util.concurrent.atomic.AtomicReference<Throwable?>()
+    val failed = CountDownLatch(1)
+    val handler = kotlinx.coroutines.CoroutineExceptionHandler { _, error ->
+        caught.set(error)
+        failed.countDown()
+    }
+    val scope = kotlinx.coroutines.CoroutineScope(
+        kotlinx.coroutines.Dispatchers.Default + kotlinx.coroutines.SupervisorJob() + handler
+    )
+    val context = BoltFfiStreamContext(
+        scope = scope,
+        subscription = 34L,
+        batchSize = 16L,
+        popBatch = { _, _ -> byteArrayOf(1) },
+        poll = { _, continuation -> BoltFfiAsync.resume(continuation, 0.toByte()) },
+        unsubscribe = { unsubscribed.incrementAndGet() },
+        free = {
+            freed.incrementAndGet()
+            released.countDown()
+        },
+        processItems = { throw IllegalStateException("callback failure") },
+        finish = { finished.incrementAndGet() }
+    )
+    context.start()
+    check(released.await(5, TimeUnit.SECONDS)) { "callback failure freed handle" }
+    check(failed.await(5, TimeUnit.SECONDS)) { "callback failure propagated" }
+    check(unsubscribed.get() == 1) { "callback failure unsubscribed once" }
+    check(freed.get() == 1) { "callback failure freed once" }
+    check(finished.get() == 0) { "callback failure did not invoke normal finish" }
+    val error = caught.get()
+    check(error is IllegalStateException && error.message == "callback failure") {
+        "callback failure preserved original exception"
+    }
+}
+
+private fun callbackPollFailureTerminatesAndFreesHandle() {
+    val unsubscribed = AtomicInteger()
+    val freed = AtomicInteger()
+    val released = CountDownLatch(1)
+    val caught = java.util.concurrent.atomic.AtomicReference<Throwable?>()
+    val failed = CountDownLatch(1)
+    val handler = kotlinx.coroutines.CoroutineExceptionHandler { _, error ->
+        caught.set(error)
+        failed.countDown()
+    }
+    val scope = kotlinx.coroutines.CoroutineScope(
+        kotlinx.coroutines.Dispatchers.Default + kotlinx.coroutines.SupervisorJob() + handler
+    )
+    val context = BoltFfiStreamContext(
+        scope = scope,
+        subscription = 35L,
+        batchSize = 16L,
+        popBatch = { _, _ -> ByteArray(0) },
+        poll = { _, _ -> throw IllegalStateException("poll failure") },
+        unsubscribe = { unsubscribed.incrementAndGet() },
+        free = {
+            freed.incrementAndGet()
+            released.countDown()
+        },
+        processItems = {},
+        finish = {}
+    )
+    context.start()
+    check(released.await(5, TimeUnit.SECONDS)) { "poll failure freed handle" }
+    check(failed.await(5, TimeUnit.SECONDS)) { "poll failure propagated" }
+    check(unsubscribed.get() == 1) { "poll failure unsubscribed once" }
+    check(freed.get() == 1) { "poll failure freed once" }
+    val error = caught.get()
+    check(error is IllegalStateException && error.message == "poll failure") {
+        "poll failure preserved original exception"
+    }
+}
+
 fun main() {
     batchCloseDuringWait()
     batchCallsAfterCloseSkipNative()
     callbackCloseDuringPoll()
+    callbackDrainFailureTerminatesAndFreesHandle()
+    callbackPollFailureTerminatesAndFreesHandle()
 }

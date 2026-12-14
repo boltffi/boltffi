@@ -37,11 +37,34 @@ internal class BoltFfiStreamContext(
     }
 
     fun requestTermination() {
+        terminate(invokeFinish = true)
+    }
+
+    private fun terminate(invokeFinish: Boolean) {
+        var failure: Throwable? = null
         if (lifecycle.compareAndSet(0, 1)) {
-            unsubscribe(subscription)
-            lifecycle.compareAndSet(1, 2)
+            try {
+                unsubscribe(subscription)
+            } catch (error: Throwable) {
+                failure = error
+            } finally {
+                lifecycle.compareAndSet(1, 2)
+            }
         }
-        finalizeIfIdle()
+        try {
+            finalizeIfIdle(invokeFinish)
+        } catch (error: Throwable) {
+            val existing = failure
+            if (existing == null) {
+                failure = error
+            } else {
+                existing.addSuppressed(error)
+            }
+        }
+        val currentFailure = failure
+        if (currentFailure != null) {
+            throw currentFailure
+        }
     }
 
     private fun registerPoll() {
@@ -50,16 +73,32 @@ internal class BoltFfiStreamContext(
             return
         }
         scope.launch {
-            val pollResult = kotlinx.coroutines.suspendCancellableCoroutine { continuation ->
-                if (!handle.acquire()) {
-                    continuation.resumeWith(Result.success(BOLTFFI_STREAM_POLL_CLOSED))
-                    return@suspendCancellableCoroutine
+            val pollResult = try {
+                kotlinx.coroutines.suspendCancellableCoroutine { continuation ->
+                    if (!handle.acquire()) {
+                        continuation.resumeWith(Result.success(BOLTFFI_STREAM_POLL_CLOSED))
+                        return@suspendCancellableCoroutine
+                    }
+                    val continuationHandle = boltffiContinuationMap.insert(continuation)
+                    continuation.invokeOnCancellation {
+                        boltffiContinuationMap.remove(continuationHandle)
+                    }
+                    try {
+                        poll(subscription, continuationHandle)
+                    } catch (error: Throwable) {
+                        boltffiContinuationMap.remove(continuationHandle)
+                        throw error
+                    } finally {
+                        handle.release()
+                    }
                 }
+            } catch (error: Throwable) {
                 try {
-                    poll(subscription, boltffiContinuationMap.insert(continuation))
-                } finally {
-                    handle.release()
+                    terminate(invokeFinish = false)
+                } catch (terminationFailure: Throwable) {
+                    error.addSuppressed(terminationFailure)
                 }
+                throw error
             }
             handlePoll(pollResult)
         }
@@ -71,13 +110,34 @@ internal class BoltFfiStreamContext(
             finalizeIfIdle()
             return
         }
+        var failure: Throwable? = null
         try {
             if (lifecycle.compareAndSet(0, 0)) {
                 drain()
             }
+        } catch (error: Throwable) {
+            failure = error
         } finally {
             processing.compareAndSet(1, 0)
-            finalizeIfIdle()
+            try {
+                finalizeIfIdle(invokeFinish = failure == null)
+            } catch (releaseFailure: Throwable) {
+                val existing = failure
+                if (existing == null) {
+                    failure = releaseFailure
+                } else {
+                    existing.addSuppressed(releaseFailure)
+                }
+            }
+        }
+        val activeFailure = failure
+        if (activeFailure != null) {
+            try {
+                terminate(invokeFinish = false)
+            } catch (terminationFailure: Throwable) {
+                activeFailure.addSuppressed(terminationFailure)
+            }
+            throw activeFailure
         }
         if (closed) {
             requestTermination()
@@ -89,7 +149,7 @@ internal class BoltFfiStreamContext(
     }
 
     private suspend fun drain() {
-        while (true) {
+        while (lifecycle.compareAndSet(0, 0)) {
             val bytes = popBatch(subscription, batchSize)
                 ?: throw IllegalStateException("BoltFFI stream pop_batch returned null")
             if (bytes.isEmpty()) return
@@ -97,10 +157,30 @@ internal class BoltFfiStreamContext(
         }
     }
 
-    private fun finalizeIfIdle() {
+    private fun finalizeIfIdle(invokeFinish: Boolean = true) {
         if (!processing.compareAndSet(0, 0)) return
         if (!lifecycle.compareAndSet(2, 3)) return
-        handle.release()
-        finish()
+        var failure: Throwable? = null
+        try {
+            handle.release()
+        } catch (error: Throwable) {
+            failure = error
+        }
+        if (invokeFinish) {
+            try {
+                finish()
+            } catch (error: Throwable) {
+                val existing = failure
+                if (existing == null) {
+                    failure = error
+                } else {
+                    existing.addSuppressed(error)
+                }
+            }
+        }
+        val currentFailure = failure
+        if (currentFailure != null) {
+            throw currentFailure
+        }
     }
 }

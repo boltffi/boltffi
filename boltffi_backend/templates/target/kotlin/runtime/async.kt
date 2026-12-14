@@ -19,7 +19,7 @@ private val boltffiContinuationMap =
 private val boltffiCallbackScope =
     kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Default + kotlinx.coroutines.SupervisorJob())
 
-private object BoltFfiAsync {
+internal object BoltFfiAsync {
     fun resume(handle: Long, pollResult: Byte) {
         val continuation = boltffiContinuationMap.remove(handle) ?: return
         continuation.resumeWith(Result.success(pollResult))
