@@ -77,6 +77,25 @@ pub(crate) fn write_manifest_managed_output(
     manifest_file: &str,
     target_label: &str,
 ) -> Result<()> {
+    write_manifest_managed_output_with_commit(
+        output,
+        output_directory,
+        manifest_file,
+        target_label,
+        write_manifest,
+    )
+}
+
+fn write_manifest_managed_output_with_commit<F>(
+    output: GeneratedOutput,
+    output_directory: &Path,
+    manifest_file: &str,
+    target_label: &str,
+    commit_final_manifest: F,
+) -> Result<()>
+where
+    F: FnOnce(&Path, &BTreeSet<String>, &str) -> Result<()>,
+{
     let next_files = collect_output_paths(&output, manifest_file, target_label)?;
     let manifest_path = output_directory.join(manifest_file);
     let loaded_manifest = load_manifest(&manifest_path, manifest_file, target_label)?;
@@ -110,6 +129,49 @@ pub(crate) fn write_manifest_managed_output(
         source,
     })?;
 
+    // Stage write-ahead ownership of every newly emitted or collision-replacing
+    // path before mutating the output tree. If a later write, cleanup, or the
+    // final manifest commit fails (e.g., ENOSPC), the on-disk manifest already
+    // tracks those paths so the next run can prune them cleanly without leaving
+    // orphaned files behind.
+    let mut staged_files = previous_files.clone();
+    for relative in &next_files {
+        let replaces_stale = stale_files
+            .iter()
+            .any(|stale| is_pre_removal_collision_pair(stale, relative));
+        if replaces_stale {
+            staged_files.insert(relative.clone());
+            continue;
+        }
+        let full_path = output_directory.join(relative_path_buf(relative));
+        let exists = match fs::symlink_metadata(&full_path) {
+            Ok(_) => true,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                false
+            }
+            Err(source) => {
+                return Err(CliError::ReadFailed {
+                    path: full_path,
+                    source,
+                });
+            }
+        };
+        if !exists {
+            staged_files.insert(relative.clone());
+        }
+    }
+    let has_manifest_now = if !had_manifest || staged_files != previous_files {
+        write_manifest(&manifest_path, &staged_files, target_label)?;
+        true
+    } else {
+        had_manifest
+    };
+
     // Track current owned files throughout mutations so any mid-run error
     // rolls back newly created files and persists recoverable ownership for
     // anything left on disk.
@@ -126,7 +188,7 @@ pub(crate) fn write_manifest_managed_output(
                 persist_recovery_manifest(
                     &manifest_path,
                     &tracked_files,
-                    had_manifest,
+                    has_manifest_now,
                     target_label,
                 );
                 return Err(error);
@@ -137,7 +199,12 @@ pub(crate) fn write_manifest_managed_output(
     }
     for stale in &pre_removed {
         if let Err(error) = prune_empty_ancestors(output_directory, stale) {
-            persist_recovery_manifest(&manifest_path, &tracked_files, had_manifest, target_label);
+            persist_recovery_manifest(
+                &manifest_path,
+                &tracked_files,
+                has_manifest_now,
+                target_label,
+            );
             return Err(error);
         }
     }
@@ -156,7 +223,7 @@ pub(crate) fn write_manifest_managed_output(
                     &manifest_path,
                     &newly_created,
                     &mut tracked_files,
-                    had_manifest,
+                    has_manifest_now,
                     target_label,
                 );
                 return Err(CliError::ReadFailed {
@@ -176,7 +243,7 @@ pub(crate) fn write_manifest_managed_output(
                 &manifest_path,
                 &newly_created,
                 &mut tracked_files,
-                had_manifest,
+                has_manifest_now,
                 target_label,
             );
             return Err(error);
@@ -194,7 +261,7 @@ pub(crate) fn write_manifest_managed_output(
                 persist_recovery_manifest(
                     &manifest_path,
                     &tracked_files,
-                    had_manifest,
+                    has_manifest_now,
                     target_label,
                 );
                 return Err(error);
@@ -205,12 +272,17 @@ pub(crate) fn write_manifest_managed_output(
 
     for stale in &stale_files {
         if let Err(error) = prune_empty_ancestors(output_directory, stale) {
-            persist_recovery_manifest(&manifest_path, &tracked_files, had_manifest, target_label);
+            persist_recovery_manifest(
+                &manifest_path,
+                &tracked_files,
+                has_manifest_now,
+                target_label,
+            );
             return Err(error);
         }
     }
 
-    write_manifest(&manifest_path, &next_files, target_label)
+    commit_final_manifest(&manifest_path, &next_files, target_label)
 }
 
 fn write_single_generated_file(path: &Path, contents: &str) -> Result<()> {
@@ -353,14 +425,17 @@ fn persist_recovery_manifest(
 }
 
 fn is_pre_removal_collision(stale: &str, next_files: &BTreeSet<String>) -> bool {
+    next_files
+        .iter()
+        .any(|next| is_pre_removal_collision_pair(stale, next))
+}
+
+fn is_pre_removal_collision_pair(stale: &str, next: &str) -> bool {
     let stale_folded = stale.to_lowercase();
-    let stale_prefix = format!("{stale_folded}/");
-    next_files.iter().any(|next| {
-        let next_folded = next.to_lowercase();
-        stale_folded == next_folded
-            || next_folded.starts_with(&stale_prefix)
-            || stale_folded.starts_with(&format!("{next_folded}/"))
-    })
+    let next_folded = next.to_lowercase();
+    stale_folded == next_folded
+        || next_folded.starts_with(&format!("{stale_folded}/"))
+        || stale_folded.starts_with(&format!("{next_folded}/"))
 }
 
 fn collect_output_paths(
@@ -950,7 +1025,8 @@ mod tests {
 
     use super::{
         CSHARP_MANIFEST_FILE, KMP_GENERATED_HEADER_LINE, KMP_MANIFEST_FILE,
-        is_pre_removal_collision, write_manifest_managed_output, write_validated_output,
+        is_pre_removal_collision, write_manifest_managed_output,
+        write_manifest_managed_output_with_commit, write_validated_output,
     };
 
     fn output_with(files: &[(&str, &str)]) -> GeneratedOutput {
@@ -1460,6 +1536,65 @@ mod tests {
         assert_eq!(
             created_mode, expected_default_mode,
             "new file must use umask-controlled permissions rather than 0600"
+        );
+    }
+
+    #[test]
+    fn preserves_ownership_when_final_manifest_commit_fails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let output_dir = dir.path();
+
+        write_manifest_managed_output(
+            output_with(&[("src/commonMain/kotlin/com/example/Old.kt", "old")]),
+            output_dir,
+            KMP_MANIFEST_FILE,
+            "kmp",
+        )
+        .expect("initial Old.kt generation");
+
+        let commit_err = write_manifest_managed_output_with_commit(
+            output_with(&[("src/commonMain/kotlin/com/example/Partial.kt", "partial")]),
+            output_dir,
+            KMP_MANIFEST_FILE,
+            "kmp",
+            |manifest_path, _files, _target| {
+                Err(crate::cli::CliError::WriteFailed {
+                    path: manifest_path.to_path_buf(),
+                    source: std::io::Error::other("simulated ENOSPC on final manifest commit"),
+                })
+            },
+        )
+        .expect_err("simulated final manifest failure must return Err");
+        assert!(
+            matches!(commit_err, crate::cli::CliError::WriteFailed { .. }),
+            "{commit_err}"
+        );
+
+        // A subsequent successful run with another module name must prune
+        // Partial.kt via the write-ahead manifest so no duplicates remain.
+        write_manifest_managed_output(
+            output_with(&[("src/commonMain/kotlin/com/example/Final.kt", "final")]),
+            output_dir,
+            KMP_MANIFEST_FILE,
+            "kmp",
+        )
+        .expect("subsequent Final.kt generation should succeed");
+
+        assert!(
+            !output_dir
+                .join("src/commonMain/kotlin/com/example/Old.kt")
+                .exists()
+        );
+        assert!(
+            !output_dir
+                .join("src/commonMain/kotlin/com/example/Partial.kt")
+                .exists(),
+            "Partial.kt from failed final commit must be pruned on next run"
+        );
+        assert!(
+            output_dir
+                .join("src/commonMain/kotlin/com/example/Final.kt")
+                .exists()
         );
     }
 }
