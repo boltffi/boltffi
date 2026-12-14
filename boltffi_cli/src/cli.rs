@@ -986,16 +986,18 @@ fn run_release(
     println!();
 
     println!("[3/4] Generating bindings...");
-    run_generate_with_output(
-        config,
-        GenerateOptions {
-            target: GenerateTarget::All,
-            output: None,
-            experimental: false,
-            cargo_args: cargo_args.clone(),
-            deny_skipped: false,
-        },
-    )?;
+    for target in release_generate_targets(config, platform) {
+        run_generate_with_output(
+            config,
+            GenerateOptions {
+                target,
+                output: None,
+                experimental: false,
+                cargo_args: cargo_args.clone(),
+                deny_skipped: false,
+            },
+        )?;
+    }
     println!();
 
     println!("[4/4] Packaging...");
@@ -1247,6 +1249,40 @@ fn release_check_options(config: &Config, platform: Option<BuildPlatformArg>) ->
     }
 }
 
+fn release_generate_targets(
+    config: &Config,
+    platform: Option<BuildPlatformArg>,
+) -> Vec<GenerateTarget> {
+    match platform {
+        Some(BuildPlatformArg::Apple) => config
+            .should_process(Target::Swift, false)
+            .then_some(GenerateTarget::Swift)
+            .into_iter()
+            .collect(),
+        Some(BuildPlatformArg::Android) => config
+            .should_process(Target::Kotlin, false)
+            .then_some(GenerateTarget::Kotlin)
+            .into_iter()
+            .collect(),
+        Some(BuildPlatformArg::Wasm) => config
+            .should_process(Target::TypeScript, false)
+            .then_some(GenerateTarget::Typescript)
+            .into_iter()
+            .collect(),
+        Some(BuildPlatformArg::Dart) => {
+            let mut targets = Vec::new();
+            if config.should_process(Target::Dart, false) {
+                targets.push(GenerateTarget::Dart);
+                if config.should_process(Target::DartWeb, false) {
+                    targets.push(GenerateTarget::DartWeb);
+                }
+            }
+            targets
+        }
+        Some(BuildPlatformArg::All) | None => vec![GenerateTarget::All],
+    }
+}
+
 fn release_requires_java_environment_validation(
     config: &Config,
     platform: Option<BuildPlatformArg>,
@@ -1261,10 +1297,11 @@ mod tests {
         BuildPlatformArg, Cli, Commands, ConfigPaths, GenerateTargetArg, PackTargetArg,
         configured_android_targets_for_diagnostics, configured_apple_targets_for_diagnostics,
         configured_wasm_target_triple_for_diagnostics, load_config_if_present,
-        release_check_options, release_pack_commands, release_requires_java_environment_validation,
-        resolve_doctor_config, resolve_init_options,
+        release_check_options, release_generate_targets, release_pack_commands,
+        release_requires_java_environment_validation, resolve_doctor_config, resolve_init_options,
     };
     use crate::commands::doctor::ConfigSummary;
+    use crate::commands::generate::GenerateTarget;
     use crate::commands::pack::PackCommand;
     use crate::target::{Architecture, Platform, RustTarget};
     use crate::{cli::CliError, config::Config};
@@ -2166,6 +2203,57 @@ enabled = true
         assert!(!dart_check.android);
         assert!(dart_check.wasm);
         assert!(dart_check.wasm_target_triple.is_some());
+    }
+
+    #[test]
+    fn release_generate_targets_scope_to_requested_platform() {
+        let config = parse_config(
+            r#"
+experimental = ["dart", "dart_web"]
+
+[package]
+name = "mylib"
+
+[targets.apple]
+enabled = true
+
+[targets.android]
+enabled = true
+
+[targets.wasm]
+enabled = true
+
+[targets.dart]
+enabled = true
+
+[targets.dart_web]
+enabled = true
+"#,
+        );
+
+        let apple_targets = release_generate_targets(&config, Some(BuildPlatformArg::Apple));
+        assert!(matches!(apple_targets.as_slice(), [GenerateTarget::Swift]));
+
+        let android_targets = release_generate_targets(&config, Some(BuildPlatformArg::Android));
+        assert!(matches!(
+            android_targets.as_slice(),
+            [GenerateTarget::Kotlin]
+        ));
+
+        let wasm_targets = release_generate_targets(&config, Some(BuildPlatformArg::Wasm));
+        assert!(matches!(
+            wasm_targets.as_slice(),
+            [GenerateTarget::Typescript]
+        ));
+
+        let dart_targets = release_generate_targets(&config, Some(BuildPlatformArg::Dart));
+        assert!(matches!(
+            dart_targets.as_slice(),
+            [GenerateTarget::Dart, GenerateTarget::DartWeb]
+        ));
+
+        let all_targets = release_generate_targets(&config, None);
+        assert!(matches!(all_targets.as_slice(), [GenerateTarget::All]));
     }
 }
 
