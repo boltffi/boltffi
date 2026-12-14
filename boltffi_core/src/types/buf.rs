@@ -64,7 +64,15 @@ impl FfiBuf {
     }
 
     pub fn wire_encode<V: WireEncode>(value: &V) -> Self {
-        Self::from_vec(WireBuffer::new(value).into_bytes())
+        let mut bytes = WireBuffer::new(value).into_bytes();
+        if bytes.capacity() == 0 {
+            // Preserve a non-null backing allocation for zero-byte wire
+            // encodings (e.g., fieldless error records) so foreign FFI
+            // wrappers checking `buf.ptr != NULL` distinguish them from
+            // `FfiBuf::empty()`.
+            bytes.reserve_exact(1);
+        }
+        Self::from_vec(bytes)
     }
 
     pub fn wire_encode_owned_string(value: impl Into<String>) -> Self {
@@ -356,6 +364,15 @@ mod tests {
         let recovered: Vec<i32> = unsafe { buf.into_vec() };
         assert!(recovered.is_empty());
         assert!(recovered.capacity() >= 4);
+    }
+
+    #[test]
+    fn wire_encode_zero_byte_value_preserves_non_null_backing_allocation() {
+        let buf = FfiBuf::wire_encode(&());
+        assert!(buf.is_empty());
+        assert!(buf.cap() >= 1);
+        assert!(!buf.as_ptr().is_null());
+        assert!(unsafe { buf.as_byte_slice() }.is_empty());
     }
 
     #[test]
