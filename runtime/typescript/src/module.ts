@@ -28,7 +28,19 @@ const FFI_STATUS_SIZE = 4;
 const OPTION_F64_NONE = 0xffff_ffff_ffff_ffffn;
 const OPTION_F64_NAN = 0x7ff8_0000_0000_0000n;
 const MIN_WRITER_CAPACITY = 64;
-const MAX_WRITERS_PER_CAPACITY = 32;
+const MAX_POOLED_WRITER_CAPACITY = 64 * 1024;
+const MAX_WRITERS_PER_BUCKET = 8;
+const MAX_POOLED_WRITER_BYTES = 256 * 1024;
+
+function writerBucketCapacity(size: number): number {
+  if (size <= MIN_WRITER_CAPACITY) {
+    return MIN_WRITER_CAPACITY;
+  }
+  if (size > MAX_POOLED_WRITER_CAPACITY) {
+    return size;
+  }
+  return 1 << (32 - Math.clz32(size - 1));
+}
 
 const enum PackedPrimitive {
   Bool,
@@ -331,6 +343,7 @@ export class BoltFFIModule {
   private _encoder: TextEncoder;
   private _decoder: TextDecoder;
   private _writerPool: Map<number, WriterAlloc[]>;
+  private _pooledWriterBytes = 0;
   private _cachedU8: Uint8Array | null = null;
   private _cachedI8: Int8Array | null = null;
   private _cachedI16: Int16Array | null = null;
@@ -351,6 +364,8 @@ export class BoltFFIModule {
   private _optionF64Bits = new BigUint64Array(this._optionF64Storage);
   private _optionF64Values = new Float64Array(this._optionF64Storage);
   private _returnSlotAddr: number = 0;
+  private _writerAllocator: WasmWireWriterAllocator | null = null;
+  private _ownedWriterAllocator: WasmWireWriterAllocator | null = null;
   private _regionAllocator: WasmWireWriterAllocator | null = null;
 
   constructor(
@@ -901,47 +916,74 @@ export class BoltFFIModule {
   }
 
   allocWriter(size: number): WriterAlloc {
-    const requestedCapacity = Math.max(size, MIN_WRITER_CAPACITY);
-    const pooled = this._writerPool.get(requestedCapacity);
-    if (pooled !== undefined) {
-      const writer = pooled.pop();
-      if (writer !== undefined) {
-        writer.reset();
-        return writer;
+    const requestedCapacity = writerBucketCapacity(size);
+    if (requestedCapacity <= MAX_POOLED_WRITER_CAPACITY) {
+      const pooled = this._writerPool.get(requestedCapacity);
+      if (pooled !== undefined) {
+        const writer = pooled.pop();
+        if (writer !== undefined) {
+          this._pooledWriterBytes -= writer.capacity;
+          writer.reset();
+          return writer;
+        }
       }
     }
 
-    const allocator: WasmWireWriterAllocator = {
-      alloc: (allocationSize) => this.exports.boltffi_wasm_alloc(allocationSize),
-      realloc: (ptr, oldSize, newSize) =>
-        this.exports.boltffi_wasm_realloc(ptr, oldSize, newSize),
-      free: (ptr, allocationSize) => this.exports.boltffi_wasm_free(ptr, allocationSize),
-      buffer: () => this._memory.buffer,
-    };
+    let allocator = this._writerAllocator;
+    if (allocator === null) {
+      allocator = {
+        alloc: (allocationSize) => this.exports.boltffi_wasm_alloc(allocationSize),
+        realloc: (ptr, oldSize, newSize) =>
+          this.exports.boltffi_wasm_realloc(ptr, oldSize, newSize),
+        free: (ptr, allocationSize) => this.exports.boltffi_wasm_free(ptr, allocationSize),
+        buffer: () => this._memory.buffer,
+      };
+      this._writerAllocator = allocator;
+    }
     return WireWriter.withWasmAllocation(requestedCapacity, allocator);
   }
 
   allocOwnedWriter(size: number): WriterAlloc {
-    const allocator: WasmWireWriterAllocator = {
-      alloc: (allocationSize) => this.exports.boltffi_wasm_alloc_owned_bytes(allocationSize),
-      realloc: () => {
-        throw new Error("Owned writer exceeded its size plan");
-      },
-      free: (ptr, allocationSize) =>
-        this.exports.boltffi_wasm_free_string_return(ptr, allocationSize),
-      buffer: () => this._memory.buffer,
-    };
+    let allocator = this._ownedWriterAllocator;
+    if (allocator === null) {
+      allocator = {
+        alloc: (allocationSize) => this.exports.boltffi_wasm_alloc_owned_bytes(allocationSize),
+        realloc: () => {
+          throw new Error("Owned writer exceeded its size plan");
+        },
+        free: (ptr, allocationSize) =>
+          this.exports.boltffi_wasm_free_string_return(ptr, allocationSize),
+        buffer: () => this._memory.buffer,
+      };
+      this._ownedWriterAllocator = allocator;
+    }
     return WireWriter.withWasmAllocation(size, allocator);
   }
 
   freeWriter(writer: WriterAlloc): void {
     const capacity = writer.capacity;
-    writer.reset();
-    const bucket = this._writerPool.get(capacity) ?? [];
-    if (bucket.length < MAX_WRITERS_PER_CAPACITY) {
-      bucket.push(writer);
-      this._writerPool.set(capacity, bucket);
+    if (writer.ptr === 0 || capacity === 0) {
       return;
+    }
+    const isBucketedCapacity =
+      capacity >= MIN_WRITER_CAPACITY &&
+      capacity <= MAX_POOLED_WRITER_CAPACITY &&
+      (capacity & (capacity - 1)) === 0;
+    if (
+      isBucketedCapacity &&
+      this._pooledWriterBytes + capacity <= MAX_POOLED_WRITER_BYTES
+    ) {
+      let bucket = this._writerPool.get(capacity);
+      if (bucket === undefined) {
+        bucket = [];
+        this._writerPool.set(capacity, bucket);
+      }
+      if (bucket.length < MAX_WRITERS_PER_BUCKET) {
+        writer.reset();
+        bucket.push(writer);
+        this._pooledWriterBytes += capacity;
+        return;
+      }
     }
     writer.release();
   }
