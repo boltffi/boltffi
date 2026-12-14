@@ -116,11 +116,14 @@ export class AsyncFutureManager {
     }
     extractAsyncError(handle, status, panicMessage, free) {
         if (status === -2 /* WasmPollStatus.Panicked */ && this._module) {
-            const bufPtr = panicMessage(handle);
-            const reader = this._module.readerFromBuf(bufPtr);
-            const message = reader.readString();
-            this._module.freeBuf(bufPtr);
-            free(handle);
+            let message = "";
+            try {
+                const packed = panicMessage(handle);
+                message = this._module.takePackedUtf8String(packed);
+            }
+            finally {
+                free(handle);
+            }
             return new BoltFFIPanicError(message);
         }
         free(handle);

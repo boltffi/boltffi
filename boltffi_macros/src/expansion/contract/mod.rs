@@ -4868,10 +4868,10 @@ mod tests {
                 #[unsafe(no_mangle)]
                 pub unsafe extern "C" fn boltffi_async_function_4demo4ping_panic_message(
                     handle: ::boltffi::__private::RustFutureHandle,
-                ) -> ::boltffi::__private::FfiBuf {
+                ) -> u64 {
                     match unsafe { ::boltffi::__private::rustfuture::rust_future_panic_message::<()>(handle) } {
-                        Some(message) => ::boltffi::__private::FfiBuf::wire_encode(&message),
-                        None => ::boltffi::__private::FfiBuf::empty(),
+                        Some(message) => ::boltffi::__private::FfiBuf::from_vec(message.into_bytes()).into_packed(),
+                        None => ::boltffi::__private::FfiBuf::EMPTY_PACKED,
                     }
                 }
                 #[cfg(target_arch = "wasm32")]

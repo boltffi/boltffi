@@ -69,7 +69,7 @@ interface PendingFuture {
   resolve: (handle: number) => void;
   reject: (error: Error) => void;
   pollSync: (handle: number) => number;
-  panicMessage: (handle: number) => number;
+  panicMessage: (handle: number) => bigint;
   free: (handle: number) => void;
   cancel: (handle: number) => void;
 }
@@ -154,15 +154,17 @@ export class AsyncFutureManager {
   private extractAsyncError(
     handle: number,
     status: number,
-    panicMessage: (handle: number) => number,
+    panicMessage: (handle: number) => bigint,
     free: (handle: number) => void
   ): Error {
     if (status === WasmPollStatus.Panicked && this._module) {
-      const bufPtr = panicMessage(handle);
-      const reader = this._module.readerFromBuf(bufPtr);
-      const message = reader.readString();
-      this._module.freeBuf(bufPtr);
-      free(handle);
+      let message = "";
+      try {
+        const packed = panicMessage(handle);
+        message = this._module.takePackedUtf8String(packed);
+      } finally {
+        free(handle);
+      }
       return new BoltFFIPanicError(message);
     }
     free(handle);
@@ -175,7 +177,7 @@ export class AsyncFutureManager {
   pollAsync(
     handle: number,
     pollSync: (handle: number) => number,
-    panicMessage: (handle: number) => number,
+    panicMessage: (handle: number) => bigint,
     free: (handle: number) => void,
     cancel: (handle: number) => void,
     signal?: AbortSignal,

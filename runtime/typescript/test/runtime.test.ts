@@ -588,7 +588,7 @@ describe("AsyncFutureManager cancellation", () => {
       module.asyncManager.pollAsync(
         1,
         pollSync,
-        () => 0,
+        () => 0n,
         () => {},
         cancel,
         controller.signal
@@ -620,7 +620,7 @@ describe("AsyncFutureManager cancellation", () => {
       module.asyncManager.pollAsync(
         2,
         pollSync,
-        () => 0,
+        () => 0n,
         () => {},
         cancel,
         controller.signal
@@ -641,7 +641,7 @@ describe("AsyncFutureManager cancellation", () => {
     const pending = module.asyncManager.pollAsync(
       3,
       pollSync,
-      () => 0,
+      () => 0n,
       () => {},
       cancel,
       undefined,

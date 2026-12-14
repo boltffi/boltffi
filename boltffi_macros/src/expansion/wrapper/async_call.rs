@@ -504,10 +504,20 @@ impl WasmProtocol {
     }
 
     fn panic_message(&self, visibility: &TokenStream, rust_return_type: &Type) -> TokenStream {
-        FutureSupport::new(visibility, rust_return_type).panic_message(
-            quote! { #[cfg(target_arch = "wasm32")] },
-            names::Symbol::new(&self.panic_message).ident(),
-        )
+        let cfg = quote! { #[cfg(target_arch = "wasm32")] };
+        let ident = names::Symbol::new(&self.panic_message).ident();
+        quote! {
+            #cfg
+            #[unsafe(no_mangle)]
+            #visibility unsafe extern "C" fn #ident(
+                handle: ::boltffi::__private::RustFutureHandle,
+            ) -> u64 {
+                match unsafe { ::boltffi::__private::rustfuture::rust_future_panic_message::<#rust_return_type>(handle) } {
+                    Some(message) => ::boltffi::__private::FfiBuf::from_vec(message.into_bytes()).into_packed(),
+                    None => ::boltffi::__private::FfiBuf::EMPTY_PACKED,
+                }
+            }
+        }
     }
 
     fn cancel(&self, visibility: &TokenStream, rust_return_type: &Type) -> TokenStream {

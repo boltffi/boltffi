@@ -1,7 +1,8 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import wabt from "wabt";
 
-import { AsyncFutureManager, WasmPollStatus } from "../src/module.js";
+import { AsyncFutureManager, BoltFFIPanicError, WasmPollStatus } from "../src/module.js";
+import { createFakeModule } from "./support/fake-module.js";
 
 let trap: () => never;
 
@@ -61,11 +62,11 @@ describe("async Wasm traps", () => {
     const manager = new AsyncFutureManager();
     const failures: unknown[] = [];
     const free = vi.fn();
-    manager.pollAsync(1, () => WasmPollStatus.Pending, () => 0, free, () => {})
+    manager.pollAsync(1, () => WasmPollStatus.Pending, () => 0n, free, () => {})
       .catch((error) => failures.push(error));
 
     let trapped!: Promise<number>;
-    expect(() => { trapped = manager.pollAsync(2, trap, () => 0, free, () => {}); }).not.toThrow();
+    expect(() => { trapped = manager.pollAsync(2, trap, () => 0n, free, () => {}); }).not.toThrow();
     await expect(trapped).rejects.toBeInstanceOf(WebAssembly.RuntimeError);
     expect(failures).toEqual([expect.any(WebAssembly.RuntimeError)]);
     expect(free).not.toHaveBeenCalled();
@@ -76,13 +77,13 @@ describe("async Wasm traps", () => {
     const controller = new AbortController();
     const failures: unknown[] = [];
     const free = vi.fn();
-    manager.pollAsync(1, () => WasmPollStatus.Pending, () => 0, free, () => {})
+    manager.pollAsync(1, () => WasmPollStatus.Pending, () => 0n, free, () => {})
       .catch((error) => failures.push(error));
     if (source === "already aborted") controller.abort();
 
     let cancelled!: Promise<number>;
     expect(() => {
-      cancelled = manager.pollAsync(2, () => WasmPollStatus.Pending, () => 0, free, trap, controller.signal, 42);
+      cancelled = manager.pollAsync(2, () => WasmPollStatus.Pending, () => 0n, free, trap, controller.signal, 42);
       if (source === "signal") controller.abort();
       if (source === "id") manager.cancelById(42);
     }).not.toThrow();
@@ -96,7 +97,7 @@ describe("async Wasm traps", () => {
     const scheduled: VoidFunction[] = [];
     vi.spyOn(globalThis, "queueMicrotask").mockImplementation((callback) => scheduled.push(callback));
     const poll = vi.fn().mockReturnValueOnce(WasmPollStatus.Pending).mockReturnValue(WasmPollStatus.Cancelled);
-    const pending = manager.pollAsync(1, poll, () => 0, trap, () => {});
+    const pending = manager.pollAsync(1, poll, () => 0n, trap, () => {});
     const settled = Promise.allSettled([pending]);
     manager.wake(1);
     expect(() => scheduled.shift()!()).not.toThrow();
@@ -108,8 +109,8 @@ describe("async Wasm traps", () => {
     const free = vi.fn();
     const cancelledPoll = vi.fn().mockReturnValueOnce(WasmPollStatus.Pending).mockReturnValue(WasmPollStatus.Cancelled);
     const readyPoll = vi.fn().mockReturnValueOnce(WasmPollStatus.Pending).mockReturnValue(WasmPollStatus.Ready);
-    const cancelled = manager.pollAsync(1, cancelledPoll, () => 0, free, () => {});
-    const ready = manager.pollAsync(2, readyPoll, () => 0, free, () => {});
+    const cancelled = manager.pollAsync(1, cancelledPoll, () => 0n, free, () => {});
+    const ready = manager.pollAsync(2, readyPoll, () => 0n, free, () => {});
     const settled = Promise.allSettled([cancelled, ready]);
     manager.wake(1);
     manager.wake(2);
@@ -118,5 +119,43 @@ describe("async Wasm traps", () => {
       { status: "fulfilled", value: 2 },
     ]);
     expect(free).toHaveBeenCalledExactlyOnceWith(1);
+  });
+
+  it("decodes packed UTF-8 panic messages and frees both buffer and future handle", async () => {
+    const fake = createFakeModule();
+    const encoded = new TextEncoder().encode("boom ⚡");
+    const packed = fake.pack(encoded);
+    const free = vi.fn();
+
+    await expect(
+      fake.module.asyncManager.pollAsync(
+        7,
+        () => WasmPollStatus.Panicked,
+        () => packed,
+        free,
+        () => {}
+      )
+    ).rejects.toEqual(new BoltFFIPanicError("boom ⚡"));
+
+    expect(fake.freed).toHaveLength(1);
+    expect(free).toHaveBeenCalledExactlyOnceWith(7);
+  });
+
+  it("handles empty packed panic message (0n) cleanly", async () => {
+    const fake = createFakeModule();
+    const free = vi.fn();
+
+    await expect(
+      fake.module.asyncManager.pollAsync(
+        9,
+        () => WasmPollStatus.Panicked,
+        () => 0n,
+        free,
+        () => {}
+      )
+    ).rejects.toEqual(new BoltFFIPanicError(""));
+
+    expect(fake.freed).toHaveLength(0);
+    expect(free).toHaveBeenCalledExactlyOnceWith(9);
   });
 });
