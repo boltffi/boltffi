@@ -35,6 +35,34 @@ struct ManifestDocument {
     files: Vec<String>,
 }
 
+/// Validates that `output_directory` and every emitted file path (plus all
+/// relative ancestors beneath `output_directory`) contain no symlinks or
+/// non-file target collisions before writing `output`.
+pub(crate) fn write_validated_output(
+    output: GeneratedOutput,
+    output_directory: &Path,
+    target_label: &str,
+) -> Result<()> {
+    validate_output_directory_not_symlink(output_directory, target_label)?;
+    let mut normalized_paths = BTreeSet::new();
+    for file in output.files() {
+        let normalized = normalize_output_relative_path(file.path().as_path(), "", target_label)?;
+        if !normalized_paths.insert(normalized.clone()) {
+            return Err(CliError::CommandFailed {
+                command: format!(
+                    "generate {target_label}: backend emitted duplicate output path '{normalized}'"
+                ),
+                status: None,
+            });
+        }
+        validate_output_target(output_directory, &normalized, &[], target_label)?;
+    }
+
+    Generation::write_output(output, output_directory)
+        .map(drop)
+        .map_err(|error| generation_write_error(target_label, error))
+}
+
 /// Writes `output` into `output_directory` while tracking owned generated files
 /// in `manifest_file` so stale files from previous runs are pruned without
 /// deleting handwritten files or unrelated artifacts in the same tree.
@@ -46,7 +74,9 @@ pub(crate) fn write_manifest_managed_output(
 ) -> Result<()> {
     let next_files = collect_output_paths(&output, manifest_file, target_label)?;
     let manifest_path = output_directory.join(manifest_file);
-    let previous_files = match load_manifest(&manifest_path, manifest_file, target_label)? {
+    let loaded_manifest = load_manifest(&manifest_path, manifest_file, target_label)?;
+    let had_manifest = loaded_manifest.is_some();
+    let previous_files = match loaded_manifest {
         Some(files) => files,
         None if manifest_file == KMP_MANIFEST_FILE => {
             discover_legacy_kmp_generated_files(output_directory, manifest_file, target_label)?
@@ -59,20 +89,26 @@ pub(crate) fn write_manifest_managed_output(
         .cloned()
         .collect::<Vec<_>>();
 
-    // Validate every stale candidate and every emitted output path (plus its
-    // ancestors) before mutating the filesystem so a symlink or unexpected
-    // non-file fails closed without touching external targets.
+    // Validate the output root, every stale candidate, and every emitted output
+    // path (plus its ancestors) before mutating the filesystem so a symlink or
+    // unexpected non-file fails closed without touching external targets.
+    validate_output_directory_not_symlink(output_directory, target_label)?;
     for relative in &stale_files {
         validate_stale_target(output_directory, relative, target_label)?;
     }
     for relative in &next_files {
-        validate_output_target(output_directory, relative, target_label)?;
+        validate_output_target(output_directory, relative, &stale_files, target_label)?;
     }
 
     fs::create_dir_all(output_directory).map_err(|source| CliError::CreateDirectoryFailed {
         path: output_directory.to_path_buf(),
         source,
     })?;
+
+    // Track current owned files throughout mutations so any mid-run error
+    // rolls back newly created files and persists recoverable ownership for
+    // anything left on disk.
+    let mut tracked_files = previous_files;
 
     // Resolve path-prefix collisions in both directions (`file -> dir` and
     // `dir -> file`) as well as case-only renames (`Demo.cs -> demo.cs` on
@@ -81,28 +117,142 @@ pub(crate) fn write_manifest_managed_output(
     let mut pre_removed = BTreeSet::new();
     for stale in &stale_files {
         if is_pre_removal_collision(stale, &next_files) {
-            remove_stale_file(output_directory, stale, target_label)?;
+            if let Err(error) = remove_stale_file(output_directory, stale, target_label) {
+                persist_recovery_manifest(
+                    &manifest_path,
+                    &tracked_files,
+                    had_manifest,
+                    target_label,
+                );
+                return Err(error);
+            }
+            tracked_files.remove(stale);
             pre_removed.insert(stale.clone());
         }
     }
     for stale in &pre_removed {
-        prune_empty_ancestors(output_directory, stale)?;
+        if let Err(error) = prune_empty_ancestors(output_directory, stale) {
+            persist_recovery_manifest(&manifest_path, &tracked_files, had_manifest, target_label);
+            return Err(error);
+        }
     }
 
-    Generation::write_output(output, output_directory)
-        .map_err(|error| generation_write_error(target_label, error))?;
+    let mut newly_created = Vec::new();
+    for file in output.files() {
+        let normalized =
+            normalize_output_relative_path(file.path().as_path(), manifest_file, target_label)?;
+        let full_path = output_directory.join(relative_path_buf(&normalized));
+        let existed_before = match fs::symlink_metadata(&full_path) {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(source) => {
+                rollback_and_persist_manifest(
+                    output_directory,
+                    &manifest_path,
+                    &newly_created,
+                    &mut tracked_files,
+                    had_manifest,
+                    target_label,
+                );
+                return Err(CliError::ReadFailed {
+                    path: full_path,
+                    source,
+                });
+            }
+        };
 
-    for stale in &stale_files {
-        if !pre_removed.contains(stale) {
-            remove_stale_file(output_directory, stale, target_label)?;
+        if let Err(error) = write_single_generated_file(&full_path, file.contents()) {
+            if !existed_before {
+                tracked_files.insert(normalized.clone());
+                newly_created.push(normalized);
+            }
+            rollback_and_persist_manifest(
+                output_directory,
+                &manifest_path,
+                &newly_created,
+                &mut tracked_files,
+                had_manifest,
+                target_label,
+            );
+            return Err(error);
+        }
+
+        tracked_files.insert(normalized.clone());
+        if !existed_before {
+            newly_created.push(normalized);
         }
     }
 
     for stale in &stale_files {
-        prune_empty_ancestors(output_directory, stale)?;
+        if !pre_removed.contains(stale) {
+            if let Err(error) = remove_stale_file(output_directory, stale, target_label) {
+                persist_recovery_manifest(
+                    &manifest_path,
+                    &tracked_files,
+                    had_manifest,
+                    target_label,
+                );
+                return Err(error);
+            }
+            tracked_files.remove(stale);
+        }
+    }
+
+    for stale in &stale_files {
+        if let Err(error) = prune_empty_ancestors(output_directory, stale) {
+            persist_recovery_manifest(&manifest_path, &tracked_files, had_manifest, target_label);
+            return Err(error);
+        }
     }
 
     write_manifest(&manifest_path, &next_files, target_label)
+}
+
+fn write_single_generated_file(path: &Path, contents: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|source| CliError::CreateDirectoryFailed {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+    fs::write(path, contents).map_err(|source| CliError::WriteFailed {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+fn rollback_and_persist_manifest(
+    output_directory: &Path,
+    manifest_path: &Path,
+    newly_created: &[String],
+    tracked_files: &mut BTreeSet<String>,
+    had_manifest: bool,
+    target_label: &str,
+) {
+    for relative in newly_created.iter().rev() {
+        let full_path = output_directory.join(relative_path_buf(relative));
+        let removed = match fs::remove_file(&full_path) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        };
+        if removed {
+            tracked_files.remove(relative);
+            let _ = prune_empty_ancestors(output_directory, relative);
+        }
+    }
+    persist_recovery_manifest(manifest_path, tracked_files, had_manifest, target_label);
+}
+
+fn persist_recovery_manifest(
+    manifest_path: &Path,
+    tracked_files: &BTreeSet<String>,
+    had_manifest: bool,
+    target_label: &str,
+) {
+    if had_manifest || !tracked_files.is_empty() {
+        let _ = write_manifest(manifest_path, tracked_files, target_label);
+    }
 }
 
 fn is_pre_removal_collision(stale: &str, next_files: &BTreeSet<String>) -> bool {
@@ -494,9 +644,38 @@ fn relative_path_buf(normalized: &str) -> PathBuf {
     normalized.split('/').collect()
 }
 
+fn validate_output_directory_not_symlink(
+    output_directory: &Path,
+    target_label: &str,
+) -> Result<()> {
+    match fs::symlink_metadata(output_directory) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(CliError::CommandFailed {
+            command: format!(
+                "generate {target_label}: refusing to write through symlink '{}'",
+                output_directory.display()
+            ),
+            status: None,
+        }),
+        Ok(metadata) if !metadata.is_dir() => Err(CliError::CommandFailed {
+            command: format!(
+                "generate {target_label}: output path '{}' must be a directory",
+                output_directory.display()
+            ),
+            status: None,
+        }),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(CliError::ReadFailed {
+            path: output_directory.to_path_buf(),
+            source,
+        }),
+    }
+}
+
 fn validate_output_target(
     output_directory: &Path,
     normalized_relative: &str,
+    stale_files: &[String],
     target_label: &str,
 ) -> Result<()> {
     let mut cursor = output_directory.to_path_buf();
@@ -523,11 +702,47 @@ fn validate_output_target(
             });
         }
         let is_last = index + 1 == segments.len();
-        if !is_last && !metadata.is_dir() {
-            // A regular file currently sits at an ancestor segment (for
-            // example during a tracked `file -> dir` transition). There are no
-            // existing descendants beneath it to inspect for symlinks.
-            return Ok(());
+        if is_last {
+            if metadata.is_dir() {
+                let dir_prefix = format!("{}/", normalized_relative.to_lowercase());
+                let has_stale_descendant = stale_files
+                    .iter()
+                    .any(|stale| stale.to_lowercase().starts_with(&dir_prefix));
+                if !has_stale_descendant {
+                    return Err(CliError::CommandFailed {
+                        command: format!(
+                            "generate {target_label}: refusing to overwrite directory '{}' with generated file",
+                            cursor.display()
+                        ),
+                        status: None,
+                    });
+                }
+            } else if !metadata.is_file() {
+                return Err(CliError::CommandFailed {
+                    command: format!(
+                        "generate {target_label}: refusing to overwrite non-file path '{}'",
+                        cursor.display()
+                    ),
+                    status: None,
+                });
+            }
+        } else if !metadata.is_dir() {
+            let ancestor_relative = segments[..=index].join("/").to_lowercase();
+            let is_tracked_stale_file = stale_files
+                .iter()
+                .any(|stale| stale.to_lowercase() == ancestor_relative);
+            if is_tracked_stale_file {
+                // A tracked stale file currently sits at this ancestor segment
+                // and will be pre-removed during a `file -> dir` transition.
+                return Ok(());
+            }
+            return Err(CliError::CommandFailed {
+                command: format!(
+                    "generate {target_label}: non-directory path '{}' blocks creating parent directory",
+                    cursor.display()
+                ),
+                status: None,
+            });
         }
     }
     Ok(())
@@ -661,7 +876,7 @@ mod tests {
 
     use super::{
         CSHARP_MANIFEST_FILE, KMP_GENERATED_HEADER_LINE, KMP_MANIFEST_FILE,
-        is_pre_removal_collision, write_manifest_managed_output,
+        is_pre_removal_collision, write_manifest_managed_output, write_validated_output,
     };
 
     fn output_with(files: &[(&str, &str)]) -> GeneratedOutput {
@@ -915,5 +1130,158 @@ mod tests {
         if cfg!(not(any(target_os = "macos", target_os = "windows"))) {
             assert!(!dir.path().join("Demo.cs").exists());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_validated_output_rejects_symlinks_at_c_header_or_ancestor() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let victim = dir.path().join("external.h");
+        let jni_dir = dir.path().join("src/jvmMain/c");
+        let generated_header = jni_dir.join("boltffi_generated/demo.h");
+        fs::create_dir_all(generated_header.parent().expect("parent")).expect("create parent");
+        fs::write(&victim, "/* keep */").expect("write victim");
+        symlink(&victim, &generated_header).expect("create header symlink");
+
+        let file_err = write_validated_output(
+            output_with(&[("boltffi_generated/demo.h", "/* overwritten */")]),
+            &jni_dir,
+            "c header",
+        )
+        .expect_err("header symlink must be rejected");
+        assert!(file_err.to_string().contains("symlink"), "{file_err}");
+        assert_eq!(
+            fs::read_to_string(&victim).expect("read victim"),
+            "/* keep */"
+        );
+
+        let dir2 = tempfile::tempdir().expect("tempdir");
+        let outside = dir2.path().join("outside");
+        let jni_dir2 = dir2.path().join("src/jvmMain/c");
+        fs::create_dir_all(&outside).expect("create outside");
+        fs::create_dir_all(&jni_dir2).expect("create jni dir");
+        symlink(&outside, jni_dir2.join("boltffi_generated")).expect("create parent symlink");
+
+        let ancestor_err = write_validated_output(
+            output_with(&[("boltffi_generated/demo.h", "/* overwritten */")]),
+            &jni_dir2,
+            "c header",
+        )
+        .expect_err("header ancestor symlink must be rejected");
+        assert!(
+            ancestor_err.to_string().contains("symlink"),
+            "{ancestor_err}"
+        );
+        assert!(!outside.join("demo.h").exists());
+    }
+
+    #[test]
+    fn rejects_directory_collision_and_rolls_back_partial_writes_without_orphans() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let output_dir = dir.path();
+
+        // Seed an existing managed KMP output tree.
+        write_manifest_managed_output(
+            output_with(&[
+                ("src/commonMain/kotlin/com/example/Old.kt", "old common"),
+                (
+                    "src/jvmMain/kotlin/com/example/NewJvm.kt/OldNested.kt",
+                    "old nested",
+                ),
+            ]),
+            output_dir,
+            KMP_MANIFEST_FILE,
+            "kmp",
+        )
+        .expect("initial write");
+
+        // Case 1: an untracked directory occupying a target file path fails closed
+        // before creating any new files.
+        fs::create_dir_all(output_dir.join("src/jvmMain/kotlin/com/example/BlockedJvm.kt"))
+            .expect("create blocking dir");
+        let pre_err = write_manifest_managed_output(
+            output_with(&[
+                (
+                    "src/commonMain/kotlin/com/example/NeverCreated.kt",
+                    "new common",
+                ),
+                ("src/jvmMain/kotlin/com/example/BlockedJvm.kt", "new jvm"),
+            ]),
+            output_dir,
+            KMP_MANIFEST_FILE,
+            "kmp",
+        )
+        .expect_err("untracked directory at output file path must fail");
+        assert!(pre_err.to_string().contains("directory"), "{pre_err}");
+        assert!(
+            !output_dir
+                .join("src/commonMain/kotlin/com/example/NeverCreated.kt")
+                .exists(),
+            "earlier emitted file must not be written when validation fails"
+        );
+
+        // Case 2: a tracked dir->file collision where an untracked file remains
+        // inside the directory fails mid-write AFTER writing PartialCommon.kt.
+        // Rollback must delete PartialCommon.kt so no orphaned file survives.
+        let handwritten =
+            output_dir.join("src/jvmMain/kotlin/com/example/NewJvm.kt/Handwritten.txt");
+        fs::write(&handwritten, "keep").expect("write handwritten file");
+
+        let mid_err = write_manifest_managed_output(
+            output_with(&[
+                (
+                    "src/commonMain/kotlin/com/example/PartialCommon.kt",
+                    "partial common",
+                ),
+                ("src/jvmMain/kotlin/com/example/NewJvm.kt", "new jvm"),
+            ]),
+            output_dir,
+            KMP_MANIFEST_FILE,
+            "kmp",
+        )
+        .expect_err("non-empty directory collision must fail during write");
+        let _ = mid_err;
+        assert!(
+            !output_dir
+                .join("src/commonMain/kotlin/com/example/PartialCommon.kt")
+                .exists(),
+            "newly created file from failed run must be rolled back"
+        );
+        assert_eq!(
+            fs::read_to_string(&handwritten).expect("read handwritten"),
+            "keep"
+        );
+
+        // A subsequent successful run with another module name must cleanly prune
+        // Old.kt and leave no duplicate declarations behind.
+        write_manifest_managed_output(
+            output_with(&[
+                ("src/commonMain/kotlin/com/example/Final.kt", "final common"),
+                ("src/jvmMain/kotlin/com/example/FinalJvm.kt", "final jvm"),
+            ]),
+            output_dir,
+            KMP_MANIFEST_FILE,
+            "kmp",
+        )
+        .expect("subsequent clean run should succeed");
+
+        assert!(
+            !output_dir
+                .join("src/commonMain/kotlin/com/example/Old.kt")
+                .exists()
+        );
+        assert!(
+            !output_dir
+                .join("src/commonMain/kotlin/com/example/PartialCommon.kt")
+                .exists()
+        );
+        assert!(
+            output_dir
+                .join("src/commonMain/kotlin/com/example/Final.kt")
+                .exists()
+        );
+        assert!(handwritten.exists());
     }
 }

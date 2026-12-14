@@ -29,7 +29,10 @@ use crate::toolchain::{AndroidToolchain, NativeHostToolchain};
 use super::{
     GenerateOptions, GenerateTarget,
     java::{Output as JavaOutput, Plan as JavaPlan, Platform as JavaPlatform, TargetGeneration},
-    manifest::{CSHARP_MANIFEST_FILE, KMP_MANIFEST_FILE, write_manifest_managed_output},
+    manifest::{
+        CSHARP_MANIFEST_FILE, KMP_MANIFEST_FILE, write_manifest_managed_output,
+        write_validated_output,
+    },
 };
 
 struct RenderedJava {
@@ -917,13 +920,12 @@ pub fn run_c_header_generation(
     cargo_args: Vec<String>,
     toolchain_selector: Option<String>,
 ) -> Result<()> {
-    Generation::new(manifest_path)
+    let output = Generation::new(manifest_path)
         .cargo_args(cargo_args)
         .cargo_toolchain_selector(toolchain_selector)
         .render_c_header(format!("{header_name}.h"))
-        .and_then(|output| Generation::write_output(output, &output_directory))
-        .map(drop)
-        .map_err(|error| generation_error("c header", error))
+        .map_err(|error| generation_error("c header", error))?;
+    write_validated_output(output, &output_directory, "c header")
 }
 
 fn write_python(
