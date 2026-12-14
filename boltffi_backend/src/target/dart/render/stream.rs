@@ -75,7 +75,7 @@ struct Delivery {
     has_items: String,
     prepare: Option<String>,
     read: String,
-    cleanup: Option<String>,
+    cleanup: String,
 }
 
 struct ItemRenderer<'context, 'bindings, 'bridge> {
@@ -283,7 +283,7 @@ impl StreamItem {
                 } else {
                     format!("List.generate(_l$count, (_l$index) => {decode})")
                 },
-                cleanup: Some("_l$storage.dispose();".to_owned()),
+                cleanup: "_l$storage.dispose();".to_owned(),
             },
             Self::Encoded { decode, .. } => Delivery {
                 setup: format!(
@@ -296,10 +296,10 @@ impl StreamItem {
                         .to_owned(),
                 ),
                 read: format!("_l$reader.readList((_l$reader) => {decode})"),
-                cleanup: Some(format!(
+                cleanup: format!(
                     "_f${}(_l$buffer);",
                     bridge.support().buffer_free()?.name(),
-                )),
+                ),
             },
         })
     }
@@ -322,8 +322,8 @@ impl Delivery {
         &self.read
     }
 
-    fn cleanup(&self) -> Option<&str> {
-        self.cleanup.as_deref()
+    fn cleanup(&self) -> &str {
+        &self.cleanup
     }
 }
 

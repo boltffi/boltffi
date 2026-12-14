@@ -1321,6 +1321,12 @@ mod tests {
         ));
         assert!(source.contains("_pop_batch(handle, _l$output);"));
         assert!(source.contains("_pop_batch(handle, batchSize);"));
+        assert!(source.contains(
+            "} finally {\n          _l$storage.dispose();\n        }\n        _l$items.forEach(controller.add);"
+        ));
+        assert!(
+            source.contains("} finally {\n          _f$boltffi_free_buf(_l$buffer);\n        }")
+        );
         assert!(source.contains("unsubscribeFn(handle);"));
         assert!(source.contains("release();"));
         assert!(output.diagnostics().is_empty());
