@@ -1,4 +1,4 @@
-use crate::check::{EnvironmentCheck, install_missing_targets};
+use crate::check::{EnvironmentCheck, install_missing_targets_for_toolchain};
 use crate::cli::Result;
 use crate::target::RustTarget;
 
@@ -10,6 +10,7 @@ pub struct CheckOptions {
     pub android_targets: Vec<RustTarget>,
     pub wasm: bool,
     pub wasm_target_triple: Option<String>,
+    pub toolchain_selector: Option<String>,
 }
 
 impl Default for CheckOptions {
@@ -22,6 +23,7 @@ impl Default for CheckOptions {
             android_targets: RustTarget::ALL_ANDROID.to_vec(),
             wasm: true,
             wasm_target_triple: Some(RustTarget::WASM32_UNKNOWN_UNKNOWN.triple().to_string()),
+            toolchain_selector: None,
         }
     }
 }
@@ -29,8 +31,8 @@ impl Default for CheckOptions {
 pub fn run_check(options: CheckOptions) -> Result<bool> {
     run_check_with(
         options,
-        EnvironmentCheck::run_with_required_triples,
-        install_missing_targets,
+        EnvironmentCheck::run_with_required_triples_for_toolchain,
+        install_missing_targets_for_toolchain,
     )
 }
 
@@ -40,20 +42,21 @@ fn run_check_with<CheckFn, InstallFn>(
     mut install_targets: InstallFn,
 ) -> Result<bool>
 where
-    CheckFn: FnMut(&[String]) -> EnvironmentCheck,
-    InstallFn: FnMut(&[String]) -> Result<()>,
+    CheckFn: FnMut(&[String], Option<&str>) -> EnvironmentCheck,
+    InstallFn: FnMut(&[String], Option<&str>) -> Result<()>,
 {
     let required_triples = required_triples(&options);
-    let mut check = run_env_check(&required_triples);
+    let toolchain_selector = options.toolchain_selector.as_deref();
+    let mut check = run_env_check(&required_triples, toolchain_selector);
 
     print_environment_status(&check, &options);
 
     if options.fix && check.has_missing_targets() {
         println!();
         println!("Installing missing targets...");
-        install_targets(&check.missing_targets)?;
+        install_targets(&check.missing_targets, toolchain_selector)?;
         println!("Done!");
-        check = run_env_check(&required_triples);
+        check = run_env_check(&required_triples, toolchain_selector);
     }
 
     Ok(evaluate_environment_readiness(&check, &options))
@@ -175,9 +178,12 @@ fn print_environment_status(check: &EnvironmentCheck, options: &CheckOptions) {
 
     if check.has_missing_targets() {
         println!("Missing targets can be installed with:");
-        check.fix_commands().iter().for_each(|cmd| {
-            println!("  {}", cmd);
-        });
+        check
+            .fix_commands_for_toolchain(options.toolchain_selector.as_deref())
+            .iter()
+            .for_each(|cmd| {
+                println!("  {}", cmd);
+            });
         println!();
         println!("Or run: boltffi check --fix");
     }
@@ -292,21 +298,24 @@ mod tests {
             android_targets: Vec::new(),
             wasm: true,
             wasm_target_triple: Some(wasm_triple.clone()),
+            toolchain_selector: Some("+1.95.0".to_string()),
         };
 
         let installed = std::cell::Cell::new(false);
         let mut installed_calls = Vec::new();
         let check_passed = run_check_with(
             options,
-            |required| {
+            |required, toolchain| {
                 assert_eq!(required, std::slice::from_ref(&wasm_triple));
+                assert_eq!(toolchain, Some("+1.95.0"));
                 if installed.get() {
                     ready_check(vec![wasm_triple.clone()], Vec::new())
                 } else {
                     ready_check(Vec::new(), vec![wasm_triple.clone()])
                 }
             },
-            |targets| {
+            |targets, toolchain| {
+                assert_eq!(toolchain, Some("+1.95.0"));
                 installed_calls.extend_from_slice(targets);
                 installed.set(true);
                 Ok(())
@@ -333,6 +342,7 @@ mod tests {
             android_targets: Vec::new(),
             wasm: true,
             wasm_target_triple: Some(RustTarget::WASM32_UNKNOWN_UNKNOWN.triple().to_string()),
+            toolchain_selector: None,
         };
 
         assert!(!evaluate_environment_readiness(&check, &options));

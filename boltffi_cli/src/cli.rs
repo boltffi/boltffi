@@ -3,6 +3,7 @@ use std::{fmt, path::PathBuf};
 use boltffi_bindgen::target::Target;
 use clap::{Parser, Subcommand};
 
+use crate::cargo::Cargo;
 use crate::commands::build::{BuildCommandOptions, BuildPlatform};
 use crate::commands::check::CheckOptions;
 use crate::commands::doctor::{ConfigSummary, DoctorOptions};
@@ -16,8 +17,8 @@ use crate::commands::pack::{
 };
 use crate::commands::verify::VerifyOptions;
 use crate::commands::{run_build, run_check, run_doctor, run_init, run_pack, run_verify};
-use crate::config::{Config, ConfigError};
-use crate::pack::PackError;
+use crate::config::{Config, ConfigError, TargetSection};
+use crate::pack::{PackError, resolve_build_cargo_args};
 use crate::reporter;
 use crate::target::Architecture;
 use crate::toolchain::AndroidToolchainError;
@@ -478,28 +479,38 @@ pub(crate) fn execute_command(
         } => {
             let explicit_target_selected = apple || android || wasm;
             let config = load_config_if_present(config_paths)?;
+            let check_apple = if explicit_target_selected {
+                apple
+            } else {
+                true
+            };
+            let check_android = if explicit_target_selected {
+                android
+            } else {
+                true
+            };
             let check_wasm = if explicit_target_selected { wasm } else { true };
             let wasm_target_triple = if check_wasm {
                 configured_wasm_target_triple_for_diagnostics(config.as_ref())
             } else {
                 None
             };
+            let toolchain_selector = check_toolchain_selector(
+                config.as_ref(),
+                check_apple,
+                check_android,
+                check_wasm,
+                &cargo_args,
+            );
             let options = CheckOptions {
                 fix,
-                apple: if explicit_target_selected {
-                    apple
-                } else {
-                    true
-                },
+                apple: check_apple,
                 apple_targets: configured_apple_targets_for_diagnostics(config.as_ref()),
-                android: if explicit_target_selected {
-                    android
-                } else {
-                    true
-                },
+                android: check_android,
                 android_targets: configured_android_targets_for_diagnostics(config.as_ref()),
                 wasm: check_wasm,
                 wasm_target_triple,
+                toolchain_selector,
             };
             if !run_check(options)? {
                 return Err(CliError::EnvironmentCheckFailed);
@@ -951,7 +962,7 @@ fn run_release(
 ) -> Result<()> {
     reporter.section("🚀", "Running full release pipeline");
 
-    let check_options = release_check_options(config, platform);
+    let check_options = release_check_options(config, platform, &cargo_args);
 
     println!("[1/4] Checking environment...");
     let env_ok = run_check(check_options)?;
@@ -1219,7 +1230,114 @@ fn release_pack_commands(
     commands
 }
 
-fn release_check_options(config: &Config, platform: Option<BuildPlatformArg>) -> CheckOptions {
+fn toolchain_selector_from_cargo_args(cargo_args: &[String]) -> Option<String> {
+    Cargo::in_working_directory(PathBuf::new(), cargo_args)
+        .toolchain_selector()
+        .map(str::to_owned)
+}
+
+fn check_toolchain_selector(
+    config: Option<&Config>,
+    apple: bool,
+    android: bool,
+    wasm: bool,
+    cli_cargo_args: &[String],
+) -> Option<String> {
+    let Some(config) = config else {
+        return toolchain_selector_from_cargo_args(cli_cargo_args);
+    };
+
+    let selected_section = match (apple, android, wasm) {
+        (true, false, false) => Some(TargetSection::Apple),
+        (false, true, false) => Some(TargetSection::Android),
+        (false, false, true) => Some(TargetSection::Wasm),
+        _ => None,
+    };
+
+    let effective_args = match selected_section {
+        Some(section) => resolve_build_cargo_args(config, section, cli_cargo_args),
+        None => config
+            .cargo_args_for_commands(&["build"])
+            .into_iter()
+            .chain(cli_cargo_args.iter().cloned())
+            .collect(),
+    };
+    toolchain_selector_from_cargo_args(&effective_args)
+}
+
+fn release_toolchain_selector(
+    config: &Config,
+    platform: Option<BuildPlatformArg>,
+    cli_cargo_args: &[String],
+) -> Option<String> {
+    let explicit_section = match platform {
+        Some(BuildPlatformArg::Apple) => Some(TargetSection::Apple),
+        Some(BuildPlatformArg::Android) => Some(TargetSection::Android),
+        Some(BuildPlatformArg::Wasm) => Some(TargetSection::Wasm),
+        Some(BuildPlatformArg::Dart) => Some(TargetSection::Dart),
+        Some(BuildPlatformArg::All) | None => None,
+    };
+
+    if let Some(section) = explicit_section {
+        let effective_args = resolve_build_cargo_args(config, section, cli_cargo_args);
+        return toolchain_selector_from_cargo_args(&effective_args);
+    }
+
+    let shared_args: Vec<String> = config
+        .cargo_args_for_commands(&["build"])
+        .into_iter()
+        .chain(cli_cargo_args.iter().cloned())
+        .collect();
+    if let Some(selector) = toolchain_selector_from_cargo_args(&shared_args) {
+        return Some(selector);
+    }
+
+    let enabled_sections: Vec<TargetSection> = [
+        (config.is_apple_enabled(), TargetSection::Apple),
+        (config.is_android_enabled(), TargetSection::Android),
+        (config.is_wasm_enabled(), TargetSection::Wasm),
+        (config.is_dart_enabled(), TargetSection::Dart),
+        (
+            config.should_process(Target::Java, false),
+            TargetSection::Java,
+        ),
+        (
+            config.should_process(Target::Python, false),
+            TargetSection::Python,
+        ),
+        (
+            config.should_process(Target::CSharp, false),
+            TargetSection::CSharp,
+        ),
+        (
+            config.should_process(Target::KotlinMultiplatform, false),
+            TargetSection::KotlinMultiplatform,
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(enabled, section)| enabled.then_some(section))
+    .collect();
+
+    let first_selector = enabled_sections.first().and_then(|&section| {
+        let args = resolve_build_cargo_args(config, section, cli_cargo_args);
+        toolchain_selector_from_cargo_args(&args)
+    })?;
+
+    enabled_sections
+        .iter()
+        .skip(1)
+        .all(|&section| {
+            let args = resolve_build_cargo_args(config, section, cli_cargo_args);
+            toolchain_selector_from_cargo_args(&args).as_deref() == Some(first_selector.as_str())
+        })
+        .then_some(first_selector)
+}
+
+fn release_check_options(
+    config: &Config,
+    platform: Option<BuildPlatformArg>,
+    cargo_args: &[String],
+) -> CheckOptions {
     let (apple, android, wasm) = match platform {
         Some(BuildPlatformArg::Apple) => (config.is_apple_enabled(), false, false),
         Some(BuildPlatformArg::Android) => (false, config.is_android_enabled(), false),
@@ -1246,6 +1364,7 @@ fn release_check_options(config: &Config, platform: Option<BuildPlatformArg>) ->
         android_targets: config.android_targets(),
         wasm,
         wasm_target_triple: wasm.then(|| config.wasm_triple().to_string()),
+        toolchain_selector: release_toolchain_selector(config, platform, cargo_args),
     }
 }
 
@@ -2148,27 +2267,27 @@ enabled = false
 "#,
         );
 
-        let wasm_check = release_check_options(&config, Some(BuildPlatformArg::Wasm));
+        let wasm_check = release_check_options(&config, Some(BuildPlatformArg::Wasm), &[]);
         assert!(!wasm_check.apple);
         assert!(!wasm_check.android);
         assert!(wasm_check.wasm);
 
-        let android_check = release_check_options(&config, Some(BuildPlatformArg::Android));
+        let android_check = release_check_options(&config, Some(BuildPlatformArg::Android), &[]);
         assert!(!android_check.apple);
         assert!(android_check.android);
         assert!(!android_check.wasm);
 
-        let apple_check = release_check_options(&config, Some(BuildPlatformArg::Apple));
+        let apple_check = release_check_options(&config, Some(BuildPlatformArg::Apple), &[]);
         assert!(apple_check.apple);
         assert!(!apple_check.android);
         assert!(!apple_check.wasm);
 
-        let dart_check = release_check_options(&config, Some(BuildPlatformArg::Dart));
+        let dart_check = release_check_options(&config, Some(BuildPlatformArg::Dart), &[]);
         assert!(!dart_check.apple);
         assert!(!dart_check.android);
         assert!(!dart_check.wasm);
 
-        let all_check = release_check_options(&config, None);
+        let all_check = release_check_options(&config, None, &[]);
         assert!(all_check.apple);
         assert!(all_check.android);
         assert!(all_check.wasm);
@@ -2198,11 +2317,57 @@ enabled = true
 "#,
         );
 
-        let dart_check = release_check_options(&config, Some(BuildPlatformArg::Dart));
+        let dart_check = release_check_options(&config, Some(BuildPlatformArg::Dart), &[]);
         assert!(!dart_check.apple);
         assert!(!dart_check.android);
         assert!(dart_check.wasm);
         assert!(dart_check.wasm_target_triple.is_some());
+    }
+
+    #[test]
+    fn release_check_options_preserve_selected_toolchain() {
+        let host_only_config = parse_config(
+            r#"
+[package]
+name = "mylib"
+
+[targets.apple]
+enabled = false
+
+[targets.android]
+enabled = false
+
+[targets.wasm]
+enabled = false
+
+[targets.python]
+enabled = true
+"#,
+        );
+
+        let cli_args = vec!["+1.95.0".to_string(), "--locked".to_string()];
+        let host_check = release_check_options(&host_only_config, None, &cli_args);
+        assert_eq!(host_check.toolchain_selector.as_deref(), Some("+1.95.0"));
+
+        let target_scoped_config = parse_config(
+            r#"
+[package]
+name = "mylib"
+
+[targets.apple]
+enabled = true
+cargo_args = ["+nightly"]
+
+[targets.android]
+enabled = false
+
+[targets.wasm]
+enabled = false
+"#,
+        );
+        let apple_check =
+            release_check_options(&target_scoped_config, Some(BuildPlatformArg::Apple), &[]);
+        assert_eq!(apple_check.toolchain_selector.as_deref(), Some("+nightly"));
     }
 
     #[test]
