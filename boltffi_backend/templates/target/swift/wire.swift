@@ -77,6 +77,7 @@
     @inlinable mutating func readString() -> String {
         let length = Int(readU32())
         guard length > 0 else { return "" }
+        precondition(position <= data.count && length <= data.count - position, "WireReader.readString out of bounds")
         let start = position
         position += length
         return data.withUnsafeBytes { bytes in
@@ -89,6 +90,7 @@
     @inlinable mutating func readBytes() -> Data {
         let length = Int(readU32())
         guard length > 0 else { return Data() }
+        precondition(position <= data.count && length <= data.count - position, "WireReader.readBytes out of bounds")
         let start = position
         position += length
         return Data(data[start..<(start + length)])
@@ -140,7 +142,7 @@
         let count = Int(readU32())
         guard count > 0 else { return [] }
         var result = [T]()
-        result.reserveCapacity(count)
+        result.reserveCapacity(min(count, max(data.count - position, 0)))
         for _ in 0..<count {
             result.append(body(&self))
         }
@@ -170,8 +172,9 @@
         _ value: (inout WireReader) -> V
     ) -> [K: V] {
         let count = Int(readU32())
+        guard count > 0 else { return [:] }
         var result = [K: V]()
-        result.reserveCapacity(count)
+        result.reserveCapacity(min(count, max(data.count - position, 0)))
         for _ in 0..<count {
             let decodedKey = key(&self)
             let decodedValue = value(&self)
@@ -352,7 +355,14 @@
     _ length: Int,
     _ decode: (inout WireReader) -> T
 ) -> T {
-    var reader = WireReader(ptr: pointer!, len: length)
+    precondition(length >= 0, "Negative wire buffer length")
+    var reader: WireReader
+    if length == 0 {
+        reader = WireReader(data: Data())
+    } else {
+        guard let pointer else { fatalError("Null wire buffer pointer with non-zero length") }
+        reader = WireReader(ptr: pointer, len: length)
+    }
     return decode(&reader)
 }
 
