@@ -115,4 +115,44 @@ describe("BoltFFIModule string ASCII fast paths and UTF-8 fallbacks", () => {
     const pointer = memory.buffer.byteLength - 4;
     expect(() => module.takePackedUtf8String(pack(pointer, 16))).toThrow(RangeError);
   });
+
+  it("initializes speculative owned string buffers before freeing on UTF-8 fallback", () => {
+    const memory = new WebAssembly.Memory({ initial: 2 });
+    let bump = 64;
+    const freedSnapshots: Uint8Array[] = [];
+
+    const exports = {
+      memory,
+      boltffi_wasm_return_slot_addr: () => 0,
+      boltffi_wasm_alloc: (size: number) => {
+        if (size === 0) return 0;
+        const ptr = bump;
+        bump = (bump + size + 7) & ~7;
+        new Uint8Array(memory.buffer, ptr, size).fill(0xaa);
+        return ptr;
+      },
+      boltffi_wasm_free: () => {},
+      boltffi_wasm_alloc_owned_bytes: (size: number) => exports.boltffi_wasm_alloc(size),
+      boltffi_wasm_free_string_return: (ptr: number, size: number) => {
+        freedSnapshots.push(new Uint8Array(memory.buffer, ptr, size).slice());
+      },
+    };
+
+    const module = new BoltFFIModule(
+      { exports } as unknown as WebAssembly.Instance,
+      new AsyncFutureManager(),
+      new StreamPollManager()
+    );
+
+    module.allocOwnedString("é");
+    module.allocOwnedString("a".repeat(40) + "é");
+    module.allocOwnedWireString("é");
+    module.allocOwnedWireString("a".repeat(40) + "é");
+
+    expect(freedSnapshots).toHaveLength(4);
+    for (const snapshot of freedSnapshots) {
+      expect(snapshot.length).toBeGreaterThan(0);
+      expect(snapshot.every((byte) => byte === 0)).toBe(true);
+    }
+  });
 });

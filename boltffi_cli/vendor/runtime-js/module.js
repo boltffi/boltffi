@@ -531,6 +531,7 @@ export class BoltFFIModule {
         if (this.encodeExactLengthInto(value, ptr)) {
             return { ptr, len };
         }
+        this.getBytes().fill(0, ptr, ptr + len);
         this.exports.boltffi_wasm_free_string_return(ptr, len);
         return this.allocOwnedBytes(this._encoder.encode(value));
     }
@@ -545,6 +546,7 @@ export class BoltFFIModule {
             this.getView().setUint32(ptr, len, true);
             return { ptr, len: totalLen };
         }
+        this.getBytes().fill(0, ptr, ptr + totalLen);
         this.exports.boltffi_wasm_free_string_return(ptr, totalLen);
         const encoded = this._encoder.encode(value);
         const utf8TotalLen = 4 + encoded.length;
