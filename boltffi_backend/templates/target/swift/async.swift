@@ -17,23 +17,32 @@ private final class BoltFFIFutureState<T>: @unchecked Sendable {
 
     let handle: RustFutureHandle?
     private let free: (RustFutureHandle?) -> Void
-    private var continuationSlot: UInt64 = 0
+    private let continuationSlot: UnsafeMutablePointer<UInt64>
     // When cancellation finishes the call first, two parties still use the handle: the
     // poll driver, whose poll can be running or queued, and the cancellation handler,
     // which calls cancel. Each releases the handle once, and the last release frees it.
-    private var cancelledHandleUsers: UInt64 = 2
+    private let cancelledHandleUsers: UnsafeMutablePointer<UInt64>
 
     init(handle: RustFutureHandle?, free: @escaping (RustFutureHandle?) -> Void) {
         self.handle = handle
         self.free = free
+        self.continuationSlot = .allocate(capacity: 1)
+        self.continuationSlot.initialize(to: 0)
+        self.cancelledHandleUsers = .allocate(capacity: 1)
+        self.cancelledHandleUsers.initialize(to: 2)
+    }
+
+    deinit {
+        continuationSlot.deinitialize(count: 1)
+        continuationSlot.deallocate()
+        cancelledHandleUsers.deinitialize(count: 1)
+        cancelledHandleUsers.deallocate()
     }
 
     func install(_ continuation: Continuation) -> Bool {
         let box = ContinuationBox(continuation)
         let raw = UInt64(UInt(bitPattern: Unmanaged.passRetained(box).toOpaque()))
-        let installed = withUnsafeMutablePointer(to: &continuationSlot) { slot in
-            boltffi_atomic_u64_cas(slot, 0, raw)
-        }
+        let installed = boltffi_atomic_u64_cas(continuationSlot, 0, raw)
         if installed {
             return true
         }
@@ -43,12 +52,8 @@ private final class BoltFFIFutureState<T>: @unchecked Sendable {
 
     func releaseCancelledHandle() {
         while true {
-            let users = withUnsafeMutablePointer(to: &cancelledHandleUsers) { count in
-                boltffi_atomic_u64_load(count)
-            }
-            let released = withUnsafeMutablePointer(to: &cancelledHandleUsers) { count in
-                boltffi_atomic_u64_cas(count, users, users - 1)
-            }
+            let users = boltffi_atomic_u64_load(cancelledHandleUsers)
+            let released = boltffi_atomic_u64_cas(cancelledHandleUsers, users, users - 1)
             if released {
                 if users == 1 {
                     free(handle)
@@ -59,15 +64,11 @@ private final class BoltFFIFutureState<T>: @unchecked Sendable {
     }
 
     func canPoll() -> Bool {
-        withUnsafeMutablePointer(to: &continuationSlot) { slot in
-            boltffi_atomic_u64_load(slot)
-        } != 1
+        boltffi_atomic_u64_load(continuationSlot) != 1
     }
 
     func finish() -> Finish {
-        let prior = withUnsafeMutablePointer(to: &continuationSlot) { slot in
-            boltffi_atomic_u64_exchange(slot, 1)
-        }
+        let prior = boltffi_atomic_u64_exchange(continuationSlot, 1)
         if prior == 1 {
             return .finished
         }

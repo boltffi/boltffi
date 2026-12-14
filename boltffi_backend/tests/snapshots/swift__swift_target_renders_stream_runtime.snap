@@ -41,9 +41,9 @@ private final class BoltFFIStreamContext<Item>: BoltFFIStreamPollContext, @unche
     private let atomicCompareExchange: (UnsafeMutablePointer<UInt8>?, UInt8, UInt8) -> Bool
     private let yieldItem: (Item) -> Void
     private let finish: () -> Void
-    private var lifecycle = UInt8(0)
-    private var processing = UInt8(0)
-    private var polling = UInt64(0)
+    private let lifecycle: UnsafeMutablePointer<UInt8>
+    private let processing: UnsafeMutablePointer<UInt8>
+    private let polling: UnsafeMutablePointer<UInt64>
 
     init(
         subscription: UInt64,
@@ -65,6 +65,21 @@ private final class BoltFFIStreamContext<Item>: BoltFFIStreamPollContext, @unche
         self.atomicCompareExchange = atomicCompareExchange
         self.yieldItem = yieldItem
         self.finish = finish
+        self.lifecycle = .allocate(capacity: 1)
+        self.lifecycle.initialize(to: 0)
+        self.processing = .allocate(capacity: 1)
+        self.processing.initialize(to: 0)
+        self.polling = .allocate(capacity: 1)
+        self.polling.initialize(to: 0)
+    }
+
+    deinit {
+        lifecycle.deinitialize(count: 1)
+        lifecycle.deallocate()
+        processing.deinitialize(count: 1)
+        processing.deallocate()
+        polling.deinitialize(count: 1)
+        polling.deallocate()
     }
 
     func start() {
@@ -72,21 +87,17 @@ private final class BoltFFIStreamContext<Item>: BoltFFIStreamPollContext, @unche
     }
 
     func requestTermination() {
-        let started = withUnsafeMutablePointer(to: &lifecycle) {
-            atomicCompareExchange($0, 0, 1)
-        }
+        let started = atomicCompareExchange(lifecycle, 0, 1)
         if started {
             unsubscribe(subscription)
-            _ = withUnsafeMutablePointer(to: &lifecycle) {
-                atomicCompareExchange($0, 1, 2)
-            }
+            _ = atomicCompareExchange(lifecycle, 1, 2)
         }
         finalizeIfIdle()
     }
 
     private func registerPoll() {
         adjustPolling(up: true)
-        if withUnsafeMutablePointer(to: &lifecycle, { atomicCompareExchange($0, 0, 0) }) {
+        if atomicCompareExchange(lifecycle, 0, 0) {
             let data = UInt64(UInt(bitPattern: Unmanaged.passRetained(self).toOpaque()))
             poll(subscription, data, boltffiStreamPollCallback)
         }
@@ -95,23 +106,21 @@ private final class BoltFFIStreamContext<Item>: BoltFFIStreamPollContext, @unche
     }
 
     private func adjustPolling(up: Bool) {
-        withUnsafeMutablePointer(to: &polling) { slot in
-            while true {
-                let current = boltffi_atomic_u64_load(slot)
-                if boltffi_atomic_u64_cas(slot, current, up ? current + 1 : current - 1) {
-                    return
-                }
+        while true {
+            let current = boltffi_atomic_u64_load(polling)
+            if boltffi_atomic_u64_cas(polling, current, up ? current + 1 : current - 1) {
+                return
             }
         }
     }
 
     override func handlePoll(_ result: Int8) {
-        guard withUnsafeMutablePointer(to: &processing, { atomicCompareExchange($0, 0, 1) }) else {
+        guard atomicCompareExchange(processing, 0, 1) else {
             finalizeIfIdle()
             return
         }
         let reschedule = processPoll(result)
-        _ = withUnsafeMutablePointer(to: &processing) { atomicCompareExchange($0, 1, 0) }
+        _ = atomicCompareExchange(processing, 1, 0)
         finalizeIfIdle()
         if reschedule {
             schedulePoll()
@@ -119,7 +128,7 @@ private final class BoltFFIStreamContext<Item>: BoltFFIStreamPollContext, @unche
     }
 
     private func processPoll(_ result: Int8) -> Bool {
-        guard withUnsafeMutablePointer(to: &lifecycle, { atomicCompareExchange($0, 0, 0) }) else {
+        guard atomicCompareExchange(lifecycle, 0, 0) else {
             return false
         }
         drain()
@@ -127,7 +136,7 @@ private final class BoltFFIStreamContext<Item>: BoltFFIStreamPollContext, @unche
             requestTermination()
             return false
         }
-        return withUnsafeMutablePointer(to: &lifecycle) { atomicCompareExchange($0, 0, 0) }
+        return atomicCompareExchange(lifecycle, 0, 0)
     }
 
     private func drain() {
@@ -150,13 +159,13 @@ private final class BoltFFIStreamContext<Item>: BoltFFIStreamPollContext, @unche
     }
 
     private func finalizeIfIdle() {
-        guard withUnsafeMutablePointer(to: &processing, { atomicCompareExchange($0, 0, 0) }) else {
+        guard atomicCompareExchange(processing, 0, 0) else {
             return
         }
-        guard withUnsafeMutablePointer(to: &polling, { boltffi_atomic_u64_cas($0, 0, 0) }) else {
+        guard boltffi_atomic_u64_cas(polling, 0, 0) else {
             return
         }
-        guard withUnsafeMutablePointer(to: &lifecycle, { atomicCompareExchange($0, 2, 3) }) else {
+        guard atomicCompareExchange(lifecycle, 2, 3) else {
             return
         }
         free(subscription)

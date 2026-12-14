@@ -1,9 +1,13 @@
 {{ class.documentation() }}public final class {{ class.name() }} {
-    private var __boltffiHandle: UInt64 = 0
+    private let __boltffiHandle: UnsafeMutablePointer<UInt64> = {
+        let storage = UnsafeMutablePointer<UInt64>.allocate(capacity: 1)
+        storage.initialize(to: 0)
+        return storage
+    }()
 
     @usableFromInline var handle: {{ class.handle_type() }} {
-        get { withUnsafeMutablePointer(to: &__boltffiHandle) { {{ class.handle_type() }}(boltffi_atomic_u64_load($0)) } }
-        set { __boltffiHandle = UInt64(newValue) }
+        get { {{ class.handle_type() }}(boltffi_atomic_u64_load(__boltffiHandle)) }
+        set { _ = boltffi_atomic_u64_exchange(__boltffiHandle, UInt64(newValue)) }
     }
 
     @usableFromInline init(handle: {{ class.handle_type() }}) {
@@ -11,12 +15,14 @@
     }
 
     @usableFromInline func __boltffiTakeHandle() -> {{ class.handle_type() }} {
-        withUnsafeMutablePointer(to: &__boltffiHandle) { {{ class.handle_type() }}(boltffi_atomic_u64_exchange($0, 0)) }
+        {{ class.handle_type() }}(boltffi_atomic_u64_exchange(__boltffiHandle, 0))
     }
 
     deinit {
         let handle = __boltffiTakeHandle()
         if handle != 0 { {{ class.release() }}(handle) }
+        __boltffiHandle.deinitialize(count: 1)
+        __boltffiHandle.deallocate()
     }
 {%- for constant in constants %}
 
