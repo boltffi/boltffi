@@ -2,10 +2,13 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+#[cfg(unix)]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use boltffi_backend::GeneratedOutput;
 use boltffi_backend::target::kmp::KMP_SUPPORT_REPORT_FILE;
 use serde::{Deserialize, Serialize};
+#[cfg(not(unix))]
 use tempfile::NamedTempFile;
 
 use crate::cli::{CliError, Result};
@@ -219,14 +222,89 @@ fn write_single_generated_file(path: &Path, contents: &str) -> Result<()> {
         path: parent.to_path_buf(),
         source,
     })?;
-    // Write to a sibling temporary file and replace via rename so existing
-    // hard-linked inodes are never truncated in place and writes are atomic.
+    write_atomic_file(parent, path, contents.as_bytes())
+}
+
+#[cfg(unix)]
+fn write_atomic_file(parent: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
+    static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempFileCleanup<'a> {
+        path: &'a Path,
+        active: bool,
+    }
+
+    impl Drop for TempFileCleanup<'_> {
+        fn drop(&mut self) {
+            if self.active {
+                let _ = fs::remove_file(self.path);
+            }
+        }
+    }
+
+    let existing_permissions = fs::symlink_metadata(path)
+        .ok()
+        .filter(|metadata| !metadata.file_type().is_symlink() && metadata.is_file())
+        .map(|metadata| metadata.permissions());
+
+    // Create the sibling temporary file via `OpenOptions::create_new` so new
+    // outputs receive normal umask-controlled permissions (unlike `mkstemp`'s
+    // owner-only 0600) while atomic `rename` avoids truncating hard links.
+    let pid = std::process::id();
+    let (temp_path, mut file) = loop {
+        let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".boltffi-tmp-{pid}-{seq}"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(source) => {
+                return Err(CliError::WriteFailed {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        }
+    };
+
+    let mut cleanup = TempFileCleanup {
+        path: &temp_path,
+        active: true,
+    };
+
+    file.write_all(bytes)
+        .map_err(|source| CliError::WriteFailed {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if let Some(permissions) = existing_permissions {
+        file.set_permissions(permissions)
+            .map_err(|source| CliError::WriteFailed {
+                path: path.to_path_buf(),
+                source,
+            })?;
+    }
+    drop(file);
+
+    fs::rename(&temp_path, path).map_err(|source| CliError::WriteFailed {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    cleanup.active = false;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn write_atomic_file(parent: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
     let mut temp_file = NamedTempFile::new_in(parent).map_err(|source| CliError::WriteFailed {
         path: path.to_path_buf(),
         source,
     })?;
     temp_file
-        .write_all(contents.as_bytes())
+        .write_all(bytes)
         .map_err(|source| CliError::WriteFailed {
             path: path.to_path_buf(),
             source,
@@ -542,23 +620,7 @@ fn write_manifest(
             status: None,
         })?;
 
-    let mut temp_file = NamedTempFile::new_in(parent).map_err(|source| CliError::WriteFailed {
-        path: manifest_path.to_path_buf(),
-        source,
-    })?;
-    temp_file
-        .write_all(&payload)
-        .map_err(|source| CliError::WriteFailed {
-            path: manifest_path.to_path_buf(),
-            source,
-        })?;
-    temp_file
-        .persist(manifest_path)
-        .map_err(|error| CliError::WriteFailed {
-            path: manifest_path.to_path_buf(),
-            source: error.error,
-        })?;
-    Ok(())
+    write_atomic_file(parent, manifest_path, &payload)
 }
 
 fn normalize_output_relative_path(
@@ -1347,6 +1409,57 @@ mod tests {
             fs::read_to_string(&external_h).expect("read external header"),
             "/* external-h */",
             "hard-linked external header must not be modified in place"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preserves_existing_file_mode_and_uses_umask_mode_for_new_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let baseline = dir.path().join("baseline.txt");
+        fs::write(&baseline, "probe").expect("write baseline");
+        let expected_default_mode = fs::metadata(&baseline)
+            .expect("baseline meta")
+            .permissions()
+            .mode()
+            & 0o777;
+
+        let output_dir = dir.path().join("out");
+        let existing_path = output_dir.join("src/commonMain/kotlin/com/example/Existing.kt");
+        fs::create_dir_all(existing_path.parent().expect("parent")).expect("create parent");
+        fs::write(&existing_path, "old").expect("write existing");
+        fs::set_permissions(&existing_path, fs::Permissions::from_mode(0o640))
+            .expect("set 0640 mode");
+
+        write_manifest_managed_output(
+            output_with(&[
+                ("src/commonMain/kotlin/com/example/Existing.kt", "updated"),
+                ("src/commonMain/kotlin/com/example/BrandNew.kt", "created"),
+            ]),
+            &output_dir,
+            KMP_MANIFEST_FILE,
+            "kmp",
+        )
+        .expect("managed write should succeed");
+
+        let replaced_mode = fs::metadata(&existing_path)
+            .expect("existing meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(replaced_mode, 0o640, "existing file mode must be preserved");
+
+        let created_mode =
+            fs::metadata(output_dir.join("src/commonMain/kotlin/com/example/BrandNew.kt"))
+                .expect("new meta")
+                .permissions()
+                .mode()
+                & 0o777;
+        assert_eq!(
+            created_mode, expected_default_mode,
+            "new file must use umask-controlled permissions rather than 0600"
         );
     }
 }
