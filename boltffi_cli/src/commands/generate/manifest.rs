@@ -118,7 +118,7 @@ where
     // unexpected non-file fails closed without touching external targets.
     validate_output_directory_not_symlink(output_directory, target_label)?;
     for relative in &stale_files {
-        validate_stale_target(output_directory, relative, target_label)?;
+        validate_stale_target(output_directory, relative, &previous_files, target_label)?;
     }
     for relative in &next_files {
         validate_output_target(output_directory, relative, &stale_files, target_label)?;
@@ -175,7 +175,7 @@ where
     // Track current owned files throughout mutations so any mid-run error
     // rolls back newly created files and persists recoverable ownership for
     // anything left on disk.
-    let mut tracked_files = previous_files;
+    let mut tracked_files = previous_files.clone();
 
     // Resolve path-prefix collisions in both directions (`file -> dir` and
     // `dir -> file`) as well as case-only renames (`Demo.cs -> demo.cs` on
@@ -184,7 +184,9 @@ where
     let mut pre_removed = BTreeSet::new();
     for stale in &stale_files {
         if is_pre_removal_collision(stale, &next_files) {
-            if let Err(error) = remove_stale_file(output_directory, stale, target_label) {
+            if let Err(error) =
+                remove_stale_file(output_directory, stale, &previous_files, target_label)
+            {
                 persist_recovery_manifest(
                     &manifest_path,
                     &tracked_files,
@@ -257,7 +259,9 @@ where
 
     for stale in &stale_files {
         if !pre_removed.contains(stale) {
-            if let Err(error) = remove_stale_file(output_directory, stale, target_label) {
+            if let Err(error) =
+                remove_stale_file(output_directory, stale, &previous_files, target_label)
+            {
                 persist_recovery_manifest(
                     &manifest_path,
                     &tracked_files,
@@ -271,7 +275,9 @@ where
     }
 
     for stale in &stale_files {
-        if let Err(error) = prune_empty_ancestors(output_directory, stale) {
+        if !pre_removed.contains(stale)
+            && let Err(error) = prune_empty_ancestors(output_directory, stale)
+        {
             persist_recovery_manifest(
                 &manifest_path,
                 &tracked_files,
@@ -904,18 +910,40 @@ fn validate_output_target(
     Ok(())
 }
 
+enum StaleTargetState {
+    PresentFile,
+    AlreadyGone,
+}
+
+fn has_tracked_descendant(normalized_relative: &str, tracked_files: &BTreeSet<String>) -> bool {
+    let prefix = format!("{}/", normalized_relative.to_lowercase());
+    tracked_files
+        .iter()
+        .any(|entry| entry.to_lowercase().starts_with(&prefix))
+}
+
+fn is_tracked_entry(normalized_relative: &str, tracked_files: &BTreeSet<String>) -> bool {
+    let folded = normalized_relative.to_lowercase();
+    tracked_files
+        .iter()
+        .any(|entry| entry.to_lowercase() == folded)
+}
+
 fn validate_stale_target(
     output_directory: &Path,
     normalized_relative: &str,
+    tracked_files: &BTreeSet<String>,
     target_label: &str,
-) -> Result<()> {
+) -> Result<StaleTargetState> {
     let mut cursor = output_directory.to_path_buf();
     let segments = normalized_relative.split('/').collect::<Vec<_>>();
     for (index, segment) in segments.iter().enumerate() {
         cursor.push(segment);
         let metadata = match fs::symlink_metadata(&cursor) {
             Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(StaleTargetState::AlreadyGone);
+            }
             Err(source) => {
                 return Err(CliError::ReadFailed {
                     path: cursor,
@@ -934,16 +962,28 @@ fn validate_stale_target(
             });
         }
         if is_last {
-            if !metadata.is_file() {
-                return Err(CliError::CommandFailed {
-                    command: format!(
-                        "generate {target_label}: refusing to remove non-file tracked path '{}'",
-                        cursor.display()
-                    ),
-                    status: None,
-                });
+            if metadata.is_file() {
+                return Ok(StaleTargetState::PresentFile);
             }
+            if metadata.is_dir() && has_tracked_descendant(normalized_relative, tracked_files) {
+                // A staged `file -> dir` transition already replaced this file
+                // with a tracked directory tree before committing the manifest.
+                return Ok(StaleTargetState::AlreadyGone);
+            }
+            return Err(CliError::CommandFailed {
+                command: format!(
+                    "generate {target_label}: refusing to remove non-file tracked path '{}'",
+                    cursor.display()
+                ),
+                status: None,
+            });
         } else if !metadata.is_dir() {
+            let ancestor_relative = segments[..=index].join("/");
+            if metadata.is_file() && is_tracked_entry(&ancestor_relative, tracked_files) {
+                // A staged `dir -> file` transition already replaced this
+                // ancestor directory with a tracked file before committing.
+                return Ok(StaleTargetState::AlreadyGone);
+            }
             return Err(CliError::CommandFailed {
                 command: format!(
                     "generate {target_label}: expected directory ancestor for '{}'",
@@ -953,19 +993,37 @@ fn validate_stale_target(
             });
         }
     }
-    Ok(())
+    Ok(StaleTargetState::AlreadyGone)
 }
 
 fn remove_stale_file(
     output_directory: &Path,
     normalized_relative: &str,
+    tracked_files: &BTreeSet<String>,
     target_label: &str,
 ) -> Result<()> {
-    validate_stale_target(output_directory, normalized_relative, target_label)?;
+    if matches!(
+        validate_stale_target(
+            output_directory,
+            normalized_relative,
+            tracked_files,
+            target_label
+        )?,
+        StaleTargetState::AlreadyGone
+    ) {
+        return Ok(());
+    }
     let full_path = output_directory.join(relative_path_buf(normalized_relative));
     match fs::remove_file(&full_path) {
         Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(())
+        }
         Err(source) => Err(CliError::WriteFailed {
             path: full_path,
             source,
@@ -985,6 +1043,9 @@ fn prune_empty_ancestors(output_directory: &Path, normalized_relative: &str) -> 
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 current = dir.parent();
                 continue;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => {
+                break;
             }
             Err(source) => {
                 return Err(CliError::ReadFailed {
@@ -1596,5 +1657,114 @@ mod tests {
                 .join("src/commonMain/kotlin/com/example/Final.kt")
                 .exists()
         );
+    }
+
+    #[test]
+    fn handles_nested_directory_to_file_transition_and_recovers_interrupted_shape_transitions() {
+        // 1. Direct nested directory -> file transition (`Api/Inner/Client.cs` -> `Api`).
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_manifest_managed_output(
+            output_with(&[("Api/Inner/Client.cs", "nested")]),
+            dir.path(),
+            CSHARP_MANIFEST_FILE,
+            "csharp",
+        )
+        .expect("initial nested dir write");
+
+        write_manifest_managed_output(
+            output_with(&[("Api", "flat-file")]),
+            dir.path(),
+            CSHARP_MANIFEST_FILE,
+            "csharp",
+        )
+        .expect("nested directory to file transition must succeed");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("Api")).expect("read flat Api"),
+            "flat-file"
+        );
+
+        // 2. Interrupted `file -> dir` transition (`Api` -> `Api/Client.cs`),
+        // then retry AND switch to an unrelated output.
+        let dir2 = tempfile::tempdir().expect("tempdir");
+        write_manifest_managed_output(
+            output_with(&[("Api", "old-file")]),
+            dir2.path(),
+            CSHARP_MANIFEST_FILE,
+            "csharp",
+        )
+        .expect("initial file");
+
+        write_manifest_managed_output_with_commit(
+            output_with(&[("Api/Client.cs", "new-dir-file")]),
+            dir2.path(),
+            CSHARP_MANIFEST_FILE,
+            "csharp",
+            |manifest_path, _files, _target| {
+                Err(crate::cli::CliError::WriteFailed {
+                    path: manifest_path.to_path_buf(),
+                    source: std::io::Error::other("simulated commit failure"),
+                })
+            },
+        )
+        .expect_err("simulated commit failure");
+
+        write_manifest_managed_output(
+            output_with(&[("Api/Client.cs", "retried-dir-file")]),
+            dir2.path(),
+            CSHARP_MANIFEST_FILE,
+            "csharp",
+        )
+        .expect("retry after interrupted file -> dir transition must succeed");
+        assert_eq!(
+            fs::read_to_string(dir2.path().join("Api/Client.cs")).expect("read retried"),
+            "retried-dir-file"
+        );
+
+        // 3. Interrupted `dir -> file` transition (`Api/Inner/Client.cs` -> `Api`),
+        // then retry AND switch to an unrelated output.
+        let dir3 = tempfile::tempdir().expect("tempdir");
+        write_manifest_managed_output(
+            output_with(&[("Api/Inner/Client.cs", "nested")]),
+            dir3.path(),
+            CSHARP_MANIFEST_FILE,
+            "csharp",
+        )
+        .expect("initial nested");
+
+        write_manifest_managed_output_with_commit(
+            output_with(&[("Api", "flat-file")]),
+            dir3.path(),
+            CSHARP_MANIFEST_FILE,
+            "csharp",
+            |manifest_path, _files, _target| {
+                Err(crate::cli::CliError::WriteFailed {
+                    path: manifest_path.to_path_buf(),
+                    source: std::io::Error::other("simulated commit failure"),
+                })
+            },
+        )
+        .expect_err("simulated commit failure");
+
+        write_manifest_managed_output(
+            output_with(&[("Api", "retried-flat-file")]),
+            dir3.path(),
+            CSHARP_MANIFEST_FILE,
+            "csharp",
+        )
+        .expect("retry after interrupted dir -> file transition must succeed");
+        assert_eq!(
+            fs::read_to_string(dir3.path().join("Api")).expect("read retried flat"),
+            "retried-flat-file"
+        );
+
+        write_manifest_managed_output(
+            output_with(&[("Final.cs", "final")]),
+            dir3.path(),
+            CSHARP_MANIFEST_FILE,
+            "csharp",
+        )
+        .expect("switching to unrelated file after recovery must succeed");
+        assert!(!dir3.path().join("Api").exists());
+        assert!(dir3.path().join("Final.cs").exists());
     }
 }
