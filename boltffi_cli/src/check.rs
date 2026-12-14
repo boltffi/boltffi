@@ -65,24 +65,30 @@ impl EnvironmentCheck {
     }
 
     pub fn fix_commands_for_toolchain(&self, toolchain_selector: Option<&str>) -> Vec<String> {
-        let toolchain_flag = rustup_toolchain_name(toolchain_selector)
-            .map(|toolchain| format!(" --toolchain {toolchain}"))
+        let toolchain_override = rustup_toolchain_override(toolchain_selector)
+            .map(|toolchain| format!(" {toolchain}"))
             .unwrap_or_default();
         self.missing_targets
             .iter()
-            .map(|target| format!("rustup target add{toolchain_flag} {target}"))
+            .map(|target| format!("rustup{toolchain_override} target add {target}"))
             .collect()
     }
 }
 
-fn rustup_toolchain_name(toolchain_selector: Option<&str>) -> Option<&str> {
-    toolchain_selector.map(|selector| selector.strip_prefix('+').unwrap_or(selector))
+fn rustup_toolchain_override(toolchain_selector: Option<&str>) -> Option<String> {
+    toolchain_selector.map(|selector| {
+        if selector.starts_with('+') {
+            selector.to_string()
+        } else {
+            format!("+{selector}")
+        }
+    })
 }
 
 fn rustc_version_command(toolchain_selector: Option<&str>) -> Command {
     let mut command = Command::new("rustc");
-    if let Some(selector) = toolchain_selector {
-        command.arg(selector);
+    if let Some(toolchain) = rustup_toolchain_override(toolchain_selector) {
+        command.arg(toolchain);
     }
     command.arg("--version");
     command
@@ -90,20 +96,19 @@ fn rustc_version_command(toolchain_selector: Option<&str>) -> Command {
 
 fn installed_targets_command(toolchain_selector: Option<&str>) -> Command {
     let mut command = Command::new("rustup");
-    command.args(["target", "list", "--installed"]);
-    if let Some(toolchain) = rustup_toolchain_name(toolchain_selector) {
-        command.args(["--toolchain", toolchain]);
+    if let Some(toolchain) = rustup_toolchain_override(toolchain_selector) {
+        command.arg(toolchain);
     }
+    command.args(["target", "list", "--installed"]);
     command
 }
 
 fn install_target_command(target: &str, toolchain_selector: Option<&str>) -> Command {
     let mut command = Command::new("rustup");
-    command.args(["target", "add"]);
-    if let Some(toolchain) = rustup_toolchain_name(toolchain_selector) {
-        command.args(["--toolchain", toolchain]);
+    if let Some(toolchain) = rustup_toolchain_override(toolchain_selector) {
+        command.arg(toolchain);
     }
-    command.arg(target);
+    command.args(["target", "add", target]);
     command
 }
 
@@ -150,20 +155,20 @@ pub fn install_missing_targets_for_toolchain(
     targets: &[String],
     toolchain_selector: Option<&str>,
 ) -> Result<()> {
-    let toolchain_flag = rustup_toolchain_name(toolchain_selector)
-        .map(|toolchain| format!(" --toolchain {toolchain}"))
+    let toolchain_override = rustup_toolchain_override(toolchain_selector)
+        .map(|toolchain| format!(" {toolchain}"))
         .unwrap_or_default();
     targets.iter().try_for_each(|target| {
         let status = install_target_command(target, toolchain_selector)
             .status()
             .map_err(|_| CliError::CommandFailed {
-                command: format!("rustup target add{toolchain_flag} {target}"),
+                command: format!("rustup{toolchain_override} target add {target}"),
                 status: None,
             })?;
 
         if !status.success() {
             return Err(CliError::CommandFailed {
-                command: format!("rustup target add{toolchain_flag} {target}"),
+                command: format!("rustup{toolchain_override} target add {target}"),
                 status: status.code(),
             });
         }
@@ -181,31 +186,25 @@ mod tests {
 
     #[test]
     fn probe_and_install_commands_forward_selected_toolchain() {
-        let rustc = rustc_version_command(Some("+1.95.0"));
+        let rustc = rustc_version_command(Some("+review-local"));
         assert_eq!(rustc.get_program(), "rustc");
         assert_eq!(
             rustc.get_args().collect::<Vec<_>>(),
-            vec!["+1.95.0", "--version"]
+            vec!["+review-local", "--version"]
         );
 
-        let list = installed_targets_command(Some("+1.95.0"));
+        let list = installed_targets_command(Some("+review-local"));
         assert_eq!(list.get_program(), "rustup");
         assert_eq!(
             list.get_args().collect::<Vec<_>>(),
-            vec!["target", "list", "--installed", "--toolchain", "1.95.0"]
+            vec!["+review-local", "target", "list", "--installed"]
         );
 
-        let add = install_target_command("wasm32-unknown-unknown", Some("+1.95.0"));
+        let add = install_target_command("wasm32-unknown-unknown", Some("+review-local"));
         assert_eq!(add.get_program(), "rustup");
         assert_eq!(
             add.get_args().collect::<Vec<_>>(),
-            vec![
-                "target",
-                "add",
-                "--toolchain",
-                "1.95.0",
-                "wasm32-unknown-unknown"
-            ]
+            vec!["+review-local", "target", "add", "wasm32-unknown-unknown"]
         );
 
         let check = EnvironmentCheck {
@@ -220,8 +219,8 @@ mod tests {
             },
         };
         assert_eq!(
-            check.fix_commands_for_toolchain(Some("+1.95.0")),
-            vec!["rustup target add --toolchain 1.95.0 wasm32-unknown-unknown"]
+            check.fix_commands_for_toolchain(Some("+review-local")),
+            vec!["rustup +review-local target add wasm32-unknown-unknown"]
         );
         assert_eq!(
             check.fix_commands_for_toolchain(None),
