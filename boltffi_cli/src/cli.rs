@@ -1359,9 +1359,9 @@ fn push_or_merge_check_plan_with_fix(
     plans.push(CheckOptions {
         fix,
         apple,
-        apple_targets: config.apple_targets(),
+        apple_targets: configured_apple_targets_for_diagnostics(Some(config)),
         android,
-        android_targets: config.android_targets(),
+        android_targets: configured_android_targets_for_diagnostics(Some(config)),
         wasm,
         wasm_target_triple: wasm.then(|| config.wasm_triple().to_string()),
         toolchain_selector,
@@ -1477,10 +1477,6 @@ fn release_check_plans(
                     config.should_process(Target::CSharp, false),
                     TargetSection::CSharp,
                 ),
-                (
-                    config.should_process(Target::KotlinMultiplatform, false),
-                    TargetSection::KotlinMultiplatform,
-                ),
             ] {
                 if enabled {
                     push_or_merge_check_plan(
@@ -1494,6 +1490,10 @@ fn release_check_plans(
                 }
             }
             for (enabled, section) in [
+                (
+                    config.should_process(Target::KotlinMultiplatform, false),
+                    TargetSection::KotlinMultiplatform,
+                ),
                 (config.should_process(Target::C, false), TargetSection::C),
                 (
                     config.should_process(Target::Ruby, false),
@@ -2768,6 +2768,68 @@ cargo_args = ["+wasm-toolchain"]
             no_config_plans[0].toolchain_selector.as_deref(),
             Some("+review-local")
         );
+    }
+
+    #[test]
+    fn check_plans_preserve_diagnostic_fallbacks_for_disabled_targets() {
+        let config = parse_config(
+            r#"
+[package]
+name = "mylib"
+
+[targets.apple]
+enabled = false
+ios_architectures = []
+simulator_architectures = []
+include_macos = false
+
+[targets.android]
+enabled = false
+architectures = []
+"#,
+        );
+
+        let plans = super::check_plans(Some(&config), false, true, true, false, &[]);
+        assert_eq!(plans.len(), 1);
+        assert_eq!(
+            plans[0].apple_targets,
+            crate::target::RustTarget::ALL_IOS.to_vec()
+        );
+        assert_eq!(
+            plans[0].android_targets,
+            crate::target::RustTarget::ALL_ANDROID.to_vec()
+        );
+    }
+
+    #[test]
+    fn release_check_plans_use_generate_args_for_kmp_only_release() {
+        let config = parse_config(
+            r#"
+experimental = ["kotlin_multiplatform"]
+
+[package]
+name = "mylib"
+
+[cargo.command_args]
+generate = ["+1.95.0"]
+
+[targets.apple]
+enabled = false
+
+[targets.android]
+enabled = false
+
+[targets.wasm]
+enabled = false
+
+[targets.kotlin_multiplatform]
+enabled = true
+"#,
+        );
+
+        let plans = super::release_check_plans(&config, None, &[]);
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].toolchain_selector.as_deref(), Some("+1.95.0"));
     }
 }
 
