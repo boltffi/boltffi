@@ -94,7 +94,7 @@ jobs:
           git remote set-url origin https://x-access-token:${{ secrets.RELEASE_TOKEN }}@github.com/boltffi/boltffi.git
           git fetch origin main
           if [[ "$(git rev-parse origin/main)" != "$(git rev-parse HEAD^)" ]]; then
-            echo "Error: main moved during the release run; re-run the release on the new main."
+            echo "::error::main moved during the release run; nothing was tagged or pushed. Re-dispatch the Release workflow to release the new main."
             exit 1
           fi
           git tag "v$VERSION"
