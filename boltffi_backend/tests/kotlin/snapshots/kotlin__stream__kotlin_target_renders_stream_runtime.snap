@@ -222,29 +222,50 @@ internal class WireReader(private val bytes: ByteArray) {
 
     fun readOptionalF64(): Double? = readOptional { it.readF64() }
 
+    private fun remainingBytes(): Int = maxOf(bytes.size - position, 0)
+
+    private fun readCount(): Int {
+        val rawCount = readU32().toLong()
+        if (rawCount > Int.MAX_VALUE.toLong()) {
+            throw IllegalArgumentException("wire collection length exceeds Int.MAX_VALUE: $rawCount")
+        }
+        return rawCount.toInt()
+    }
+
+    private fun readLength(elementSize: Int = 1): Int {
+        val rawLength = readU32().toLong()
+        val remaining = remainingBytes().toLong()
+        if (rawLength > Int.MAX_VALUE.toLong() || rawLength > remaining / elementSize.toLong()) {
+            throw IllegalArgumentException(
+                "wire buffer truncated: need $rawLength element(s) of size $elementSize, remaining $remaining"
+            )
+        }
+        return rawLength.toInt()
+    }
+
     fun readString(): String {
-        val length = readU32().toInt()
+        val length = readLength()
         val value = String(bytes, position, length, Charsets.UTF_8)
         position += length
         return value
     }
 
     fun readBytes(): ByteArray {
-        val length = readU32().toInt()
+        val length = readLength()
         val value = bytes.copyOfRange(position, position + length)
         position += length
         return value
     }
 
     fun readBooleanArray(): BooleanArray {
-        val length = readU32().toInt()
+        val length = readLength(1)
         return BooleanArray(length) { readBool() }
     }
 
     fun readByteArray(): ByteArray = readBytes()
 
     fun readShortArray(): ShortArray {
-        val length = readU32().toInt()
+        val length = readLength(2)
         val byteCount = length * 2
         val values = ShortArray(length)
         java.nio.ByteBuffer
@@ -260,7 +281,7 @@ internal class WireReader(private val bytes: ByteArray) {
         readShortArray().toUShortArray()
 
     fun readIntArray(): IntArray {
-        val length = readU32().toInt()
+        val length = readLength(4)
         val byteCount = length * 4
         val values = IntArray(length)
         java.nio.ByteBuffer
@@ -276,7 +297,7 @@ internal class WireReader(private val bytes: ByteArray) {
         readIntArray().toUIntArray()
 
     fun readLongArray(): LongArray {
-        val length = readU32().toInt()
+        val length = readLength(8)
         val byteCount = length * 8
         val values = LongArray(length)
         java.nio.ByteBuffer
@@ -292,7 +313,7 @@ internal class WireReader(private val bytes: ByteArray) {
         readLongArray().toULongArray()
 
     fun readFloatArray(): FloatArray {
-        val length = readU32().toInt()
+        val length = readLength(4)
         val byteCount = length * 4
         val values = FloatArray(length)
         java.nio.ByteBuffer
@@ -305,7 +326,7 @@ internal class WireReader(private val bytes: ByteArray) {
     }
 
     fun readDoubleArray(): DoubleArray {
-        val length = readU32().toInt()
+        val length = readLength(8)
         val byteCount = length * 8
         val values = DoubleArray(length)
         java.nio.ByteBuffer
@@ -320,13 +341,17 @@ internal class WireReader(private val bytes: ByteArray) {
     fun <T> readOptionalValue(read: (WireReader) -> T): T? = readOptional(read)
 
     fun <T> readSequence(read: (WireReader) -> T): List<T> {
-        val length = readU32().toInt()
-        return List(length) { read(this) }
+        val length = readCount()
+        val values = ArrayList<T>(minOf(length, remainingBytes()))
+        repeat(length) {
+            values.add(read(this))
+        }
+        return values
     }
 
     fun <K, V> readMap(readKey: (WireReader) -> K, readValue: (WireReader) -> V): kotlin.collections.Map<K, V> {
-        val length = readU32().toInt()
-        val values = LinkedHashMap<K, V>(length)
+        val length = readCount()
+        val values = LinkedHashMap<K, V>(minOf(length, remainingBytes()))
         repeat(length) {
             val key = readKey(this)
             if (values.containsKey(key)) {
@@ -370,6 +395,8 @@ internal class WireWriter(initialCapacity: Int) {
     }
 
     fun directBuffer(): java.nio.ByteBuffer = buffer
+
+    fun capacity(): Int = buffer.capacity()
 
     fun size(): Int = position
 
@@ -583,11 +610,16 @@ internal class WireWriter(initialCapacity: Int) {
     }
 
     private fun ensureCapacity(needed: Int) {
+        if (needed < 0 || position > Int.MAX_VALUE - needed) {
+            throw IllegalArgumentException("wire buffer size overflow")
+        }
         val required = position + needed
-        if (required <= buffer.capacity()) {
+        val currentCapacity = buffer.capacity()
+        if (required <= currentCapacity) {
             return
         }
-        val nextCapacity = maxOf(buffer.capacity() * 2, required)
+        val doubled = if (currentCapacity > Int.MAX_VALUE / 2) Int.MAX_VALUE else currentCapacity * 2
+        val nextCapacity = maxOf(doubled, required)
         val next = java.nio.ByteBuffer
             .allocateDirect(nextCapacity)
             .order(java.nio.ByteOrder.LITTLE_ENDIAN)
@@ -617,18 +649,34 @@ private class WireWriterPoolState(private val cacheSize: Int = 4) {
     fun acquire(requiredCapacity: Int): BorrowedWireWriter {
         val slot = depth
         depth = slot + 1
-        val shouldCache = requiredCapacity <= MAX_CACHED_WIRE_WRITER_BYTES && slot < cacheSize
-        val writer = if (shouldCache) {
-            cachedWriters[slot] ?: WireWriter(requiredCapacity).also { cachedWriters[slot] = it }
+        val cachedSlot = if (requiredCapacity <= MAX_CACHED_WIRE_WRITER_BYTES && slot < cacheSize) {
+            slot
         } else {
-            WireWriter(requiredCapacity)
+            -1
         }
+        try {
+            val writer = if (cachedSlot >= 0) {
+                cachedWriters[cachedSlot] ?: WireWriter(requiredCapacity).also { cachedWriters[cachedSlot] = it }
+            } else {
+                WireWriter(requiredCapacity)
+            }
 
-        writer.reset(requiredCapacity)
-        return BorrowedWireWriter(this, writer)
+            writer.reset(requiredCapacity)
+            return BorrowedWireWriter(this, writer, cachedSlot)
+        } catch (failure: Throwable) {
+            depth -= 1
+            throw failure
+        }
     }
 
-    fun release() {
+    fun release(cachedSlot: Int, writer: WireWriter) {
+        if (
+            cachedSlot >= 0 &&
+                cachedWriters[cachedSlot] === writer &&
+                writer.capacity() > MAX_CACHED_WIRE_WRITER_BYTES
+        ) {
+            cachedWriters[cachedSlot] = null
+        }
         depth -= 1
     }
 }
@@ -636,7 +684,10 @@ private class WireWriterPoolState(private val cacheSize: Int = 4) {
 private class BorrowedWireWriter(
     private val state: WireWriterPoolState,
     val writer: WireWriter,
+    private val cachedSlot: Int,
 ) : AutoCloseable {
+    private var closed = false
+
     fun bytes(): ByteArray = writer.toByteArray()
 
     fun directBuffer(): java.nio.ByteBuffer = writer.directBuffer()
@@ -644,7 +695,11 @@ private class BorrowedWireWriter(
     fun size(): Int = writer.size()
 
     override fun close() {
-        state.release()
+        if (closed) {
+            return
+        }
+        closed = true
+        state.release(cachedSlot, writer)
     }
 }
 
