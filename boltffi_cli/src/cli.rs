@@ -962,10 +962,15 @@ fn run_release(
 ) -> Result<()> {
     reporter.section("🚀", "Running full release pipeline");
 
-    let check_options = release_check_options(config, platform, &cargo_args);
+    let check_plans = release_check_plans(config, platform, &cargo_args);
 
     println!("[1/4] Checking environment...");
-    let env_ok = run_check(check_options)?;
+    let mut env_ok = true;
+    for check_options in check_plans {
+        if !run_check(check_options)? {
+            env_ok = false;
+        }
+    }
 
     if !env_ok {
         return Err(CliError::EnvironmentCheckFailed);
@@ -1265,98 +1270,50 @@ fn check_toolchain_selector(
     toolchain_selector_from_cargo_args(&effective_args)
 }
 
-fn release_toolchain_selector(
+fn section_toolchain_selector(
     config: &Config,
-    platform: Option<BuildPlatformArg>,
+    section: TargetSection,
     cli_cargo_args: &[String],
 ) -> Option<String> {
-    let explicit_section = match platform {
-        Some(BuildPlatformArg::Apple) => Some(TargetSection::Apple),
-        Some(BuildPlatformArg::Android) => Some(TargetSection::Android),
-        Some(BuildPlatformArg::Wasm) => Some(TargetSection::Wasm),
-        Some(BuildPlatformArg::Dart) => Some(TargetSection::Dart),
-        Some(BuildPlatformArg::All) | None => None,
-    };
+    let effective_args = resolve_build_cargo_args(config, section, cli_cargo_args);
+    toolchain_selector_from_cargo_args(&effective_args)
+}
 
-    if let Some(section) = explicit_section {
-        let effective_args = resolve_build_cargo_args(config, section, cli_cargo_args);
-        return toolchain_selector_from_cargo_args(&effective_args);
-    }
-
-    let shared_args: Vec<String> = config
-        .cargo_args_for_commands(&["build"])
+fn generate_section_toolchain_selector(
+    config: &Config,
+    section: TargetSection,
+    cli_cargo_args: &[String],
+) -> Option<String> {
+    let effective_args: Vec<String> = config
+        .cargo_args_for_target(section, &["build", "generate"])
         .into_iter()
         .chain(cli_cargo_args.iter().cloned())
         .collect();
-    if let Some(selector) = toolchain_selector_from_cargo_args(&shared_args) {
-        return Some(selector);
-    }
-
-    let enabled_sections: Vec<TargetSection> = [
-        (config.is_apple_enabled(), TargetSection::Apple),
-        (config.is_android_enabled(), TargetSection::Android),
-        (config.is_wasm_enabled(), TargetSection::Wasm),
-        (config.is_dart_enabled(), TargetSection::Dart),
-        (
-            config.should_process(Target::Java, false),
-            TargetSection::Java,
-        ),
-        (
-            config.should_process(Target::Python, false),
-            TargetSection::Python,
-        ),
-        (
-            config.should_process(Target::CSharp, false),
-            TargetSection::CSharp,
-        ),
-        (
-            config.should_process(Target::KotlinMultiplatform, false),
-            TargetSection::KotlinMultiplatform,
-        ),
-    ]
-    .into_iter()
-    .filter_map(|(enabled, section)| enabled.then_some(section))
-    .collect();
-
-    let first_selector = enabled_sections.first().and_then(|&section| {
-        let args = resolve_build_cargo_args(config, section, cli_cargo_args);
-        toolchain_selector_from_cargo_args(&args)
-    })?;
-
-    enabled_sections
-        .iter()
-        .skip(1)
-        .all(|&section| {
-            let args = resolve_build_cargo_args(config, section, cli_cargo_args);
-            toolchain_selector_from_cargo_args(&args).as_deref() == Some(first_selector.as_str())
-        })
-        .then_some(first_selector)
+    toolchain_selector_from_cargo_args(&effective_args)
 }
 
-fn release_check_options(
+fn push_or_merge_check_plan(
+    plans: &mut Vec<CheckOptions>,
     config: &Config,
-    platform: Option<BuildPlatformArg>,
-    cargo_args: &[String],
-) -> CheckOptions {
-    let (apple, android, wasm) = match platform {
-        Some(BuildPlatformArg::Apple) => (config.is_apple_enabled(), false, false),
-        Some(BuildPlatformArg::Android) => (false, config.is_android_enabled(), false),
-        Some(BuildPlatformArg::Wasm) => (false, false, config.is_wasm_enabled()),
-        Some(BuildPlatformArg::Dart) => (
-            false,
-            false,
-            config.is_dart_enabled() && config.is_dart_web_enabled(),
-        ),
-        Some(BuildPlatformArg::All) | None => (
-            config.is_apple_enabled(),
-            config.is_android_enabled(),
-            config.is_wasm_enabled()
-                || (config.is_dart_enabled() && config.is_dart_web_enabled())
-                || config.should_process(Target::DartWeb, false),
-        ),
-    };
+    toolchain_selector: Option<String>,
+    apple: bool,
+    android: bool,
+    wasm: bool,
+) {
+    if let Some(existing) = plans
+        .iter_mut()
+        .find(|plan| plan.toolchain_selector == toolchain_selector)
+    {
+        existing.apple |= apple;
+        existing.android |= android;
+        existing.wasm |= wasm;
+        if existing.wasm && existing.wasm_target_triple.is_none() {
+            existing.wasm_target_triple = Some(config.wasm_triple().to_string());
+        }
+        return;
+    }
 
-    CheckOptions {
+    plans.push(CheckOptions {
         fix: false,
         apple,
         apple_targets: config.apple_targets(),
@@ -1364,8 +1321,172 @@ fn release_check_options(
         android_targets: config.android_targets(),
         wasm,
         wasm_target_triple: wasm.then(|| config.wasm_triple().to_string()),
-        toolchain_selector: release_toolchain_selector(config, platform, cargo_args),
+        toolchain_selector,
+    });
+}
+
+fn release_check_plans(
+    config: &Config,
+    platform: Option<BuildPlatformArg>,
+    cargo_args: &[String],
+) -> Vec<CheckOptions> {
+    let mut plans = Vec::new();
+
+    match platform {
+        Some(BuildPlatformArg::Apple) => {
+            push_or_merge_check_plan(
+                &mut plans,
+                config,
+                section_toolchain_selector(config, TargetSection::Apple, cargo_args),
+                config.is_apple_enabled(),
+                false,
+                false,
+            );
+        }
+        Some(BuildPlatformArg::Android) => {
+            push_or_merge_check_plan(
+                &mut plans,
+                config,
+                section_toolchain_selector(config, TargetSection::Android, cargo_args),
+                false,
+                config.is_android_enabled(),
+                false,
+            );
+        }
+        Some(BuildPlatformArg::Wasm) => {
+            push_or_merge_check_plan(
+                &mut plans,
+                config,
+                section_toolchain_selector(config, TargetSection::Wasm, cargo_args),
+                false,
+                false,
+                config.is_wasm_enabled(),
+            );
+        }
+        Some(BuildPlatformArg::Dart) => {
+            push_or_merge_check_plan(
+                &mut plans,
+                config,
+                section_toolchain_selector(config, TargetSection::Dart, cargo_args),
+                false,
+                false,
+                false,
+            );
+            if config.is_dart_enabled() && config.is_dart_web_enabled() {
+                push_or_merge_check_plan(
+                    &mut plans,
+                    config,
+                    section_toolchain_selector(config, TargetSection::Wasm, cargo_args),
+                    false,
+                    false,
+                    true,
+                );
+            }
+        }
+        Some(BuildPlatformArg::All) | None => {
+            if config.is_apple_enabled() {
+                push_or_merge_check_plan(
+                    &mut plans,
+                    config,
+                    section_toolchain_selector(config, TargetSection::Apple, cargo_args),
+                    true,
+                    false,
+                    false,
+                );
+            }
+            if config.is_android_enabled() {
+                push_or_merge_check_plan(
+                    &mut plans,
+                    config,
+                    section_toolchain_selector(config, TargetSection::Android, cargo_args),
+                    false,
+                    true,
+                    false,
+                );
+            }
+            if config.is_wasm_enabled()
+                || (config.is_dart_enabled() && config.is_dart_web_enabled())
+                || config.should_process(Target::DartWeb, false)
+            {
+                push_or_merge_check_plan(
+                    &mut plans,
+                    config,
+                    section_toolchain_selector(config, TargetSection::Wasm, cargo_args),
+                    false,
+                    false,
+                    true,
+                );
+            }
+            for (enabled, section) in [
+                (
+                    config.should_process(Target::Dart, false),
+                    TargetSection::Dart,
+                ),
+                (
+                    config.should_process(Target::Java, false),
+                    TargetSection::Java,
+                ),
+                (
+                    config.should_process(Target::Python, false),
+                    TargetSection::Python,
+                ),
+                (
+                    config.should_process(Target::CSharp, false),
+                    TargetSection::CSharp,
+                ),
+                (
+                    config.should_process(Target::KotlinMultiplatform, false),
+                    TargetSection::KotlinMultiplatform,
+                ),
+            ] {
+                if enabled {
+                    push_or_merge_check_plan(
+                        &mut plans,
+                        config,
+                        section_toolchain_selector(config, section, cargo_args),
+                        false,
+                        false,
+                        false,
+                    );
+                }
+            }
+            for (enabled, section) in [
+                (config.should_process(Target::C, false), TargetSection::C),
+                (
+                    config.should_process(Target::Ruby, false),
+                    TargetSection::Ruby,
+                ),
+            ] {
+                if enabled {
+                    push_or_merge_check_plan(
+                        &mut plans,
+                        config,
+                        generate_section_toolchain_selector(config, section, cargo_args),
+                        false,
+                        false,
+                        false,
+                    );
+                }
+            }
+            if plans.is_empty() {
+                let shared_args: Vec<String> = config
+                    .cargo_args_for_commands(&["build"])
+                    .into_iter()
+                    .chain(cargo_args.iter().cloned())
+                    .collect();
+                push_or_merge_check_plan(
+                    &mut plans,
+                    config,
+                    toolchain_selector_from_cargo_args(&shared_args),
+                    false,
+                    false,
+                    false,
+                );
+            }
+        }
     }
+
+    plans
 }
 
 fn release_generate_targets(
@@ -1392,9 +1513,17 @@ fn release_generate_targets(
             let mut targets = Vec::new();
             if config.should_process(Target::Dart, false) {
                 targets.push(GenerateTarget::Dart);
-                if config.should_process(Target::DartWeb, false) {
-                    targets.push(GenerateTarget::DartWeb);
-                }
+            }
+            if config.is_dart_enabled()
+                && config.is_dart_web_enabled()
+                && config.should_process(Target::TypeScript, false)
+            {
+                targets.push(GenerateTarget::Typescript);
+            }
+            if config.should_process(Target::Dart, false)
+                && config.should_process(Target::DartWeb, false)
+            {
+                targets.push(GenerateTarget::DartWeb);
             }
             targets
         }
@@ -1415,8 +1544,8 @@ mod tests {
     use super::{
         BuildPlatformArg, Cli, Commands, ConfigPaths, GenerateTargetArg, PackTargetArg,
         configured_android_targets_for_diagnostics, configured_apple_targets_for_diagnostics,
-        configured_wasm_target_triple_for_diagnostics, load_config_if_present,
-        release_check_options, release_generate_targets, release_pack_commands,
+        configured_wasm_target_triple_for_diagnostics, load_config_if_present, release_check_plans,
+        release_generate_targets, release_pack_commands,
         release_requires_java_environment_validation, resolve_doctor_config, resolve_init_options,
     };
     use crate::commands::doctor::ConfigSummary;
@@ -2267,30 +2396,35 @@ enabled = false
 "#,
         );
 
-        let wasm_check = release_check_options(&config, Some(BuildPlatformArg::Wasm), &[]);
-        assert!(!wasm_check.apple);
-        assert!(!wasm_check.android);
-        assert!(wasm_check.wasm);
+        let wasm_plans = release_check_plans(&config, Some(BuildPlatformArg::Wasm), &[]);
+        assert_eq!(wasm_plans.len(), 1);
+        assert!(!wasm_plans[0].apple);
+        assert!(!wasm_plans[0].android);
+        assert!(wasm_plans[0].wasm);
 
-        let android_check = release_check_options(&config, Some(BuildPlatformArg::Android), &[]);
-        assert!(!android_check.apple);
-        assert!(android_check.android);
-        assert!(!android_check.wasm);
+        let android_plans = release_check_plans(&config, Some(BuildPlatformArg::Android), &[]);
+        assert_eq!(android_plans.len(), 1);
+        assert!(!android_plans[0].apple);
+        assert!(android_plans[0].android);
+        assert!(!android_plans[0].wasm);
 
-        let apple_check = release_check_options(&config, Some(BuildPlatformArg::Apple), &[]);
-        assert!(apple_check.apple);
-        assert!(!apple_check.android);
-        assert!(!apple_check.wasm);
+        let apple_plans = release_check_plans(&config, Some(BuildPlatformArg::Apple), &[]);
+        assert_eq!(apple_plans.len(), 1);
+        assert!(apple_plans[0].apple);
+        assert!(!apple_plans[0].android);
+        assert!(!apple_plans[0].wasm);
 
-        let dart_check = release_check_options(&config, Some(BuildPlatformArg::Dart), &[]);
-        assert!(!dart_check.apple);
-        assert!(!dart_check.android);
-        assert!(!dart_check.wasm);
+        let dart_plans = release_check_plans(&config, Some(BuildPlatformArg::Dart), &[]);
+        assert_eq!(dart_plans.len(), 1);
+        assert!(!dart_plans[0].apple);
+        assert!(!dart_plans[0].android);
+        assert!(!dart_plans[0].wasm);
 
-        let all_check = release_check_options(&config, None, &[]);
-        assert!(all_check.apple);
-        assert!(all_check.android);
-        assert!(all_check.wasm);
+        let all_plans = release_check_plans(&config, None, &[]);
+        assert_eq!(all_plans.len(), 1);
+        assert!(all_plans[0].apple);
+        assert!(all_plans[0].android);
+        assert!(all_plans[0].wasm);
     }
 
     #[test]
@@ -2317,11 +2451,55 @@ enabled = true
 "#,
         );
 
-        let dart_check = release_check_options(&config, Some(BuildPlatformArg::Dart), &[]);
-        assert!(!dart_check.apple);
-        assert!(!dart_check.android);
-        assert!(dart_check.wasm);
-        assert!(dart_check.wasm_target_triple.is_some());
+        let dart_plans = release_check_plans(&config, Some(BuildPlatformArg::Dart), &[]);
+        assert_eq!(dart_plans.len(), 1);
+        assert!(!dart_plans[0].apple);
+        assert!(!dart_plans[0].android);
+        assert!(dart_plans[0].wasm);
+        assert!(dart_plans[0].wasm_target_triple.is_some());
+    }
+
+    #[test]
+    fn release_check_plans_check_dart_native_and_wasm_with_separate_toolchains() {
+        let config = parse_config(
+            r#"
+experimental = ["dart", "dart_web"]
+
+[package]
+name = "mylib"
+
+[targets.apple]
+enabled = false
+
+[targets.android]
+enabled = false
+
+[targets.wasm]
+enabled = true
+cargo_args = ["+wasm-toolchain"]
+
+[targets.dart]
+enabled = true
+cargo_args = ["+native-toolchain"]
+
+[targets.dart_web]
+enabled = true
+"#,
+        );
+
+        let dart_plans = release_check_plans(&config, Some(BuildPlatformArg::Dart), &[]);
+        assert_eq!(dart_plans.len(), 2);
+        assert_eq!(
+            dart_plans[0].toolchain_selector.as_deref(),
+            Some("+native-toolchain")
+        );
+        assert!(!dart_plans[0].wasm);
+        assert_eq!(
+            dart_plans[1].toolchain_selector.as_deref(),
+            Some("+wasm-toolchain")
+        );
+        assert!(dart_plans[1].wasm);
+        assert!(dart_plans[1].wasm_target_triple.is_some());
     }
 
     #[test]
@@ -2346,8 +2524,9 @@ enabled = true
         );
 
         let cli_args = vec!["+1.95.0".to_string(), "--locked".to_string()];
-        let host_check = release_check_options(&host_only_config, None, &cli_args);
-        assert_eq!(host_check.toolchain_selector.as_deref(), Some("+1.95.0"));
+        let host_plans = release_check_plans(&host_only_config, None, &cli_args);
+        assert_eq!(host_plans.len(), 1);
+        assert_eq!(host_plans[0].toolchain_selector.as_deref(), Some("+1.95.0"));
 
         let target_scoped_config = parse_config(
             r#"
@@ -2365,9 +2544,69 @@ enabled = false
 enabled = false
 "#,
         );
-        let apple_check =
-            release_check_options(&target_scoped_config, Some(BuildPlatformArg::Apple), &[]);
-        assert_eq!(apple_check.toolchain_selector.as_deref(), Some("+nightly"));
+        let apple_plans =
+            release_check_plans(&target_scoped_config, Some(BuildPlatformArg::Apple), &[]);
+        assert_eq!(apple_plans.len(), 1);
+        assert_eq!(
+            apple_plans[0].toolchain_selector.as_deref(),
+            Some("+nightly")
+        );
+
+        let c_only_config = parse_config(
+            r#"
+experimental = ["c"]
+
+[package]
+name = "mylib"
+
+[targets.apple]
+enabled = false
+
+[targets.android]
+enabled = false
+
+[targets.wasm]
+enabled = false
+
+[targets.c]
+enabled = true
+cargo_args = ["+c-toolchain"]
+"#,
+        );
+        let c_plans = release_check_plans(&c_only_config, None, &[]);
+        assert_eq!(c_plans.len(), 1);
+        assert_eq!(
+            c_plans[0].toolchain_selector.as_deref(),
+            Some("+c-toolchain")
+        );
+
+        let ruby_only_config = parse_config(
+            r#"
+experimental = ["ruby"]
+
+[package]
+name = "mylib"
+
+[targets.apple]
+enabled = false
+
+[targets.android]
+enabled = false
+
+[targets.wasm]
+enabled = false
+
+[targets.ruby]
+enabled = true
+cargo_args = ["+ruby-toolchain"]
+"#,
+        );
+        let ruby_plans = release_check_plans(&ruby_only_config, None, &[]);
+        assert_eq!(ruby_plans.len(), 1);
+        assert_eq!(
+            ruby_plans[0].toolchain_selector.as_deref(),
+            Some("+ruby-toolchain")
+        );
     }
 
     #[test]
@@ -2414,7 +2653,11 @@ enabled = true
         let dart_targets = release_generate_targets(&config, Some(BuildPlatformArg::Dart));
         assert!(matches!(
             dart_targets.as_slice(),
-            [GenerateTarget::Dart, GenerateTarget::DartWeb]
+            [
+                GenerateTarget::Dart,
+                GenerateTarget::Typescript,
+                GenerateTarget::DartWeb
+            ]
         ));
 
         let all_targets = release_generate_targets(&config, None);
