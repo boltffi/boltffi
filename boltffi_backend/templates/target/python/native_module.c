@@ -1787,6 +1787,108 @@ static void boltffi_python_release_host_state(void) {
 {% for constant in constants %}
 {{ constant }}
 {% endfor %}
+{% if !streams.is_empty() %}
+typedef struct BoltFfiPythonStreamWaitState {
+    uint64_t handle;
+    size_t active_waits;
+    int free_pending;
+    struct BoltFfiPythonStreamWaitState *next;
+} BoltFfiPythonStreamWaitState;
+
+static BoltFfiPythonStreamWaitState *boltffi_python_stream_waits = NULL;
+#ifdef Py_GIL_DISABLED
+static PyMutex boltffi_python_stream_waits_lock = {0};
+#define BOLTFFI_PYTHON_STREAM_WAITS_LOCK() PyMutex_Lock(&boltffi_python_stream_waits_lock)
+#define BOLTFFI_PYTHON_STREAM_WAITS_UNLOCK() PyMutex_Unlock(&boltffi_python_stream_waits_lock)
+#else
+#define BOLTFFI_PYTHON_STREAM_WAITS_LOCK() ((void)0)
+#define BOLTFFI_PYTHON_STREAM_WAITS_UNLOCK() ((void)0)
+#endif
+
+static BoltFfiPythonStreamWaitState *boltffi_python_stream_wait_find(uint64_t handle) {
+    BoltFfiPythonStreamWaitState *node = boltffi_python_stream_waits;
+    while (node != NULL) {
+        if (node->handle == handle) {
+            return node;
+        }
+        node = node->next;
+    }
+    return NULL;
+}
+
+static int boltffi_python_stream_is_closing(uint64_t handle) {
+    int closing = 0;
+    BOLTFFI_PYTHON_STREAM_WAITS_LOCK();
+    BoltFfiPythonStreamWaitState *node = boltffi_python_stream_wait_find(handle);
+    if (node != NULL && node->free_pending) {
+        closing = 1;
+    }
+    BOLTFFI_PYTHON_STREAM_WAITS_UNLOCK();
+    return closing;
+}
+
+static BoltFfiPythonStreamWaitState *boltffi_python_stream_wait_begin(uint64_t handle) {
+    BOLTFFI_PYTHON_STREAM_WAITS_LOCK();
+    BoltFfiPythonStreamWaitState *node = boltffi_python_stream_wait_find(handle);
+    if (node != NULL) {
+        if (node->free_pending) {
+            BOLTFFI_PYTHON_STREAM_WAITS_UNLOCK();
+            PyErr_SetString(PyExc_RuntimeError, "stream subscription is closed");
+            return NULL;
+        }
+        node->active_waits += 1;
+        BOLTFFI_PYTHON_STREAM_WAITS_UNLOCK();
+        return node;
+    }
+    node = (BoltFfiPythonStreamWaitState *)PyMem_RawCalloc(1, sizeof(BoltFfiPythonStreamWaitState));
+    if (node == NULL) {
+        BOLTFFI_PYTHON_STREAM_WAITS_UNLOCK();
+        PyErr_NoMemory();
+        return NULL;
+    }
+    node->handle = handle;
+    node->active_waits = 1;
+    node->free_pending = 0;
+    node->next = boltffi_python_stream_waits;
+    boltffi_python_stream_waits = node;
+    BOLTFFI_PYTHON_STREAM_WAITS_UNLOCK();
+    return node;
+}
+
+static int boltffi_python_stream_wait_end(BoltFfiPythonStreamWaitState *state) {
+    int should_free = 0;
+    BOLTFFI_PYTHON_STREAM_WAITS_LOCK();
+    if (state->active_waits > 0) {
+        state->active_waits -= 1;
+    }
+    if (state->active_waits == 0) {
+        BoltFfiPythonStreamWaitState **link = &boltffi_python_stream_waits;
+        while (*link != NULL) {
+            if (*link == state) {
+                *link = state->next;
+                break;
+            }
+            link = &(*link)->next;
+        }
+        should_free = state->free_pending;
+        PyMem_RawFree(state);
+    }
+    BOLTFFI_PYTHON_STREAM_WAITS_UNLOCK();
+    return should_free;
+}
+
+static int boltffi_python_stream_defer_free(uint64_t handle) {
+    int deferred = 0;
+    BOLTFFI_PYTHON_STREAM_WAITS_LOCK();
+    BoltFfiPythonStreamWaitState *node = boltffi_python_stream_wait_find(handle);
+    if (node != NULL && node->active_waits > 0) {
+        node->free_pending = 1;
+        deferred = 1;
+    }
+    BOLTFFI_PYTHON_STREAM_WAITS_UNLOCK();
+    return deferred;
+}
+{% endif %}
 {% for stream in streams %}
 {{ stream }}
 {% endfor %}
