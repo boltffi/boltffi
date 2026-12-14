@@ -15,7 +15,10 @@ use crate::build::{
     failed_targets,
 };
 use crate::cli::{CliError, Result};
-use crate::commands::generate::bindings::print_coverage;
+use crate::commands::generate::bindings::{
+    cargo_args_with_release, print_coverage, render_consistent_target_generations,
+};
+use crate::commands::generate::java::TargetGeneration;
 use crate::commands::pack::PackAppleOptions;
 use crate::config::{Config, SpmDistribution, SpmLayout, TargetSection};
 use crate::pack::PackError;
@@ -89,6 +92,9 @@ pub(crate) fn pack_apple(
             &package_root,
             &headers_dir,
             &selected_crate,
+            &apple_targets,
+            options.execution.no_build,
+            options.execution.release,
             options.execution.deny_skipped,
         )?;
         step.finish_success();
@@ -229,12 +235,16 @@ fn build_apple_targets(
     Err(PackError::BuildFailed { targets: failed }.into())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn generate_apple_bindings(
     config: &Config,
     layout: SpmLayout,
     package_root: &Path,
     header_output_directory: &Path,
     selected_crate: &BindingExpansion,
+    apple_targets: &[crate::target::RustTarget],
+    no_build: bool,
+    release: bool,
     deny_skipped: bool,
 ) -> Result<()> {
     let swift_output_directory = match layout {
@@ -246,14 +256,44 @@ fn generate_apple_bindings(
         SpmLayout::Split => config.apple_swift_output().join("BoltFFI"),
     };
 
-    let output = selected_crate
-        .generation()
-        .swift_ffi_module(apple_ffi_module_name(config))
-        .swift_file(config.swift_bindings_file_stem())
-        .swift_custom_mappings(config.apple_swift_custom_mappings())
-        .swift_c_header(apple_c_header_path(config))
-        .render(BindgenTarget::Swift)
-        .map_err(swift_generation_error)?;
+    let ffi_module = apple_ffi_module_name(config);
+    let swift_file = config.swift_bindings_file_stem();
+    let c_header = apple_c_header_path(config);
+
+    let output = if no_build {
+        selected_crate
+            .generation()
+            .swift_ffi_module(ffi_module)
+            .swift_file(swift_file)
+            .swift_custom_mappings(config.apple_swift_custom_mappings())
+            .swift_c_header(c_header)
+            .render(BindgenTarget::Swift)
+            .map_err(swift_generation_error)?
+    } else {
+        let generation_cargo_args =
+            cargo_args_with_release(selected_crate.cargo_args().as_slice(), release);
+        let generations = apple_targets.iter().map(|target| {
+            let triple = target.triple().to_string();
+            let generation = selected_crate
+                .generation()
+                .triple(triple.clone())
+                .cargo_args(generation_cargo_args.clone());
+            TargetGeneration::new(triple, generation)
+        });
+        render_consistent_target_generations(
+            BindgenTarget::Swift.name(),
+            "Swift Binding IR",
+            generations,
+            |generation| {
+                generation
+                    .swift_ffi_module(ffi_module.clone())
+                    .swift_file(swift_file.clone())
+                    .swift_custom_mappings(config.apple_swift_custom_mappings())
+                    .swift_c_header(c_header.clone())
+                    .render(BindgenTarget::Swift)
+            },
+        )?
+    };
 
     print_coverage(BindgenTarget::Swift.name(), &output, deny_skipped)?;
     write_apple_binding_output(output, &swift_output_directory, header_output_directory)

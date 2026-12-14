@@ -42,13 +42,13 @@ const KMP_MANAGED_GENERATED_PATHS: &[&str] = &[
     "src/androidMain/c",
 ];
 
-struct RenderedJava {
+struct RenderedTarget {
     target: String,
     output: GeneratedOutput,
 }
 
-impl RenderedJava {
-    fn difference(&self, candidate: &Self) -> Option<String> {
+impl RenderedTarget {
+    fn difference(&self, label: &str, candidate: &Self) -> Option<String> {
         if self.output == candidate.output {
             return None;
         }
@@ -64,7 +64,7 @@ impl RenderedJava {
             .map(|path| path.display().to_string())
             .collect::<Vec<_>>();
         Some(format!(
-            "target-specific Java Binding IR outputs disagree between '{}' and '{}': files=[{}], coverage={}, diagnostics={}",
+            "target-specific {label} outputs disagree between '{}' and '{}': files=[{}], coverage={}, diagnostics={}",
             self.target,
             candidate.target,
             differing_files.join(", "),
@@ -80,6 +80,53 @@ impl RenderedJava {
             .find(|file| file.path().as_path() == path)
             .map(|file| file.contents())
     }
+}
+
+pub(crate) fn render_consistent_target_generations<F>(
+    target_name: &str,
+    label: &str,
+    generations: impl IntoIterator<Item = TargetGeneration>,
+    mut render: F,
+) -> Result<GeneratedOutput>
+where
+    F: FnMut(Generation) -> std::result::Result<GeneratedOutput, GenerationError>,
+{
+    let mut outputs = generations.into_iter().map(|generation| {
+        let (target_label, generation) = generation.into_parts();
+        render(generation)
+            .map_err(|error| target_generation_error(target_name, &target_label, error))
+            .map(|output| RenderedTarget {
+                target: target_label,
+                output,
+            })
+    });
+    let generated = outputs
+        .next()
+        .transpose()?
+        .ok_or_else(|| CliError::CommandFailed {
+            command: format!("{label} generation requires at least one Cargo build contract"),
+            status: None,
+        })?;
+    if let Some(mismatch) = outputs.try_fold(None, |mismatch, candidate| {
+        candidate.map(|candidate| mismatch.or_else(|| generated.difference(label, &candidate)))
+    })? {
+        return Err(CliError::CommandFailed {
+            command: mismatch,
+            status: None,
+        });
+    }
+    Ok(generated.output)
+}
+
+pub(crate) fn cargo_args_with_release(base_args: &[String], release: bool) -> Vec<String> {
+    let has_profile_flag = base_args.iter().any(|arg| {
+        matches!(arg.as_str(), "--release" | "-r" | "--profile") || arg.starts_with("--profile=")
+    });
+    (release && !has_profile_flag)
+        .then(|| "--release".to_string())
+        .into_iter()
+        .chain(base_args.iter().cloned())
+        .collect()
 }
 
 /// Config args for `build` and `generate` (plus `section`'s), then the CLI `--cargo-arg`s.
@@ -196,6 +243,7 @@ fn generate_dart_web(config: &Config, options: &GenerateOptions) -> Result<()> {
 
     expansion
         .generation()
+        .triple(config.wasm_triple())
         .coverage_mode(CoverageMode::Partial)
         .dart_web_module(config.dart_web_module_name())
         .render(Target::DartWeb)
@@ -354,43 +402,26 @@ fn write_java(
         true => JavaDesktopLoader::Bundled,
         false => JavaDesktopLoader::None,
     };
-    let mut outputs = generations.into_iter().map(|generation| {
-        let (target_label, generation) = generation.into_parts();
-        generation
-            .coverage_mode(CoverageMode::Partial)
-            .java_package(config.java_package())
-            .java_file(config.java_module_name())
-            .java_android_library(libraries.android().as_str())
-            .java_desktop_jni_library(libraries.desktop_jni().as_str())
-            .java_desktop_fallback_library(libraries.desktop_fallback().as_str())
-            .java_desktop_loader(desktop_loader)
-            .java_version(plan.version())
-            .java_c_header(PathBuf::from("jni").join(format!("{artifact_name}.h")))
-            .render(bindgen_target)
-            .map_err(|error| target_generation_error(target_name, &target_label, error))
-            .map(|output| RenderedJava {
-                target: target_label,
-                output,
-            })
-    });
-    let generated = outputs
-        .next()
-        .transpose()?
-        .ok_or_else(|| CliError::CommandFailed {
-            command: "Java Binding IR generation requires at least one Cargo build contract"
-                .to_string(),
-            status: None,
-        })?;
-    if let Some(mismatch) = outputs.try_fold(None, |mismatch, candidate| {
-        candidate.map(|candidate| mismatch.or_else(|| generated.difference(&candidate)))
-    })? {
-        return Err(CliError::CommandFailed {
-            command: mismatch,
-            status: None,
-        });
-    }
-    print_coverage(target_name, &generated.output, deny_skipped)?;
-    JavaOutput::new(plan.output(), &config.java_package())?.write(generated.output)
+    let output = render_consistent_target_generations(
+        target_name,
+        "Java Binding IR",
+        generations,
+        |generation| {
+            generation
+                .coverage_mode(CoverageMode::Partial)
+                .java_package(config.java_package())
+                .java_file(config.java_module_name())
+                .java_android_library(libraries.android().as_str())
+                .java_desktop_jni_library(libraries.desktop_jni().as_str())
+                .java_desktop_fallback_library(libraries.desktop_fallback().as_str())
+                .java_desktop_loader(desktop_loader)
+                .java_version(plan.version())
+                .java_c_header(PathBuf::from("jni").join(format!("{artifact_name}.h")))
+                .render(bindgen_target)
+        },
+    )?;
+    print_coverage(target_name, &output, deny_skipped)?;
+    JavaOutput::new(plan.output(), &config.java_package())?.write(output)
 }
 
 fn generate_swift(config: &Config, options: &GenerateOptions) -> Result<()> {
@@ -735,14 +766,54 @@ fn generate_kotlin(config: &Config, options: &GenerateOptions) -> Result<()> {
         .output
         .clone()
         .unwrap_or_else(|| config.android_kotlin_output());
+    let output = render_kotlin_generation(config, expansion.generation())
+        .map_err(|error| generation_error(target_name, error))?;
+    print_coverage(target_name, &output, options.deny_skipped)?;
+    Generation::write_output(output, &output_directory)
+        .map(drop)
+        .map_err(|error| generation_error(target_name, error))
+}
+
+pub fn run_kotlin_generations(
+    config: &Config,
+    output: Option<PathBuf>,
+    generations: impl IntoIterator<Item = TargetGeneration>,
+    deny_skipped: bool,
+) -> Result<()> {
+    let target = Target::Kotlin;
+    let target_name = target.name();
+
+    if !config.is_enabled(target) {
+        return Err(CliError::CommandFailed {
+            command: "targets.android.enabled = false".to_string(),
+            status: None,
+        });
+    }
+
+    let output_directory = output.unwrap_or_else(|| config.android_kotlin_output());
+    let generated = render_consistent_target_generations(
+        target_name,
+        "Kotlin Binding IR",
+        generations,
+        |generation| render_kotlin_generation(config, generation),
+    )?;
+    print_coverage(target_name, &generated, deny_skipped)?;
+    Generation::write_output(generated, &output_directory)
+        .map(drop)
+        .map_err(|error| generation_error(target_name, error))
+}
+
+fn render_kotlin_generation(
+    config: &Config,
+    generation: Generation,
+) -> std::result::Result<GeneratedOutput, GenerationError> {
     let libraries =
         NativeLibraries::from_artifact(config.resolved_android_kotlin_desktop_library_name())
-            .map_err(|error| generation_error(target_name, GenerationError::Render(error)))?;
+            .map_err(GenerationError::Render)?;
     let android_library = LibraryName::parse(config.resolved_android_kotlin_library_name())
-        .map_err(|error| generation_error(target_name, GenerationError::Render(error)))?;
+        .map_err(GenerationError::Render)?;
 
-    expansion
-        .generation()
+    generation
         .coverage_mode(CoverageMode::Partial)
         .kotlin_package(config.android_kotlin_package())
         .kotlin_file(config.android_kotlin_module_name())
@@ -756,14 +827,7 @@ fn generate_kotlin(config: &Config, options: &GenerateOptions) -> Result<()> {
             config.android_kotlin_desktop_loader(),
         ))
         .kotlin_c_header(PathBuf::from("jni").join(format!("{}.h", config.library_name())))
-        .render(target)
-        .map_err(|error| generation_error(target_name, error))
-        .and_then(|output| {
-            print_coverage(target_name, &output, options.deny_skipped)?;
-            Generation::write_output(output, &output_directory)
-                .map(drop)
-                .map_err(|error| generation_error(target_name, error))
-        })
+        .render(Target::Kotlin)
 }
 
 fn generate_kmp(config: &Config, options: &GenerateOptions) -> Result<()> {
@@ -878,21 +942,54 @@ pub fn run_csharp_generation(
         });
     }
     let output_directory = output.unwrap_or_else(|| config.csharp_output());
-    Generation::new(manifest_path)
+    let generation = Generation::new(manifest_path)
         .cargo_args(cargo_args)
-        .cargo_toolchain_selector(toolchain_selector)
+        .cargo_toolchain_selector(toolchain_selector);
+    let output = render_csharp_generation(config, &artifact_name, generation)
+        .map_err(|error| generation_error(Target::CSharp.name(), error))?;
+    print_coverage(Target::CSharp.name(), &output, deny_skipped)?;
+    Generation::write_output(output, &output_directory)
+        .map(drop)
+        .map_err(|error| generation_error(Target::CSharp.name(), error))
+}
+
+pub fn run_csharp_generations(
+    config: &Config,
+    output: Option<PathBuf>,
+    artifact_name: &str,
+    generations: impl IntoIterator<Item = TargetGeneration>,
+    deny_skipped: bool,
+) -> Result<()> {
+    if !config.is_csharp_enabled() {
+        return Err(CliError::CommandFailed {
+            command: "targets.csharp.enabled = false".to_string(),
+            status: None,
+        });
+    }
+    let output_directory = output.unwrap_or_else(|| config.csharp_output());
+    let generated = render_consistent_target_generations(
+        Target::CSharp.name(),
+        "C# Binding IR",
+        generations,
+        |generation| render_csharp_generation(config, artifact_name, generation),
+    )?;
+    print_coverage(Target::CSharp.name(), &generated, deny_skipped)?;
+    Generation::write_output(generated, &output_directory)
+        .map(drop)
+        .map_err(|error| generation_error(Target::CSharp.name(), error))
+}
+
+fn render_csharp_generation(
+    config: &Config,
+    artifact_name: &str,
+    generation: Generation,
+) -> std::result::Result<GeneratedOutput, GenerationError> {
+    generation
         .coverage_mode(CoverageMode::Partial)
         .csharp_namespace(config.csharp_namespace().map(str::to_owned))
         .csharp_module_class(config.csharp_module_class().map(str::to_owned))
         .csharp_native_library(artifact_name)
         .render(Target::CSharp)
-        .map_err(|error| generation_error(Target::CSharp.name(), error))
-        .and_then(|output| {
-            print_coverage(Target::CSharp.name(), &output, deny_skipped)?;
-            Generation::write_output(output, &output_directory)
-                .map(drop)
-                .map_err(|error| generation_error(Target::CSharp.name(), error))
-        })
 }
 
 pub fn run_kmp_generation(
@@ -936,6 +1033,23 @@ pub fn run_c_header_generation(
         .cargo_toolchain_selector(toolchain_selector)
         .render_c_header(format!("{header_name}.h"))
         .and_then(|output| Generation::write_output(output, &output_directory))
+        .map(drop)
+        .map_err(|error| generation_error("c header", error))
+}
+
+pub fn run_c_header_generations(
+    output_directory: PathBuf,
+    header_name: String,
+    generations: impl IntoIterator<Item = TargetGeneration>,
+) -> Result<()> {
+    let header_file = format!("{header_name}.h");
+    let generated = render_consistent_target_generations(
+        "c header",
+        "C header Binding IR",
+        generations,
+        |generation| generation.render_c_header(header_file.clone()),
+    )?;
+    Generation::write_output(generated, &output_directory)
         .map(drop)
         .map_err(|error| generation_error("c header", error))
 }
@@ -1121,9 +1235,10 @@ fn target_label(target: &GenerateTarget) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        GenerateOptions, GenerateTarget, generation_cargo_args, prepare_kmp_output_directory,
-        ruby_feature_arguments, run_generation, run_java_generations, write_kmp_output,
-        write_ruby_output,
+        GenerateOptions, GenerateTarget, cargo_args_with_release, generation_cargo_args,
+        prepare_kmp_output_directory, render_consistent_target_generations, ruby_feature_arguments,
+        run_c_header_generations, run_csharp_generations, run_generation, run_java_generations,
+        run_kotlin_generations, write_kmp_output, write_ruby_output,
     };
     use crate::{
         cli::CliError,
@@ -1680,6 +1795,196 @@ package = "com.boltffi.demo"
                 "--no-default-features",
                 "--all-features",
             ]
+        );
+    }
+
+    #[test]
+    fn render_consistent_target_generations_accepts_identical_outputs() {
+        let mut call_index = 0usize;
+        let generations = [
+            TargetGeneration::new("aarch64-apple-ios", Generation::new("Cargo.toml")),
+            TargetGeneration::new("aarch64-apple-darwin", Generation::new("Cargo.toml")),
+        ];
+
+        let output = render_consistent_target_generations(
+            "swift",
+            "Swift Binding IR",
+            generations,
+            |_generation| {
+                call_index += 1;
+                Ok(GeneratedOutput::new(
+                    vec![GeneratedFile::new(
+                        FilePath::new("Demo.swift").expect("valid file path"),
+                        "public func demo() {}",
+                    )],
+                    Vec::new(),
+                ))
+            },
+        )
+        .expect("identical target outputs should pass consistency check");
+
+        assert_eq!(call_index, 2);
+        assert_eq!(output.files().len(), 1);
+        assert_eq!(output.files()[0].contents(), "public func demo() {}");
+    }
+
+    #[test]
+    fn render_consistent_target_generations_reports_disagreeing_targets_and_files() {
+        let mut call_index = 0usize;
+        let generations = [
+            TargetGeneration::new("aarch64-apple-ios", Generation::new("Cargo.toml")),
+            TargetGeneration::new("aarch64-apple-darwin", Generation::new("Cargo.toml")),
+        ];
+
+        let error = render_consistent_target_generations(
+            "swift",
+            "Swift Binding IR",
+            generations,
+            |_generation| {
+                call_index += 1;
+                let contents = if call_index == 1 {
+                    "public func iosOnly() {}"
+                } else {
+                    "public func macosOnly() {}"
+                };
+                Ok(GeneratedOutput::new(
+                    vec![GeneratedFile::new(
+                        FilePath::new("Demo.swift").expect("valid file path"),
+                        contents,
+                    )],
+                    Vec::new(),
+                ))
+            },
+        )
+        .expect_err("disagreeing target outputs must fail consistency check");
+
+        assert!(
+            matches!(
+                &error,
+                CliError::CommandFailed { command, status: None }
+                    if command.contains("target-specific Swift Binding IR outputs disagree between 'aarch64-apple-ios' and 'aarch64-apple-darwin'")
+                        && command.contains("files=[Demo.swift]")
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn render_consistent_target_generations_requires_at_least_one_target() {
+        let error = render_consistent_target_generations(
+            "swift",
+            "Swift Binding IR",
+            std::iter::empty(),
+            |_generation| unreachable!("empty target list must fail before rendering"),
+        )
+        .expect_err("empty target list must fail");
+
+        assert!(matches!(
+            error,
+            CliError::CommandFailed { command, status: None }
+                if command == "Swift Binding IR generation requires at least one Cargo build contract"
+        ));
+    }
+
+    #[test]
+    fn cargo_args_with_release_prepends_release_only_without_existing_profile() {
+        assert_eq!(
+            cargo_args_with_release(&["--features=ffi".to_string()], true),
+            vec!["--release".to_string(), "--features=ffi".to_string()]
+        );
+        assert_eq!(
+            cargo_args_with_release(&["--features=ffi".to_string()], false),
+            vec!["--features=ffi".to_string()]
+        );
+        assert_eq!(
+            cargo_args_with_release(&["--release".to_string()], true),
+            vec!["--release".to_string()]
+        );
+        assert_eq!(
+            cargo_args_with_release(&["-r".to_string()], true),
+            vec!["-r".to_string()]
+        );
+        assert_eq!(
+            cargo_args_with_release(&["--profile=dist".to_string()], true),
+            vec!["--profile=dist".to_string()]
+        );
+        assert_eq!(
+            cargo_args_with_release(&["--profile".to_string(), "dist".to_string()], true),
+            vec!["--profile".to_string(), "dist".to_string()]
+        );
+    }
+
+    #[test]
+    fn kotlin_c_header_and_csharp_matrix_errors_identify_failed_target() {
+        let output = unique_temp_dir("boltffi-matrix-target-error-test");
+        let config = parse_config(
+            r#"
+[package]
+name = "demo"
+
+[targets.android]
+enabled = true
+
+[targets.csharp]
+enabled = true
+"#,
+        );
+
+        let kotlin_error = run_kotlin_generations(
+            &config,
+            Some(output.join("kotlin")),
+            [TargetGeneration::new(
+                "aarch64-linux-android",
+                Generation::new("missing-kotlin-target/Cargo.toml"),
+            )],
+            false,
+        )
+        .expect_err("failed Kotlin matrix generation must identify its build target");
+        assert!(
+            matches!(
+                &kotlin_error,
+                CliError::CommandFailed { command, status: None }
+                    if command.starts_with("generate kotlin for aarch64-linux-android:")
+            ),
+            "{kotlin_error:?}"
+        );
+
+        let header_error = run_c_header_generations(
+            output.join("include"),
+            "demo".to_string(),
+            [TargetGeneration::new(
+                "aarch64-linux-android",
+                Generation::new("missing-header-target/Cargo.toml"),
+            )],
+        )
+        .expect_err("failed C header matrix generation must identify its build target");
+        assert!(
+            matches!(
+                &header_error,
+                CliError::CommandFailed { command, status: None }
+                    if command.starts_with("generate c header for aarch64-linux-android:")
+            ),
+            "{header_error:?}"
+        );
+
+        let csharp_error = run_csharp_generations(
+            &config,
+            Some(output.join("csharp")),
+            "demo",
+            [TargetGeneration::new(
+                "linux-x64 [x86_64-unknown-linux-gnu]",
+                Generation::new("missing-csharp-target/Cargo.toml"),
+            )],
+            false,
+        )
+        .expect_err("failed C# matrix generation must identify its build target");
+        assert!(
+            matches!(
+                &csharp_error,
+                CliError::CommandFailed { command, status: None }
+                    if command.starts_with("generate csharp for linux-x64 [x86_64-unknown-linux-gnu]:")
+            ),
+            "{csharp_error:?}"
         );
     }
 }

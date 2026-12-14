@@ -3,13 +3,18 @@ use std::process::Command;
 
 use askama::Template;
 use boltffi_bindgen::cargo::LibraryCargoArgs;
+use boltffi_bindgen::generate::Generation;
 
 use crate::build::{
     CargoBuildProfile, OutputCallback, resolve_build_profile, run_command_streaming,
 };
 use crate::cargo::Cargo;
 use crate::cli::{CliError, Result};
-use crate::commands::generate::run_generate_csharp_with_output_from_source_dir;
+use crate::commands::generate::bindings::cargo_args_with_release;
+use crate::commands::generate::java::TargetGeneration;
+use crate::commands::generate::{
+    run_generate_csharp_with_generations, run_generate_csharp_with_output_from_source_dir,
+};
 use crate::commands::pack::PackCSharpOptions;
 use crate::config::{Config, TargetSection};
 use crate::pack::{PackError, format_command_for_log, print_cargo_line, resolve_build_cargo_args};
@@ -45,15 +50,56 @@ pub(crate) fn pack_csharp(
 
     if options.execution.regenerate {
         let step = reporter.step("Generating C# bindings");
-        run_generate_csharp_with_output_from_source_dir(
-            config,
-            Some(plan.layout.source_directory.clone()),
-            &plan.source_directory,
-            &plan.artifact_name,
-            plan.generation_cargo_args.clone(),
-            plan.generation_toolchain_selector.clone(),
-            options.execution.deny_skipped,
-        )?;
+        if options.execution.no_build {
+            run_generate_csharp_with_output_from_source_dir(
+                config,
+                Some(plan.layout.source_directory.clone()),
+                &plan.source_directory,
+                &plan.artifact_name,
+                plan.generation_cargo_args.clone(),
+                plan.generation_toolchain_selector.clone(),
+                options.execution.deny_skipped,
+            )?;
+        } else {
+            let manifest_path = plan.source_directory.join("Cargo.toml");
+            let generations = plan
+                .packaging_targets
+                .iter()
+                .map(|packaging_target| {
+                    let toolchain = packaging_target.toolchain.as_ref().ok_or_else(|| {
+                        CliError::CommandFailed {
+                            command: "internal error: C# generation requested without a discovered native toolchain".to_string(),
+                            status: None,
+                        }
+                    })?;
+                    let triple = &packaging_target.cargo_context.rust_target_triple;
+                    let generation = Generation::new(manifest_path.clone())
+                        .triple(triple.clone())
+                        .cargo_args(cargo_args_with_release(
+                            &packaging_target.cargo_context.cargo_command_args,
+                            packaging_target.cargo_context.release,
+                        ))
+                        .cargo_environment(toolchain.cargo_environment())
+                        .cargo_toolchain_selector(
+                            packaging_target.cargo_context.toolchain_selector.clone(),
+                        );
+                    Ok(TargetGeneration::new(
+                        format!(
+                            "{} [{triple}]",
+                            packaging_target.runtime_identifier.canonical_name()
+                        ),
+                        generation,
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            run_generate_csharp_with_generations(
+                config,
+                Some(plan.layout.source_directory.clone()),
+                &plan.artifact_name,
+                generations,
+                options.execution.deny_skipped,
+            )?;
+        }
         step.finish_success();
     }
 

@@ -5,19 +5,26 @@ use crate::build::{
     failed_targets,
 };
 use crate::cli::{CliError, Result};
-use crate::commands::generate::{GenerateOptions, GenerateTarget, run_generate_with_output};
+use crate::commands::generate::bindings::{cargo_args_with_release, generation_cargo_args};
+use crate::commands::generate::java::TargetGeneration;
+use crate::commands::generate::{
+    GenerateOptions, GenerateTarget, run_generate_c_header_with_generations,
+    run_generate_kotlin_with_generations, run_generate_with_output,
+};
 use crate::commands::pack::PackAndroidOptions;
 use crate::config::{Config, KotlinDesktopLoader, TargetSection};
 use crate::pack::PackError;
 use crate::pack::java::link::{
     JvmNativePackageLayout, build_jvm_native_library, compile_jni_library_with_layout,
 };
+use crate::pack::java::plan::PreparedJvmPackaging;
 use crate::pack::java::prepare_android_kotlin_jvm_packaging;
 use crate::pack::symbols::{
     ensure_debug_symbols_profile_has_debuginfo, ensure_existing_debug_symbol_artifacts_are_usable,
 };
 use crate::reporter::Reporter;
 use crate::target::{Architecture, BuiltLibrary, Platform, RustTarget};
+use crate::toolchain::AndroidToolchain;
 
 use super::{
     discover_built_libraries_for_targets, missing_built_libraries, pack_generate_cargo_args,
@@ -87,42 +94,116 @@ pub(crate) fn pack_android(
         step.finish_success();
     }
 
-    if options.execution.regenerate {
-        let step = reporter.step("Generating Kotlin bindings");
-        run_generate_with_output(
+    let prepared_jvm_packaging = if parts.desktop_natives {
+        let expansion = binding_expansion
+            .as_ref()
+            .ok_or_else(|| CliError::CommandFailed {
+                command: "Kotlin desktop native packaging requires a Binding IR build".to_string(),
+                status: None,
+            })?;
+        let step = reporter.step("Validating Kotlin desktop JVM toolchains");
+        let prepared = prepare_android_kotlin_jvm_packaging(
             config,
-            GenerateOptions {
-                target: GenerateTarget::Kotlin,
-                output: Some(config.android_kotlin_output()),
-                experimental: false,
-                cargo_args: pack_generate_cargo_args(
-                    config,
-                    TargetSection::Android,
-                    &GenerateTarget::Kotlin,
-                    &options.execution.cargo_args,
-                ),
-                deny_skipped: options.execution.deny_skipped,
-            },
+            options.execution.release,
+            &options.execution.cargo_args,
+            expansion,
         )?;
         step.finish_success();
+        Some(prepared)
+    } else {
+        None
+    };
 
-        let step = reporter.step("Generating C header");
-        run_generate_with_output(
-            config,
-            GenerateOptions {
-                target: GenerateTarget::Header,
-                output: Some(config.android_header_output()),
-                experimental: false,
-                cargo_args: pack_generate_cargo_args(
-                    config,
-                    TargetSection::Android,
-                    &GenerateTarget::Header,
-                    &options.execution.cargo_args,
-                ),
-                deny_skipped: options.execution.deny_skipped,
-            },
-        )?;
-        step.finish_success();
+    if options.execution.regenerate {
+        let kotlin_options = GenerateOptions {
+            target: GenerateTarget::Kotlin,
+            output: Some(config.android_kotlin_output()),
+            experimental: false,
+            cargo_args: pack_generate_cargo_args(
+                config,
+                TargetSection::Android,
+                &GenerateTarget::Kotlin,
+                &options.execution.cargo_args,
+            ),
+            deny_skipped: options.execution.deny_skipped,
+        };
+        let header_options = GenerateOptions {
+            target: GenerateTarget::Header,
+            output: Some(config.android_header_output()),
+            experimental: false,
+            cargo_args: pack_generate_cargo_args(
+                config,
+                TargetSection::Android,
+                &GenerateTarget::Header,
+                &options.execution.cargo_args,
+            ),
+            deny_skipped: options.execution.deny_skipped,
+        };
+
+        if !options.execution.no_build && (parts.architectures || prepared_jvm_packaging.is_some())
+        {
+            let android_toolchain = parts
+                .architectures
+                .then(|| {
+                    AndroidToolchain::discover(
+                        config.android_min_sdk(),
+                        config.android_ndk_version(),
+                    )
+                })
+                .transpose()?;
+            let selected_android_targets = if parts.architectures {
+                android_targets.as_slice()
+            } else {
+                &[]
+            };
+
+            let step = reporter.step("Generating Kotlin bindings");
+            let kotlin_expansion = BindingExpansion::resolve(
+                config,
+                &generation_cargo_args(config, Some(TargetSection::Android), &kotlin_options),
+            )?;
+            let kotlin_generations = build_android_target_generations(
+                &kotlin_expansion,
+                selected_android_targets,
+                android_toolchain.as_ref(),
+                prepared_jvm_packaging.as_ref(),
+                options.execution.release,
+            )?;
+            run_generate_kotlin_with_generations(
+                config,
+                kotlin_options.output,
+                kotlin_generations,
+                kotlin_options.deny_skipped,
+            )?;
+            step.finish_success();
+
+            let step = reporter.step("Generating C header");
+            let header_expansion = BindingExpansion::resolve(
+                config,
+                &generation_cargo_args(config, None, &header_options),
+            )?;
+            let header_generations = build_android_target_generations(
+                &header_expansion,
+                selected_android_targets,
+                android_toolchain.as_ref(),
+                prepared_jvm_packaging.as_ref(),
+                options.execution.release,
+            )?;
+            run_generate_c_header_with_generations(
+                config.android_header_output(),
+                config.library_name().to_owned(),
+                header_generations,
+            )?;
+            step.finish_success();
+        } else {
+            let step = reporter.step("Generating Kotlin bindings");
+            run_generate_with_output(config, kotlin_options)?;
+            step.finish_success();
+
+            let step = reporter.step("Generating C header");
+            run_generate_with_output(config, header_options)?;
+            step.finish_success();
+        }
     }
 
     if parts.architectures {
@@ -136,16 +217,55 @@ pub(crate) fn pack_android(
         )?;
     }
 
-    if parts.desktop_natives {
+    if let Some(prepared_jvm_packaging) = prepared_jvm_packaging {
         package_android_kotlin_desktop_natives(
             config,
             &options,
             binding_expansion.as_ref(),
+            &prepared_jvm_packaging,
             reporter,
         )?;
     }
 
     Ok(())
+}
+
+fn build_android_target_generations(
+    expansion: &BindingExpansion,
+    android_targets: &[RustTarget],
+    android_toolchain: Option<&AndroidToolchain>,
+    prepared_jvm_packaging: Option<&PreparedJvmPackaging>,
+    release: bool,
+) -> Result<Vec<TargetGeneration>> {
+    let generation_cargo_args = cargo_args_with_release(expansion.cargo_args().as_slice(), release);
+    let mut generations = Vec::new();
+    if let Some(toolchain) = android_toolchain {
+        for target in android_targets {
+            let triple = target.triple().to_owned();
+            let generation = expansion
+                .generation()
+                .triple(triple.clone())
+                .cargo_args(generation_cargo_args.clone())
+                .cargo_environment(toolchain.cargo_environment(target)?);
+            generations.push(TargetGeneration::new(triple, generation));
+        }
+    }
+    if let Some(prepared) = prepared_jvm_packaging {
+        for packaging_target in &prepared.packaging_targets {
+            let cargo_context = &packaging_target.cargo_context;
+            let triple = cargo_context.rust_target_triple.clone();
+            let generation = expansion
+                .generation()
+                .triple(triple.clone())
+                .cargo_args(generation_cargo_args.clone())
+                .cargo_environment(packaging_target.toolchain.cargo_environment());
+            generations.push(TargetGeneration::new(
+                format!("{} [{triple}]", cargo_context.host_target.canonical_name()),
+                generation,
+            ));
+        }
+    }
+    Ok(generations)
 }
 
 /// Which parts of `pack android` a run builds and packages.
@@ -325,21 +445,13 @@ fn package_android_kotlin_desktop_natives(
     config: &Config,
     options: &PackAndroidOptions,
     binding_expansion: Option<&BindingExpansion>,
+    prepared_jvm_packaging: &PreparedJvmPackaging,
     reporter: &Reporter,
 ) -> Result<()> {
     let binding_expansion = binding_expansion.ok_or_else(|| CliError::CommandFailed {
         command: "Kotlin desktop native packaging requires a Binding IR build".to_string(),
         status: None,
     })?;
-
-    let step = reporter.step("Validating Kotlin desktop JVM toolchains");
-    let prepared_jvm_packaging = prepare_android_kotlin_jvm_packaging(
-        config,
-        options.execution.release,
-        &options.execution.cargo_args,
-        binding_expansion,
-    )?;
-    step.finish_success();
 
     let layout = android_kotlin_desktop_native_layout(config)?;
 

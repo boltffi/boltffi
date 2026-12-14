@@ -206,6 +206,33 @@ pub fn run_generate_java_with_generations(
     bindings::run_java_generations(config, output, artifact_name, generations, deny_skipped)
 }
 
+pub fn run_generate_kotlin_with_generations(
+    config: &Config,
+    output: Option<PathBuf>,
+    generations: impl IntoIterator<Item = java::TargetGeneration>,
+    deny_skipped: bool,
+) -> Result<()> {
+    bindings::run_kotlin_generations(config, output, generations, deny_skipped)
+}
+
+pub fn run_generate_c_header_with_generations(
+    output_directory: PathBuf,
+    header_name: String,
+    generations: impl IntoIterator<Item = java::TargetGeneration>,
+) -> Result<()> {
+    bindings::run_c_header_generations(output_directory, header_name, generations)
+}
+
+pub fn run_generate_csharp_with_generations(
+    config: &Config,
+    output: Option<PathBuf>,
+    artifact_name: &str,
+    generations: impl IntoIterator<Item = java::TargetGeneration>,
+    deny_skipped: bool,
+) -> Result<()> {
+    bindings::run_csharp_generations(config, output, artifact_name, generations, deny_skipped)
+}
+
 #[cfg(test)]
 pub fn run_generate_header_with_output_from_source_dir(
     config: &Config,
