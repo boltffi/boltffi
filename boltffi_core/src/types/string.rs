@@ -38,8 +38,11 @@ impl FfiString {
     }
 
     pub fn as_str(&self) -> Option<&str> {
-        if self.ptr.is_null() || self.len == 0 {
+        if self.ptr.is_null() {
             return None;
+        }
+        if self.len == 0 {
+            return Some("");
         }
         let bytes = unsafe { core::slice::from_raw_parts(self.ptr, self.len) };
         core::str::from_utf8(bytes).ok()
@@ -73,5 +76,46 @@ impl From<String> for FfiString {
 impl From<&str> for FfiString {
     fn from(string: &str) -> Self {
         Self::from_string(string.to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FfiString;
+
+    #[test]
+    fn default_ffi_string_is_none() {
+        let string = FfiString::default();
+        assert_eq!(string.as_str(), None);
+        assert_eq!(string.len(), 0);
+        assert!(string.is_empty());
+        assert_eq!(string.into_string(), None);
+    }
+
+    #[test]
+    fn empty_ffi_string_returns_some_empty_str() {
+        let string = FfiString::from("");
+        assert_eq!(string.as_str(), Some(""));
+        assert_eq!(string.len(), 0);
+        assert!(string.is_empty());
+        assert_eq!(string.into_string(), Some(String::new()));
+    }
+
+    #[test]
+    fn empty_ffi_string_with_capacity_returns_some_empty_str() {
+        let string = FfiString::from(String::with_capacity(16));
+        assert_eq!(string.as_str(), Some(""));
+        assert_eq!(string.len(), 0);
+        assert!(string.is_empty());
+        drop(string);
+    }
+
+    #[test]
+    fn non_empty_ffi_string_roundtrips() {
+        let string = FfiString::from("hello");
+        assert_eq!(string.as_str(), Some("hello"));
+        assert_eq!(string.len(), 5);
+        assert!(!string.is_empty());
+        assert_eq!(string.into_string(), Some(String::from("hello")));
     }
 }
