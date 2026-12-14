@@ -779,13 +779,12 @@ export class WireWriter {
   }
 
   writeBytes(value: Uint8Array): void {
-    this.ensureCapacity(4 + value.length);
+    const length = value.length;
+    this.ensureCapacity(4 + length);
     const pos = this.writePosition();
-    this.currentView().setUint32(pos, value.length, true);
-    if (value.length > 0) {
-      this.currentBytes().set(value, pos + 4);
-    }
-    this.offset += 4 + value.length;
+    this.currentBytes().set(value, pos + 4);
+    this.currentView().setUint32(pos, length, true);
+    this.offset += 4 + length;
   }
 
   writeOptional<T>(value: T | null, writeValue: (v: T) => void): void {
@@ -800,8 +799,14 @@ export class WireWriter {
   writeArray<T>(values: ArrayLike<T> & Iterable<T>, writeElement: (v: T) => void): void {
     const len = values.length;
     this.writeU32(len);
-    for (let index = 0; index < len; index++) {
-      writeElement(values[index]!);
+    if (Array.isArray(values)) {
+      for (let index = 0; index < len; index++) {
+        writeElement(values[index]!);
+      }
+      return;
+    }
+    for (const item of values) {
+      writeElement(item);
     }
   }
 

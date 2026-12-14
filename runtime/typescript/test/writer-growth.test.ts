@@ -150,6 +150,60 @@ describe("WireWriter over wasm memory that grows", () => {
     expect(firstReader.readU32()).toBe(0x3333);
     expect(new WireReader(memory.buffer, 256).readU32()).toBe(0x2222);
   });
+
+  it("throws instead of silently writing empty bytes when writeBytes growth detaches the source view", () => {
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    let bump = 64;
+    const allocator: WasmWireWriterAllocator = {
+      alloc: (size) => {
+        const ptr = bump;
+        bump = (bump + size + 7) & ~7;
+        return ptr;
+      },
+      realloc: (ptr, oldSize, newSize) => {
+        memory.grow(1);
+        const next = bump;
+        bump = (bump + newSize + 7) & ~7;
+        new Uint8Array(memory.buffer).copyWithin(next, ptr, ptr + oldSize);
+        return next;
+      },
+      free: () => {},
+      buffer: () => memory.buffer,
+    };
+
+    const writer = WireWriter.withWasmAllocation(8, allocator);
+    const sourceInWasm = new Uint8Array(memory.buffer, 512, 16);
+    sourceInWasm.fill(0xab);
+
+    expect(() => writer.writeBytes(sourceInWasm)).toThrow(TypeError);
+  });
+
+  it("throws instead of silently encoding zeros when writeArray growth detaches a typed-array source", () => {
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    let bump = 64;
+    const allocator: WasmWireWriterAllocator = {
+      alloc: (size) => {
+        const ptr = bump;
+        bump = (bump + size + 7) & ~7;
+        return ptr;
+      },
+      realloc: (ptr, oldSize, newSize) => {
+        memory.grow(1);
+        const next = bump;
+        bump = (bump + newSize + 7) & ~7;
+        new Uint8Array(memory.buffer).copyWithin(next, ptr, ptr + oldSize);
+        return next;
+      },
+      free: () => {},
+      buffer: () => memory.buffer,
+    };
+
+    const writer = WireWriter.withWasmAllocation(8, allocator);
+    const sourceInWasm = new Uint32Array(memory.buffer, 512, 4);
+    sourceInWasm.set([10, 20, 30, 40]);
+
+    expect(() => writer.writeArray(sourceInWasm, (v) => writer.writeU32(v))).toThrow(TypeError);
+  });
 });
 
 /**
