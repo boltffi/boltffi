@@ -86,7 +86,7 @@ The main crates are:
 - `boltffi_test_source`: builds a source contract from Rust source text through the capture path, for tests.
 - `boltffi_tests`: integration tests that tie scanner, binding, and generated behavior together.
 
-There is still old rendering code in the repository. Do not copy it into new work. The new path is `fragments -> ast -> bindings -> backend`: each macro invocation describes its own item, and bindgen reads those descriptions from the compiled artifact. New targets use `boltffi_backend`, not `boltffi_bindgen/src/render/<lang>/`.
+The pipeline is `fragments -> ast -> bindings -> backend`: each macro invocation describes its own item, and bindgen reads those descriptions from the compiled artifact. All targets live in `boltffi_backend`.
 
 The macros and bindgen learn about a crate without reading its source files. [Per-invocation expansion](./per-invocation-expansion.md) walks one crate through every expansion, and [ADR 0002](../../adrs/0002-adr-declaration-lanes.md) explains why it works this way.
 

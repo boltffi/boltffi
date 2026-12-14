@@ -4,7 +4,7 @@
 Proposed
 
 ## Authors
-- [Ali Hilal](githhub.com/engali94)
+- [Ali Hilal](https://github.com/engali94)
 
 ## Date
 2026-04-27
