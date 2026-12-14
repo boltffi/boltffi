@@ -158,13 +158,18 @@ export class AsyncFutureManager {
     free: (handle: number) => void
   ): Error {
     if (status === WasmPollStatus.Panicked && this._module) {
-      let message = "";
+      // Do not re-enter Wasm (`free(handle)`) if `panicMessage` itself traps.
+      const packed = panicMessage(handle);
+      let message: string;
       try {
-        const packed = panicMessage(handle);
         message = this._module.takePackedUtf8String(packed);
-      } finally {
-        free(handle);
+      } catch (error) {
+        if (!(error instanceof WebAssembly.RuntimeError)) {
+          free(handle);
+        }
+        throw error;
       }
+      free(handle);
       return new BoltFFIPanicError(message);
     }
     free(handle);

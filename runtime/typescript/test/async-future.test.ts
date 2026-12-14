@@ -158,4 +158,45 @@ describe("async Wasm traps", () => {
     expect(fake.freed).toHaveLength(0);
     expect(free).toHaveBeenCalledExactlyOnceWith(9);
   });
+
+  it("skips freeing the future handle when panicMessage traps", async () => {
+    const fake = createFakeModule();
+    const trap = new WebAssembly.RuntimeError("unreachable");
+    const free = vi.fn();
+
+    await expect(
+      fake.module.asyncManager.pollAsync(
+        11,
+        () => WasmPollStatus.Panicked,
+        () => {
+          throw trap;
+        },
+        free,
+        () => {}
+      )
+    ).rejects.toBe(trap);
+
+    expect(free).not.toHaveBeenCalled();
+  });
+
+  it("still frees the future handle when panic-message decoding throws a JS error", async () => {
+    const fake = createFakeModule();
+    const decodeError = new RangeError("bad utf-8 slice");
+    vi.spyOn(fake.module, "takePackedUtf8String").mockImplementation(() => {
+      throw decodeError;
+    });
+    const free = vi.fn();
+
+    await expect(
+      fake.module.asyncManager.pollAsync(
+        12,
+        () => WasmPollStatus.Panicked,
+        () => 1n,
+        free,
+        () => {}
+      )
+    ).rejects.toBe(decodeError);
+
+    expect(free).toHaveBeenCalledExactlyOnceWith(12);
+  });
 });
