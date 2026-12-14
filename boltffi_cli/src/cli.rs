@@ -870,7 +870,7 @@ fn default_check_platforms(config: Option<&Config>, host_is_macos: bool) -> (boo
     (
         host_is_macos && config.is_none_or(Config::is_apple_enabled),
         config.is_none_or(Config::is_android_enabled),
-        config.is_none_or(Config::is_wasm_enabled),
+        config.is_none_or(Config::builds_wasm),
     )
 }
 
@@ -2051,6 +2051,47 @@ name = "mylib"
             default_check_platforms(Some(&apple_disabled), true),
             (false, true, true)
         );
+    }
+
+    #[test]
+    fn default_check_includes_wasm_for_dart_web_only_projects() {
+        let dart_web_only = parse_config(
+            r#"
+experimental = ["dart", "dart_web"]
+
+[package]
+name = "mylib"
+
+[targets.wasm]
+enabled = false
+
+[targets.dart]
+enabled = true
+
+[targets.dart_web]
+enabled = true
+"#,
+        );
+        let dart_without_web = parse_config(
+            r#"
+experimental = ["dart"]
+
+[package]
+name = "mylib"
+
+[targets.wasm]
+enabled = false
+
+[targets.dart]
+enabled = true
+
+[targets.dart_web]
+enabled = false
+"#,
+        );
+
+        assert!(default_check_platforms(Some(&dart_web_only), true).2);
+        assert!(!default_check_platforms(Some(&dart_without_web), true).2);
     }
 
     #[test]

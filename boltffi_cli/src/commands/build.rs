@@ -107,9 +107,7 @@ pub fn run_build(config: &Config, options: BuildCommandOptions) -> Result<Vec<Bu
                         .build_android(&config.android_targets())?,
                 );
             }
-            if config.is_wasm_enabled()
-                || (config.is_dart_enabled() && config.is_dart_web_enabled())
-            {
+            if config.builds_wasm() {
                 all_results.extend(
                     expanded_builder(
                         config,
