@@ -301,26 +301,34 @@ impl<T: Send + Clone + 'static, const MAX_SUBSCRIBERS: usize> StreamProducer<T, 
     }
 
     /// Releases the lock before any subscriber code runs, including a last-`Arc` drop.
-    fn active_subscribers(&self) -> Vec<Arc<EventSubscription<T>>> {
-        let mut subscribers = self
-            .subscribers
+    fn active_subscribers(&self) -> [Option<Arc<EventSubscription<T>>>; MAX_SUBSCRIBERS] {
+        let mut snapshot = [const { None }; MAX_SUBSCRIBERS];
+        self.subscribers
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .filter_map(Weak::upgrade)
-            .collect::<Vec<_>>();
-        subscribers.retain(|subscription| subscription.is_active());
-        subscribers
+            .zip(snapshot.iter_mut())
+            .for_each(|(subscription, entry)| *entry = Some(subscription));
+        snapshot
     }
 
     pub fn push(&self, event: T) {
-        self.active_subscribers().iter().for_each(|subscription| {
-            subscription.push_event(event.clone());
-        });
+        self.active_subscribers()
+            .iter()
+            .map_while(Option::as_ref)
+            .filter(|subscription| subscription.is_active())
+            .for_each(|subscription| {
+                subscription.push_event(event.clone());
+            });
     }
 
     pub fn subscriber_count(&self) -> usize {
-        self.active_subscribers().len()
+        self.active_subscribers()
+            .iter()
+            .map_while(Option::as_ref)
+            .filter(|subscription| subscription.is_active())
+            .count()
     }
 }
 
