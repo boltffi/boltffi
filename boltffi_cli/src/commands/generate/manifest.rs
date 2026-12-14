@@ -305,6 +305,8 @@ fn write_single_generated_file(path: &Path, contents: &str) -> Result<()> {
 
 #[cfg(unix)]
 fn write_atomic_file(parent: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, fchown};
+
     static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     struct TempFileCleanup<'a> {
@@ -320,10 +322,9 @@ fn write_atomic_file(parent: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
         }
     }
 
-    let existing_permissions = fs::symlink_metadata(path)
+    let existing_metadata = fs::symlink_metadata(path)
         .ok()
-        .filter(|metadata| !metadata.file_type().is_symlink() && metadata.is_file())
-        .map(|metadata| metadata.permissions());
+        .filter(|metadata| !metadata.file_type().is_symlink() && metadata.is_file());
 
     // Create the sibling temporary file via `OpenOptions::create_new` so new
     // outputs receive normal umask-controlled permissions (unlike `mkstemp`'s
@@ -358,8 +359,25 @@ fn write_atomic_file(parent: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
             path: path.to_path_buf(),
             source,
         })?;
-    if let Some(permissions) = existing_permissions {
-        file.set_permissions(permissions)
+    if let Some(existing) = existing_metadata {
+        // Best-effort ownership preservation (before restoring mode bits, since
+        // `fchown` can clear special bits) so group-shared or cross-account
+        // generated files keep their original owner/group after atomic rename.
+        let temp_meta = file.metadata().ok();
+        let uid_differs = temp_meta
+            .as_ref()
+            .is_none_or(|meta| meta.uid() != existing.uid());
+        let gid_differs = temp_meta
+            .as_ref()
+            .is_none_or(|meta| meta.gid() != existing.gid());
+        if uid_differs || gid_differs {
+            let uid = uid_differs.then_some(existing.uid());
+            let gid = gid_differs.then_some(existing.gid());
+            if fchown(&file, uid, gid).is_err() && gid.is_some() {
+                let _ = fchown(&file, None, gid);
+            }
+        }
+        file.set_permissions(existing.permissions())
             .map_err(|source| CliError::WriteFailed {
                 path: path.to_path_buf(),
                 source,
@@ -1552,21 +1570,30 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn preserves_existing_file_mode_and_uses_umask_mode_for_new_files() {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
 
         let dir = tempfile::tempdir().expect("tempdir");
         let baseline = dir.path().join("baseline.txt");
         fs::write(&baseline, "probe").expect("write baseline");
-        let expected_default_mode = fs::metadata(&baseline)
-            .expect("baseline meta")
-            .permissions()
-            .mode()
-            & 0o777;
+        let baseline_meta = fs::metadata(&baseline).expect("baseline meta");
+        let expected_default_mode = baseline_meta.permissions().mode() & 0o777;
 
         let output_dir = dir.path().join("out");
         let existing_path = output_dir.join("src/commonMain/kotlin/com/example/Existing.kt");
         fs::create_dir_all(existing_path.parent().expect("parent")).expect("create parent");
         fs::write(&existing_path, "old").expect("write existing");
+        // If the test environment allows changing the group (e.g. root or a
+        // supplementary group), verify atomic replacement preserves that GID.
+        let alternate_gid = if baseline_meta.gid() == 65534 {
+            0
+        } else {
+            65534
+        };
+        let expected_gid = if chown(&existing_path, None, Some(alternate_gid)).is_ok() {
+            alternate_gid
+        } else {
+            baseline_meta.gid()
+        };
         fs::set_permissions(&existing_path, fs::Permissions::from_mode(0o640))
             .expect("set 0640 mode");
 
@@ -1581,12 +1608,14 @@ mod tests {
         )
         .expect("managed write should succeed");
 
-        let replaced_mode = fs::metadata(&existing_path)
-            .expect("existing meta")
-            .permissions()
-            .mode()
-            & 0o777;
+        let replaced_meta = fs::metadata(&existing_path).expect("existing meta");
+        let replaced_mode = replaced_meta.permissions().mode() & 0o777;
         assert_eq!(replaced_mode, 0o640, "existing file mode must be preserved");
+        assert_eq!(
+            replaced_meta.gid(),
+            expected_gid,
+            "existing file group ownership must be preserved"
+        );
 
         let created_mode =
             fs::metadata(output_dir.join("src/commonMain/kotlin/com/example/BrandNew.kt"))
