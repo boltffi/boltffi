@@ -5,7 +5,6 @@ use std::path::{Component, Path, PathBuf};
 
 use boltffi_backend::GeneratedOutput;
 use boltffi_backend::target::kmp::KMP_SUPPORT_REPORT_FILE;
-use boltffi_bindgen::generate::{Generation, GenerationError};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
@@ -58,9 +57,12 @@ pub(crate) fn write_validated_output(
         validate_output_target(output_directory, &normalized, &[], target_label)?;
     }
 
-    Generation::write_output(output, output_directory)
-        .map(drop)
-        .map_err(|error| generation_write_error(target_label, error))
+    for file in output.files() {
+        let normalized = normalize_output_relative_path(file.path().as_path(), "", target_label)?;
+        let full_path = output_directory.join(relative_path_buf(&normalized));
+        write_single_generated_file(&full_path, file.contents())?;
+    }
+    Ok(())
 }
 
 /// Writes `output` into `output_directory` while tracking owned generated files
@@ -209,16 +211,33 @@ pub(crate) fn write_manifest_managed_output(
 }
 
 fn write_single_generated_file(path: &Path, contents: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|source| CliError::CreateDirectoryFailed {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    }
-    fs::write(path, contents).map_err(|source| CliError::WriteFailed {
+    let parent = path.parent().ok_or_else(|| CliError::CommandFailed {
+        command: format!("invalid generated output path '{}'", path.display()),
+        status: None,
+    })?;
+    fs::create_dir_all(parent).map_err(|source| CliError::CreateDirectoryFailed {
+        path: parent.to_path_buf(),
+        source,
+    })?;
+    // Write to a sibling temporary file and replace via rename so existing
+    // hard-linked inodes are never truncated in place and writes are atomic.
+    let mut temp_file = NamedTempFile::new_in(parent).map_err(|source| CliError::WriteFailed {
         path: path.to_path_buf(),
         source,
-    })
+    })?;
+    temp_file
+        .write_all(contents.as_bytes())
+        .map_err(|source| CliError::WriteFailed {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    temp_file
+        .persist(path)
+        .map_err(|error| CliError::WriteFailed {
+            path: path.to_path_buf(),
+            source: error.error,
+        })?;
+    Ok(())
 }
 
 fn rollback_and_persist_manifest(
@@ -861,13 +880,6 @@ fn prune_empty_ancestors(output_directory: &Path, normalized_relative: &str) -> 
     Ok(())
 }
 
-fn generation_write_error(target_label: &str, error: GenerationError) -> CliError {
-    CliError::CommandFailed {
-        command: format!("generate {target_label}: {error}"),
-        status: None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -1283,5 +1295,58 @@ mod tests {
                 .exists()
         );
         assert!(handwritten.exists());
+    }
+
+    #[test]
+    fn replaces_hard_linked_outputs_without_truncating_external_target() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let external = dir.path().join("external.kt");
+        let output_dir = dir.path().join("out");
+        let generated_kt = output_dir.join("src/commonMain/kotlin/com/example/Api.kt");
+        fs::create_dir_all(generated_kt.parent().expect("parent")).expect("create parent");
+        fs::write(&external, "external-original").expect("write external");
+        fs::hard_link(&external, &generated_kt).expect("create hard link");
+
+        write_manifest_managed_output(
+            output_with(&[("src/commonMain/kotlin/com/example/Api.kt", "new-generated")]),
+            &output_dir,
+            KMP_MANIFEST_FILE,
+            "kmp",
+        )
+        .expect("managed write should replace hard-linked file cleanly");
+
+        assert_eq!(
+            fs::read_to_string(&generated_kt).expect("read generated"),
+            "new-generated"
+        );
+        assert_eq!(
+            fs::read_to_string(&external).expect("read external"),
+            "external-original",
+            "hard-linked external file must not be modified in place"
+        );
+
+        let external_h = dir.path().join("external.h");
+        let jni_dir = output_dir.join("src/jvmMain/c");
+        let generated_h = jni_dir.join("boltffi_generated/demo.h");
+        fs::create_dir_all(generated_h.parent().expect("parent")).expect("create header parent");
+        fs::write(&external_h, "/* external-h */").expect("write external header");
+        fs::hard_link(&external_h, &generated_h).expect("create header hard link");
+
+        write_validated_output(
+            output_with(&[("boltffi_generated/demo.h", "/* generated-h */")]),
+            &jni_dir,
+            "c header",
+        )
+        .expect("validated C header write should replace hard-linked file cleanly");
+
+        assert_eq!(
+            fs::read_to_string(&generated_h).expect("read generated header"),
+            "/* generated-h */"
+        );
+        assert_eq!(
+            fs::read_to_string(&external_h).expect("read external header"),
+            "/* external-h */",
+            "hard-linked external header must not be modified in place"
+        );
     }
 }
