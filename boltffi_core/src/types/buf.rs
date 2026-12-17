@@ -75,6 +75,29 @@ impl FfiBuf {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) unsafe fn from_raw_parts(
+        ptr: *mut u8,
+        len: usize,
+        cap: usize,
+        align: usize,
+    ) -> Self {
+        Self {
+            ptr,
+            len,
+            cap,
+            align,
+        }
+    }
+
+    /// Whether the allocation has the layout a `Vec<T>` frees with, so
+    /// [`Self::into_vec`] can take it over without copying.
+    pub fn holds_vec_of<T>(&self) -> bool {
+        self.align == mem::align_of::<T>()
+            && self.len.is_multiple_of(mem::size_of::<T>())
+            && self.cap.is_multiple_of(mem::size_of::<T>())
+    }
+
     pub unsafe fn into_vec<T>(self) -> Vec<T> {
         if self.ptr.is_null() {
             return Vec::new();
