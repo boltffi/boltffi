@@ -1082,6 +1082,17 @@ mod tests {
         assert!(project.contains("<LangVersion>latest</LangVersion>"));
     }
 
+    // Visual Studio developer prompts export `Platform=x64`, which would otherwise
+    // make the shared assembly unloadable in 32-bit and ARM64 processes.
+    #[test]
+    fn csharp_project_does_not_inherit_the_platform_of_the_build_environment() {
+        let plan = csharp_packaging_plan(PathBuf::from("/tmp/dist/csharp"));
+
+        let project = render_csharp_project(&config(), &plan).expect("C# project should render");
+
+        assert!(project.contains("<PlatformTarget>AnyCPU</PlatformTarget>"));
+    }
+
     #[test]
     fn csharp_project_references_compatibility_packages_for_net_framework() {
         let mut plan = csharp_packaging_plan(PathBuf::from("/tmp/dist/csharp"));
