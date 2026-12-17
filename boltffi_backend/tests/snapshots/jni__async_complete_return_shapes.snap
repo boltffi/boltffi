@@ -1,0 +1,422 @@
+---
+source: boltffi_backend/tests/jni.rs
+expression: snapshot
+---
+@@ -2,3 +2,47 @@
+ <c abi support declarations>
+-int32_t boltffi_function_4demo3add(int32_t left, int32_t right);
++typedef struct {
++    int32_t x;
++    int32_t y;
++} ___Point;
++typedef int32_t ___SaveError;
++#define SAVE_ERROR_FAILED ((___SaveError)0)
++typedef struct {
++    uint8_t outcome;
++    FfiBuf_u8 error;
++} FfiFallible_void;
++typedef struct {
++    uint8_t outcome;
++    int32_t success;
++    FfiBuf_u8 error;
++} FfiFallible_int32_t;
++RustFutureHandle boltffi_function_4demo9load_name(void);
++int8_t boltffi_async_function_4demo9load_name_poll(RustFutureHandle handle, uint64_t callback_data, void (*callback)(uint64_t, int8_t));
++FfiBuf_u8 boltffi_async_function_4demo9load_name_complete(RustFutureHandle handle, FfiStatus *out_status);
++FfiBuf_u8 boltffi_async_function_4demo9load_name_panic_message(RustFutureHandle handle);
++void boltffi_async_function_4demo9load_name_cancel(RustFutureHandle handle);
++void boltffi_async_function_4demo9load_name_free(RustFutureHandle handle);
++RustFutureHandle boltffi_function_4demo10load_point(void);
++int8_t boltffi_async_function_4demo10load_point_poll(RustFutureHandle handle, uint64_t callback_data, void (*callback)(uint64_t, int8_t));
++___Point boltffi_async_function_4demo10load_point_complete(RustFutureHandle handle, FfiStatus *out_status);
++FfiBuf_u8 boltffi_async_function_4demo10load_point_panic_message(RustFutureHandle handle);
++void boltffi_async_function_4demo10load_point_cancel(RustFutureHandle handle);
++void boltffi_async_function_4demo10load_point_free(RustFutureHandle handle);
++RustFutureHandle boltffi_function_4demo7refresh(void);
++int8_t boltffi_async_function_4demo7refresh_poll(RustFutureHandle handle, uint64_t callback_data, void (*callback)(uint64_t, int8_t));
++void boltffi_async_function_4demo7refresh_complete(RustFutureHandle handle, FfiStatus *out_status);
++FfiBuf_u8 boltffi_async_function_4demo7refresh_panic_message(RustFutureHandle handle);
++void boltffi_async_function_4demo7refresh_cancel(RustFutureHandle handle);
++void boltffi_async_function_4demo7refresh_free(RustFutureHandle handle);
++RustFutureHandle boltffi_function_4demo4save(void);
++int8_t boltffi_async_function_4demo4save_poll(RustFutureHandle handle, uint64_t callback_data, void (*callback)(uint64_t, int8_t));
++FfiFallible_void boltffi_async_function_4demo4save_complete(RustFutureHandle handle, FfiStatus *out_status);
++FfiBuf_u8 boltffi_async_function_4demo4save_panic_message(RustFutureHandle handle);
++void boltffi_async_function_4demo4save_cancel(RustFutureHandle handle);
++void boltffi_async_function_4demo4save_free(RustFutureHandle handle);
++RustFutureHandle boltffi_function_4demo12save_checked(int32_t value);
++int8_t boltffi_async_function_4demo12save_checked_poll(RustFutureHandle handle, uint64_t callback_data, void (*callback)(uint64_t, int8_t));
++FfiFallible_int32_t boltffi_async_function_4demo12save_checked_complete(RustFutureHandle handle, FfiStatus *out_status);
++FfiBuf_u8 boltffi_async_function_4demo12save_checked_panic_message(RustFutureHandle handle);
++void boltffi_async_function_4demo12save_checked_cancel(RustFutureHandle handle);
++void boltffi_async_function_4demo12save_checked_free(RustFutureHandle handle);
+ 
+@@ -6,3 +50,125 @@
+ <jni source includes>
+-JNIEXPORT jint JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14demo3add(JNIEnv *env, jclass cls, jint left, jint right) {
++<jni thread runtime>
++<jni continuation helper>
++<jni exception helpers>
++<jni status helper>
++<jni error-buffer helper>
++static void boltffi_jni_throw_outcome(JNIEnv *env, uint8_t outcome, FfiBuf_u8 error) {
++    if (outcome == 1) {
++        boltffi_jni_throw_error_buffer(env, error);
++        return;
++    }
++    boltffi_free_buf(error);
++    boltffi_jni_throw_runtime(env, "BoltFFI rejected the call arguments");
++}
++<jni byte-array helpers>
++<jni record helpers>
++JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
++    (void)reserved;
++    JNIEnv *env = NULL;
++    jint env_result = (*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6);
++    if (env_result != JNI_OK) {
++        fprintf(stderr, "BoltFFI JNI_OnLoad failed: GetEnv(JNI_VERSION_1_6) returned %d\n", (int)env_result);
++        return JNI_ERR;
++    }
++    if (!boltffi_jni_lookup_global_class_with_diagnostic(env, "com/boltffi/demo/Native", "com/boltffi/demo/Native", &boltffi_jni_native_class)) {
++        return JNI_ERR;
++    }
++    if (!boltffi_jni_continuation_load(env)) {
++        (*env)->DeleteGlobalRef(env, boltffi_jni_native_class);
++        boltffi_jni_native_class = NULL;
++        return JNI_ERR;
++    }
++    boltffi_jni_vm = vm;
++    return JNI_VERSION_1_6;
++}
++
++JNIEXPORT void JNICALL JNI_OnUnload(JavaVM *vm, void *reserved) {
++    (void)reserved;
++    JNIEnv *env = NULL;
++    if ((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) == JNI_OK) {
++        boltffi_jni_continuation_unload(env);
++        if (boltffi_jni_native_class != NULL) {
++            (*env)->DeleteGlobalRef(env, boltffi_jni_native_class);
++        }
++        if (boltffi_jni_error_buffer_class != NULL) {
++            (*env)->DeleteGlobalRef(env, boltffi_jni_error_buffer_class);
++        }
++    }
++    boltffi_jni_vm = NULL;
++    boltffi_jni_native_class = NULL;
++    boltffi_jni_error_buffer_class = NULL;
++}
++
++JNIEXPORT jlong JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14demo9load_1name(JNIEnv *env, jclass cls) {
++    (void)cls;
++
++    (void)env;
++    RustFutureHandle __boltffi_result = boltffi_function_4demo9load_name();
++
++    return (jlong)__boltffi_result;
++}
++
++JNIEXPORT jbyte JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1function_14demo9load_1name_1poll(JNIEnv *env, jclass cls, jlong handle, jlong callback_data) {
++    (void)cls;
++
++    (void)env;
++    int8_t __boltffi_result = boltffi_async_function_4demo9load_name_poll((RustFutureHandle)handle, callback_data, boltffi_jni_continuation_callback);
++
++    return (jbyte)__boltffi_result;
++}
++
++JNIEXPORT jbyteArray JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1function_14demo9load_1name_1complete(JNIEnv *env, jclass cls, jlong handle) {
++    (void)cls;
++
++    FfiStatus __boltffi_status = (FfiStatus){0};
++
++    (void)env;
++    FfiBuf_u8 __boltffi_result = boltffi_async_function_4demo9load_name_complete((RustFutureHandle)handle, &__boltffi_status);
++
++    if (__boltffi_status.code != 0) {
++        boltffi_jni_throw_status(env, __boltffi_status);
++        return NULL;
++    }
++
++    return boltffi_jni_buffer_to_byte_array(env, __boltffi_result);
++}
++
++JNIEXPORT jbyteArray JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1function_14demo9load_1name_1panic_1message(JNIEnv *env, jclass cls, jlong handle) {
++    (void)cls;
++
++    (void)env;
++    FfiBuf_u8 __boltffi_result = boltffi_async_function_4demo9load_name_panic_message((RustFutureHandle)handle);
++
++    return boltffi_jni_buffer_to_byte_array(env, __boltffi_result);
++}
++
++JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1function_14demo9load_1name_1cancel(JNIEnv *env, jclass cls, jlong handle) {
++    (void)cls;
++
++    (void)env;
++    boltffi_async_function_4demo9load_name_cancel((RustFutureHandle)handle);
++
++    return;
++}
++
++JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1function_14demo9load_1name_1free(JNIEnv *env, jclass cls, jlong handle) {
++    (void)cls;
++
++    (void)env;
++    boltffi_async_function_4demo9load_name_free((RustFutureHandle)handle);
++
++    return;
++}
++
++JNIEXPORT jlong JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14demo10load_1point(JNIEnv *env, jclass cls) {
++    (void)cls;
++
++    (void)env;
++    RustFutureHandle __boltffi_result = boltffi_function_4demo10load_point();
++
++    return (jlong)__boltffi_result;
++}
++
++JNIEXPORT jbyte JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1function_14demo10load_1point_1poll(JNIEnv *env, jclass cls, jlong handle, jlong callback_data) {
+     (void)cls;
+@@ -10,5 +176,240 @@
+     (void)env;
+-    int32_t __boltffi_result = boltffi_function_4demo3add(left, right);
++    int8_t __boltffi_result = boltffi_async_function_4demo10load_point_poll((RustFutureHandle)handle, callback_data, boltffi_jni_continuation_callback);
+ 
++    return (jbyte)__boltffi_result;
++}
++
++JNIEXPORT jbyteArray JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1function_14demo10load_1point_1complete(JNIEnv *env, jclass cls, jlong handle) {
++    (void)cls;
++
++    FfiStatus __boltffi_status = (FfiStatus){0};
++
++    (void)env;
++    ___Point __boltffi_result = boltffi_async_function_4demo10load_point_complete((RustFutureHandle)handle, &__boltffi_status);
++
++    if (__boltffi_status.code != 0) {
++        boltffi_jni_throw_status(env, __boltffi_status);
++        return NULL;
++    }
++
++    return boltffi_jni_record_to_byte_array(env, &__boltffi_result, (uintptr_t)sizeof(__boltffi_result));
++}
++
++JNIEXPORT jbyteArray JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1function_14demo10load_1point_1panic_1message(JNIEnv *env, jclass cls, jlong handle) {
++    (void)cls;
++
++    (void)env;
++    FfiBuf_u8 __boltffi_result = boltffi_async_function_4demo10load_point_panic_message((RustFutureHandle)handle);
++
++    return boltffi_jni_buffer_to_byte_array(env, __boltffi_result);
++}
++
++JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1function_14demo10load_1point_1cancel(JNIEnv *env, jclass cls, jlong handle) {
++    (void)cls;
++
++    (void)env;
++    boltffi_async_function_4demo10load_point_cancel((RustFutureHandle)handle);
++
++    return;
++}
++
++JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1function_14demo10load_1point_1free(JNIEnv *env, jclass cls, jlong handle) {
++    (void)cls;
++
++    (void)env;
++    boltffi_async_function_4demo10load_point_free((RustFutureHandle)handle);
++
++    return;
++}
++
++JNIEXPORT jlong JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14demo7refresh(JNIEnv *env, jclass cls) {
++    (void)cls;
++
++    (void)env;
++    RustFutureHandle __boltffi_result = boltffi_function_4demo7refresh();
++
++    return (jlong)__boltffi_result;
++}
++
++JNIEXPORT jbyte JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1function_14demo7refresh_1poll(JNIEnv *env, jclass cls, jlong handle, jlong callback_data) {
++    (void)cls;
++
++    (void)env;
++    int8_t __boltffi_result = boltffi_async_function_4demo7refresh_poll((RustFutureHandle)handle, callback_data, boltffi_jni_continuation_callback);
++
++    return (jbyte)__boltffi_result;
++}
++
++JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1function_14demo7refresh_1complete(JNIEnv *env, jclass cls, jlong handle) {
++    (void)cls;
++
++    FfiStatus __boltffi_status = (FfiStatus){0};
++
++    (void)env;
++    boltffi_async_function_4demo7refresh_complete((RustFutureHandle)handle, &__boltffi_status);
++
++    if (__boltffi_status.code != 0) {
++        boltffi_jni_throw_status(env, __boltffi_status);
++        return;
++    }
++
++    return;
++}
++
++JNIEXPORT jbyteArray JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1function_14demo7refresh_1panic_1message(JNIEnv *env, jclass cls, jlong handle) {
++    (void)cls;
++
++    (void)env;
++    FfiBuf_u8 __boltffi_result = boltffi_async_function_4demo7refresh_panic_message((RustFutureHandle)handle);
++
++    return boltffi_jni_buffer_to_byte_array(env, __boltffi_result);
++}
++
++JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1function_14demo7refresh_1cancel(JNIEnv *env, jclass cls, jlong handle) {
++    (void)cls;
++
++    (void)env;
++    boltffi_async_function_4demo7refresh_cancel((RustFutureHandle)handle);
++
++    return;
++}
++
++JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1function_14demo7refresh_1free(JNIEnv *env, jclass cls, jlong handle) {
++    (void)cls;
++
++    (void)env;
++    boltffi_async_function_4demo7refresh_free((RustFutureHandle)handle);
++
++    return;
++}
++
++JNIEXPORT jlong JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14demo4save(JNIEnv *env, jclass cls) {
++    (void)cls;
++
++    (void)env;
++    RustFutureHandle __boltffi_result = boltffi_function_4demo4save();
++
++    return (jlong)__boltffi_result;
++}
++
++JNIEXPORT jbyte JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1function_14demo4save_1poll(JNIEnv *env, jclass cls, jlong handle, jlong callback_data) {
++    (void)cls;
++
++    (void)env;
++    int8_t __boltffi_result = boltffi_async_function_4demo4save_poll((RustFutureHandle)handle, callback_data, boltffi_jni_continuation_callback);
++
++    return (jbyte)__boltffi_result;
++}
++
++JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1function_14demo4save_1complete(JNIEnv *env, jclass cls, jlong handle) {
++    (void)cls;
++
++    FfiStatus __boltffi_status = (FfiStatus){0};
++
++    FfiFallible_void __boltffi_fallible = boltffi_async_function_4demo4save_complete((RustFutureHandle)handle, &__boltffi_status);
++
++    if (__boltffi_status.code != 0) {
++        boltffi_jni_throw_status(env, __boltffi_status);
++        return;
++    }
++
++    if (__boltffi_fallible.outcome != 0) {
++        boltffi_jni_throw_outcome(env, __boltffi_fallible.outcome, __boltffi_fallible.error);
++        return;
++    }
++
++    return;
++}
++
++JNIEXPORT jbyteArray JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1function_14demo4save_1panic_1message(JNIEnv *env, jclass cls, jlong handle) {
++    (void)cls;
++
++    (void)env;
++    FfiBuf_u8 __boltffi_result = boltffi_async_function_4demo4save_panic_message((RustFutureHandle)handle);
++
++    return boltffi_jni_buffer_to_byte_array(env, __boltffi_result);
++}
++
++JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1function_14demo4save_1cancel(JNIEnv *env, jclass cls, jlong handle) {
++    (void)cls;
++
++    (void)env;
++    boltffi_async_function_4demo4save_cancel((RustFutureHandle)handle);
++
++    return;
++}
++
++JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1function_14demo4save_1free(JNIEnv *env, jclass cls, jlong handle) {
++    (void)cls;
++
++    (void)env;
++    boltffi_async_function_4demo4save_free((RustFutureHandle)handle);
++
++    return;
++}
++
++JNIEXPORT jlong JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14demo12save_1checked(JNIEnv *env, jclass cls, jint value) {
++    (void)cls;
++
++    (void)env;
++    RustFutureHandle __boltffi_result = boltffi_function_4demo12save_checked(value);
++
++    return (jlong)__boltffi_result;
++}
++
++JNIEXPORT jbyte JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1function_14demo12save_1checked_1poll(JNIEnv *env, jclass cls, jlong handle, jlong callback_data) {
++    (void)cls;
++
++    (void)env;
++    int8_t __boltffi_result = boltffi_async_function_4demo12save_checked_poll((RustFutureHandle)handle, callback_data, boltffi_jni_continuation_callback);
++
++    return (jbyte)__boltffi_result;
++}
++
++JNIEXPORT jint JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1function_14demo12save_1checked_1complete(JNIEnv *env, jclass cls, jlong handle) {
++    (void)cls;
++
++    FfiStatus __boltffi_status = (FfiStatus){0};
++
++    FfiFallible_int32_t __boltffi_fallible = boltffi_async_function_4demo12save_checked_complete((RustFutureHandle)handle, &__boltffi_status);
++
++    if (__boltffi_status.code != 0) {
++        boltffi_jni_throw_status(env, __boltffi_status);
++        return 0;
++    }
++
++    if (__boltffi_fallible.outcome != 0) {
++        boltffi_jni_throw_outcome(env, __boltffi_fallible.outcome, __boltffi_fallible.error);
++        return 0;
++    }
++    int32_t __boltffi_result = __boltffi_fallible.success;
++
+     return (jint)__boltffi_result;
+ }
++
++JNIEXPORT jbyteArray JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1function_14demo12save_1checked_1panic_1message(JNIEnv *env, jclass cls, jlong handle) {
++    (void)cls;
++
++    (void)env;
++    FfiBuf_u8 __boltffi_result = boltffi_async_function_4demo12save_checked_panic_message((RustFutureHandle)handle);
++
++    return boltffi_jni_buffer_to_byte_array(env, __boltffi_result);
++}
++
++JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1function_14demo12save_1checked_1cancel(JNIEnv *env, jclass cls, jlong handle) {
++    (void)cls;
++
++    (void)env;
++    boltffi_async_function_4demo12save_checked_cancel((RustFutureHandle)handle);
++
++    return;
++}
++
++JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1async_1function_14demo12save_1checked_1free(JNIEnv *env, jclass cls, jlong handle) {
++    (void)cls;
++
++    (void)env;
++    boltffi_async_function_4demo12save_checked_free((RustFutureHandle)handle);
++
++    return;
++}

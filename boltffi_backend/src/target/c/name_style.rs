@@ -44,12 +44,6 @@ impl Name {
         let spelling = match key {
             boltffi_binding::FieldKey::Named(name) => Self::new(name).member(),
             boltffi_binding::FieldKey::Position(position) => format!("field_{position}"),
-            _ => {
-                return Err(crate::core::Error::UnsupportedTarget {
-                    target: "c",
-                    shape: "field key",
-                });
-            }
         };
         crate::bridge::c::Identifier::escape(spelling)
     }

@@ -1,0 +1,102 @@
+---
+source: boltffi_backend/tests/kotlin.rs
+expression: snapshot
+---
+@@ -6,7 +6,94 @@
+ private object Native {
+-    @JvmStatic external fun boltffi_function_4demo3add(left: Int, right: Int): Int
++    @JvmStatic external fun boltffi_function_4demo9echo_mode(mode: Byte): Byte
++    @JvmStatic external fun boltffi_function_4demo10echo_point(point: java.nio.ByteBuffer): ByteArray?
+ }
+ 
+-fun add(left: Int, right: Int): Int {
+-    return Native.boltffi_function_4demo3add(left, right)
++
++/**
++ * A two-dimensional point.
++ */
++data class Point(
++    /**
++     * The horizontal coordinate.
++     */
++    val x: Int,
++    /**
++     * The vertical coordinate.
++     */
++    val y: Int
++) {
++    internal fun toByteArray(): ByteArray {
++        val buffer = java.nio.ByteBuffer
++            .allocate(STRUCT_SIZE)
++            .order(java.nio.ByteOrder.nativeOrder())
++        writeTo(buffer, 0)
++        return buffer.array()
++    }
++
++    internal fun toDirectBuffer(): java.nio.ByteBuffer {
++        val buffer = java.nio.ByteBuffer
++            .allocateDirect(STRUCT_SIZE)
++            .order(java.nio.ByteOrder.nativeOrder())
++        writeTo(buffer, 0)
++        return buffer
++    }
++
++    internal fun writeTo(buffer: java.nio.ByteBuffer, offset: Int) {
++        buffer.putInt(offset, x)
++        buffer.putInt(offset + 4, y)
++    }
++
++    companion object {
++        internal const val STRUCT_SIZE: Int = 8
++
++        internal fun fromByteArray(bytes: ByteArray): Point {
++            require(bytes.size == STRUCT_SIZE)
++            val buffer = java.nio.ByteBuffer
++                .wrap(bytes)
++                .order(java.nio.ByteOrder.nativeOrder())
++            return fromBuffer(buffer, 0)
++        }
++
++        internal fun fromBuffer(buffer: java.nio.ByteBuffer, offset: Int): Point {
++            return Point(
++                buffer.getInt(offset),
++                buffer.getInt(offset + 4)
++            )
++        }
++    }
++}
++
++
++/**
++ * How fast the operation should run.
++ */
++enum class Mode(val value: Byte) {
++    /**
++     * Prioritize speed.
++     */
++    FAST(1.toByte()),
++    /**
++     * Prioritize patience.
++     */
++    SLOW(2.toByte());
++
++    companion object {
++        fun fromValue(value: Byte): Mode =
++            entries.first { it.value == value }
++    }
++}
++
++/**
++ * Returns the mode unchanged.
++ */
++fun echoMode(mode: Mode): Mode {
++    return Mode.fromValue(Native.boltffi_function_4demo9echo_mode(mode.value.toByte()))
++}
++
++/**
++ * Returns the point unchanged.
++ */
++fun echoPoint(point: Point): Point {
++    val __boltffi_result = Native.boltffi_function_4demo10echo_point(point.toDirectBuffer()) ?: throw IllegalStateException("null buffer returned")
++    return Point.fromByteArray(__boltffi_result)
+ }

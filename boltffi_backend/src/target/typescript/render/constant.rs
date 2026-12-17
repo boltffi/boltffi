@@ -85,7 +85,6 @@ impl Constant {
                     }),
                 })
             }
-            _ => Err(Self::unsupported("constant value")),
         }
     }
 

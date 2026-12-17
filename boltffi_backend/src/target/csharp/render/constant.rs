@@ -58,7 +58,6 @@ impl Constant {
             .map(|function| function.with_documentation(declaration.meta().doc()))
             .map(Box::new)
             .map(Self::Accessor),
-            _ => super::super::unsupported("unknown constant value"),
         }
     }
 
@@ -119,6 +118,5 @@ fn is_compile_time_constant(declaration: &ConstantValueDecl<Native>, context: &C
             TypeRef::Enum(id) if matches!(context.enumeration(*id), Some(EnumDecl::CStyle(_)))
         ),
         DefaultValue::Null => false,
-        _ => false,
     }
 }

@@ -158,12 +158,6 @@ impl Class {
             .flat_map(function::Function::owned_buffers)
     }
 
-    pub fn wire_primitives(&self) -> impl Iterator<Item = primitive::Runtime> + '_ {
-        self.callables
-            .iter()
-            .flat_map(function::Function::wire_primitives)
-    }
-
     pub fn direct_vector_elements(&self) -> impl Iterator<Item = direct_vector::Element> + '_ {
         self.callables
             .iter()

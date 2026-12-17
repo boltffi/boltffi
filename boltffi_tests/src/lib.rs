@@ -25,8 +25,6 @@ mod customs;
 mod enums;
 mod options;
 mod primitives;
-#[cfg(boltffi_pending_closure_return)]
-mod quarantine;
 mod records_direct;
 mod records_encoded;
 mod results;
@@ -45,8 +43,6 @@ pub use customs::*;
 pub use enums::*;
 pub use options::*;
 pub use primitives::*;
-#[cfg(boltffi_pending_closure_return)]
-pub use quarantine::*;
 pub use records_direct::*;
 pub use records_encoded::*;
 pub use results::*;

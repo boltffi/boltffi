@@ -1,0 +1,17 @@
+error[E0308]: mismatched types
+ --> tests/diagnostics/builtin_names/alias_named_option.rs:5:1
+  |
+5 | #[boltffi::export]
+  | ^^^^^^^^^^^^^^^^^^
+  | |
+  | expected `Vec<i32>`, found `Option<i32>`
+  | arguments to this function are incorrect
+  |
+  = note: expected struct `Vec<i32>`
+               found enum `std::option::Option<i32>`
+note: function defined here
+ --> tests/diagnostics/builtin_names/alias_named_option.rs:6:8
+  |
+6 | pub fn count(values: Option<i32>) -> u32 {
+  |        ^^^^^ -------------------
+  = note: this error originates in the attribute macro `boltffi::export` (in Nightly builds, run with -Z macro-backtrace for more info)

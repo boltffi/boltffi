@@ -1,0 +1,84 @@
+---
+source: boltffi_backend/tests/swift.rs
+expression: snapshot
+---
+@@ -16,10 +16,23 @@
+ 
+-public protocol Listener: AnyObject {
+-    func onValue(value: UInt32) -> UInt32
++public enum Status: UInt8, Hashable, Sendable, CaseIterable {
++    case ready = 1
++    case busy = 2
++
++    @usableFromInline init(fromC c: UInt8) {
++        self = Status(rawValue: c)!
++    }
++
++    @usableFromInline var cValue: UInt8 {
++        rawValue
++    }
++}
++
++public protocol StatusMapper: AnyObject {
++    func mapStatus(status: Status) -> Status
+ }
+ 
+-private final class ListenerWrapper {
+-    let impl: Listener
++private final class StatusMapperWrapper {
++    let impl: StatusMapper
+ 
+-    init(_ impl: Listener) {
++    init(_ impl: StatusMapper) {
+         self.impl = impl
+@@ -28,7 +41,7 @@
+ 
+-private var boltffiListenerVtable: ___ListenerVTable = {
+-    ___ListenerVTable(
++private var boltffiStatusMapperVtable: ___StatusMapperVTable = {
++    ___StatusMapperVTable(
+         free: { handle in
+             guard handle != 0 else { return }
+-            Unmanaged<ListenerWrapper>.fromOpaque(UnsafeRawPointer(bitPattern: UInt(handle))!).release()
++            Unmanaged<StatusMapperWrapper>.fromOpaque(UnsafeRawPointer(bitPattern: UInt(handle))!).release()
+         },
+@@ -36,3 +49,3 @@
+             guard handle != 0 else { return 0 }
+-            let wrapper = Unmanaged<ListenerWrapper>.fromOpaque(UnsafeRawPointer(bitPattern: UInt(handle))!)
++            let wrapper = Unmanaged<StatusMapperWrapper>.fromOpaque(UnsafeRawPointer(bitPattern: UInt(handle))!)
+             _ = wrapper.retain()
+@@ -40,6 +53,6 @@
+         },
+-        on_value: { handle, value in
++        map_status: { handle, status in
+             guard handle != 0 else { fatalError("invalid callback handle") }
+-            let wrapper = Unmanaged<ListenerWrapper>.fromOpaque(UnsafeRawPointer(bitPattern: UInt(handle))!).takeUnretainedValue()
+-            return wrapper.impl.onValue(value: value)
++            let wrapper = Unmanaged<StatusMapperWrapper>.fromOpaque(UnsafeRawPointer(bitPattern: UInt(handle))!).takeUnretainedValue()
++            return wrapper.impl.mapStatus(status: Status(fromC: status)).cValue
+         }
+@@ -48,12 +61,12 @@
+ 
+-private enum ListenerBridge {
++private enum StatusMapperBridge {
+     private static let register: Void = {
+-        boltffi_register_callback_4demo8Listener(&boltffiListenerVtable)
++        boltffi_register_callback_4demo12StatusMapper(&boltffiStatusMapperVtable)
+     }()
+ 
+-    static func create(_ impl: Listener) -> BoltFFICallbackHandle {
++    static func create(_ impl: StatusMapper) -> BoltFFICallbackHandle {
+         _ = register
+-        let wrapper = ListenerWrapper(impl)
++        let wrapper = StatusMapperWrapper(impl)
+         let handle = UInt64(UInt(bitPattern: Unmanaged.passRetained(wrapper).toOpaque()))
+-        return boltffi_create_callback_4demo8Listener(handle)
++        return boltffi_create_callback_4demo12StatusMapper(handle)
+     }
+@@ -61,4 +74,4 @@
+ 
+-public func install(listener: Listener) {
+-    boltffi_function_4demo7install(ListenerBridge.create(listener))
++public func mapStatus(mapper: StatusMapper, status: Status) -> Status {
++    return Status(fromC: boltffi_function_4demo10map_status(StatusMapperBridge.create(mapper), status.cValue))
+ }

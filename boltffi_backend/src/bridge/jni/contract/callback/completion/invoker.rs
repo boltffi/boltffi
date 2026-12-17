@@ -1,19 +1,8 @@
-//! Shared native invokers for async callback completion.
-//!
-//! Many async callback methods can complete with the same payload shape. The JNI
-//! bridge does not need a separate native completion helper for every method
-//! when the ABI is identical. It needs one stable success symbol and one stable
-//! failure symbol per payload contract.
-//!
-//! This module builds and deduplicates those invokers from callback
-//! registrations. Callback methods refer to the invoker they need; the source
-//! template emits each invoker once.
-
 use std::collections::{BTreeMap, btree_map::Entry};
 
 use crate::{
     bridge::{
-        c::Identifier,
+        c::{Identifier, TypeFragment},
         jni::{CallbackCompletionPayload, CallbackRegistration, JniSymbolName, JvmClassPath},
     },
     core::Result,
@@ -27,9 +16,8 @@ pub struct CallbackCompletionInvoker {
     success: JniSymbolName,
     failure_method: Identifier,
     failure: JniSymbolName,
-    error_method: Option<Identifier>,
-    error: Option<JniSymbolName>,
     payload: Option<CallbackCompletionPayload>,
+    fallible: Option<TypeFragment>,
 }
 
 impl CallbackCompletionInvoker {
@@ -43,12 +31,21 @@ impl CallbackCompletionInvoker {
             .flat_map(CallbackRegistration::methods)
             .flat_map(|method| method.completions().into_iter())
             .try_fold(BTreeMap::new(), |mut invokers, completion| {
-                let key = completion
+                let value = completion
                     .payload()
-                    .map_or_else(|| "Void".to_owned(), |payload| payload.suffix().to_owned());
+                    .map_or("Void", CallbackCompletionPayload::suffix);
+                let key = match completion.fallible() {
+                    Some(_) => format!("Fallible_{value}"),
+                    None => value.to_owned(),
+                };
                 match invokers.entry(key.clone()) {
                     Entry::Vacant(entry) => {
-                        entry.insert(Self::new(class, &key, completion.payload().cloned())?);
+                        entry.insert(Self::new(
+                            class,
+                            &key,
+                            completion.payload().cloned(),
+                            completion.fallible().cloned(),
+                        )?);
                     }
                     Entry::Occupied(_) => {}
                 }
@@ -78,45 +75,33 @@ impl CallbackCompletionInvoker {
         &self.failure_method
     }
 
-    /// Returns the native method symbol that completes with a user error payload.
-    pub fn error(&self) -> Option<&JniSymbolName> {
-        self.error.as_ref()
-    }
-
-    /// Returns the JVM error native method name.
-    pub fn error_method(&self) -> Option<&Identifier> {
-        self.error_method.as_ref()
-    }
-
     /// Returns the successful completion payload shape.
     pub fn payload(&self) -> Option<&CallbackCompletionPayload> {
         self.payload.as_ref()
+    }
+
+    /// Returns the C `FfiFallible_T` payload when the completed method returns a `Result`.
+    pub fn fallible(&self) -> Option<&TypeFragment> {
+        self.fallible.as_ref()
     }
 
     fn new(
         class: &JvmClassPath,
         suffix: &str,
         payload: Option<CallbackCompletionPayload>,
+        fallible: Option<TypeFragment>,
     ) -> Result<Self> {
         let success_method =
             Identifier::parse(format!("boltffi_async_callback_complete_{suffix}"))?;
         let failure_method =
             Identifier::parse(format!("boltffi_async_callback_complete_{suffix}_failure"))?;
-        let error_method = payload
-            .as_ref()
-            .map(|_| Identifier::parse(format!("boltffi_async_callback_complete_{suffix}_error")))
-            .transpose()?;
         Ok(Self {
             success: JniSymbolName::native_method(class, success_method.as_str())?,
             failure: JniSymbolName::native_method(class, failure_method.as_str())?,
-            error: error_method
-                .as_ref()
-                .map(|method| JniSymbolName::native_method(class, method.as_str()))
-                .transpose()?,
             success_method,
             failure_method,
-            error_method,
             payload,
+            fallible,
         })
     }
 }

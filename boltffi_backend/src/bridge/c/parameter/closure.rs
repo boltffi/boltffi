@@ -1,110 +1,71 @@
-use crate::core::{Error, Result};
+use boltffi_binding::ClosureSignature;
 
-use boltffi_binding::{ClosureSignature, HandlePresence};
+use crate::core::Result;
 
-use super::super::{C_BRIDGE_CONTRACT, Identifier, ReturnChannel};
-use super::{Parameter, ParameterGroup, ParameterIndex};
+use super::super::{Identifier, Type};
+use super::{Parameter, Slot, slots};
 
-/// C ABI parameters that carry one closure argument.
+/// The C shape of one closure signature: the `FfiClosure` carrier and the invoke function inside it.
 #[derive(Clone, Debug, Eq, PartialEq)]
-#[non_exhaustive]
-pub struct ClosureParameter {
-    name: Identifier,
+pub struct ClosureCall {
     signature: ClosureSignature,
-    presence: HandlePresence,
-    call: ParameterIndex,
-    context: ParameterIndex,
-    release: ParameterIndex,
+    carrier: Type,
+    call_type: Type,
     parameters: Vec<Parameter>,
-    return_channel: ReturnChannel,
-    parameter_groups: Vec<ParameterGroup>,
+    returns: Type,
 }
 
-impl ClosureParameter {
-    pub(crate) fn presence(&self) -> HandlePresence {
-        self.presence
+impl ClosureCall {
+    pub(crate) fn new(
+        signature: &ClosureSignature,
+        parameters: Vec<Parameter>,
+        returns: Type,
+    ) -> Result<Self> {
+        let call_type = Type::FunctionPointer {
+            returns: Box::new(returns.clone()),
+            params: std::iter::once(Type::MutPointer(Box::new(Type::Void)))
+                .chain(slots(&parameters).iter().map(|slot| slot.ty().clone()))
+                .collect(),
+        };
+        Ok(Self {
+            signature: signature.clone(),
+            carrier: Type::Closure {
+                name: Identifier::escape(signature.as_str())?,
+                call: Box::new(call_type.clone()),
+            },
+            call_type,
+            parameters,
+            returns,
+        })
     }
 
-    pub(crate) fn return_channel(&self) -> ReturnChannel {
-        self.return_channel
-    }
-
-    /// Returns the source parameter name.
-    pub fn name(&self) -> &str {
-        self.name.as_str()
-    }
-
-    /// Returns the closure invocation signature.
+    /// The name shared by every closure with the same parameter and return types.
     pub fn signature(&self) -> &ClosureSignature {
         &self.signature
     }
 
-    /// Returns the call function pointer parameter position.
-    pub const fn call(&self) -> ParameterIndex {
-        self.call
+    /// The `FfiClosure_<signature>` type the closure travels as.
+    pub fn carrier(&self) -> &Type {
+        &self.carrier
     }
 
-    /// Returns the callback context parameter position.
-    pub const fn context(&self) -> ParameterIndex {
-        self.context
+    /// The invoke function's pointer type, context first.
+    pub fn call_type(&self) -> &Type {
+        &self.call_type
     }
 
-    /// Returns the callback release function parameter position.
-    pub const fn release(&self) -> ParameterIndex {
-        self.release
+    /// The C type the invoke function returns.
+    pub fn returns(&self) -> &Type {
+        &self.returns
     }
 
-    /// Returns the C ABI parameter at the given closure-call position.
-    pub fn parameter(&self, index: ParameterIndex) -> &Parameter {
-        &self.parameters[index.position()]
+    /// The invoke function's logical parameters, without the leading context pointer.
+    pub fn parameters(&self) -> &[Parameter] {
+        &self.parameters
     }
 
-    /// Returns source-level closure-call parameter groups in declaration order.
-    pub fn parameter_groups(&self) -> &[ParameterGroup] {
-        &self.parameter_groups
-    }
-
-    pub(in crate::bridge::c::parameter) fn from_params(
-        params: &[Parameter],
-        call: usize,
-        name: &Identifier,
-        signature: &ClosureSignature,
-        presence: HandlePresence,
-        parameters: &[Parameter],
-        return_channel: ReturnChannel,
-    ) -> Result<Self> {
-        let context = call + 1;
-        let release = call + 2;
-        let context_role = params.get(context).map(|parameter| &parameter.role).ok_or(
-            Error::BrokenBridgeContract {
-                bridge: C_BRIDGE_CONTRACT,
-                invariant: "closure parameter group is missing context parameter",
-            },
-        )?;
-        let release_role = params.get(release).map(|parameter| &parameter.role).ok_or(
-            Error::BrokenBridgeContract {
-                bridge: C_BRIDGE_CONTRACT,
-                invariant: "closure parameter group is missing release parameter",
-            },
-        )?;
-
-        if !context_role.is_closure_context(name) || !release_role.is_closure_release(name) {
-            return Err(Error::BrokenBridgeContract {
-                bridge: C_BRIDGE_CONTRACT,
-                invariant: "closure parameter group has mismatched context or release parameter",
-            });
-        }
-
-        Ok(Self {
-            name: name.clone(),
-            signature: signature.clone(),
-            presence,
-            call: ParameterIndex::new(call),
-            context: ParameterIndex::new(context),
-            release: ParameterIndex::new(release),
-            parameters: parameters.to_vec(),
-            return_channel,
-            parameter_groups: ParameterGroup::from_params(parameters)?,
-        })
+    /// The invoke function's C arguments, without the leading context pointer.
+    pub fn slots(&self) -> Vec<Slot> {
+        slots(&self.parameters)
     }
 }

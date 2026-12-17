@@ -1,0 +1,36 @@
+---
+source: boltffi_backend/tests/swift.rs
+expression: snapshot
+---
+@@ -16,4 +16,29 @@
+ 
+-public func add(left: Int32, right: Int32) -> Int32 {
+-    return boltffi_function_4demo3add(left, right)
++public enum Mode: UInt8, Hashable, Sendable, CaseIterable {
++    case fast = 1
++    case slow = 2
++
++    @usableFromInline init(fromC c: UInt8) {
++        self = Mode(rawValue: c)!
++    }
++
++    @usableFromInline var cValue: UInt8 {
++        rawValue
++    }
++}
++
++public let defaultMode: Mode = Mode.fast
++
++public let enabled: Bool = true
++
++public let greeting: String = "hello"
++
++public let half: Double = 0.5
++
++public let limit: UInt32 = 1024
++
++public var magic: Data {
++    let boltffiResult = boltffi_const_4demo5MAGIC()
++    defer { boltffi_free_buf(boltffiResult) }
++    return boltffiDecodeOwnedBuf(boltffiResult.ptr, Int(boltffiResult.len)) { boltffiReader in boltffiReader.readBytes() }
+ }

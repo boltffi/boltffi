@@ -1,14 +1,17 @@
 use crate::wire::encode::{WireEncode, WireEncodingKind};
-use crate::wire::temporal::{DurationWireValue, EpochTimestampWireValue};
+#[cfg(feature = "duration")]
+use crate::wire::temporal::DurationWireValue;
+#[cfg(feature = "system-time")]
+use crate::wire::temporal::EpochTimestampWireValue;
 
-#[cfg(feature = "chrono")]
-use chrono::{DateTime, Utc};
-
+#[cfg(feature = "duration")]
+use std::time::Duration;
+#[cfg(feature = "system-time")]
+use std::time::SystemTime;
 use std::{
     collections::{BTreeMap, HashMap},
     hash::Hash,
     mem::{ManuallyDrop, MaybeUninit},
-    time::{Duration, SystemTime},
 };
 
 #[cfg(feature = "uuid")]
@@ -27,26 +30,13 @@ pub enum InvalidWireValue {
     InternedStringTag,
     TemporalNanoseconds,
     Url,
-    DateTimeUtc,
     CustomConversion,
     DuplicateMapKey,
 }
 
 impl std::fmt::Display for InvalidWireValue {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Bool => write!(formatter, "Bool"),
-            Self::OptionTag => write!(formatter, "OptionTag"),
-            Self::ResultTag => write!(formatter, "ResultTag"),
-            Self::EnumTag => write!(formatter, "EnumTag"),
-            Self::InternedStringId => write!(formatter, "InternedStringId"),
-            Self::InternedStringTag => write!(formatter, "InternedStringTag"),
-            Self::TemporalNanoseconds => write!(formatter, "TemporalNanoseconds"),
-            Self::Url => write!(formatter, "Url"),
-            Self::DateTimeUtc => write!(formatter, "DateTimeUtc"),
-            Self::CustomConversion => write!(formatter, "CustomConversion"),
-            Self::DuplicateMapKey => write!(formatter, "DuplicateMapKey"),
-        }
+        std::fmt::Debug::fmt(self, formatter)
     }
 }
 
@@ -58,16 +48,21 @@ pub enum DecodeError {
 
 impl std::fmt::Display for DecodeError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::BufferTooSmall => write!(formatter, "BufferTooSmall"),
-            Self::InvalidValue(invalid_value) => write!(formatter, "InvalidValue({invalid_value})"),
-        }
+        std::fmt::Debug::fmt(self, formatter)
     }
 }
 
 pub type DecodeResult<T> = Result<(T, usize), DecodeError>;
 
-pub trait WireDecode: Sized {
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not declared for BoltFFI",
+    label = "not declared",
+    note = "add `#[data]` or `#[error]` to a record or enum, or declare a foreign type with \
+            `custom_type!`",
+    note = "a class or callback trait object crosses only on its own, not in a field or inside a \
+            `Vec`, tuple, or map"
+)]
+pub trait WireDecode<Home = ()>: Sized {
     fn decode_from(buf: &[u8]) -> DecodeResult<Self>;
 }
 
@@ -79,9 +74,10 @@ pub trait WireDecode: Sized {
 /// buffer lives. Trailing bytes are ignored, as they are by [`decode`].
 ///
 /// [`decode`]: crate::wire::decode
+#[inline]
 pub fn decode_bytes(buf: &[u8]) -> Result<&[u8], DecodeError> {
     let mut reader = WireReader::new(buf);
-    let count = reader.read_value::<u32>()? as usize;
+    let count = reader.read_value::<u32, _>()? as usize;
     reader.read_exact(count)
 }
 
@@ -125,7 +121,7 @@ impl<'buffer> WireReader<'buffer> {
     }
 
     #[inline]
-    fn read_value<T: WireDecode>(&mut self) -> Result<T, DecodeError> {
+    fn read_value<T: WireDecode<Home>, Home>(&mut self) -> Result<T, DecodeError> {
         let (value, used) = T::decode_from(
             self.buffer
                 .get(self.offset..)
@@ -137,73 +133,22 @@ impl<'buffer> WireReader<'buffer> {
 
     #[inline]
     fn read_length_prefixed_bytes(&mut self) -> Result<&'buffer [u8], DecodeError> {
-        let byte_count = self.read_value::<u32>()? as usize;
+        let byte_count = self.read_value::<u32, _>()? as usize;
         self.read_exact(byte_count)
+    }
+
+    #[inline]
+    fn read_flag(&mut self, invalid: InvalidWireValue) -> Result<bool, DecodeError> {
+        match self.read_byte()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(DecodeError::InvalidValue(invalid)),
+        }
     }
 
     #[inline]
     fn finish<T>(self, value: T) -> DecodeResult<T> {
         Ok((value, self.offset))
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BoolWireValue {
-    False,
-    True,
-}
-
-impl TryFrom<u8> for BoolWireValue {
-    type Error = DecodeError;
-
-    fn try_from(tag: u8) -> Result<Self, Self::Error> {
-        match tag {
-            0 => Ok(Self::False),
-            1 => Ok(Self::True),
-            _ => Err(DecodeError::InvalidValue(InvalidWireValue::Bool)),
-        }
-    }
-}
-
-impl BoolWireValue {
-    fn into_bool(self) -> bool {
-        matches!(self, Self::True)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OptionWireTag {
-    None,
-    Some,
-}
-
-impl TryFrom<u8> for OptionWireTag {
-    type Error = DecodeError;
-
-    fn try_from(tag: u8) -> Result<Self, Self::Error> {
-        match tag {
-            0 => Ok(Self::None),
-            1 => Ok(Self::Some),
-            _ => Err(DecodeError::InvalidValue(InvalidWireValue::OptionTag)),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ResultWireTag {
-    Ok,
-    Err,
-}
-
-impl TryFrom<u8> for ResultWireTag {
-    type Error = DecodeError;
-
-    fn try_from(tag: u8) -> Result<Self, Self::Error> {
-        match tag {
-            0 => Ok(Self::Ok),
-            1 => Ok(Self::Err),
-            _ => Err(DecodeError::InvalidValue(InvalidWireValue::ResultTag)),
-        }
     }
 }
 
@@ -228,7 +173,7 @@ impl WireDecode for bool {
     #[inline]
     fn decode_from(buf: &[u8]) -> DecodeResult<Self> {
         let mut reader = WireReader::new(buf);
-        let value = BoolWireValue::try_from(reader.read_byte()?)?.into_bool();
+        let value = reader.read_flag(InvalidWireValue::Bool)?;
         reader.finish(value)
     }
 }
@@ -261,13 +206,14 @@ impl WireDecode for String {
     }
 }
 
+#[cfg(feature = "duration")]
 impl WireDecode for Duration {
     #[inline]
     fn decode_from(buf: &[u8]) -> DecodeResult<Self> {
         let mut reader = WireReader::new(buf);
         let wire_value = DurationWireValue {
-            seconds: reader.read_value::<u64>()?,
-            nanos: reader.read_value::<u32>()?,
+            seconds: reader.read_value::<u64, _>()?,
+            nanos: reader.read_value::<u32, _>()?,
         };
         let duration = wire_value.into_duration().ok_or(DecodeError::InvalidValue(
             InvalidWireValue::TemporalNanoseconds,
@@ -276,13 +222,14 @@ impl WireDecode for Duration {
     }
 }
 
+#[cfg(feature = "system-time")]
 impl WireDecode for SystemTime {
     #[inline]
     fn decode_from(buf: &[u8]) -> DecodeResult<Self> {
         let mut reader = WireReader::new(buf);
         let wire_value = EpochTimestampWireValue {
-            seconds: reader.read_value::<i64>()?,
-            nanos: reader.read_value::<u32>()?,
+            seconds: reader.read_value::<i64, _>()?,
+            nanos: reader.read_value::<u32, _>()?,
         };
         let system_time = wire_value
             .into_system_time()
@@ -298,8 +245,8 @@ impl WireDecode for Uuid {
     #[inline]
     fn decode_from(buf: &[u8]) -> DecodeResult<Self> {
         let mut reader = WireReader::new(buf);
-        let hi = reader.read_value::<u64>()?;
-        let lo = reader.read_value::<u64>()?;
+        let hi = reader.read_value::<u64, _>()?;
+        let lo = reader.read_value::<u64, _>()?;
         let mut bytes = [0u8; 16];
         bytes[..8].copy_from_slice(&hi.to_be_bytes());
         bytes[8..].copy_from_slice(&lo.to_be_bytes());
@@ -312,26 +259,10 @@ impl WireDecode for Url {
     #[inline]
     fn decode_from(buf: &[u8]) -> DecodeResult<Self> {
         let mut reader = WireReader::new(buf);
-        let string = reader.read_value::<String>()?;
+        let string = reader.read_value::<String, _>()?;
         let url =
             Url::parse(&string).map_err(|_| DecodeError::InvalidValue(InvalidWireValue::Url))?;
         reader.finish(url)
-    }
-}
-
-#[cfg(feature = "chrono")]
-impl WireDecode for DateTime<Utc> {
-    #[inline]
-    fn decode_from(buf: &[u8]) -> DecodeResult<Self> {
-        let mut reader = WireReader::new(buf);
-        let wire_value = EpochTimestampWireValue {
-            seconds: reader.read_value::<i64>()?,
-            nanos: reader.read_value::<u32>()?,
-        };
-        let date_time = wire_value
-            .into_date_time_utc()
-            .ok_or(DecodeError::InvalidValue(InvalidWireValue::DateTimeUtc))?;
-        reader.finish(date_time)
     }
 }
 
@@ -342,46 +273,46 @@ impl WireDecode for () {
     }
 }
 
-impl<T: WireDecode> WireDecode for Option<T> {
+impl<Home, T: WireDecode<Home>> WireDecode<Home> for Option<T> {
     fn decode_from(buf: &[u8]) -> DecodeResult<Self> {
         let mut reader = WireReader::new(buf);
-        match OptionWireTag::try_from(reader.read_byte()?)? {
-            OptionWireTag::None => reader.finish(None),
-            OptionWireTag::Some => {
-                let value = reader.read_value::<T>()?;
-                reader.finish(Some(value))
-            }
+        if reader.read_flag(InvalidWireValue::OptionTag)? {
+            let value = reader.read_value::<T, _>()?;
+            reader.finish(Some(value))
+        } else {
+            reader.finish(None)
         }
     }
 }
 
-impl<T: WireDecode, E: WireDecode> WireDecode for Result<T, E> {
+impl<OkHome, ErrHome, T, E> WireDecode<(OkHome, ErrHome)> for Result<T, E>
+where
+    T: WireDecode<OkHome>,
+    E: WireDecode<ErrHome>,
+{
     fn decode_from(buf: &[u8]) -> DecodeResult<Self> {
         let mut reader = WireReader::new(buf);
-        match ResultWireTag::try_from(reader.read_byte()?)? {
-            ResultWireTag::Ok => {
-                let value = reader.read_value::<T>()?;
-                reader.finish(Ok(value))
-            }
-            ResultWireTag::Err => {
-                let value = reader.read_value::<E>()?;
-                reader.finish(Err(value))
-            }
+        if reader.read_flag(InvalidWireValue::ResultTag)? {
+            let value = reader.read_value::<E, _>()?;
+            reader.finish(Err(value))
+        } else {
+            let value = reader.read_value::<T, _>()?;
+            reader.finish(Ok(value))
         }
     }
 }
 
-impl<T: WireDecode> WireDecode for Box<T> {
+impl<Home, T: WireDecode<Home>> WireDecode<Home> for Box<T> {
     fn decode_from(buf: &[u8]) -> DecodeResult<Self> {
-        let (value, consumed) = T::decode_from(buf)?;
+        let (value, consumed) = <T as WireDecode<Home>>::decode_from(buf)?;
         Ok((Box::new(value), consumed))
     }
 }
 
-impl<T: WireDecode + WireEncode> WireDecode for Vec<T> {
+impl<Home, T: WireDecode<Home> + WireEncode<Home>> WireDecode<Home> for Vec<T> {
     fn decode_from(buf: &[u8]) -> DecodeResult<Self> {
         let mut reader = WireReader::new(buf);
-        let count = reader.read_value::<u32>()? as usize;
+        let count = reader.read_value::<u32, _>()? as usize;
 
         if count == 0 {
             return reader.finish(Vec::new());
@@ -410,7 +341,7 @@ impl<T: WireDecode + WireEncode> WireDecode for Vec<T> {
         }
 
         let values = (0..count).try_fold(Vec::with_capacity(count), |mut values, _| {
-            values.push(reader.read_value::<T>()?);
+            values.push(reader.read_value::<T, _>()?);
             Ok(values)
         })?;
 
@@ -418,53 +349,40 @@ impl<T: WireDecode + WireEncode> WireDecode for Vec<T> {
     }
 }
 
-impl<K, V> WireDecode for HashMap<K, V>
-where
-    K: Eq + Hash + WireDecode,
-    V: WireDecode,
-{
-    fn decode_from(buf: &[u8]) -> DecodeResult<Self> {
-        let mut reader = WireReader::new(buf);
-        let count = reader.read_value::<u32>()? as usize;
-        let values = (0..count).try_fold(HashMap::with_capacity(count), |mut values, _| {
-            let key = reader.read_value::<K>()?;
-            let value = reader.read_value::<V>()?;
-            if values.insert(key, value).is_some() {
-                return Err(DecodeError::InvalidValue(InvalidWireValue::DuplicateMapKey));
+macro_rules! impl_wire_decode_map {
+    ($map:ident, [$($bounds:tt)+], $new:expr) => {
+        impl<KeyHome, ValueHome, K, V> WireDecode<(KeyHome, ValueHome)> for $map<K, V>
+        where
+            K: $($bounds)+ + WireDecode<KeyHome>,
+            V: WireDecode<ValueHome>,
+        {
+            fn decode_from(buf: &[u8]) -> DecodeResult<Self> {
+                let mut reader = WireReader::new(buf);
+                let count = reader.read_value::<u32, _>()? as usize;
+                let values = (0..count).try_fold($new(count), |mut values, _| {
+                    let key = reader.read_value::<K, _>()?;
+                    let value = reader.read_value::<V, _>()?;
+                    if values.insert(key, value).is_some() {
+                        return Err(DecodeError::InvalidValue(InvalidWireValue::DuplicateMapKey));
+                    }
+                    Ok::<_, DecodeError>(values)
+                })?;
+                reader.finish(values)
             }
-            Ok::<_, DecodeError>(values)
-        })?;
-        reader.finish(values)
-    }
+        }
+    };
 }
 
-impl<K, V> WireDecode for BTreeMap<K, V>
-where
-    K: Ord + WireDecode,
-    V: WireDecode,
-{
-    fn decode_from(buf: &[u8]) -> DecodeResult<Self> {
-        let mut reader = WireReader::new(buf);
-        let count = reader.read_value::<u32>()? as usize;
-        let values = (0..count).try_fold(BTreeMap::new(), |mut values, _| {
-            let key = reader.read_value::<K>()?;
-            let value = reader.read_value::<V>()?;
-            if values.insert(key, value).is_some() {
-                return Err(DecodeError::InvalidValue(InvalidWireValue::DuplicateMapKey));
-            }
-            Ok::<_, DecodeError>(values)
-        })?;
-        reader.finish(values)
-    }
-}
+impl_wire_decode_map!(HashMap, [Eq + Hash], HashMap::with_capacity);
+impl_wire_decode_map!(BTreeMap, [Ord], |_| BTreeMap::new());
 
 macro_rules! impl_wire_tuple_decode {
-    ($($name:ident),+ $(,)?) => {
-        impl<$($name: WireDecode),+> WireDecode for ($($name,)+) {
+    ($($name:ident $home:ident),+ $(,)?) => {
+        impl<$($home, $name: WireDecode<$home>),+> WireDecode<($($home,)+)> for ($($name,)+) {
             fn decode_from(buf: &[u8]) -> DecodeResult<Self> {
                 let mut reader = WireReader::new(buf);
                 let value = ($(
-                    reader.read_value::<$name>()?,
+                    reader.read_value::<$name, _>()?,
                 )+);
                 reader.finish(value)
             }
@@ -472,18 +390,18 @@ macro_rules! impl_wire_tuple_decode {
     };
 }
 
-impl_wire_tuple_decode!(A);
-impl_wire_tuple_decode!(A, B);
-impl_wire_tuple_decode!(A, B, C);
-impl_wire_tuple_decode!(A, B, C, D);
-impl_wire_tuple_decode!(A, B, C, D, E);
-impl_wire_tuple_decode!(A, B, C, D, E, F);
-impl_wire_tuple_decode!(A, B, C, D, E, F, G);
-impl_wire_tuple_decode!(A, B, C, D, E, F, G, H);
-impl_wire_tuple_decode!(A, B, C, D, E, F, G, H, I);
-impl_wire_tuple_decode!(A, B, C, D, E, F, G, H, I, J);
-impl_wire_tuple_decode!(A, B, C, D, E, F, G, H, I, J, K);
-impl_wire_tuple_decode!(A, B, C, D, E, F, G, H, I, J, K, L);
+impl_wire_tuple_decode!(A HA);
+impl_wire_tuple_decode!(A HA, B HB);
+impl_wire_tuple_decode!(A HA, B HB, C HC);
+impl_wire_tuple_decode!(A HA, B HB, C HC, D HD);
+impl_wire_tuple_decode!(A HA, B HB, C HC, D HD, E HE);
+impl_wire_tuple_decode!(A HA, B HB, C HC, D HD, E HE, F HF);
+impl_wire_tuple_decode!(A HA, B HB, C HC, D HD, E HE, F HF, G HG);
+impl_wire_tuple_decode!(A HA, B HB, C HC, D HD, E HE, F HF, G HG, H HH);
+impl_wire_tuple_decode!(A HA, B HB, C HC, D HD, E HE, F HF, G HG, H HH, I HI);
+impl_wire_tuple_decode!(A HA, B HB, C HC, D HD, E HE, F HF, G HG, H HH, I HI, J HJ);
+impl_wire_tuple_decode!(A HA, B HB, C HC, D HD, E HE, F HF, G HG, H HH, I HI, J HJ, K HK);
+impl_wire_tuple_decode!(A HA, B HB, C HC, D HD, E HE, F HF, G HG, H HH, I HI, J HJ, K HK, L HL);
 
 #[cfg(test)]
 mod tests {

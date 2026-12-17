@@ -443,7 +443,6 @@ impl<'module> SupportArtifacts<'module> {
                 result::OwnedBuffer::RawWire
                 | result::OwnedBuffer::Utf8Text
                 | result::OwnedBuffer::Bytes
-                | result::OwnedBuffer::OptionalPrimitive(_)
                 | result::OwnedBuffer::Native(_) => None,
             })
             .chain(
@@ -482,7 +481,7 @@ impl<'module> SupportArtifacts<'module> {
     fn primitives(
         &self,
         direct_vector_elements: &BTreeSet<direct_vector::Element>,
-    ) -> Result<Vec<primitive::Support>> {
+    ) -> BTreeSet<primitive::Runtime> {
         self.functions
             .iter()
             .flat_map(|function| function.primitives())
@@ -509,44 +508,6 @@ impl<'module> SupportArtifacts<'module> {
                     .iter()
                     .filter_map(direct_vector::Element::runtime_primitive),
             )
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .map(primitive::Support::new)
-            .collect()
-    }
-
-    fn wire_primitives(&self) -> Result<Vec<primitive::Support>> {
-        self.functions
-            .iter()
-            .flat_map(|function| function.wire_primitives())
-            .chain(
-                self.constants
-                    .iter()
-                    .flat_map(|constant| constant.wire_primitives()),
-            )
-            .chain(
-                self.records
-                    .iter()
-                    .flat_map(|record| record.wire_primitives()),
-            )
-            .chain(
-                self.enums
-                    .iter()
-                    .flat_map(|enumeration| enumeration.wire_primitives()),
-            )
-            .chain(
-                self.classes
-                    .iter()
-                    .flat_map(|class| class.wire_primitives()),
-            )
-            .chain(
-                self.callbacks
-                    .iter()
-                    .flat_map(|callback| callback.wire_primitives()),
-            )
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .map(primitive::Support::new)
             .collect()
     }
 
@@ -584,26 +545,6 @@ impl<'module> SupportArtifacts<'module> {
             )
             .collect::<BTreeSet<_>>()
             .into_iter()
-            .collect()
-    }
-
-    fn owned_primitives(
-        &self,
-        owned_buffers: &BTreeSet<result::OwnedBuffer>,
-    ) -> Result<Vec<primitive::Support>> {
-        owned_buffers
-            .iter()
-            .filter_map(|buffer| match buffer {
-                result::OwnedBuffer::OptionalPrimitive(primitive) => Some(*primitive),
-                result::OwnedBuffer::RawWire
-                | result::OwnedBuffer::Utf8Text
-                | result::OwnedBuffer::Bytes
-                | result::OwnedBuffer::DirectVector(_)
-                | result::OwnedBuffer::Native(_) => None,
-            })
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .map(primitive::Support::new)
             .collect()
     }
 
@@ -682,8 +623,7 @@ impl<'module> SupportArtifacts<'module> {
 
 struct ModuleSupport {
     primitives: Vec<primitive::Support>,
-    wire_primitives: Vec<primitive::Support>,
-    owned_primitives: Vec<primitive::Support>,
+    option_primitives: Vec<primitive::Support>,
     direct_vector_elements: Vec<direct_vector::Element>,
     native_sequences: Vec<codec::NativeSequence>,
     free_buffer: Identifier,
@@ -713,17 +653,26 @@ impl ModuleSupport {
         let async_functions = artifacts.uses_async_protocol();
         let owned_buffers = artifacts.owned_buffers();
         let direct_vector_elements = artifacts.direct_vector_elements(&owned_buffers);
-        let primitives = artifacts.primitives(&direct_vector_elements)?;
-        let wire_primitives = artifacts.wire_primitives()?;
+        let runtimes = artifacts.primitives(&direct_vector_elements);
+        let primitives = runtimes
+            .iter()
+            .map(|runtime| runtime.value())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(primitive::Support::new)
+            .collect::<Result<Vec<_>>>()?;
+        let option_primitives = runtimes
+            .into_iter()
+            .filter(primitive::Runtime::is_option)
+            .map(primitive::Support::new)
+            .collect::<Result<Vec<_>>>()?;
         let native_sequences = artifacts.native_sequences(&owned_buffers);
-        let owned_primitives = artifacts.owned_primitives(&owned_buffers)?;
         let string_arguments = artifacts.has_string_arguments();
         let bytes_arguments = artifacts.has_bytes_arguments();
         let raw_wire_arguments = artifacts.has_raw_wire_arguments();
         Ok(Self {
             primitives,
-            wire_primitives,
-            owned_primitives,
+            option_primitives,
             direct_vector_elements: direct_vector_elements.into_iter().collect(),
             native_sequences,
             free_buffer: Self::free_buffer_storage(bridge)?,
@@ -754,12 +703,8 @@ impl ModuleSupport {
         &self.primitives
     }
 
-    fn wire_primitives(&self) -> &[primitive::Support] {
-        &self.wire_primitives
-    }
-
-    fn owned_primitives(&self) -> &[primitive::Support] {
-        &self.owned_primitives
+    fn option_primitives(&self) -> &[primitive::Support] {
+        &self.option_primitives
     }
 
     fn direct_vector_elements(&self) -> &[direct_vector::Element] {
@@ -775,17 +720,13 @@ impl ModuleSupport {
     }
 
     fn uses_wire_arguments(&self) -> bool {
-        self.string_arguments
-            || self.bytes_arguments
-            || self.raw_wire_arguments
-            || !self.wire_primitives.is_empty()
+        self.string_arguments || self.bytes_arguments || self.raw_wire_arguments
     }
 
     fn uses_owned_buffers(&self) -> bool {
         self.raw_wire_returns
             || self.utf8_returns
             || self.bytes_returns
-            || !self.owned_primitives.is_empty()
             || !self.direct_vector_elements.is_empty()
             || !self.native_sequences.is_empty()
             || self.encoded_records

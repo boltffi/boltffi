@@ -1,0 +1,229 @@
+---
+source: boltffi_backend/tests/jni.rs
+expression: snapshot
+---
+@@ -6,6 +6,12 @@
+     uint32_t (*on_value)(uint64_t, uint32_t);
++} ___ChildVTable;
++typedef struct {
++    void (*free)(uint64_t);
++    uint64_t (*clone)(uint64_t);
++    void (*on_child)(uint64_t, BoltFFICallbackHandle);
+ } ___ListenerVTable;
++void boltffi_register_callback_4demo5Child(const ___ChildVTable *vtable);
++BoltFFICallbackHandle boltffi_create_callback_4demo5Child(uint64_t handle);
+ void boltffi_register_callback_4demo8Listener(const ___ListenerVTable *vtable);
+ BoltFFICallbackHandle boltffi_create_callback_4demo8Listener(uint64_t handle);
+-FfiStatus boltffi_function_4demo7install(BoltFFICallbackHandle listener);
+ 
+@@ -15,3 +21,2 @@
+ <jni exception helpers>
+-<jni status helper>
+ typedef struct {
+@@ -101,2 +106,110 @@
+ 
++static jclass g____ChildVTable_class = NULL;
++static jmethodID g____ChildVTable_free_method = NULL;
++static jmethodID g____ChildVTable_clone_method = NULL;
++static jmethodID g____ChildVTable_on_value_method = NULL;
++
++static void ___ChildVTable_free(uint64_t handle) {
++    JNIEnv *env = NULL;
++    int attached = 0;
++    if (!boltffi_jni_enter(&env, &attached)) {
++        return;
++    }
++    (*env)->CallStaticVoidMethod(env, g____ChildVTable_class, g____ChildVTable_free_method, (jlong)handle);
++    boltffi_jni_clear_exception(env);
++    boltffi_jni_exit(env, attached);
++}
++
++static uint64_t ___ChildVTable_clone(uint64_t handle) {
++    JNIEnv *env = NULL;
++    int attached = 0;
++    if (!boltffi_jni_enter(&env, &attached)) {
++        return 0;
++    }
++    jlong result = (*env)->CallStaticLongMethod(env, g____ChildVTable_class, g____ChildVTable_clone_method, (jlong)handle);
++    if (boltffi_jni_clear_exception(env)) {
++        boltffi_jni_exit(env, attached);
++        return 0;
++    }
++    boltffi_jni_exit(env, attached);
++    return (uint64_t)result;
++}
++
++static uint32_t ___ChildVTable_on_value(uint64_t handle, uint32_t value) {
++    JNIEnv *env = NULL;
++    int attached = 0;
++
++    if (!boltffi_jni_enter(&env, &attached)) {
++        return 0;
++    }
++
++    uint32_t result = (uint32_t)(*env)->CallStaticIntMethod(env, g____ChildVTable_class, g____ChildVTable_on_value_method, (jlong)handle, (jint)value);
++    if ((*env)->ExceptionCheck(env)) {
++        goto __boltffi_fail;
++    }
++
++    boltffi_jni_exit(env, attached);
++    return result;
++__boltffi_fail:;
++
++    boltffi_jni_clear_exception(env);
++    boltffi_jni_exit(env, attached);
++
++    return 0;
++}
++
++JNIEXPORT jint JNICALL Java_com_boltffi_demo_Native_boltffi_1callback_1handle_14demo5Child_1on_1value(JNIEnv *env, jclass cls, jlong __boltffi_callback, jint value) {
++    (void)cls;
++
++    BoltFFICallbackHandle *callback_handle = boltffi_jni_callback_handle_ref(__boltffi_callback);
++    const ___ChildVTable *vtable = callback_handle == NULL ? NULL : (const ___ChildVTable *)callback_handle->vtable;
++    if (callback_handle == NULL || callback_handle->handle == 0 || vtable == NULL || vtable->on_value == NULL) {
++        boltffi_jni_throw_runtime(env, "BoltFFI callback handle was null or invalid");
++        goto __boltffi_error;
++    }
++
++    uint32_t __boltffi_result = vtable->on_value(callback_handle->handle, value);
++
++    return (jint)__boltffi_result;
++__boltffi_error:
++    return 0;
++}
++
++static ___ChildVTable g____ChildVTable_vtable = {
++    .free = ___ChildVTable_free,
++    .clone = ___ChildVTable_clone,
++    .on_value = ___ChildVTable_on_value,
++};
++
++static bool boltffi_jni_load____ChildVTable_callbacks(JNIEnv *env) {
++    if (!boltffi_jni_lookup_global_class_with_diagnostic(env, "com/boltffi/demo/ChildCallbacks", "com/boltffi/demo/ChildCallbacks", &g____ChildVTable_class)) {
++        return false;
++    }
++    if (!boltffi_jni_lookup_static_method_with_diagnostic(env, g____ChildVTable_class, "com/boltffi/demo/ChildCallbacks", "free", "free", "(J)V", "(J)V", &g____ChildVTable_free_method)) {
++        goto fail;
++    }
++    if (!boltffi_jni_lookup_static_method_with_diagnostic(env, g____ChildVTable_class, "com/boltffi/demo/ChildCallbacks", "clone", "clone", "(J)J", "(J)J", &g____ChildVTable_clone_method)) {
++        goto fail;
++    }
++    if (!boltffi_jni_lookup_static_method_with_diagnostic(env, g____ChildVTable_class, "com/boltffi/demo/ChildCallbacks", "on_value", "on_value", "(JI)I", "(JI)I", &g____ChildVTable_on_value_method)) {
++        goto fail;
++    }
++    boltffi_register_callback_4demo5Child(&g____ChildVTable_vtable);
++    return true;
++fail:
++    (*env)->DeleteGlobalRef(env, g____ChildVTable_class);
++    g____ChildVTable_class = NULL;
++    return false;
++}
++
++static void boltffi_jni_unload____ChildVTable_callbacks(JNIEnv *env) {
++    if (g____ChildVTable_class != NULL) {
++        (*env)->DeleteGlobalRef(env, g____ChildVTable_class);
++    }
++    g____ChildVTable_class = NULL;
++    g____ChildVTable_free_method = NULL;
++    g____ChildVTable_clone_method = NULL;
++    g____ChildVTable_on_value_method = NULL;
++}
++
+ static jclass g____ListenerVTable_class = NULL;
+@@ -104,3 +217,3 @@
+ static jmethodID g____ListenerVTable_clone_method = NULL;
+-static jmethodID g____ListenerVTable_on_value_method = NULL;
++static jmethodID g____ListenerVTable_on_child_method = NULL;
+ 
+@@ -132,3 +245,3 @@
+ 
+-static uint32_t ___ListenerVTable_on_value(uint64_t handle, uint32_t value) {
++static void ___ListenerVTable_on_child(uint64_t handle, BoltFFICallbackHandle child) {
+     JNIEnv *env = NULL;
+@@ -136,7 +249,13 @@
+ 
++    jlong __boltffi_child_handle = 0;
+     if (!boltffi_jni_enter(&env, &attached)) {
+-        return 0;
++        return;
++    }
++
++    __boltffi_child_handle = boltffi_jni_callback_handle_new_owned(env, child);
++    if ((*env)->ExceptionCheck(env)) {
++        goto __boltffi_fail;
+     }
+ 
+-    uint32_t result = (uint32_t)(*env)->CallStaticIntMethod(env, g____ListenerVTable_class, g____ListenerVTable_on_value_method, (jlong)handle, (jint)value);
++    (*env)->CallStaticVoidMethod(env, g____ListenerVTable_class, g____ListenerVTable_on_child_method, (jlong)handle, __boltffi_child_handle);
+     if ((*env)->ExceptionCheck(env)) {
+@@ -145,6 +264,16 @@
+ 
++    if (__boltffi_child_handle != 0) {
++        boltffi_jni_callback_handle_release(boltffi_jni_callback_handle_ref(__boltffi_child_handle));
++        __boltffi_child_handle = 0;
++    }
++
+     boltffi_jni_exit(env, attached);
+-    return result;
++    return;
+ __boltffi_fail:;
+ 
++    if (__boltffi_child_handle != 0) {
++        boltffi_jni_callback_handle_release(boltffi_jni_callback_handle_ref(__boltffi_child_handle));
++        __boltffi_child_handle = 0;
++    }
++
+     boltffi_jni_clear_exception(env);
+@@ -152,3 +281,3 @@
+ 
+-    return 0;
++    return;
+ }
+@@ -158,3 +287,3 @@
+     .clone = ___ListenerVTable_clone,
+-    .on_value = ___ListenerVTable_on_value,
++    .on_child = ___ListenerVTable_on_child,
+ };
+@@ -171,3 +300,3 @@
+     }
+-    if (!boltffi_jni_lookup_static_method_with_diagnostic(env, g____ListenerVTable_class, "com/boltffi/demo/ListenerCallbacks", "on_value", "on_value", "(JI)I", "(JI)I", &g____ListenerVTable_on_value_method)) {
++    if (!boltffi_jni_lookup_static_method_with_diagnostic(env, g____ListenerVTable_class, "com/boltffi/demo/ListenerCallbacks", "on_child", "on_child", "(JJ)V", "(JJ)V", &g____ListenerVTable_on_child_method)) {
+         goto fail;
+@@ -189,3 +318,3 @@
+     g____ListenerVTable_clone_method = NULL;
+-    g____ListenerVTable_on_value_method = NULL;
++    g____ListenerVTable_on_child_method = NULL;
+ }
+@@ -203,3 +332,11 @@
+     }
++    if (!boltffi_jni_load____ChildVTable_callbacks(env)) {
++        boltffi_jni_unload____ChildVTable_callbacks(env);
++        boltffi_jni_unload____ListenerVTable_callbacks(env);
++        (*env)->DeleteGlobalRef(env, boltffi_jni_native_class);
++        boltffi_jni_native_class = NULL;
++        return JNI_ERR;
++    }
+     if (!boltffi_jni_load____ListenerVTable_callbacks(env)) {
++        boltffi_jni_unload____ChildVTable_callbacks(env);
+         boltffi_jni_unload____ListenerVTable_callbacks(env);
+@@ -217,2 +354,3 @@
+     if ((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) == JNI_OK) {
++        boltffi_jni_unload____ChildVTable_callbacks(env);
+         boltffi_jni_unload____ListenerVTable_callbacks(env);
+@@ -228,15 +366,2 @@
+     boltffi_jni_error_buffer_class = NULL;
+-}
+-
+-JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14demo7install(JNIEnv *env, jclass cls, jlong listener) {
+-    (void)cls;
+-
+-    FfiStatus __boltffi_status = boltffi_function_4demo7install(boltffi_jni_callback_parameter((uint64_t)listener, boltffi_create_callback_4demo8Listener));
+-
+-    if (__boltffi_status.code != 0) {
+-        boltffi_jni_throw_status(env, __boltffi_status);
+-        return;
+-    }
+-
+-    return;
+ }

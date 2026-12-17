@@ -92,6 +92,21 @@ define_id!(
     "Identifies a custom type declaration and its conversion hooks."
 );
 
+impl MethodId {
+    /// Returns the owner this id names: the path before the method's own
+    /// segment, or `None` for an id that names only the method.
+    ///
+    /// A method from an `impl` block is named by the owner the block writes,
+    /// so an `impl Motor` block whose `Motor` aliases `Engine` names `Motor`.
+    ///
+    /// # Example
+    ///
+    /// The id `demo::Engine::start` names the owner `demo::Engine`.
+    pub fn owner(&self) -> Option<&str> {
+        self.0.rsplit_once("::").map(|(owner, _)| owner)
+    }
+}
+
 /// Identity of any top-level declaration in a source contract.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[non_exhaustive]

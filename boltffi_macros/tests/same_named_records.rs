@@ -13,6 +13,7 @@ fn same_named_records_fail_to_compile_even_with_equal_content() {
         .arg("--manifest-path")
         .arg(&fixture)
         .env("CARGO_TARGET_DIR", &target)
+        .env("CARGO_BUILD_BUILD_DIR", &target)
         .output()
         .expect("fixture cargo check starts");
     let stderr = String::from_utf8_lossy(&output.stderr);

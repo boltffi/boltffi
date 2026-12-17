@@ -2,32 +2,31 @@ use std::collections::{BTreeMap, btree_map::Entry};
 
 use askama::Template as AskamaTemplate;
 use boltffi_binding::{
-    BuiltinType, CallableDecl, CallbackId, ClassId, ClosureParameter,
-    ClosureReturn as IrClosureReturn, CustomTypeId, DirectValueType, DirectVectorElementType,
-    Direction, EnumId, ErrorChannel, ErrorPlacement, ExportedCallable, ForeignBody, HandlePresence,
-    HandleTarget, IncomingParam, IntoRust, Native, OutOfRust, ParamDecl, ParamPlanRender,
-    Primitive, RecordId, ReturnPlanRender, ReturnValueSlot, Surface, TypeRef, TypeRefRender,
-    WritePlan,
+    BuiltinType, CallbackId, ClassId, Closure as IrClosure, Crossing, CustomTypeId,
+    DirectValueType, DirectVectorElementType, EnumId, HandlePresence, HandleTarget, Native,
+    Primitive, RecordId, Signature, TypeRef, TypeRefRender,
 };
 
 use crate::{
-    bridge::jni::{ClosureRegistration, JniBridgeContract, SuccessOutArgument},
+    bridge::jni::{ClosureRegistration, JniBridgeContract},
     core::{Error, RenderContext, RenderedDeclaration, Result},
     target::kotlin::{
         KotlinApiStyle, KotlinHost,
-        codec::{ScalarOption, WireBuffer},
         name_style::Name,
-        primitive::KotlinPrimitive,
         render::{
-            callback::CallbackHandle, class::ClassHandle, direct_vector::DirectVector,
-            enumeration::Enumeration, jvm_invocation, record::Record, signature::Parameter,
+            callback::{CallbackHandle, FallibleReturn, ReturnRender},
+            class::ClassHandle,
+            enumeration::Enumeration,
+            jvm_invocation,
+            record::Record,
+            signature::Parameter,
             type_name::KotlinType,
         },
         syntax::{ArgumentList, Expression, Identifier, Statement, TypeName},
     },
 };
 
-const JNI_BRIDGE: &str = "jni";
+use crate::bridge::jni::JNI_BRIDGE;
 
 #[derive(AskamaTemplate)]
 #[template(path = "target/kotlin/closure.kt", escape = "none")]
@@ -46,39 +45,6 @@ pub struct Closure {
     call: Vec<Statement>,
 }
 
-struct ClosureReturnValue {
-    public_ty: Option<TypeName>,
-    jvm_ty: Option<TypeName>,
-    conversion: ReturnConversion,
-}
-
-enum ReturnConversion {
-    Void,
-    DirectPrimitive(Primitive),
-    DirectRecord,
-    DirectEnum {
-        repr: Primitive,
-    },
-    ClassHandle(ClassHandle),
-    CallbackHandle(CallbackHandle),
-    Encoded {
-        codec: <IntoRust as Direction>::Codec,
-        source_name: Name,
-    },
-    ScalarOption {
-        primitive: Primitive,
-        source_name: Name,
-    },
-    DirectVector(DirectVector),
-}
-
-struct ReturnRender<'context> {
-    source_name: Name,
-    host: &'context KotlinHost,
-    context: &'context RenderContext<'context, Native>,
-    fallible_success_out: bool,
-}
-
 struct ClosureName<'context> {
     host: &'context KotlinHost,
     context: &'context RenderContext<'context, Native>,
@@ -87,18 +53,6 @@ struct ClosureName<'context> {
 struct ClosureTypeName<'context> {
     host: &'context KotlinHost,
     context: &'context RenderContext<'context, Native>,
-}
-
-struct ClosureReturnName<'context> {
-    host: &'context KotlinHost,
-    context: &'context RenderContext<'context, Native>,
-}
-
-struct FallibleReturn<'error> {
-    source_name: Name,
-    success_out: Option<SuccessOutArgument>,
-    error_ty: &'error TypeRef,
-    error_codec: &'error WritePlan,
 }
 
 pub struct Closures {
@@ -148,7 +102,7 @@ impl Closures {
 
 impl Closure {
     pub fn type_name(
-        closure: &ClosureParameter<Native, IntoRust>,
+        closure: &IrClosure<Native>,
         host: &KotlinHost,
         context: &RenderContext<Native>,
     ) -> Result<TypeName> {
@@ -156,14 +110,11 @@ impl Closure {
         match closure.presence() {
             HandlePresence::Required => Ok(interface_name),
             HandlePresence::Nullable => Ok(interface_name.nullable()),
-            _ => Err(KotlinHost::unsupported(
-                "unknown closure parameter presence",
-            )),
         }
     }
 
     pub fn native_argument(
-        closure: &ClosureParameter<Native, IntoRust>,
+        closure: &IrClosure<Native>,
         value: Expression,
         bridge: &JniBridgeContract,
     ) -> Result<Expression> {
@@ -189,9 +140,6 @@ impl Closure {
                     .collect::<ArgumentList>(),
                 ),
                 Expression::long(0),
-            )),
-            _ => Err(KotlinHost::unsupported(
-                "unknown closure parameter presence",
             )),
         }
     }
@@ -229,7 +177,7 @@ impl Closure {
     }
 
     fn from_parameter(
-        closure: &ClosureParameter<Native, IntoRust>,
+        closure: &IrClosure<Native>,
         registration: &ClosureRegistration,
         host: &KotlinHost,
         context: &RenderContext<Native>,
@@ -241,17 +189,8 @@ impl Closure {
             .map(|parameter| jvm_invocation::Parameter::from_declaration(parameter, host, context))
             .collect::<Result<Vec<_>>>()?;
         let source_name = Name::new(&boltffi_binding::CanonicalName::single("closure"));
-        let fallible = FallibleReturn::from_registration(
-            source_name.clone(),
-            callable.error().channel(),
-            registration,
-        )?;
-        let returned = callable.returns().plan().render_with(&mut ReturnRender {
-            source_name,
-            host,
-            context,
-            fallible_success_out: fallible.is_some(),
-        })?;
+        let fallible = FallibleReturn::from_error(source_name.clone(), callable.error());
+        let returned = ReturnRender::new(source_name, host, context).render(callable.returns())?;
         let implementation = Expression::identifier(Identifier::parse("impl")?);
         let call = Expression::call(
             implementation,
@@ -261,18 +200,10 @@ impl Closure {
                 .map(|parameter| parameter.argument().clone())
                 .collect::<ArgumentList>(),
         );
-        let jvm_parameters = fallible
-            .as_ref()
-            .map(FallibleReturn::parameter)
-            .transpose()?
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>();
-        let jvm_parameters = parameters
-            .iter()
-            .map(|parameter| parameter.jvm().clone())
-            .chain(jvm_parameters)
-            .collect();
+        let call = match &fallible {
+            Some(fallible) => fallible.guard_declared(call, host, context)?,
+            None => call,
+        };
         Ok(Self {
             name: TypeName::new(registration.class().class_name()),
             interface_name: ClosureName::new(host, context).name(callable)?,
@@ -280,20 +211,17 @@ impl Closure {
                 .iter()
                 .map(|parameter| parameter.public().clone())
                 .collect(),
-            interface_return: returned.interface_type(callable.error().channel())?,
-            parameters: jvm_parameters,
-            returns: fallible
-                .as_ref()
-                .map(|_| TypeName::byte_array(false))
-                .or_else(|| returned.jvm_ty.clone()),
+            interface_return: returned.public_ty().cloned(),
+            parameters: parameters
+                .iter()
+                .map(|parameter| parameter.jvm().clone())
+                .collect(),
+            returns: returned.jvm_ty().cloned(),
             setup: parameters
                 .iter()
                 .flat_map(|parameter| parameter.setup().iter().cloned())
                 .collect(),
-            call: match fallible {
-                Some(fallible) => returned.fallible_statements(call, fallible, host, context)?,
-                None => returned.statements(call, host, context)?,
-            },
+            call: returned.statements(call, host, context)?,
         })
     }
 }
@@ -303,34 +231,25 @@ impl<'context> ClosureName<'context> {
         Self { host, context }
     }
 
-    fn name(&self, callable: &CallableDecl<Native, ForeignBody>) -> Result<TypeName> {
+    fn name(&self, callable: &Signature<Native>) -> Result<TypeName> {
+        let type_name = ClosureTypeName::new(self.host, self.context);
         let parameters = callable
             .params()
             .iter()
-            .map(|parameter| self.parameter(parameter))
+            .map(|parameter| type_name.crossing(parameter.crossing()))
             .collect::<Result<Vec<_>>>()?
             .join("");
         let returns = callable
             .returns()
-            .plan()
-            .render_with(&mut ClosureReturnName::new(self.host, self.context))?;
-        let returns = match callable.error().channel() {
-            ErrorChannel::None => returns,
-            ErrorChannel::Encoded {
-                placement: ErrorPlacement::ReturnSlot,
-                ty,
-                ..
-            } => Some(format!(
+            .map(|returned| type_name.crossing(returned))
+            .transpose()?;
+        let returns = match callable.error() {
+            None => returns,
+            Some(error) => Some(format!(
                 "Result{}Err{}",
                 returns.unwrap_or_else(|| "Void".to_owned()),
-                ClosureTypeName::new(self.host, self.context).type_ref(ty)?
+                type_name.type_ref(error.ty())?
             )),
-            ErrorChannel::Encoded { .. } | ErrorChannel::Status => {
-                return Err(KotlinHost::unsupported("closure error return"));
-            }
-            _ => {
-                return Err(KotlinHost::unsupported("unknown closure error return"));
-            }
         };
         let signature = match (parameters.is_empty(), returns) {
             (true, None) => "Void".to_owned(),
@@ -339,13 +258,6 @@ impl<'context> ClosureName<'context> {
             (false, Some(returns)) => format!("{parameters}To{returns}"),
         };
         Ok(TypeName::new(format!("Closure{signature}")))
-    }
-
-    fn parameter(&self, parameter: &ParamDecl<Native, OutOfRust>) -> Result<String> {
-        let boltffi_binding::OutgoingParam::Value(plan) = parameter.payload() else {
-            return Err(KotlinHost::unsupported("closure nested closure parameter"));
-        };
-        plan.render_with(&mut ClosureTypeName::new(self.host, self.context))
     }
 }
 
@@ -356,6 +268,24 @@ impl<'context> ClosureTypeName<'context> {
 
     fn type_ref(&self, ty: &TypeRef) -> Result<String> {
         ty.render_with(&mut Self::new(self.host, self.context))
+    }
+
+    fn crossing(&self, crossing: &Crossing<Native>) -> Result<String> {
+        match crossing {
+            Crossing::Direct(ty) => self.direct_type(ty),
+            Crossing::Encoded(encoded) => self.type_ref(encoded.ty()),
+            Crossing::Handle {
+                target, presence, ..
+            } => self.handle_type(target, *presence),
+            Crossing::ScalarOption { primitive, .. } => {
+                primitive_name(*primitive).map(|name| format!("Opt{name}"))
+            }
+            Crossing::DirectVec { element, .. } => self.direct_vector_type(element),
+            Crossing::Closure(_) => {
+                Err(KotlinHost::unsupported("closure nested closure type name"))
+            }
+            Crossing::Custom { id, .. } => self.type_ref(&TypeRef::Custom(*id)),
+        }
     }
 
     fn direct_type(&self, ty: &DirectValueType) -> Result<String> {
@@ -369,7 +299,6 @@ impl<'context> ClosureTypeName<'context> {
                     .map(|name| self.generated_type(name))
                     .map(|name| type_name_fragment(&name))
             }
-            _ => Err(KotlinHost::unsupported("closure direct type name")),
         }
     }
 
@@ -392,9 +321,6 @@ impl<'context> ClosureTypeName<'context> {
             HandleTarget::Stream(_) => {
                 return Err(KotlinHost::unsupported("closure stream handle type name"));
             }
-            _ => {
-                return Err(KotlinHost::unsupported("unknown closure handle type name"));
-            }
         };
         Ok(match presence {
             HandlePresence::Nullable => format!("Opt{}", type_name_fragment(&name)),
@@ -411,106 +337,7 @@ impl<'context> ClosureTypeName<'context> {
                 Record::type_name_from_id(*record, self.context)
                     .map(|name| format!("Vec{}", type_name_fragment(&name)))
             }
-            _ => Err(KotlinHost::unsupported("closure direct vector type name")),
         }
-    }
-}
-
-impl<'context> ClosureReturnName<'context> {
-    fn new(host: &'context KotlinHost, context: &'context RenderContext<'context, Native>) -> Self {
-        Self { host, context }
-    }
-}
-
-impl<'plan> ParamPlanRender<'plan, Native, OutOfRust> for ClosureTypeName<'_> {
-    type Output = Result<String>;
-
-    fn direct(
-        &mut self,
-        ty: &'plan DirectValueType,
-        _receive: <OutOfRust as Direction>::Receive,
-    ) -> Self::Output {
-        self.direct_type(ty)
-    }
-
-    fn encoded(
-        &mut self,
-        ty: &'plan TypeRef,
-        _codec: &'plan <OutOfRust as Direction>::Codec,
-        _shape: <Native as Surface>::BufferShape,
-        _receive: <OutOfRust as Direction>::Receive,
-    ) -> Self::Output {
-        self.type_ref(ty)
-    }
-
-    fn handle(
-        &mut self,
-        target: &'plan HandleTarget,
-        _carrier: <Native as Surface>::HandleCarrier,
-        presence: HandlePresence,
-        _receive: <OutOfRust as Direction>::Receive,
-    ) -> Self::Output {
-        self.handle_type(target, presence)
-    }
-
-    fn scalar_option(&mut self, primitive: Primitive) -> Self::Output {
-        primitive_name(primitive).map(|name| format!("Opt{name}"))
-    }
-
-    fn direct_vector(&mut self, element: &'plan DirectVectorElementType, _: ()) -> Self::Output {
-        self.direct_vector_type(element)
-    }
-}
-
-impl<'plan> ReturnPlanRender<'plan, Native, IntoRust> for ClosureReturnName<'_> {
-    type Output = Result<Option<String>>;
-
-    fn void(&mut self) -> Self::Output {
-        Ok(None)
-    }
-
-    fn direct(&mut self, _slot: ReturnValueSlot, ty: &'plan DirectValueType) -> Self::Output {
-        ClosureTypeName::new(self.host, self.context)
-            .direct_type(ty)
-            .map(Some)
-    }
-
-    fn encoded(
-        &mut self,
-        _slot: ReturnValueSlot,
-        ty: &'plan TypeRef,
-        _codec: &'plan <IntoRust as Direction>::Codec,
-        _shape: <Native as Surface>::BufferShape,
-    ) -> Self::Output {
-        ClosureTypeName::new(self.host, self.context)
-            .type_ref(ty)
-            .map(Some)
-    }
-
-    fn handle(
-        &mut self,
-        _slot: ReturnValueSlot,
-        target: &'plan HandleTarget,
-        _carrier: <Native as Surface>::HandleCarrier,
-        presence: HandlePresence,
-    ) -> Self::Output {
-        ClosureTypeName::new(self.host, self.context)
-            .handle_type(target, presence)
-            .map(Some)
-    }
-
-    fn scalar_option(&mut self, primitive: Primitive) -> Self::Output {
-        primitive_name(primitive).map(|name| Some(format!("Opt{name}")))
-    }
-
-    fn direct_vector(&mut self, element: &'plan DirectVectorElementType) -> Self::Output {
-        ClosureTypeName::new(self.host, self.context)
-            .direct_vector_type(element)
-            .map(Some)
-    }
-
-    fn closure(&mut self, _closure: &'plan IrClosureReturn<Native, IntoRust>) -> Self::Output {
-        Err(KotlinHost::unsupported("closure return type name"))
     }
 }
 
@@ -616,7 +443,6 @@ fn primitive_name(primitive: Primitive) -> Result<&'static str> {
         Primitive::USize => Ok("USize"),
         Primitive::F32 => Ok("F32"),
         Primitive::F64 => Ok("F64"),
-        _ => Err(KotlinHost::unsupported("closure primitive type name")),
     }
 }
 
@@ -625,396 +451,6 @@ fn type_name_fragment(name: &TypeName) -> String {
         .chars()
         .filter(char::is_ascii_alphanumeric)
         .collect()
-}
-
-impl<'error> FallibleReturn<'error> {
-    fn from_registration(
-        source_name: Name,
-        channel: ErrorChannel<'error, Native, IntoRust>,
-        registration: &ClosureRegistration,
-    ) -> Result<Option<Self>> {
-        match channel {
-            ErrorChannel::None => Ok(None),
-            ErrorChannel::Encoded {
-                placement: ErrorPlacement::ReturnSlot,
-                ty,
-                codec,
-                ..
-            } => Ok(Some(Self {
-                source_name,
-                success_out: registration.success_out(),
-                error_ty: ty,
-                error_codec: codec,
-            })),
-            ErrorChannel::Encoded { .. } | ErrorChannel::Status => {
-                Err(KotlinHost::unsupported("closure error return"))
-            }
-            _ => Err(KotlinHost::unsupported("unknown closure error return")),
-        }
-    }
-
-    fn parameter(&self) -> Result<Option<Parameter>> {
-        self.success_out
-            .as_ref()
-            .map(|success_out| {
-                Ok(Parameter::new(
-                    Identifier::escape(success_out.name().as_str())?,
-                    KotlinType::jni(success_out.jni_type())?,
-                ))
-            })
-            .transpose()
-    }
-}
-
-impl<'plan> ReturnPlanRender<'plan, Native, IntoRust> for ReturnRender<'_> {
-    type Output = Result<ClosureReturnValue>;
-
-    fn void(&mut self) -> Self::Output {
-        Ok(ClosureReturnValue {
-            public_ty: None,
-            jvm_ty: None,
-            conversion: ReturnConversion::Void,
-        })
-    }
-
-    fn direct(&mut self, slot: ReturnValueSlot, ty: &'plan DirectValueType) -> Self::Output {
-        self.require_supported_slot(slot, "closure out-pointer return")?;
-        match ty {
-            DirectValueType::Primitive(primitive) => Ok(ClosureReturnValue {
-                public_ty: Some(KotlinPrimitive::new(*primitive).api_type()?),
-                jvm_ty: Some(KotlinPrimitive::new(*primitive).native_type()?),
-                conversion: ReturnConversion::DirectPrimitive(*primitive),
-            }),
-            DirectValueType::Record(record) => {
-                let ty = Record::type_name_from_id(*record, self.context)
-                    .map(|name| self.host.generated_type(name))?;
-                Ok(ClosureReturnValue {
-                    public_ty: Some(ty.clone()),
-                    jvm_ty: Some(TypeName::byte_array(false)),
-                    conversion: ReturnConversion::DirectRecord,
-                })
-            }
-            DirectValueType::Enum(enumeration) => {
-                let enumeration = Enumeration::from_id(*enumeration, self.host, self.context)?;
-                let repr = enumeration.repr()?;
-                let ty = self.host.generated_type(enumeration.name().clone());
-                Ok(ClosureReturnValue {
-                    public_ty: Some(ty),
-                    jvm_ty: Some(KotlinPrimitive::new(repr).native_type()?),
-                    conversion: ReturnConversion::DirectEnum { repr },
-                })
-            }
-            _ => Err(KotlinHost::unsupported("closure direct return")),
-        }
-    }
-
-    fn encoded(
-        &mut self,
-        slot: ReturnValueSlot,
-        ty: &'plan TypeRef,
-        codec: &'plan <IntoRust as Direction>::Codec,
-        _shape: <Native as Surface>::BufferShape,
-    ) -> Self::Output {
-        self.require_supported_slot(slot, "closure out-pointer encoded return")?;
-        Ok(ClosureReturnValue {
-            public_ty: Some(KotlinType::type_ref(ty, self.context)?),
-            jvm_ty: Some(TypeName::byte_array(false)),
-            conversion: ReturnConversion::Encoded {
-                codec: codec.clone(),
-                source_name: self.source_name.clone(),
-            },
-        })
-    }
-
-    fn handle(
-        &mut self,
-        slot: ReturnValueSlot,
-        target: &'plan HandleTarget,
-        _carrier: <Native as Surface>::HandleCarrier,
-        presence: HandlePresence,
-    ) -> Self::Output {
-        self.require_supported_slot(slot, "closure out-pointer handle return")?;
-        match target {
-            HandleTarget::Class(class) => {
-                let handle = ClassHandle::new(*class, presence, self.context)?;
-                Ok(ClosureReturnValue {
-                    public_ty: Some(handle.ty()?),
-                    jvm_ty: Some(TypeName::long()),
-                    conversion: ReturnConversion::ClassHandle(handle),
-                })
-            }
-            HandleTarget::Callback(callback) => {
-                let handle = CallbackHandle::new(*callback, presence, self.context)?;
-                Ok(ClosureReturnValue {
-                    public_ty: Some(handle.ty()?),
-                    jvm_ty: Some(TypeName::long()),
-                    conversion: ReturnConversion::CallbackHandle(handle),
-                })
-            }
-            HandleTarget::Stream(_) => Err(KotlinHost::unsupported("closure stream return")),
-            _ => Err(KotlinHost::unsupported("unknown closure handle return")),
-        }
-    }
-
-    fn scalar_option(&mut self, primitive: Primitive) -> Self::Output {
-        Ok(ClosureReturnValue {
-            public_ty: Some(ScalarOption::new(primitive).ty()?),
-            jvm_ty: Some(TypeName::byte_array(false)),
-            conversion: ReturnConversion::ScalarOption {
-                primitive,
-                source_name: self.source_name.clone(),
-            },
-        })
-    }
-
-    fn direct_vector(&mut self, element: &'plan DirectVectorElementType) -> Self::Output {
-        let vector = DirectVector::from_element(element, self.context)?;
-        Ok(ClosureReturnValue {
-            public_ty: Some(vector.ty().clone()),
-            jvm_ty: Some(TypeName::byte_array(false)),
-            conversion: ReturnConversion::DirectVector(vector),
-        })
-    }
-
-    fn closure(&mut self, _closure: &'plan IrClosureReturn<Native, IntoRust>) -> Self::Output {
-        Err(KotlinHost::unsupported("closure return from closure"))
-    }
-}
-
-impl ReturnRender<'_> {
-    fn require_supported_slot(&self, slot: ReturnValueSlot, shape: &'static str) -> Result<()> {
-        match slot {
-            ReturnValueSlot::ReturnSlot => Ok(()),
-            ReturnValueSlot::OutPointer if self.fallible_success_out => Ok(()),
-            ReturnValueSlot::OutPointer => Err(KotlinHost::unsupported(shape)),
-            _ => Err(KotlinHost::unsupported("unknown closure return slot")),
-        }
-    }
-}
-
-impl ClosureReturnValue {
-    fn interface_type(
-        &self,
-        channel: ErrorChannel<'_, Native, IntoRust>,
-    ) -> Result<Option<TypeName>> {
-        match channel {
-            ErrorChannel::None => Ok(self.public_ty.clone()),
-            ErrorChannel::Encoded {
-                placement: ErrorPlacement::ReturnSlot,
-                ..
-            } => Ok(self.public_ty.clone()),
-            ErrorChannel::Encoded { .. } | ErrorChannel::Status => {
-                Err(KotlinHost::unsupported("closure error return"))
-            }
-            _ => Err(KotlinHost::unsupported("unknown closure error return")),
-        }
-    }
-
-    fn fallible_statements(
-        &self,
-        call: Expression,
-        fallible: FallibleReturn,
-        host: &KotlinHost,
-        context: &RenderContext<Native>,
-    ) -> Result<Vec<Statement>> {
-        let error = fallible.source_name.generated("error")?;
-        Ok(vec![Statement::return_value(
-            self.fallible_success_expression(call, &fallible, host, context)?
-                .try_catch(
-                    error.clone(),
-                    fallible.error_type(context)?,
-                    fallible.error_expression(Expression::identifier(error), host, context)?,
-                ),
-        )])
-    }
-
-    fn statements(
-        &self,
-        call: Expression,
-        host: &KotlinHost,
-        context: &RenderContext<Native>,
-    ) -> Result<Vec<Statement>> {
-        match &self.conversion {
-            ReturnConversion::Void => Ok(vec![Statement::expression(call)]),
-            ReturnConversion::DirectPrimitive(primitive) => KotlinPrimitive::new(*primitive)
-                .native_argument(call)
-                .map(Statement::return_value)
-                .map(|statement| vec![statement]),
-            ReturnConversion::DirectRecord => Ok(vec![Statement::return_value(
-                Record::encode_expression(call)?,
-            )]),
-            ReturnConversion::DirectEnum { repr } => KotlinPrimitive::new(*repr)
-                .native_argument(Expression::property(call, Identifier::parse("value")?))
-                .map(Statement::return_value)
-                .map(|statement| vec![statement]),
-            ReturnConversion::ClassHandle(handle) => handle
-                .parameter_argument(call)
-                .map(Statement::return_value)
-                .map(|statement| vec![statement]),
-            ReturnConversion::CallbackHandle(handle) => handle
-                .parameter_argument(call)
-                .map(Statement::return_value)
-                .map(|statement| vec![statement]),
-            ReturnConversion::Encoded { codec, source_name } => {
-                let result = source_name.generated("result")?;
-                let bytes = source_name.generated("bytes")?;
-                let write = WireBuffer::new(source_name)?.write_value(
-                    codec,
-                    Expression::identifier(result.clone()),
-                    host,
-                    context,
-                )?;
-                let (setup, expression, cleanup) = write.into_array_parts();
-                Ok(std::iter::once(Statement::value(result, call))
-                    .chain(setup)
-                    .chain(std::iter::once(Statement::value(bytes.clone(), expression)))
-                    .chain(cleanup)
-                    .chain(std::iter::once(Statement::return_value(
-                        Expression::identifier(bytes),
-                    )))
-                    .collect())
-            }
-            ReturnConversion::ScalarOption {
-                primitive,
-                source_name,
-            } => {
-                let result = source_name.generated("result")?;
-                let bytes = source_name.generated("bytes")?;
-                let write = ScalarOption::new(*primitive)
-                    .write_value(source_name, Expression::identifier(result.clone()))?;
-                let (setup, expression, cleanup) = write.into_array_parts();
-                Ok(std::iter::once(Statement::value(result, call))
-                    .chain(setup)
-                    .chain(std::iter::once(Statement::value(bytes.clone(), expression)))
-                    .chain(cleanup)
-                    .chain(std::iter::once(Statement::return_value(
-                        Expression::identifier(bytes),
-                    )))
-                    .collect())
-            }
-            ReturnConversion::DirectVector(vector) => Ok(vec![Statement::return_value(
-                vector.byte_array_expression(call)?,
-            )]),
-        }
-    }
-
-    fn fallible_success_expression(
-        &self,
-        value: Expression,
-        fallible: &FallibleReturn,
-        host: &KotlinHost,
-        context: &RenderContext<Native>,
-    ) -> Result<Expression> {
-        let ReturnConversion::Void = &self.conversion else {
-            let success_out = fallible
-                .success_out
-                .as_ref()
-                .ok_or(Error::BrokenBridgeContract {
-                    bridge: "jni",
-                    invariant: "fallible closure has no success out-pointer",
-                })?;
-            let (setup, value, cleanup) = self.success_value(value, host, context)?;
-            let write = Statement::expression(Expression::call(
-                "Native",
-                Identifier::escape(success_out.writer().as_str())?,
-                [
-                    Expression::identifier(Identifier::escape(success_out.name().as_str())?),
-                    value,
-                ]
-                .into_iter()
-                .collect::<ArgumentList>(),
-            ));
-            return Ok(Expression::run(
-                setup
-                    .into_iter()
-                    .chain(std::iter::once(write))
-                    .chain(cleanup)
-                    .collect(),
-                Self::empty_error_payload(),
-            ));
-        };
-        Ok(Self::empty_error_payload())
-    }
-
-    fn success_value(
-        &self,
-        value: Expression,
-        host: &KotlinHost,
-        context: &RenderContext<Native>,
-    ) -> Result<(Vec<Statement>, Expression, Vec<Statement>)> {
-        match &self.conversion {
-            ReturnConversion::DirectPrimitive(primitive) => Ok((
-                Vec::new(),
-                KotlinPrimitive::new(*primitive).native_argument(value)?,
-                Vec::new(),
-            )),
-            ReturnConversion::DirectEnum { repr } => Ok((
-                Vec::new(),
-                KotlinPrimitive::new(*repr)
-                    .native_argument(Expression::property(value, Identifier::parse("value")?))?,
-                Vec::new(),
-            )),
-            ReturnConversion::DirectRecord => {
-                Ok((Vec::new(), Record::encode_expression(value)?, Vec::new()))
-            }
-            ReturnConversion::Encoded { codec, source_name } => Ok(WireBuffer::new(source_name)?
-                .write_value(codec, value, host, context)?
-                .into_array_parts()),
-            ReturnConversion::ScalarOption {
-                primitive,
-                source_name,
-            } => Ok(ScalarOption::new(*primitive)
-                .write_value(source_name, value)?
-                .into_array_parts()),
-            ReturnConversion::DirectVector(vector) => {
-                Ok((Vec::new(), vector.byte_array_expression(value)?, Vec::new()))
-            }
-            ReturnConversion::ClassHandle(_)
-            | ReturnConversion::CallbackHandle(_)
-            | ReturnConversion::Void => {
-                Err(KotlinHost::unsupported("fallible closure success return"))
-            }
-        }
-    }
-
-    fn empty_error_payload() -> Expression {
-        Expression::construct(
-            TypeName::byte_array(false),
-            [Expression::integer(0)]
-                .into_iter()
-                .collect::<ArgumentList>(),
-        )
-    }
-}
-
-impl FallibleReturn<'_> {
-    fn error_type(&self, context: &RenderContext<Native>) -> Result<TypeName> {
-        KotlinType::type_ref(self.error_ty, context)
-    }
-
-    fn error_expression(
-        &self,
-        value: Expression,
-        host: &KotlinHost,
-        context: &RenderContext<Native>,
-    ) -> Result<Expression> {
-        let bytes = self.source_name.generated("error_bytes")?;
-        let write = WireBuffer::new(&self.source_name)?.write_value(
-            self.error_codec,
-            value,
-            host,
-            context,
-        )?;
-        let (setup, expression, cleanup) = write.into_array_parts();
-        Ok(Expression::run(
-            setup
-                .into_iter()
-                .chain(std::iter::once(Statement::value(bytes.clone(), expression)))
-                .chain(cleanup)
-                .collect(),
-            Expression::identifier(bytes),
-        ))
-    }
 }
 
 struct ClosureRegistrations<'bridge> {
@@ -1026,10 +462,7 @@ impl<'bridge> ClosureRegistrations<'bridge> {
         Self { registrations }
     }
 
-    fn get(
-        &self,
-        closure: &ClosureParameter<Native, IntoRust>,
-    ) -> Result<&'bridge ClosureRegistration> {
+    fn get(&self, closure: &IrClosure<Native>) -> Result<&'bridge ClosureRegistration> {
         self.registrations
             .iter()
             .find(|registration| registration.signature() == closure.signature())
@@ -1045,7 +478,7 @@ struct ClosureSource;
 impl ClosureSource {
     fn from_declaration<'binding>(
         declaration: boltffi_binding::DeclarationRef<'binding, Native>,
-    ) -> Box<dyn Iterator<Item = &'binding ClosureParameter<Native, IntoRust>> + 'binding> {
+    ) -> Box<dyn Iterator<Item = &'binding IrClosure<Native>> + 'binding> {
         match declaration {
             boltffi_binding::DeclarationRef::Function(function) => {
                 Self::from_callable(function.callable())
@@ -1067,13 +500,13 @@ impl ClosureSource {
     }
 
     fn from_callable<'binding>(
-        callable: &'binding ExportedCallable<Native>,
-    ) -> Box<dyn Iterator<Item = &'binding ClosureParameter<Native, IntoRust>> + 'binding> {
-        Box::new(callable.params().iter().filter_map(|parameter| {
-            let IncomingParam::Closure(closure) = parameter.payload() else {
-                return None;
-            };
-            Some(closure)
-        }))
+        callable: &'binding Signature<Native>,
+    ) -> Box<dyn Iterator<Item = &'binding IrClosure<Native>> + 'binding> {
+        Box::new(
+            callable
+                .params()
+                .iter()
+                .filter_map(|parameter| parameter.crossing().as_closure()),
+        )
     }
 }

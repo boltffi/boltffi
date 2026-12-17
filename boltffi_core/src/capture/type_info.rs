@@ -1,3 +1,5 @@
+use crate::crossing::{FieldLayout, MemoryLayout};
+
 /// Canonical identity of a named FFI type, implemented at its `#[data]`/`custom_type!` site.
 ///
 /// `Tag` is the referencing crate's anchor type, which is what keeps remote registrations
@@ -28,27 +30,14 @@ pub trait TypeInfo<Tag> {
     note = "annotate `{Self}` with `#[data]`, or declare it with `custom_type!` if it is foreign"
 )]
 pub trait TypeDesc<Tag> {
-    /// One JSON type node: `{"id":..,"fingerprint":..}`, `{"prim":..}`, or
+    /// One JSON type node: `{"id":..}`, `{"prim":..}`, or
     /// `{"shape":..,"args":[..]}`.
     const DESC: DescBuf;
-}
 
-/// Panics with `message` unless `found` and `expected` are the same descriptor.
-///
-/// Called in const context by wrappers expanded from prepared records, so a spelling that
-/// names another declaration, or a declaration that changed since the records were
-/// prepared, fails the build instead of expanding a wrapper for the old contract.
-pub const fn expect_descriptor(found: &str, expected: &str, message: &str) {
-    let (found, expected) = (found.as_bytes(), expected.as_bytes());
-    let mut same = found.len() == expected.len();
-    let mut index = 0;
-    while same && index < found.len() {
-        same = found[index] == expected[index];
-        index += 1;
-    }
-    if !same {
-        panic!("{}", message);
-    }
+    /// The bytes a value of this type takes as a field of a record that
+    /// crosses as its memory, or `None` for any type that is not a
+    /// fixed-width number or `bool`.
+    const FIELD: Option<FieldLayout> = None;
 }
 
 /// Descriptor of an exported class, implemented by the `#[export]` struct or enum that
@@ -56,7 +45,8 @@ pub const fn expect_descriptor(found: &str, expected: &str, message: &str) {
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not an exported class",
     label = "an `#[export] impl` block adds methods to an exported class",
-    note = "declare the class with `#[export]` on the struct or enum `{Self}`"
+    note = "declare the class with `#[export]` on the struct or enum `{Self}`",
+    note = "a `#[data]` type takes its methods in a `#[data(impl)]` block, and a custom type takes no methods block"
 )]
 pub trait ClassDesc<Tag> {
     /// One JSON type node naming the class.
@@ -70,21 +60,6 @@ pub trait TraitDesc {
     const DESC: DescBuf;
 }
 
-/// A type some BoltFFI declaration covers, checked where a signature names it.
-#[diagnostic::on_unimplemented(
-    message = "`{Self}` is not declared for BoltFFI",
-    label = "not declared",
-    note = "add `#[data]` or `#[error]` to a record or enum, `#[export]` to a class, or declare a \
-            foreign type with `custom_type!`"
-)]
-pub trait Declared<Tag> {
-    /// Names the impl, so a use site checks a type with `<T as Declared<_>>::DECLARED`.
-    const DECLARED: () = ();
-}
-
-#[diagnostic::do_not_recommend]
-impl<T: ?Sized + TypeDesc<Tag>, Tag> Declared<Tag> for T {}
-
 /// Reads the descriptor of the trait whose marker value `marker` is.
 pub const fn trait_desc<M: TraitDesc>(_marker: &M) -> DescBuf {
     M::DESC
@@ -93,46 +68,36 @@ pub const fn trait_desc<M: TraitDesc>(_marker: &M) -> DescBuf {
 /// Capacity of a [`DescBuf`]; deep nesting past this is a compile error.
 pub const DESC_CAPACITY: usize = 1024;
 
-/// A fixed-capacity const string buffer holding one composed type descriptor.
+/// A fixed-capacity const string buffer holding one composed descriptor.
+///
+/// Type descriptors use [`DESC_CAPACITY`]. A record's crossing names one
+/// offset per field, so its buffer is sized for that record alone.
 #[derive(Clone, Copy)]
-pub struct DescBuf {
-    bytes: [u8; DESC_CAPACITY],
+pub struct DescBuf<const CAPACITY: usize = DESC_CAPACITY> {
+    bytes: [u8; CAPACITY],
     len: usize,
 }
 
 impl DescBuf {
     /// Creates an empty buffer.
     pub const fn new() -> Self {
-        Self {
-            bytes: [0; DESC_CAPACITY],
-            len: 0,
-        }
+        Self::empty()
     }
 
-    /// Builds the node for a declared type from its [`TypeInfo`] constants and the
-    /// fingerprint of the fragment that declares it.
-    pub const fn declared(module: &str, name: &str, fingerprint: &str) -> Self {
-        Self::declared_open(module, name, fingerprint).push(b"}")
+    /// The capacity a record's crossing needs: its id, and up to twenty
+    /// digits and a comma for each field offset.
+    pub const fn record_capacity(record: &str, fields: usize) -> usize {
+        192 + record.len() + 21 * fields
     }
 
-    /// Builds the node for a declared type whose crossing also reads the declarations in
-    /// `uses`, such as the representation of a custom type.
-    pub const fn declared_using(
-        module: &str,
-        name: &str,
-        fingerprint: &str,
-        uses: &[DescBuf],
-    ) -> Self {
-        let mut desc = Self::declared_open(module, name, fingerprint).push(b",\"uses\":[");
-        let mut index = 0;
-        while index < uses.len() {
-            if index > 0 {
-                desc = desc.push(b",");
-            }
-            desc = desc.concat(uses[index]);
-            index += 1;
-        }
-        desc.push(b"]}")
+    /// Builds the node for a declared type from its [`TypeInfo`] constants.
+    pub const fn declared(module: &str, name: &str) -> Self {
+        Self::new()
+            .push(b"{\"id\":\"")
+            .push_str(module)
+            .push(b"::")
+            .push_str(name)
+            .push(b"\"}")
     }
 
     /// Builds the node for a primitive or builtin leaf type.
@@ -157,35 +122,70 @@ impl DescBuf {
             .push(b"]}")
     }
 
-    const fn declared_open(module: &str, name: &str, fingerprint: &str) -> Self {
-        Self::new()
-            .push(b"{\"id\":\"")
-            .push_str(module)
-            .push(b"::")
-            .push_str(name)
-            .push(b"\",\"fingerprint\":\"")
-            .push_str(fingerprint)
-            .push(b"\"")
-    }
-
     const fn shape_open(name: &str) -> Self {
         Self::new()
             .push(b"{\"shape\":\"")
             .push_str(name)
             .push(b"\",\"args\":[")
     }
+}
+
+impl<const CAPACITY: usize> DescBuf<CAPACITY> {
+    const fn empty() -> Self {
+        Self {
+            bytes: [0; CAPACITY],
+            len: 0,
+        }
+    }
+
+    /// Builds the source fragment that carries how rustc compiled a record:
+    /// its memory, when it crosses as its memory, or its encoding.
+    pub const fn record_crossing(record: &str, memory: Option<MemoryLayout<'_>>) -> Self {
+        let described = Self::empty()
+            .push(b"{\"record_crossing\":{\"record\":\"")
+            .push_str(record)
+            .push(b"\",\"compiled\":");
+        let compiled = match memory {
+            Some(memory) => described
+                .push(b"{\"Memory\":{\"size\":")
+                .push_u64(memory.size())
+                .push(b",\"alignment\":")
+                .push_u64(memory.alignment())
+                .push(b",\"offsets\":[")
+                .push_offsets(&memory)
+                .push(b"]}}"),
+            None => described.push(b"\"Encoded\""),
+        };
+        compiled.push(b"}}")
+    }
+
+    const fn push_offsets(self, memory: &MemoryLayout<'_>) -> Self {
+        let mut offsets = memory.offsets();
+        let mut described = self;
+        let mut separator: &[u8] = b"";
+        while let Some(offset) = offsets.next() {
+            described = described.push(separator).push_u64(offset);
+            separator = b",";
+        }
+        described
+    }
+
+    const fn push_u64(self, value: u64) -> Self {
+        let leading = match value / 10 {
+            0 => self,
+            rest => self.push_u64(rest),
+        };
+        leading.push(&[b'0' + (value % 10) as u8])
+    }
 
     const fn push(mut self, source: &[u8]) -> Self {
         assert!(
-            self.len + source.len() <= DESC_CAPACITY,
+            self.len + source.len() <= CAPACITY,
             "type descriptor exceeds the capture buffer"
         );
-
-        let mut index = 0;
-        while index < source.len() {
-            self.bytes[self.len + index] = source[index];
-            index += 1;
-        }
+        let (_, free) = self.bytes.split_at_mut(self.len);
+        let (target, _) = free.split_at_mut(source.len());
+        target.copy_from_slice(source);
         self.len += source.len();
         self
     }
@@ -228,9 +228,21 @@ macro_rules! primitive_desc {
     };
 }
 
-primitive_desc!(
-    bool, u8, u16, u32, u64, i8, i16, i32, i64, usize, isize, f32, f64
-);
+macro_rules! fixed_width_desc {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl TypeDesc<()> for $ty {
+                const DESC: DescBuf = DescBuf::primitive(stringify!($ty));
+                const FIELD: Option<FieldLayout> =
+                    Some(FieldLayout::scalar(core::mem::size_of::<$ty>() as u64));
+            }
+        )*
+    };
+}
+
+fixed_width_desc!(bool, u8, u16, u32, u64, i8, i16, i32, i64, f32, f64);
+
+primitive_desc!(usize, isize);
 
 impl TypeDesc<()> for String {
     const DESC: DescBuf = DescBuf::primitive("String");
@@ -275,6 +287,47 @@ mod tests {
     use super::*;
     use crate::capture::{record, record_len};
 
+    #[test]
+    fn a_record_of_numbers_describes_its_memory() {
+        let number = Some(FieldLayout::scalar(8));
+        let described = DescBuf::<DESC_CAPACITY>::record_crossing(
+            "$self::Point",
+            MemoryLayout::of(&[], &[number, number]),
+        );
+
+        assert_eq!(
+            described.as_str(),
+            r#"{"record_crossing":{"record":"$self::Point","compiled":{"Memory":{"size":16,"alignment":8,"offsets":[0,8]}}}}"#
+        );
+    }
+
+    #[test]
+    fn a_record_of_a_thousand_numbers_describes_every_offset() {
+        static WIDE: [Option<FieldLayout>; 1000] = [Some(FieldLayout::scalar(8)); 1000];
+        const DESCRIBED: DescBuf<{ DescBuf::record_capacity("$self::Wide", 1000) }> =
+            DescBuf::record_crossing("$self::Wide", MemoryLayout::of(&[], &WIDE));
+
+        assert!(DESCRIBED.as_str().ends_with(",7984,7992]}}}}"));
+    }
+
+    #[test]
+    fn a_record_with_a_field_that_is_not_a_number_describes_its_encoding() {
+        let described = DescBuf::<DESC_CAPACITY>::record_crossing("$self::Named", None);
+
+        assert_eq!(
+            described.as_str(),
+            r#"{"record_crossing":{"record":"$self::Named","compiled":"Encoded"}}"#
+        );
+    }
+
+    #[test]
+    fn fixed_width_numbers_take_their_width_as_record_fields() {
+        assert_eq!(<u16 as TypeDesc<()>>::FIELD, Some(FieldLayout::scalar(2)));
+        assert_eq!(<f64 as TypeDesc<()>>::FIELD, Some(FieldLayout::scalar(8)));
+        assert_eq!(<usize as TypeDesc<()>>::FIELD, None);
+        assert_eq!(<String as TypeDesc<()>>::FIELD, None);
+    }
+
     struct UnitsTag;
 
     struct Point;
@@ -288,19 +341,13 @@ mod tests {
         const DESC: DescBuf = DescBuf::declared(
             <Point as TypeInfo<Point>>::MODULE,
             <Point as TypeInfo<Point>>::NAME,
-            "0a1b",
         );
     }
 
     struct Meters;
 
     impl TypeDesc<UnitsTag> for Meters {
-        const DESC: DescBuf = DescBuf::declared_using(
-            "demo::units",
-            "Meters",
-            "2c3d",
-            &[<Point as TypeDesc<_>>::DESC, <u32 as TypeDesc<_>>::DESC],
-        );
+        const DESC: DescBuf = DescBuf::declared("demo::units", "Meters");
     }
 
     type Points = Vec<Point>;
@@ -310,21 +357,8 @@ mod tests {
         const DESC: &DescBuf = &<Point as TypeDesc<_>>::DESC;
         assert_eq!(
             DESC.as_str(),
-            r#"{"id":"demo::geometry::Point","fingerprint":"0a1b"}"#,
-            "declared types carry their canonical id and fingerprint"
-        );
-    }
-
-    #[test]
-    fn composes_the_declarations_a_custom_reads() {
-        const DESC: &DescBuf = &<Meters as TypeDesc<_>>::DESC;
-        assert_eq!(
-            DESC.as_str(),
-            concat!(
-                r#"{"id":"demo::units::Meters","fingerprint":"2c3d","uses":["#,
-                r#"{"id":"demo::geometry::Point","fingerprint":"0a1b"},{"prim":"u32"}]}"#
-            ),
-            "a custom's descriptor changes with the declarations its representation names"
+            r#"{"id":"demo::geometry::Point"}"#,
+            "declared types carry their canonical id"
         );
     }
 
@@ -333,28 +367,8 @@ mod tests {
         const DESC: &DescBuf = &<Points as TypeDesc<_>>::DESC;
         assert_eq!(
             DESC.as_str(),
-            r#"{"shape":"Vec","args":[{"id":"demo::geometry::Point","fingerprint":"0a1b"}]}"#,
+            r#"{"shape":"Vec","args":[{"id":"demo::geometry::Point"}]}"#,
             "an alias to a container resolves to the container's structure"
-        );
-    }
-
-    #[test]
-    fn matching_descriptors_pass_the_resolution_check() {
-        const DESC: &DescBuf = &<Point as TypeDesc<_>>::DESC;
-        const _: () = expect_descriptor(
-            DESC.as_str(),
-            r#"{"id":"demo::geometry::Point","fingerprint":"0a1b"}"#,
-            "unchanged",
-        );
-    }
-
-    #[test]
-    #[should_panic(expected = "`Distance` names a different type")]
-    fn a_changed_descriptor_fails_the_resolution_check() {
-        expect_descriptor(
-            r#"{"id":"demo::geometry::Point","fingerprint":"9f9f"}"#,
-            r#"{"id":"demo::geometry::Point","fingerprint":"0a1b"}"#,
-            "`Distance` names a different type",
         );
     }
 
@@ -366,7 +380,7 @@ mod tests {
             DESC.as_str(),
             concat!(
                 r#"{"shape":"HashMap","args":[{"prim":"String"},"#,
-                r#"{"shape":"Option","args":[{"id":"demo::geometry::Point","fingerprint":"0a1b"}]}]}"#
+                r#"{"shape":"Option","args":[{"id":"demo::geometry::Point"}]}]}"#
             ),
             "two-argument shapes separate their arguments"
         );
@@ -378,9 +392,8 @@ mod tests {
         assert_eq!(
             DESC.as_str(),
             concat!(
-                r#"{"shape":"Result","args":[{"id":"demo::geometry::Point","fingerprint":"0a1b"},"#,
-                r#"{"id":"demo::units::Meters","fingerprint":"2c3d","uses":["#,
-                r#"{"id":"demo::geometry::Point","fingerprint":"0a1b"},{"prim":"u32"}]}]}"#
+                r#"{"shape":"Result","args":[{"id":"demo::geometry::Point"},"#,
+                r#"{"id":"demo::units::Meters"}]}"#
             ),
             "each part keeps the descriptor of the crate that declares it"
         );

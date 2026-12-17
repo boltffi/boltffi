@@ -189,7 +189,7 @@ private enum BoltFFIStreamPollResult: Int8 {
 private func boltffiReadDirectStreamBatch<Element, Item>(
     subscription: UInt64,
     batchSize: UInt,
-    popBatch: (UInt64, UnsafeMutablePointer<Element>?, UInt) -> UInt,
+    popBatch: (UInt64, FfiSpanMut) -> UInt,
     mapItems: (UnsafeBufferPointer<Element>) -> [Item]
 ) -> [Item] {
     if batchSize == 0 {
@@ -197,7 +197,11 @@ private func boltffiReadDirectStreamBatch<Element, Item>(
     }
     let items = UnsafeMutablePointer<Element>.allocate(capacity: Int(batchSize))
     defer { items.deallocate() }
-    let count = popBatch(subscription, items, batchSize)
+    let output = FfiSpanMut(
+        ptr: UnsafeMutableRawPointer(items).assumingMemoryBound(to: UInt8.self),
+        len: batchSize
+    )
+    let count = popBatch(subscription, output)
     if count == 0 {
         return []
     }
@@ -226,6 +230,7 @@ private final class BoltFFIStreamContext<Item>: BoltFFIStreamPollContext, @unche
     private let finish: () -> Void
     private var lifecycle = UInt8(0)
     private var processing = UInt8(0)
+    private var polling = UInt64(0)
 
     init(
         subscription: UInt64,
@@ -267,12 +272,24 @@ private final class BoltFFIStreamContext<Item>: BoltFFIStreamPollContext, @unche
     }
 
     private func registerPoll() {
-        guard withUnsafeMutablePointer(to: &lifecycle, { atomicCompareExchange($0, 0, 0) }) else {
-            finalizeIfIdle()
-            return
+        adjustPolling(up: true)
+        if withUnsafeMutablePointer(to: &lifecycle, { atomicCompareExchange($0, 0, 0) }) {
+            let data = UInt64(UInt(bitPattern: Unmanaged.passRetained(self).toOpaque()))
+            poll(subscription, data, boltffiStreamPollCallback)
         }
-        let data = UInt64(UInt(bitPattern: Unmanaged.passRetained(self).toOpaque()))
-        poll(subscription, data, boltffiStreamPollCallback)
+        adjustPolling(up: false)
+        finalizeIfIdle()
+    }
+
+    private func adjustPolling(up: Bool) {
+        withUnsafeMutablePointer(to: &polling) { slot in
+            while true {
+                let current = boltffi_atomic_u64_load(slot)
+                if boltffi_atomic_u64_cas(slot, current, up ? current + 1 : current - 1) {
+                    return
+                }
+            }
+        }
     }
 
     override func handlePoll(_ result: Int8) {
@@ -321,6 +338,9 @@ private final class BoltFFIStreamContext<Item>: BoltFFIStreamPollContext, @unche
 
     private func finalizeIfIdle() {
         guard withUnsafeMutablePointer(to: &processing, { atomicCompareExchange($0, 0, 0) }) else {
+            return
+        }
+        guard withUnsafeMutablePointer(to: &polling, { boltffi_atomic_u64_cas($0, 0, 0) }) else {
             return
         }
         guard withUnsafeMutablePointer(to: &lifecycle, { atomicCompareExchange($0, 2, 3) }) else {

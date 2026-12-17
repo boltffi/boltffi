@@ -1,0 +1,17 @@
+---
+source: boltffi_backend/tests/kotlin.rs
+expression: snapshot
+---
+@@ -6,7 +6,9 @@
+ private object Native {
+-    @JvmStatic external fun boltffi_function_4demo3add(left: Int, right: Int): Int
++    @JvmStatic external fun boltffi_function_4demo14keep_timestamp(value: Long): Long
+ }
+ 
+-fun add(left: Int, right: Int): Int {
+-    return Native.boltffi_function_4demo3add(left, right)
++typealias Timestamp = Long
++
++fun keepTimestamp(value: Long): Long {
++    return Native.boltffi_function_4demo14keep_timestamp(value)
+ }

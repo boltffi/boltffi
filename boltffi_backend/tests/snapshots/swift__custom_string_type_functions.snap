@@ -1,0 +1,18 @@
+---
+source: boltffi_backend/tests/swift.rs
+expression: snapshot
+---
+@@ -16,4 +16,11 @@
+ 
+-public func add(left: Int32, right: Int32) -> Int32 {
+-    return boltffi_function_4demo3add(left, right)
++public func keepEmail(value: Email) -> Email {
++    let boltffiValueBytes = boltffiEncode { boltffiValueWriter in boltffiValueWriter.writeString(value) }
++    return boltffiValueBytes.withUnsafeBufferPointer { boltffiValueBuffer in
++        let boltffiResult = boltffi_function_4demo10keep_email(FfiSpan(ptr: boltffiValueBuffer.baseAddress, len: UInt(boltffiValueBuffer.count)))
++        defer { boltffi_free_buf(boltffiResult) }
++        return boltffiDecodeOwnedBuf(boltffiResult.ptr, Int(boltffiResult.len)) { boltffiReader in boltffiReader.readString() }
++    }
+ }
++
++public typealias Email = String

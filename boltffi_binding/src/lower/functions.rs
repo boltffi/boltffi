@@ -2,7 +2,9 @@
 //!
 //! Walks every [`FunctionDef`] the source contract exposes and produces
 //! a [`FunctionDecl<S>`] carrying the native symbol foreign code links
-//! against and the [`CallableDecl<S>`] that describes the crossing.
+//! against and the [`Signature<S>`] that describes the crossing.
+//!
+//! [`Signature<S>`]: crate::Signature
 //! Free functions have no owning declaration and no `Self`, so the
 //! callable owner used while resolving parameter and return types is
 //! [`callable::CallableOwner::Function`], which rejects any `Self`
@@ -69,12 +71,12 @@ mod tests {
 
     use crate::lower::{LowerError, LowerErrorKind, UnsupportedType, lower};
     use crate::{
-        Bindings, CodecNode, Decl, DirectValueType, DirectVectorElementType, ErrorDecl,
-        ExecutionDecl, FunctionDecl, IntoRust, Native, OutOfRust, ParamPlan,
-        Primitive as BindingPrimitive, Receive, RecordDecl, RecordId, ReturnPlan, SurfaceLower,
-        TypeRef, ValueRef, Wasm32, native, wasm32,
+        Bindings, CodecNode, Crossing, Decl, DirectValueType, DirectVectorElementType, Encoded,
+        FunctionDecl, Native, Primitive as BindingPrimitive, Receive, RecordDecl, RecordId,
+        SurfaceLower, TypeRef, ValueRef, Wasm32, native, wasm32,
     };
 
+    #[derive(Clone)]
     struct TestContract {
         source: SourceContract,
     }
@@ -107,7 +109,7 @@ mod tests {
         }
 
         fn lower<S: SurfaceLower>(self) -> Result<Bindings<S>, LowerError> {
-            lower::<S>(&self.source)
+            lower::<S>(&boltffi_testing::compiled(self.source.clone()))
         }
 
         fn lower_ok<S: SurfaceLower>(self) -> Bindings<S> {
@@ -199,20 +201,18 @@ mod tests {
         decl
     }
 
-    fn first_param_lower<S: SurfaceLower>(bindings: &Bindings<S>) -> &ParamPlan<S, IntoRust> {
-        first_function(bindings).callable().params()[0]
-            .as_value()
-            .unwrap()
+    fn first_param_lower<S: SurfaceLower>(bindings: &Bindings<S>) -> &Crossing<S> {
+        first_function(bindings).callable().params()[0].crossing()
     }
 
-    fn assert_native_string_error(error: &ErrorDecl<Native, OutOfRust>) {
+    fn assert_native_string_error(error: Option<&Encoded<Native>>) {
         match error {
-            ErrorDecl::EncodedViaReturnSlot { ty, codec, shape } => {
-                assert_eq!(ty, &TypeRef::String);
-                assert_eq!(codec.root(), &CodecNode::String);
-                assert_eq!(shape, &native::BufferShape::Buffer);
+            Some(encoded) => {
+                assert_eq!(encoded.ty(), &TypeRef::String);
+                assert_eq!(encoded.read().root(), &CodecNode::String);
+                assert_eq!(encoded.shape(), native::BufferShape::Buffer);
             }
-            other => panic!("expected encoded string error channel, got {other:?}"),
+            None => panic!("expected encoded string error channel"),
         }
     }
 
@@ -224,11 +224,8 @@ mod tests {
         let function = first_function(&bindings);
 
         assert_eq!(function.name(), &crate::CanonicalName::single("ping"));
-        assert!(matches!(
-            function.callable().returns().plan(),
-            ReturnPlan::Void
-        ));
-        assert!(matches!(function.callable().error(), ErrorDecl::None(_)));
+        assert_eq!(function.callable().returns(), None);
+        assert_eq!(function.callable().error(), None);
         assert_eq!(function.callable().receiver(), None);
     }
 
@@ -246,22 +243,20 @@ mod tests {
 
         assert_eq!(callable.params().len(), 2);
         assert_eq!(
-            callable.params()[0].as_value().unwrap(),
-            &ParamPlan::Direct {
-                ty: DirectValueType::Primitive(BindingPrimitive::I32),
-                receive: Receive::ByValue,
-            }
+            callable.params()[0].crossing(),
+            &Crossing::Direct(DirectValueType::Primitive(BindingPrimitive::I32))
         );
+        assert_eq!(callable.params()[0].receive(), Receive::ByValue);
         assert_eq!(
-            callable.returns().plan(),
-            &ReturnPlan::DirectViaReturnSlot {
-                ty: DirectValueType::Primitive(BindingPrimitive::I32),
-            }
+            callable.returns(),
+            Some(&Crossing::Direct(DirectValueType::Primitive(
+                BindingPrimitive::I32
+            )))
         );
     }
 
     #[test]
-    fn string_param_lowers_to_encoded_with_native_slice_shape() {
+    fn string_param_lowers_to_encoded_with_native_span_shape() {
         let mut greet = function("demo::greet", "greet");
         greet.parameters = vec![value_param("name", TypeExpr::String)];
         greet.returns = ReturnDef::value(TypeExpr::String);
@@ -271,28 +266,26 @@ mod tests {
             .lower_ok::<Native>();
         let callable = first_function(&bindings).callable();
 
-        match callable.params()[0].as_value().unwrap() {
-            ParamPlan::Encoded {
-                ty: TypeRef::String,
-                codec,
-                shape: native::BufferShape::Slice,
-                receive: Receive::ByValue,
-            } => {
+        assert_eq!(callable.params()[0].receive(), Receive::ByValue);
+        match callable.params()[0].crossing() {
+            Crossing::Encoded(encoded)
+                if encoded.ty() == &TypeRef::String
+                    && encoded.shape() == native::BufferShape::Span =>
+            {
                 assert_eq!(
-                    codec.value(),
+                    encoded.write().value(),
                     &ValueRef::named(crate::CanonicalName::single("name"))
                 );
-                assert_eq!(codec.root(), &CodecNode::String);
+                assert_eq!(encoded.write().root(), &CodecNode::String);
             }
-            other => panic!("expected encoded String param with slice shape, got {other:?}"),
+            other => panic!("expected encoded String param with span shape, got {other:?}"),
         }
-        match callable.returns().plan() {
-            ReturnPlan::EncodedViaReturnSlot {
-                ty: TypeRef::String,
-                codec,
-                shape: native::BufferShape::Buffer,
-            } => {
-                assert_eq!(codec.root(), &CodecNode::String);
+        match callable.returns() {
+            Some(Crossing::Encoded(encoded))
+                if encoded.ty() == &TypeRef::String
+                    && encoded.shape() == native::BufferShape::Buffer =>
+            {
+                assert_eq!(encoded.read().root(), &CodecNode::String);
             }
             other => panic!("expected encoded String return with buffer shape, got {other:?}"),
         }
@@ -310,9 +303,10 @@ mod tests {
             .with_function(taking("demo::detect", "detect", "names", type_expr))
             .lower_ok::<Native>();
 
-        let ParamPlan::Encoded { codec, .. } = first_param_lower(&bindings) else {
+        let Crossing::Encoded(encoded) = first_param_lower(&bindings) else {
             panic!("nested interned string must use an encoded parameter");
         };
+        let codec = encoded.write();
         let CodecNode::Optional(inner) = codec.root() else {
             panic!("expected optional codec root, got {:?}", codec.root());
         };
@@ -325,7 +319,7 @@ mod tests {
                 static_values: vec!["Chrome".to_owned(), "Firefox".to_owned()]
             }
         );
-        assert!(codec.uses_interned_string());
+        assert!(codec.root().contains_interned_string());
     }
 
     #[test]
@@ -338,20 +332,19 @@ mod tests {
             .lower_ok::<Wasm32>();
         let callable = first_function(&bindings).callable();
 
-        match callable.returns().plan() {
-            ReturnPlan::EncodedViaReturnSlot {
-                ty: TypeRef::String,
-                codec,
-                shape: wasm32::BufferShape::Packed,
-            } => {
-                assert_eq!(codec.root(), &CodecNode::Utf8String);
+        match callable.returns() {
+            Some(Crossing::Encoded(encoded))
+                if encoded.ty() == &TypeRef::String
+                    && encoded.shape() == wasm32::BufferShape::Buffer =>
+            {
+                assert_eq!(encoded.read().root(), &CodecNode::Utf8String);
             }
-            other => panic!("expected wasm32 packed string return, got {other:?}"),
+            other => panic!("expected wasm32 string buffer return, got {other:?}"),
         }
     }
 
     #[test]
-    fn result_return_splits_into_lift_and_encoded_error() {
+    fn result_success_keeps_its_plain_plan_beside_the_encoded_error() {
         let mut try_open = function("demo::try_open", "try_open");
         try_open.returns = ReturnDef::value(TypeExpr::result(
             TypeExpr::Primitive(Primitive::I32),
@@ -364,10 +357,10 @@ mod tests {
         let callable = first_function(&bindings).callable();
 
         assert_eq!(
-            callable.returns().plan(),
-            &ReturnPlan::DirectViaOutPointer {
-                ty: DirectValueType::Primitive(BindingPrimitive::I32),
-            }
+            callable.returns(),
+            Some(&Crossing::Direct(DirectValueType::Primitive(
+                BindingPrimitive::I32
+            )))
         );
         assert_native_string_error(callable.error());
     }
@@ -382,7 +375,7 @@ mod tests {
             .lower_ok::<Native>();
         let callable = first_function(&bindings).callable();
 
-        assert!(matches!(callable.returns().plan(), ReturnPlan::Void));
+        assert_eq!(callable.returns(), None);
         assert_native_string_error(callable.error());
     }
 
@@ -425,7 +418,7 @@ mod tests {
             "boltffi_function_4demo4spin"
         );
         match function.callable().execution() {
-            ExecutionDecl::Asynchronous(native::AsyncProtocol::PollHandle {
+            Some(native::AsyncProtocol::PollHandle {
                 handle,
                 poll,
                 complete,
@@ -468,7 +461,7 @@ mod tests {
         let function = first_function(&bindings);
 
         match function.callable().execution() {
-            ExecutionDecl::Asynchronous(wasm32::AsyncProtocol::PollHandle {
+            Some(wasm32::AsyncProtocol::PollHandle {
                 handle,
                 poll_sync,
                 complete,
@@ -527,11 +520,8 @@ mod tests {
         let bindings = TestContract::new().with_function(run).lower_ok::<Native>();
         let callable = first_function(&bindings).callable();
 
-        assert!(matches!(
-            callable.execution(),
-            ExecutionDecl::Asynchronous(_)
-        ));
-        assert!(matches!(callable.returns().plan(), ReturnPlan::Void));
+        assert!(callable.is_async());
+        assert_eq!(callable.returns(), None);
         assert_native_string_error(callable.error());
     }
 
@@ -549,17 +539,17 @@ mod tests {
         let callable = first_function(&bindings).callable();
 
         assert_eq!(
-            callable.returns().plan(),
-            &ReturnPlan::ScalarOptionViaReturnSlot {
+            callable.returns(),
+            Some(&Crossing::ScalarOption {
                 primitive: BindingPrimitive::I32,
-                enum_target: None,
-            }
+                enumeration: None,
+            })
         );
-        assert!(matches!(callable.error(), ErrorDecl::None(_)));
+        assert_eq!(callable.error(), None);
     }
 
     #[test]
-    fn async_result_vec_success_falls_back_to_encoded_out_pointer() {
+    fn async_result_vec_success_keeps_its_direct_vector_plan() {
         let mut load_all = function("demo::load_all", "load_all");
         load_all.execution = ExecutionKind::Async;
         load_all.returns = ReturnDef::value(TypeExpr::result(
@@ -572,25 +562,10 @@ mod tests {
             .lower_ok::<Native>();
         let callable = first_function(&bindings).callable();
 
-        match callable.returns().plan() {
-            ReturnPlan::EncodedViaOutPointer { ty, codec, shape } => {
-                assert_eq!(
-                    ty,
-                    &TypeRef::Sequence(Box::new(TypeRef::Primitive(BindingPrimitive::I32)))
-                );
-                match codec.root() {
-                    CodecNode::Sequence { element, .. } => {
-                        assert_eq!(
-                            element.as_ref(),
-                            &CodecNode::Primitive(BindingPrimitive::I32)
-                        );
-                    }
-                    other => panic!("expected sequence codec, got {other:?}"),
-                }
-                assert_eq!(shape, &native::BufferShape::Buffer);
-            }
-            other => panic!("expected encoded async result vec success, got {other:?}"),
-        }
+        assert!(matches!(
+            callable.returns(),
+            Some(Crossing::DirectVec { .. })
+        ));
         assert_native_string_error(callable.error());
     }
 
@@ -696,12 +671,10 @@ mod tests {
         assert!(matches!(records[0], RecordDecl::Direct(_)));
         assert_eq!(function.callable().params().len(), 1);
         assert_eq!(
-            function.callable().params()[0].as_value().unwrap(),
-            &ParamPlan::Direct {
-                ty: DirectValueType::Record(RecordId::from_raw(0)),
-                receive: Receive::ByValue,
-            }
+            function.callable().params()[0].crossing(),
+            &Crossing::Direct(DirectValueType::Record(RecordId::from_raw(0)))
         );
+        assert_eq!(function.callable().params()[0].receive(), Receive::ByValue);
     }
 
     #[test]
@@ -717,7 +690,7 @@ mod tests {
         assert_eq!(
             symbol_names(&bindings),
             vec![
-                "boltffi_method_record_4demo5Point4free",
+                "boltffi_method_data_4demo5Point4free",
                 "boltffi_function_4demo5Point4free",
             ]
         );
@@ -730,10 +703,7 @@ mod tests {
             .lower_ok::<Native>();
         let callable = first_function(&bindings).callable();
 
-        assert_eq!(
-            callable.execution(),
-            &ExecutionDecl::Synchronous(Default::default())
-        );
+        assert_eq!(callable.execution(), None);
     }
 
     #[test]
@@ -747,11 +717,11 @@ mod tests {
             .lower_ok::<Native>();
 
         assert_eq!(
-            first_function(&bindings).callable().returns().plan(),
-            &ReturnPlan::ScalarOptionViaReturnSlot {
+            first_function(&bindings).callable().returns(),
+            Some(&Crossing::ScalarOption {
                 primitive: BindingPrimitive::I32,
-                enum_target: None,
-            }
+                enumeration: None,
+            })
         );
     }
 
@@ -766,11 +736,11 @@ mod tests {
             .lower_ok::<Wasm32>();
 
         assert_eq!(
-            first_function(&bindings).callable().returns().plan(),
-            &ReturnPlan::ScalarOptionViaReturnSlot {
+            first_function(&bindings).callable().returns(),
+            Some(&Crossing::ScalarOption {
                 primitive: BindingPrimitive::I32,
-                enum_target: None,
-            }
+                enumeration: None,
+            })
         );
     }
 
@@ -788,8 +758,8 @@ mod tests {
                     .lower_ok::<Wasm32>();
 
                 assert!(matches!(
-                    first_function(&bindings).callable().returns().plan(),
-                    ReturnPlan::EncodedViaReturnSlot { .. }
+                    first_function(&bindings).callable().returns(),
+                    Some(Crossing::Encoded(_))
                 ));
             });
     }
@@ -805,11 +775,11 @@ mod tests {
             .lower_ok::<Wasm32>();
 
         assert_eq!(
-            first_function(&bindings).callable().returns().plan(),
-            &ReturnPlan::ScalarOptionViaReturnSlot {
+            first_function(&bindings).callable().returns(),
+            Some(&Crossing::ScalarOption {
                 primitive: BindingPrimitive::F64,
-                enum_target: None,
-            }
+                enumeration: None,
+            })
         );
     }
 
@@ -839,11 +809,11 @@ mod tests {
             .lower_ok::<Wasm32>();
 
         assert!(matches!(
-            first_function(&bindings).callable().returns().plan(),
-            ReturnPlan::ScalarOptionViaReturnSlot {
+            first_function(&bindings).callable().returns(),
+            Some(Crossing::ScalarOption {
                 primitive: BindingPrimitive::I32,
-                enum_target: Some(TypeRef::Enum(_)),
-            }
+                enumeration: Some(_),
+            })
         ));
     }
 
@@ -861,8 +831,8 @@ mod tests {
             .lower_ok::<Native>();
 
         assert!(matches!(
-            first_function(&bindings).callable().returns().plan(),
-            ReturnPlan::EncodedViaReturnSlot { .. }
+            first_function(&bindings).callable().returns(),
+            Some(Crossing::Encoded(_))
         ));
     }
 
@@ -879,8 +849,8 @@ mod tests {
             .lower_ok::<Wasm32>();
 
         assert!(matches!(
-            first_function(&bindings).callable().returns().plan(),
-            ReturnPlan::EncodedViaReturnSlot { .. }
+            first_function(&bindings).callable().returns(),
+            Some(Crossing::Encoded(_))
         ));
     }
 
@@ -895,8 +865,8 @@ mod tests {
             .lower_ok::<Native>();
 
         assert!(matches!(
-            first_function(&bindings).callable().returns().plan(),
-            ReturnPlan::EncodedViaReturnSlot { .. }
+            first_function(&bindings).callable().returns(),
+            Some(Crossing::Encoded(_))
         ));
     }
 
@@ -911,8 +881,8 @@ mod tests {
             .lower_ok::<Native>();
 
         assert!(matches!(
-            first_function(&bindings).callable().returns().plan(),
-            ReturnPlan::EncodedViaReturnSlot { .. }
+            first_function(&bindings).callable().returns(),
+            Some(Crossing::Encoded(_))
         ));
     }
 
@@ -927,11 +897,12 @@ mod tests {
             .lower_ok::<Native>();
 
         assert_eq!(
-            first_function(&bindings).callable().returns().plan(),
-            &ReturnPlan::DirectVecViaReturnSlot {
+            first_function(&bindings).callable().returns(),
+            Some(&Crossing::DirectVec {
                 element: DirectVectorElementType::primitive(BindingPrimitive::U32)
                     .expect("u32 is a direct-vector primitive"),
-            }
+                shape: native::BufferShape::Buffer,
+            })
         );
     }
 
@@ -946,11 +917,12 @@ mod tests {
             .lower_ok::<Wasm32>();
 
         assert_eq!(
-            first_function(&bindings).callable().returns().plan(),
-            &ReturnPlan::DirectVecViaReturnSlot {
+            first_function(&bindings).callable().returns(),
+            Some(&Crossing::DirectVec {
                 element: DirectVectorElementType::primitive(BindingPrimitive::U32)
                     .expect("u32 is a direct-vector primitive"),
-            }
+                shape: wasm32::BufferShape::Buffer,
+            })
         );
     }
 
@@ -965,10 +937,11 @@ mod tests {
             ))
             .lower_ok::<Native>();
 
-        match first_function(&bindings).callable().returns().plan() {
-            ReturnPlan::DirectVecViaReturnSlot {
+        match first_function(&bindings).callable().returns() {
+            Some(Crossing::DirectVec {
                 element: DirectVectorElementType::Record(_),
-            } => {}
+                ..
+            }) => {}
             other => panic!("expected DirectVec of direct record, got {other:?}"),
         }
     }
@@ -984,8 +957,8 @@ mod tests {
             .lower_ok::<Native>();
 
         assert!(matches!(
-            first_function(&bindings).callable().returns().plan(),
-            ReturnPlan::EncodedViaReturnSlot { .. }
+            first_function(&bindings).callable().returns(),
+            Some(Crossing::Encoded(_))
         ));
     }
 
@@ -1000,51 +973,63 @@ mod tests {
             .lower_ok::<Native>();
 
         assert!(matches!(
-            first_function(&bindings).callable().returns().plan(),
-            ReturnPlan::EncodedViaReturnSlot { .. }
+            first_function(&bindings).callable().returns(),
+            Some(Crossing::Encoded(_))
         ));
     }
 
     #[test]
-    fn result_option_primitive_ok_does_not_specialize() {
-        let bindings = TestContract::new()
-            .with_function(returning(
-                "demo::try_count",
-                "try_count",
-                TypeExpr::result(
-                    TypeExpr::option(TypeExpr::Primitive(Primitive::I32)),
-                    TypeExpr::String,
-                ),
-            ))
-            .lower_ok::<Native>();
-        let callable = first_function(&bindings).callable();
-
-        assert!(matches!(
-            callable.returns().plan(),
-            ReturnPlan::EncodedViaOutPointer { .. }
+    fn result_option_primitive_success_specializes_like_a_plain_return() {
+        let contract = TestContract::new().with_function(returning(
+            "demo::try_count",
+            "try_count",
+            TypeExpr::result(
+                TypeExpr::option(TypeExpr::Primitive(Primitive::I32)),
+                TypeExpr::String,
+            ),
         ));
-        assert_native_string_error(callable.error());
+        let native = contract.clone().lower_ok::<Native>();
+        let wasm32 = contract.lower_ok::<Wasm32>();
+
+        assert_eq!(
+            first_function(&native).callable().returns(),
+            Some(&Crossing::ScalarOption {
+                primitive: BindingPrimitive::I32,
+                enumeration: None,
+            })
+        );
+        assert_native_string_error(first_function(&native).callable().error());
+        assert_eq!(
+            first_function(&wasm32).callable().returns(),
+            Some(&Crossing::ScalarOption {
+                primitive: BindingPrimitive::I32,
+                enumeration: None,
+            })
+        );
     }
 
     #[test]
-    fn result_vec_primitive_ok_does_not_specialize() {
-        let bindings = TestContract::new()
-            .with_function(returning(
-                "demo::try_samples",
-                "try_samples",
-                TypeExpr::result(
-                    TypeExpr::vec(TypeExpr::Primitive(Primitive::F64)),
-                    TypeExpr::String,
-                ),
-            ))
-            .lower_ok::<Native>();
-        let callable = first_function(&bindings).callable();
+    fn result_vec_primitive_success_specializes_like_a_plain_return() {
+        let contract = TestContract::new().with_function(returning(
+            "demo::try_samples",
+            "try_samples",
+            TypeExpr::result(
+                TypeExpr::vec(TypeExpr::Primitive(Primitive::F64)),
+                TypeExpr::String,
+            ),
+        ));
+        let native = contract.clone().lower_ok::<Native>();
+        let wasm32 = contract.lower_ok::<Wasm32>();
 
         assert!(matches!(
-            callable.returns().plan(),
-            ReturnPlan::EncodedViaOutPointer { .. }
+            first_function(&native).callable().returns(),
+            Some(Crossing::DirectVec { .. })
         ));
-        assert_native_string_error(callable.error());
+        assert_native_string_error(first_function(&native).callable().error());
+        assert!(matches!(
+            first_function(&wasm32).callable().returns(),
+            Some(Crossing::DirectVec { .. })
+        ));
     }
 
     #[test]
@@ -1060,8 +1045,9 @@ mod tests {
 
         assert_eq!(
             first_param_lower(&bindings),
-            &ParamPlan::ScalarOption {
+            &Crossing::ScalarOption {
                 primitive: BindingPrimitive::I32,
+                enumeration: None,
             }
         );
     }
@@ -1079,8 +1065,9 @@ mod tests {
 
         assert_eq!(
             first_param_lower(&bindings),
-            &ParamPlan::ScalarOption {
+            &Crossing::ScalarOption {
                 primitive: BindingPrimitive::I32,
+                enumeration: None,
             }
         );
     }
@@ -1099,10 +1086,7 @@ mod tests {
                     ))
                     .lower_ok::<Wasm32>();
 
-                assert!(matches!(
-                    first_param_lower(&bindings),
-                    ParamPlan::Encoded { .. }
-                ));
+                assert!(matches!(first_param_lower(&bindings), Crossing::Encoded(_)));
             });
     }
 
@@ -1119,7 +1103,7 @@ mod tests {
 
         assert!(matches!(
             first_param_lower(&bindings),
-            ParamPlan::ScalarOption {
+            Crossing::ScalarOption {
                 primitive: BindingPrimitive::F64,
                 ..
             }
@@ -1137,10 +1121,7 @@ mod tests {
             ))
             .lower_ok::<Native>();
 
-        assert!(matches!(
-            first_param_lower(&bindings),
-            ParamPlan::Encoded { .. }
-        ));
+        assert!(matches!(first_param_lower(&bindings), Crossing::Encoded(_)));
     }
 
     #[test]
@@ -1156,11 +1137,15 @@ mod tests {
 
         assert_eq!(
             first_param_lower(&bindings),
-            &ParamPlan::DirectVec {
+            &Crossing::DirectVec {
                 element: DirectVectorElementType::primitive(BindingPrimitive::U32)
                     .expect("u32 is a direct-vector primitive"),
-                receive: Receive::ByValue,
+                shape: native::BufferShape::Span,
             }
+        );
+        assert_eq!(
+            first_function(&bindings).callable().params()[0].receive(),
+            Receive::ByValue
         );
     }
 
@@ -1177,11 +1162,15 @@ mod tests {
 
         assert_eq!(
             first_param_lower(&bindings),
-            &ParamPlan::DirectVec {
+            &Crossing::DirectVec {
                 element: DirectVectorElementType::primitive(BindingPrimitive::U32)
                     .expect("u32 is a direct-vector primitive"),
-                receive: Receive::ByValue,
+                shape: wasm32::BufferShape::Span,
             }
+        );
+        assert_eq!(
+            first_function(&bindings).callable().params()[0].receive(),
+            Receive::ByValue
         );
     }
 
@@ -1198,7 +1187,7 @@ mod tests {
             .lower_ok::<Native>();
 
         match first_param_lower(&bindings) {
-            ParamPlan::DirectVec {
+            Crossing::DirectVec {
                 element: DirectVectorElementType::Record(_),
                 ..
             } => {}
@@ -1217,10 +1206,7 @@ mod tests {
             ))
             .lower_ok::<Native>();
 
-        assert!(matches!(
-            first_param_lower(&bindings),
-            ParamPlan::Encoded { .. }
-        ));
+        assert!(matches!(first_param_lower(&bindings), Crossing::Encoded(_)));
     }
 
     #[test]
@@ -1234,10 +1220,7 @@ mod tests {
             ))
             .lower_ok::<Native>();
 
-        assert!(matches!(
-            first_param_lower(&bindings),
-            ParamPlan::Encoded { .. }
-        ));
+        assert!(matches!(first_param_lower(&bindings), Crossing::Encoded(_)));
     }
 
     #[test]
@@ -1254,10 +1237,7 @@ mod tests {
         }];
         let bindings = TestContract::new().with_function(decl).lower_ok::<Native>();
 
-        assert!(matches!(
-            first_param_lower(&bindings),
-            ParamPlan::Encoded { .. }
-        ));
+        assert!(matches!(first_param_lower(&bindings), Crossing::Encoded(_)));
     }
 
     #[test]
@@ -1276,16 +1256,20 @@ mod tests {
 
         assert_eq!(
             first_param_lower(&bindings),
-            &ParamPlan::DirectVec {
+            &Crossing::DirectVec {
                 element: DirectVectorElementType::primitive(BindingPrimitive::U32)
                     .expect("u32 is a direct-vector primitive"),
-                receive: Receive::ByRef,
+                shape: native::BufferShape::Span,
             }
+        );
+        assert_eq!(
+            first_function(&bindings).callable().params()[0].receive(),
+            Receive::ByRef
         );
     }
 
     #[test]
-    fn mut_slice_primitive_param_lowers_to_mutable_direct_vec() {
+    fn mut_slice_primitive_param_lowers_to_a_writable_span() {
         let mut decl = function("demo::increment", "increment");
         decl.parameters = vec![ParameterDef {
             name: name("values").into(),
@@ -1300,11 +1284,15 @@ mod tests {
 
         assert_eq!(
             first_param_lower(&bindings),
-            &ParamPlan::DirectVec {
+            &Crossing::DirectVec {
                 element: DirectVectorElementType::primitive(BindingPrimitive::U64)
                     .expect("u64 is a direct-vector primitive"),
-                receive: Receive::ByMutRef,
+                shape: native::BufferShape::SpanMut,
             }
+        );
+        assert_eq!(
+            first_function(&bindings).callable().params()[0].receive(),
+            Receive::ByMutRef
         );
     }
 
@@ -1361,10 +1349,11 @@ mod tests {
 
         assert!(matches!(
             first_param_lower(&bindings),
-            ParamPlan::Handle {
-                receive: Receive::ByMutRef,
-                ..
-            }
+            Crossing::Handle { .. }
         ));
+        assert_eq!(
+            first_function(&bindings).callable().params()[0].receive(),
+            Receive::ByMutRef
+        );
     }
 }

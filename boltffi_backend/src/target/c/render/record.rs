@@ -51,12 +51,6 @@ pub fn render(
                 c_type: &owner_type,
                 receive,
             },
-            _ => {
-                return Err(crate::core::Error::UnsupportedTarget {
-                    target: "c",
-                    shape: "record declaration",
-                });
-            }
         };
         emitted.append(callable::render(
             abi,
@@ -91,7 +85,6 @@ fn default_initializer(
             .iter()
             .map(|field| (field.key(), field.ty().clone(), field.meta()))
             .collect::<Vec<_>>(),
-        _ => return Ok(String::new()),
     };
     if !fields.iter().any(|(_, _, meta)| meta.default().is_some()) {
         return Ok(String::new());

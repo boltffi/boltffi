@@ -1,0 +1,41 @@
+---
+source: boltffi_backend/tests/swift.rs
+expression: snapshot
+---
+@@ -16,4 +16,34 @@
+ 
+-public func add(left: Int32, right: Int32) -> Int32 {
+-    return boltffi_function_4demo3add(left, right)
++public struct Response: Hashable, Equatable, Sendable {
++    public var result: Swift.Result<Int32, FfiError>
++
++    public init(result: Swift.Result<Int32, FfiError>) {
++        self.result = result
++    }
++
++    @inlinable static func decode(from reader: inout WireReader) -> Response {
++        Response(result: reader.readResult({ reader in reader.readI32() }, { reader in FfiError(message: reader.readString()) }))
++    }
++
++    @inlinable func encode(to writer: inout WireWriter) {
++        writer.writeResult(self.result, { writer, boltffiValue0 in writer.writeI32(boltffiValue0) }, { writer, boltffiValue0 in writer.writeString(boltffiValue0.message) })
++    }
++}
++
++public func echoResponse(response: Response) -> Response {
++    let boltffiResponseBytes = boltffiEncode { boltffiResponseWriter in response.encode(to: &boltffiResponseWriter) }
++    return boltffiResponseBytes.withUnsafeBufferPointer { boltffiResponseBuffer in
++        let boltffiResult = boltffi_function_4demo13echo_response(FfiSpan(ptr: boltffiResponseBuffer.baseAddress, len: UInt(boltffiResponseBuffer.count)))
++        defer { boltffi_free_buf(boltffiResult) }
++        return boltffiDecodeOwnedBuf(boltffiResult.ptr, Int(boltffiResult.len)) { boltffiReader in Response.decode(from: &boltffiReader) }
++    }
++}
++
++public func resultToString(value: Swift.Result<Int32, FfiError>) -> String {
++    let boltffiValueBytes = boltffiEncode { boltffiValueWriter in boltffiValueWriter.writeResult(value, { boltffiValueWriter, boltffiValue0 in boltffiValueWriter.writeI32(boltffiValue0) }, { boltffiValueWriter, boltffiValue0 in boltffiValueWriter.writeString(boltffiValue0.message) }) }
++    return boltffiValueBytes.withUnsafeBufferPointer { boltffiValueBuffer in
++        let boltffiResult = boltffi_function_4demo16result_to_string(FfiSpan(ptr: boltffiValueBuffer.baseAddress, len: UInt(boltffiValueBuffer.count)))
++        defer { boltffi_free_buf(boltffiResult) }
++        return boltffiDecodeOwnedBuf(boltffiResult.ptr, Int(boltffiResult.len)) { boltffiReader in boltffiReader.readString() }
++    }
+ }

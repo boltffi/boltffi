@@ -1,0 +1,5 @@
+error: custom_type!: `String` already crosses on its own, so it cannot also be a custom type; wrap it in a newtype and declare the newtype instead
+ --> tests/diagnostics/custom_types/builtin_remote.rs:2:45
+  |
+2 | boltffi::custom_type! { pub Label, remote = String, repr = String, into_ffi = |s: &String| s.clone(), try_from_ffi = |s: String| Ok(s...
+  |                                             ^^^^^^

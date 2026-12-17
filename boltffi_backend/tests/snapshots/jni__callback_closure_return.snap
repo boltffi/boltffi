@@ -1,0 +1,152 @@
+---
+source: boltffi_backend/tests/jni.rs
+expression: snapshot
+---
+@@ -7,3 +7,9 @@
+ } FfiClosure_U32ToU32;
+-FfiStatus boltffi_function_4demo7install(FfiClosure_U32ToU32 callback);
++typedef struct {
++    void (*free)(uint64_t);
++    uint64_t (*clone)(uint64_t);
++    FfiClosure_U32ToU32 (*make_handler)(uint64_t);
++} ___ListenerVTable;
++void boltffi_register_callback_4demo8Listener(const ___ListenerVTable *vtable);
++BoltFFICallbackHandle boltffi_create_callback_4demo8Listener(uint64_t handle);
+ 
+@@ -12,4 +18,2 @@
+ <jni thread runtime>
+-<jni exception helpers>
+-<jni status helper>
+ static uint32_t boltffi_jni____closure__u32_to_u32_call(void *user_data, uint32_t arg0);
+@@ -80,2 +84,99 @@
+ 
++static jclass g____ListenerVTable_class = NULL;
++static jmethodID g____ListenerVTable_free_method = NULL;
++static jmethodID g____ListenerVTable_clone_method = NULL;
++static jmethodID g____ListenerVTable_make_handler_method = NULL;
++
++static void ___ListenerVTable_free(uint64_t handle) {
++    JNIEnv *env = NULL;
++    int attached = 0;
++    if (!boltffi_jni_enter(&env, &attached)) {
++        return;
++    }
++    (*env)->CallStaticVoidMethod(env, g____ListenerVTable_class, g____ListenerVTable_free_method, (jlong)handle);
++    boltffi_jni_clear_exception(env);
++    boltffi_jni_exit(env, attached);
++}
++
++static uint64_t ___ListenerVTable_clone(uint64_t handle) {
++    JNIEnv *env = NULL;
++    int attached = 0;
++    if (!boltffi_jni_enter(&env, &attached)) {
++        return 0;
++    }
++    jlong result = (*env)->CallStaticLongMethod(env, g____ListenerVTable_class, g____ListenerVTable_clone_method, (jlong)handle);
++    if (boltffi_jni_clear_exception(env)) {
++        boltffi_jni_exit(env, attached);
++        return 0;
++    }
++    boltffi_jni_exit(env, attached);
++    return (uint64_t)result;
++}
++
++static FfiClosure_U32ToU32 ___ListenerVTable_make_handler(uint64_t handle) {
++    JNIEnv *env = NULL;
++    int attached = 0;
++
++    if (!boltffi_jni_enter(&env, &attached)) {
++        return (FfiClosure_U32ToU32){0};
++    }
++
++    jlong __boltffi_return_handle = (*env)->CallStaticLongMethod(env, g____ListenerVTable_class, g____ListenerVTable_make_handler_method, (jlong)handle);
++    if ((*env)->ExceptionCheck(env)) {
++        goto __boltffi_fail;
++    }
++
++    FfiClosure_U32ToU32 result = (FfiClosure_U32ToU32){
++        .call = boltffi_jni____closure__u32_to_u32_call,
++        .context = (void *)(uintptr_t)__boltffi_return_handle,
++        .release = boltffi_jni____closure__u32_to_u32_release,
++    };
++
++    boltffi_jni_exit(env, attached);
++    return result;
++__boltffi_fail:;
++
++    boltffi_jni_clear_exception(env);
++    boltffi_jni_exit(env, attached);
++
++    return (FfiClosure_U32ToU32){0};
++}
++
++static ___ListenerVTable g____ListenerVTable_vtable = {
++    .free = ___ListenerVTable_free,
++    .clone = ___ListenerVTable_clone,
++    .make_handler = ___ListenerVTable_make_handler,
++};
++
++static bool boltffi_jni_load____ListenerVTable_callbacks(JNIEnv *env) {
++    if (!boltffi_jni_lookup_global_class_with_diagnostic(env, "com/boltffi/demo/ListenerCallbacks", "com/boltffi/demo/ListenerCallbacks", &g____ListenerVTable_class)) {
++        return false;
++    }
++    if (!boltffi_jni_lookup_static_method_with_diagnostic(env, g____ListenerVTable_class, "com/boltffi/demo/ListenerCallbacks", "free", "free", "(J)V", "(J)V", &g____ListenerVTable_free_method)) {
++        goto fail;
++    }
++    if (!boltffi_jni_lookup_static_method_with_diagnostic(env, g____ListenerVTable_class, "com/boltffi/demo/ListenerCallbacks", "clone", "clone", "(J)J", "(J)J", &g____ListenerVTable_clone_method)) {
++        goto fail;
++    }
++    if (!boltffi_jni_lookup_static_method_with_diagnostic(env, g____ListenerVTable_class, "com/boltffi/demo/ListenerCallbacks", "make_handler", "make_handler", "(J)J", "(J)J", &g____ListenerVTable_make_handler_method)) {
++        goto fail;
++    }
++    boltffi_register_callback_4demo8Listener(&g____ListenerVTable_vtable);
++    return true;
++fail:
++    (*env)->DeleteGlobalRef(env, g____ListenerVTable_class);
++    g____ListenerVTable_class = NULL;
++    return false;
++}
++
++static void boltffi_jni_unload____ListenerVTable_callbacks(JNIEnv *env) {
++    if (g____ListenerVTable_class != NULL) {
++        (*env)->DeleteGlobalRef(env, g____ListenerVTable_class);
++    }
++    g____ListenerVTable_class = NULL;
++    g____ListenerVTable_free_method = NULL;
++    g____ListenerVTable_clone_method = NULL;
++    g____ListenerVTable_make_handler_method = NULL;
++}
++
+ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
+@@ -91,3 +192,11 @@
+     }
++    if (!boltffi_jni_load____ListenerVTable_callbacks(env)) {
++        boltffi_jni_unload____ListenerVTable_callbacks(env);
++        boltffi_jni_unload____closure__u32_to_u32(env);
++        (*env)->DeleteGlobalRef(env, boltffi_jni_native_class);
++        boltffi_jni_native_class = NULL;
++        return JNI_ERR;
++    }
+     if (!boltffi_jni_load____closure__u32_to_u32(env)) {
++        boltffi_jni_unload____ListenerVTable_callbacks(env);
+         boltffi_jni_unload____closure__u32_to_u32(env);
+@@ -105,2 +214,3 @@
+     if ((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) == JNI_OK) {
++        boltffi_jni_unload____ListenerVTable_callbacks(env);
+         boltffi_jni_unload____closure__u32_to_u32(env);
+@@ -116,15 +226,2 @@
+     boltffi_jni_error_buffer_class = NULL;
+-}
+-
+-JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14demo7install(JNIEnv *env, jclass cls, jlong callback) {
+-    (void)cls;
+-
+-    FfiStatus __boltffi_status = boltffi_function_4demo7install((FfiClosure_U32ToU32){ .call = boltffi_jni____closure__u32_to_u32_call, .context = (void *)callback, .release = boltffi_jni____closure__u32_to_u32_release });
+-
+-    if (__boltffi_status.code != 0) {
+-        boltffi_jni_throw_status(env, __boltffi_status);
+-        return;
+-    }
+-
+-    return;
+ }

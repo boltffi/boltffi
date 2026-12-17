@@ -1,6 +1,4 @@
-use boltffi_binding::{
-    ErrorChannel, ErrorPlacement, ExecutionDecl, ExportedCallable, Native, native,
-};
+use boltffi_binding::{Native, Signature, native};
 
 use crate::{
     core::{Error, Result},
@@ -20,18 +18,18 @@ pub struct CallableBody {
 
 impl CallableBody {
     pub fn from_callable(
-        callable: &ExportedCallable<Native>,
+        callable: &Signature<Native>,
         native_name: &Identifier,
         native_call: Expression,
         returned: &ReturnedValue,
     ) -> Result<Self> {
         let error_decoder = ErrorDecoder::from_callable(callable)?;
         match callable.execution() {
-            ExecutionDecl::Synchronous(_) => Self::sync(native_call, returned, error_decoder),
-            ExecutionDecl::Asynchronous(native::AsyncProtocol::PollHandle { .. }) => {
+            None => Self::sync(native_call, returned, error_decoder),
+            Some(native::AsyncProtocol::PollHandle { .. }) => {
                 Self::native_future(native_name, native_call, returned, error_decoder)
             }
-            _ => Err(Error::UnsupportedTarget {
+            Some(_) => Err(Error::UnsupportedTarget {
                 target: "python",
                 shape: "unknown async callable",
             }),
@@ -118,25 +116,15 @@ enum ErrorDecoder {
 }
 
 impl ErrorDecoder {
-    fn from_callable(callable: &ExportedCallable<Native>) -> Result<Self> {
-        match callable.error().channel() {
-            ErrorChannel::None => Ok(Self::None),
-            ErrorChannel::Encoded {
-                placement: ErrorPlacement::ReturnSlot,
-                shape: native::BufferShape::Buffer,
-                codec,
-                ..
-            } => Ok(Self::Encoded(AdapterKey::read(codec).python_function()?)),
-            ErrorChannel::Encoded {
-                placement: ErrorPlacement::ReturnSlot,
-                ..
-            } => Err(Error::UnsupportedTarget {
+    fn from_callable(callable: &Signature<Native>) -> Result<Self> {
+        match callable.error() {
+            None => Ok(Self::None),
+            Some(encoded) if encoded.shape() == native::BufferShape::Buffer => Ok(Self::Encoded(
+                AdapterKey::read(encoded.read()).python_function()?,
+            )),
+            Some(_) => Err(Error::UnsupportedTarget {
                 target: "python",
                 shape: "fallible async error buffer shape",
-            }),
-            _ => Err(Error::UnsupportedTarget {
-                target: "python",
-                shape: "fallible async callable",
             }),
         }
     }

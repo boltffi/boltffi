@@ -1,6 +1,7 @@
 use std::cell::UnsafeCell;
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 #[repr(align(64))]
 struct CacheLinePadded<T>(T);
@@ -15,12 +16,20 @@ impl<T> CacheLinePadded<T> {
     }
 }
 
+fn take_turn(turn: &Mutex<()>) -> MutexGuard<'_, ()> {
+    turn.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A bounded queue. One producer and one consumer never wait for each other.
+/// More producers, or more consumers, take turns.
 pub struct SpscRingBuffer<T> {
     buffer: Box<[UnsafeCell<MaybeUninit<T>>]>,
     capacity: usize,
     capacity_mask: usize,
     producer_index: CacheLinePadded<AtomicUsize>,
     consumer_index: CacheLinePadded<AtomicUsize>,
+    producer_turn: CacheLinePadded<Mutex<()>>,
+    consumer_turn: CacheLinePadded<Mutex<()>>,
 }
 
 unsafe impl<T: Send> Send for SpscRingBuffer<T> {}
@@ -40,6 +49,8 @@ impl<T> SpscRingBuffer<T> {
             capacity_mask: capacity - 1,
             producer_index: CacheLinePadded::new(AtomicUsize::new(0)),
             consumer_index: CacheLinePadded::new(AtomicUsize::new(0)),
+            producer_turn: CacheLinePadded::new(Mutex::new(())),
+            consumer_turn: CacheLinePadded::new(Mutex::new(())),
         }
     }
 
@@ -49,6 +60,7 @@ impl<T> SpscRingBuffer<T> {
     }
 
     pub fn push(&self, value: T) -> Result<(), T> {
+        let _turn = take_turn(self.producer_turn.get());
         let producer_position = self.producer_index.get().load(Ordering::Relaxed);
         let consumer_position = self.consumer_index.get().load(Ordering::Acquire);
 
@@ -70,6 +82,7 @@ impl<T> SpscRingBuffer<T> {
     }
 
     pub fn pop(&self) -> Option<T> {
+        let _turn = take_turn(self.consumer_turn.get());
         let consumer_position = self.consumer_index.get().load(Ordering::Relaxed);
         let producer_position = self.producer_index.get().load(Ordering::Acquire);
 
@@ -88,6 +101,7 @@ impl<T> SpscRingBuffer<T> {
     }
 
     pub fn pop_batch_into(&self, output_buffer: &mut [MaybeUninit<T>]) -> usize {
+        let _turn = take_turn(self.consumer_turn.get());
         let consumer_position = self.consumer_index.get().load(Ordering::Relaxed);
         let producer_position = self.producer_index.get().load(Ordering::Acquire);
 
@@ -116,8 +130,8 @@ impl<T> SpscRingBuffer<T> {
     }
 
     pub fn available_count(&self) -> usize {
-        let producer_position = self.producer_index.get().load(Ordering::Acquire);
         let consumer_position = self.consumer_index.get().load(Ordering::Acquire);
+        let producer_position = self.producer_index.get().load(Ordering::Acquire);
         producer_position - consumer_position
     }
 
@@ -147,6 +161,8 @@ impl<T> Drop for SpscRingBuffer<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Barrier;
+    use std::thread;
 
     #[test]
     fn test_push_pop_single() {
@@ -213,5 +229,61 @@ mod tests {
         (10..14).for_each(|expected| {
             assert_eq!(ring_buffer.pop(), Some(expected));
         });
+    }
+
+    #[test]
+    fn test_concurrent_pop_delivers_each_item_once() {
+        let item_count = if cfg!(miri) { 64 } else { 65_536 };
+        let ring_buffer = SpscRingBuffer::<usize>::new(item_count);
+        (0..item_count).for_each(|item| ring_buffer.push(item).unwrap());
+        let start = Barrier::new(2);
+
+        let mut popped = thread::scope(|scope| {
+            [(); 2]
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        std::iter::from_fn(|| ring_buffer.pop()).collect::<Vec<_>>()
+                    })
+                })
+                .into_iter()
+                .flat_map(|consumer| consumer.join().expect("consumer thread panicked"))
+                .collect::<Vec<_>>()
+        });
+
+        popped.sort_unstable();
+        assert!(
+            popped.into_iter().eq(0..item_count),
+            "two consumers must not pop the same item"
+        );
+    }
+
+    #[test]
+    fn test_concurrent_push_keeps_each_item() {
+        let items_per_producer = if cfg!(miri) { 32 } else { 32_768 };
+        let item_count = items_per_producer * 2;
+        let ring_buffer = SpscRingBuffer::<usize>::new(item_count);
+        let start = Barrier::new(2);
+
+        thread::scope(|scope| {
+            (0..2).for_each(|producer| {
+                let (ring_buffer, start) = (&ring_buffer, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    (0..items_per_producer).for_each(|item| {
+                        ring_buffer
+                            .push(producer * items_per_producer + item)
+                            .expect("ring has room for every item");
+                    });
+                });
+            });
+        });
+
+        let mut pushed = std::iter::from_fn(|| ring_buffer.pop()).collect::<Vec<_>>();
+        pushed.sort_unstable();
+        assert!(
+            pushed.into_iter().eq(0..item_count),
+            "two producers must not write the same slot"
+        );
     }
 }

@@ -11,7 +11,8 @@ pub struct Module<'wasm> {
     pub bindgen_version: Option<Version>,
     exports: BTreeMap<&'wasm str, FuncType>,
     environment: BTreeMap<&'wasm str, FuncType>,
-    shared_memory: bool,
+    pub shared_memory: bool,
+    memory_count: u32,
     exception_tags: bool,
     exports_memory: bool,
 }
@@ -24,6 +25,7 @@ impl<'wasm> Module<'wasm> {
         let mut export_indices = Vec::new();
         let mut bindgen_version = None;
         let mut shared_memory = false;
+        let mut memory_count = 0;
         let mut exception_tags = false;
         let mut exports_memory = false;
         Parser::new(0).parse_all(bytes).try_for_each(|payload| {
@@ -40,7 +42,10 @@ impl<'wasm> Module<'wasm> {
                             TypeRef::Func(index) | TypeRef::FuncExact(index) => {
                                 functions.push(index)
                             }
-                            TypeRef::Memory(memory) => shared_memory |= memory.shared,
+                            TypeRef::Memory(memory) => {
+                                memory_count += 1;
+                                shared_memory |= memory.shared;
+                            }
                             TypeRef::Tag(_) => exception_tags = true,
                             _ => {}
                         }
@@ -66,6 +71,7 @@ impl<'wasm> Module<'wasm> {
                     })?;
                 }
                 Payload::MemorySection(section) => {
+                    memory_count += section.count();
                     section.into_iter().try_for_each(|memory| {
                         shared_memory |= memory?.shared;
                         Ok::<_, Error>(())
@@ -123,16 +129,27 @@ impl<'wasm> Module<'wasm> {
             exports,
             environment,
             shared_memory,
+            memory_count,
             exception_tags,
             exports_memory,
         })
     }
 
-    pub fn validate_bindgen(&self) -> Result<(), Error> {
+    pub fn validate_bindgen(&self, memory_module: &str) -> Result<(), Error> {
         if self.shared_memory {
-            return Err(Error::Unsupported(
-                "wasm-bindgen with shared memory requires a thread-aware loader".to_owned(),
-            ));
+            let supported = self.memory_count == 1
+                && self.imports.iter().any(|import| {
+                    matches!(import.ty, TypeRef::Memory(memory)
+                    if memory.shared && !memory.memory64 && memory.maximum.is_some()
+                        && memory.page_size_log2.is_none())
+                        && import.module == memory_module
+                        && import.name == "memory"
+                });
+            if !supported {
+                return Err(Error::Unsupported(format!(
+                    "shared memory requires one wasm32 memory imported from {memory_module}::memory"
+                )));
+            }
         }
         if self.exception_tags {
             return Err(Error::Unsupported("wasm-bindgen exception-handling builds require an unwind-aware loader; use panic=abort".to_owned()));
@@ -141,7 +158,12 @@ impl<'wasm> Module<'wasm> {
     }
 
     pub fn validate_interface(&self, processed: &Self) -> Result<(), Error> {
-        if self.exports_memory && !processed.exports_memory {
+        if self.shared_memory != processed.shared_memory {
+            return Err(Error::Unsupported(
+                "processing changed memory sharing".to_owned(),
+            ));
+        }
+        if (self.exports_memory || self.shared_memory) && !processed.exports_memory {
             return Err(Error::ExportChanged {
                 name: "memory".to_owned(),
             });
@@ -277,14 +299,34 @@ mod tests {
     }
 
     #[test]
-    fn shared_memory_and_unwind_builds_are_rejected() {
+    fn internal_shared_memory_and_unwind_builds_are_rejected() {
         let shared = wat::parse_str("(module (memory 1 2 shared))").unwrap();
         let unwinding = wat::parse_str("(module (tag (param externref)))").unwrap();
         assert!(
-            matches!(Module::parse(&shared).unwrap().validate_bindgen(), Err(Error::Unsupported(message)) if message.contains("shared memory"))
+            matches!(Module::parse(&shared).unwrap().validate_bindgen("env"), Err(Error::Unsupported(message)) if message.contains("shared memory"))
         );
         assert!(
-            matches!(Module::parse(&unwinding).unwrap().validate_bindgen(), Err(Error::Unsupported(message)) if message.contains("panic=abort"))
+            matches!(Module::parse(&unwinding).unwrap().validate_bindgen("env"), Err(Error::Unsupported(message)) if message.contains("panic=abort"))
+        );
+    }
+
+    #[test]
+    fn workers_must_share_the_memory_exported_by_the_binding() {
+        let original =
+            wat::parse_str(r#"(module (import "env" "memory" (memory 1 2 shared)))"#).unwrap();
+        let original = Module::parse(&original).unwrap();
+        original.validate_bindgen("env").unwrap();
+        let packaged = wat::parse_str(r#"(module (import "./demo_bg.js" "memory" (memory 1 2 shared)) (export "memory" (memory 0)))"#).unwrap();
+        let packaged = Module::parse(&packaged).unwrap();
+        packaged.validate_bindgen("./demo_bg.js").unwrap();
+        original.validate_interface(&packaged).unwrap();
+        assert!(original.validate_bindgen("./demo_bg.js").is_err());
+        assert!(original.validate_interface(&original).is_err());
+        let private = wat::parse_str(r#"(module (memory (export "memory") 1 2))"#).unwrap();
+        assert!(
+            original
+                .validate_interface(&Module::parse(&private).unwrap())
+                .is_err()
         );
     }
 

@@ -4,7 +4,7 @@ use crate::core::{Error, RenderContext, Result};
 
 use super::super::{
     name_style::Name,
-    syntax::{ArgumentList, Expression, Identifier, StringLiteral, TypeName},
+    syntax::{Expression, Identifier, StringLiteral, TypeName},
 };
 use super::Type;
 
@@ -22,7 +22,6 @@ struct RecordVector {
     ty: TypeName,
     codec: Identifier,
     size: u64,
-    alignment: usize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -57,7 +56,6 @@ impl DirectVector {
                 kind: VectorKind::Record(RecordVector::new(*id, context)?),
                 receive: Some(receive),
             }),
-            _ => Self::unsupported("unknown direct vector"),
         }
     }
 
@@ -74,7 +72,6 @@ impl DirectVector {
                 kind: VectorKind::Record(RecordVector::new(*id, context)?),
                 receive: None,
             }),
-            _ => Self::unsupported("unknown direct vector"),
         }
     }
 
@@ -106,7 +103,6 @@ impl DirectVector {
                 Self::unsupported("mutable direct record vector")
             }
             (_, None) => Ok(self.return_type()),
-            _ => Self::unsupported("unknown direct vector receive mode"),
         }
     }
 
@@ -129,14 +125,15 @@ impl DirectVector {
         }
     }
 
-    pub fn take(&self) -> Expression {
+    /// The vector a call returned in the buffer at `at`.
+    pub fn take(&self, at: Expression) -> Expression {
         match &self.kind {
             VectorKind::Primitive(kind) => Expression::call(
                 Expression::identifier(Identifier::known("_module")),
                 Identifier::known(kind.take_method()),
-                ArgumentList::default(),
+                [at].into_iter().collect(),
             ),
-            VectorKind::Record(record) => record.take(),
+            VectorKind::Record(record) => record.take(at),
         }
     }
 
@@ -151,28 +148,24 @@ impl DirectVector {
         }
     }
 
-    pub fn borrow(&self, pointer: Expression, length: Expression) -> Expression {
+    /// The vector Rust lends as `count` elements at `pointer`.
+    pub fn borrow(&self, pointer: Expression, count: Expression) -> Expression {
         match &self.kind {
             VectorKind::Primitive(kind) => Expression::call(
                 Expression::identifier(Identifier::known("_module")),
                 Identifier::known(kind.borrow_method()),
-                [pointer, length].into_iter().collect(),
+                [pointer, count].into_iter().collect(),
             ),
-            VectorKind::Record(record) => record.borrow(pointer, length),
+            VectorKind::Record(record) => record.borrow(pointer, count),
         }
     }
 
-    pub const fn alignment(&self) -> usize {
-        match &self.kind {
-            VectorKind::Primitive(kind) => kind.alignment(),
-            VectorKind::Record(record) => record.alignment,
-        }
-    }
-
-    pub fn return_slot_method(&self) -> Identifier {
+    /// The runtime method that hands Rust the buffer `allocation` built, as
+    /// the buffer a callback returns.
+    pub fn return_method(&self) -> Identifier {
         match self.kind {
-            VectorKind::Primitive(_) => Identifier::known("writeReturnSlot"),
-            VectorKind::Record(_) => Identifier::known("writeWriterReturnSlot"),
+            VectorKind::Primitive(_) => Identifier::known("returnPrimitiveBuffer"),
+            VectorKind::Record(_) => Identifier::known("returnBuffer"),
         }
     }
 
@@ -210,7 +203,6 @@ impl RecordVector {
             ty: Name::new(record.name()).type_name(),
             codec: Name::new(record.name()).codec_identifier()?,
             size: record.layout().size().get(),
-            alignment: record.layout().alignment().get() as usize,
         })
     }
 
@@ -242,12 +234,13 @@ impl RecordVector {
         )
     }
 
-    fn take(&self) -> Expression {
+    fn take(&self, at: Expression) -> Expression {
         let reader = Identifier::known("reader");
         Expression::call(
             Expression::identifier(Identifier::known("_module")),
-            Identifier::known("takeSlotRecordArray"),
+            Identifier::known("takeRecordArray"),
             [
+                at,
                 Expression::integer(self.size),
                 Expression::parameter_lambda(
                     reader.clone(),
@@ -263,14 +256,14 @@ impl RecordVector {
         )
     }
 
-    fn borrow(&self, pointer: Expression, length: Expression) -> Expression {
+    fn borrow(&self, pointer: Expression, count: Expression) -> Expression {
         let reader = Identifier::known("reader");
         Expression::call(
             Expression::identifier(Identifier::known("_module")),
             Identifier::known("borrowRecordArray"),
             [
                 pointer,
-                length,
+                count.multiply(Expression::integer(self.size)),
                 Expression::integer(self.size),
                 Expression::parameter_lambda(
                     reader.clone(),
@@ -301,7 +294,6 @@ impl PrimitiveVector {
             Primitive::F32 => Self::F32,
             Primitive::F64 => Self::F64,
             Primitive::U8 => Self::U8,
-            _ => return DirectVector::unsupported("unknown direct vector primitive"),
         })
     }
 
@@ -355,17 +347,17 @@ impl PrimitiveVector {
 
     fn take_method(self) -> &'static str {
         match self {
-            Self::Bool => "takeSlotBoolArray",
-            Self::U8 => "takeSlotU8Array",
-            Self::I8 => "takeSlotI8Array",
-            Self::I16 => "takeSlotI16Array",
-            Self::U16 => "takeSlotU16Array",
-            Self::I32 => "takeSlotI32Array",
-            Self::U32 => "takeSlotU32Array",
-            Self::I64 => "takeSlotI64Array",
-            Self::U64 => "takeSlotU64Array",
-            Self::F32 => "takeSlotF32Array",
-            Self::F64 => "takeSlotF64Array",
+            Self::Bool => "takeBoolArray",
+            Self::U8 => "takeU8Array",
+            Self::I8 => "takeI8Array",
+            Self::I16 => "takeI16Array",
+            Self::U16 => "takeU16Array",
+            Self::I32 => "takeI32Array",
+            Self::U32 => "takeU32Array",
+            Self::I64 => "takeI64Array",
+            Self::U64 => "takeU64Array",
+            Self::F32 => "takeF32Array",
+            Self::F64 => "takeF64Array",
         }
     }
 
@@ -382,15 +374,6 @@ impl PrimitiveVector {
             Self::U64 => "borrowU64Array",
             Self::F32 => "borrowF32Array",
             Self::F64 => "borrowF64Array",
-        }
-    }
-
-    const fn alignment(self) -> usize {
-        match self {
-            Self::Bool | Self::U8 | Self::I8 => 1,
-            Self::I16 | Self::U16 => 2,
-            Self::I32 | Self::U32 | Self::F32 => 4,
-            Self::I64 | Self::U64 | Self::F64 => 8,
         }
     }
 

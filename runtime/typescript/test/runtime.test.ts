@@ -26,6 +26,13 @@ interface RuntimeHarness {
   freedAllocations: Array<[number, number]>;
 }
 
+/** The address of the buffer descriptor a call would have returned for `allocation`. */
+function returnedBuffer(module: BoltFFIModule, allocation: { ptr: number; len: number }): number {
+  const descriptor = module.reserveReturn(16);
+  module.writeBufDescriptor(descriptor, allocation.ptr, allocation.len, allocation.len, 1);
+  return descriptor;
+}
+
 function createHarness(): RuntimeHarness {
   const wasmMemory = new WebAssembly.Memory({ initial: 1 });
   const freedAllocations: Array<[number, number]> = [];
@@ -436,44 +443,59 @@ describe("BoltFFIModule memory operations", () => {
     expect(Array.from(module.borrowI32Array(allocation.ptr, allocation.len))).toEqual([3, 13, 8]);
   });
 
-  it("publishes callback vector ownership through the Wasm return slot", () => {
+  it("hands a callback's vector to Rust with the layout it was allocated with", () => {
     const { module } = createHarness();
     const allocation = module.allocI32Array([2, 4, 6]);
+    const returned = module.reserveReturn(16);
 
-    module.writeReturnSlot(allocation, 4);
+    module.returnPrimitiveBuffer(returned, allocation);
 
-    expect(module.readReturnSlot()).toEqual({
-      ptr: allocation.ptr,
-      len: 12,
-      cap: 12,
-      align: 4,
-    });
-  });
-
-  it("writes the three-word callback buffer descriptor without touching adjacent memory", () => {
-    const { module } = createHarness();
-    const descriptorPointer = 64;
-    module.writeToMemory(descriptorPointer + 12, Uint8Array.from([0xaa, 0xbb, 0xcc, 0xdd]));
-
-    module.writeCallbackBuffer(descriptorPointer, 1024, 24, 32);
-
-    const bytes = module.readFromMemory(descriptorPointer, 16);
+    const bytes = module.readFromMemory(returned, 16);
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    expect(view.getUint32(0, true)).toBe(1024);
-    expect(view.getUint32(4, true)).toBe(24);
-    expect(view.getUint32(8, true)).toBe(32);
-    expect(Array.from(bytes.subarray(12))).toEqual([0xaa, 0xbb, 0xcc, 0xdd]);
+    expect(view.getUint32(0, true)).toBe(allocation.ptr);
+    expect(view.getUint32(4, true)).toBe(12);
+    expect(view.getUint32(8, true)).toBe(12);
+    expect(view.getUint32(12, true)).toBe(8);
   });
 
-  it("writes packed callback success values to unaligned Wasm stack slots", () => {
+  it("leaves an empty error buffer behind a callback's success", () => {
     const { module } = createHarness();
-    const pointer = 20;
-    const value = 0x0102_0304_0506_0708n;
+    const returned = module.reserveReturn(24);
+    module.writeToMemory(returned, new Uint8Array(24).fill(0xff));
 
-    module.writeU64(pointer, value);
+    module.returnSuccess(returned, returned + 8);
 
-    const bytes = module.readFromMemory(pointer, 8);
-    expect(new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getBigUint64(0, true)).toBe(value);
+    const bytes = module.readFromMemory(returned, 24);
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    expect(view.getUint8(0)).toBe(0);
+    expect([8, 12, 16].map((offset) => view.getUint32(offset, true))).toEqual([0, 0, 0]);
+  });
+
+  it("marks a callback's error as a failed outcome", () => {
+    const { module } = createHarness();
+    const returned = module.reserveReturn(24);
+
+    module.returnFailure(returned);
+
+    expect(module.failed(returned)).toBe(true);
+  });
+
+  it("rejects a result whose call refused an argument", () => {
+    const { module } = createHarness();
+    const returned = module.reserveReturn(24);
+    module.writeToMemory(returned, Uint8Array.from([2]));
+
+    expect(() => module.failed(returned)).toThrow("invalid argument");
+  });
+
+  it("gives every nested call its own return area", () => {
+    const { module } = createHarness();
+    const outer = module.reserveReturn(20);
+    const inner = module.reserveReturn(16);
+
+    expect(inner).toBeGreaterThanOrEqual(outer + 20);
+    module.releaseReturn(inner);
+    expect(module.reserveReturn(16)).toBe(inner);
   });
 
   it("reuses pooled writers when capacity matches", () => {
@@ -492,13 +514,11 @@ describe("BoltFFIModule memory operations", () => {
     const { module, freedAllocations } = createHarness();
     const stringAllocation = module.allocWireString("boltffi");
     const bytesAllocation = module.allocWireBytes(Uint8Array.from([1, 2, 3]));
-    const packedString =
-      BigInt(stringAllocation.ptr) | (BigInt(stringAllocation.len) << 32n);
-    const packedBytes =
-      BigInt(bytesAllocation.ptr) | (BigInt(bytesAllocation.len) << 32n);
 
-    expect(module.takePackedWireString(packedString)).toBe("boltffi");
-    expect(Array.from(module.takePackedWireBytes(packedBytes))).toEqual([1, 2, 3]);
+    expect(module.takeWireString(returnedBuffer(module, stringAllocation))).toBe("boltffi");
+    expect(Array.from(module.takeWireBytes(returnedBuffer(module, bytesAllocation)))).toEqual([
+      1, 2, 3,
+    ]);
     expect(freedAllocations).toContainEqual([
       stringAllocation.ptr,
       stringAllocation.len,
@@ -509,20 +529,16 @@ describe("BoltFFIModule memory operations", () => {
     ]);
 
     const unicodeAllocation = module.allocWireString("BoltFFI ⚡");
-    const packedUnicode =
-      BigInt(unicodeAllocation.ptr) | (BigInt(unicodeAllocation.len) << 32n);
-    expect(module.takePackedWireString(packedUnicode)).toBe("BoltFFI ⚡");
+    expect(module.takeWireString(returnedBuffer(module, unicodeAllocation))).toBe("BoltFFI ⚡");
   });
 
   it("transfers owned UTF-8 strings without wire framing", () => {
     const { module, freedAllocations } = createHarness();
     const ascii = module.allocOwnedString("boltffi");
-    const packedAscii = BigInt(ascii.ptr) | (BigInt(ascii.len) << 32n);
-    expect(module.takePackedUtf8String(packedAscii)).toBe("boltffi");
+    expect(module.takeUtf8String(returnedBuffer(module, ascii))).toBe("boltffi");
 
     const unicode = module.allocOwnedString("BoltFFI ⚡");
-    const packedUnicode = BigInt(unicode.ptr) | (BigInt(unicode.len) << 32n);
-    expect(module.takePackedUtf8String(packedUnicode)).toBe("BoltFFI ⚡");
+    expect(module.takeUtf8String(returnedBuffer(module, unicode))).toBe("BoltFFI ⚡");
     expect(freedAllocations).toContainEqual([ascii.ptr, ascii.len]);
     expect(freedAllocations).toContainEqual([unicode.ptr, unicode.len]);
   });

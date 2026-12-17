@@ -1,0 +1,83 @@
+---
+source: boltffi_backend/tests/kotlin.rs
+expression: snapshot
+---
+@@ -9,11 +9,11 @@
+ 
+-fun interface ClosureU32ToU32 {
+-    fun invoke(arg0: UInt): UInt
++fun interface ClosureToPoint {
++    fun invoke(): Point
+ }
+ 
+-private object ClosureU32ToU32Callbacks {
+-    private val map = java.util.concurrent.ConcurrentHashMap<Long, ClosureU32ToU32>()
++private object ClosureToDemoPointCallbacks {
++    private val map = java.util.concurrent.ConcurrentHashMap<Long, ClosureToPoint>()
+     private val counter = java.util.concurrent.atomic.AtomicLong(1L)
+ 
+-    fun insert(value: ClosureU32ToU32): Long {
++    fun insert(value: ClosureToPoint): Long {
+         val handle = counter.getAndAdd(2L)
+@@ -29,10 +29,56 @@
+     @JvmStatic
+-    fun call(handle: Long, arg0: Int): Int {
+-        val impl = map[handle] ?: error("ClosureU32ToU32Callbacks: invalid handle $handle")
+-        return impl.invoke(arg0.toUInt()).toInt()
++    fun call(handle: Long): ByteArray {
++        val impl = map[handle] ?: error("ClosureToDemoPointCallbacks: invalid handle $handle")
++        return impl.invoke().toByteArray()
++    }
++}
++
++
++data class Point(
++    val x: Int,
++    val y: Int
++) {
++    internal fun toByteArray(): ByteArray {
++        val buffer = java.nio.ByteBuffer
++            .allocate(STRUCT_SIZE)
++            .order(java.nio.ByteOrder.nativeOrder())
++        writeTo(buffer, 0)
++        return buffer.array()
++    }
++
++    internal fun toDirectBuffer(): java.nio.ByteBuffer {
++        val buffer = java.nio.ByteBuffer
++            .allocateDirect(STRUCT_SIZE)
++            .order(java.nio.ByteOrder.nativeOrder())
++        writeTo(buffer, 0)
++        return buffer
+     }
++
++    internal fun writeTo(buffer: java.nio.ByteBuffer, offset: Int) {
++        buffer.putInt(offset, x)
++        buffer.putInt(offset + 4, y)
++    }
++
++    companion object {
++        internal const val STRUCT_SIZE: Int = 8
++
++        internal fun fromByteArray(bytes: ByteArray): Point {
++            require(bytes.size == STRUCT_SIZE)
++            val buffer = java.nio.ByteBuffer
++                .wrap(bytes)
++                .order(java.nio.ByteOrder.nativeOrder())
++            return fromBuffer(buffer, 0)
++        }
++
++        internal fun fromBuffer(buffer: java.nio.ByteBuffer, offset: Int): Point {
++            return Point(
++                buffer.getInt(offset),
++                buffer.getInt(offset + 4)
++            )
++        }
++    }
+ }
+ 
+-fun install(callback: ClosureU32ToU32) {
+-    Native.boltffi_function_4demo7install(ClosureU32ToU32Callbacks.insert(callback))
++fun install(callback: ClosureToPoint) {
++    Native.boltffi_function_4demo7install(ClosureToDemoPointCallbacks.insert(callback))
+ }

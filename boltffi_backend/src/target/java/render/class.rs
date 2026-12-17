@@ -110,7 +110,7 @@ impl Class {
         let mut constructors = Vec::new();
         let mut factories = Vec::new();
         initializers.try_for_each(|initializer| -> Result<()> {
-            if initializer.callable().execution().uses_async_execution() {
+            if initializer.callable().is_async() {
                 factories.push(Call::from_class_factory(
                     initializer,
                     bridge,
@@ -198,7 +198,7 @@ impl Class {
                     .map(|receive| (method, receive))
             })
             .map(|(method, receive)| {
-                Receiver::class(name.clone(), declaration.handle(), receive).and_then(|receiver| {
+                Receiver::class(declaration.handle(), receive).and_then(|receiver| {
                     Call::from_method(
                         method,
                         Some(receiver),
@@ -434,7 +434,6 @@ impl ClassHandle {
                 Expression::long(0),
                 value.call(Identifier::known("rawHandle"), ArgumentList::default()),
             )),
-            _ => Err(JavaHost::unsupported("class handle presence")),
         }
     }
 
@@ -450,7 +449,6 @@ impl ClassHandle {
                     Statement::return_value(self.value_expression(Expression::identifier(handle))?),
                 ])
             }
-            _ => Err(JavaHost::unsupported("class handle presence")),
         }
     }
 
@@ -465,7 +463,6 @@ impl ClassHandle {
             HandlePresence::Nullable => Ok(value
                 .equal(Expression::long(0))
                 .conditional(Expression::null(), wrapped)),
-            _ => Err(JavaHost::unsupported("class handle presence")),
         }
     }
 }

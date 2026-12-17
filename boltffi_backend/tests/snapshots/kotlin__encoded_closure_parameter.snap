@@ -1,0 +1,45 @@
+---
+source: boltffi_backend/tests/kotlin.rs
+expression: snapshot
+---
+@@ -9,11 +9,11 @@
+ 
+-fun interface ClosureU32ToU32 {
+-    fun invoke(arg0: UInt): UInt
++fun interface ClosureStringToString {
++    fun invoke(arg0: String): String
+ }
+ 
+-private object ClosureU32ToU32Callbacks {
+-    private val map = java.util.concurrent.ConcurrentHashMap<Long, ClosureU32ToU32>()
++private object ClosureStringToStringCallbacks {
++    private val map = java.util.concurrent.ConcurrentHashMap<Long, ClosureStringToString>()
+     private val counter = java.util.concurrent.atomic.AtomicLong(1L)
+ 
+-    fun insert(value: ClosureU32ToU32): Long {
++    fun insert(value: ClosureStringToString): Long {
+         val handle = counter.getAndAdd(2L)
+@@ -29,5 +29,13 @@
+     @JvmStatic
+-    fun call(handle: Long, arg0: Int): Int {
+-        val impl = map[handle] ?: error("ClosureU32ToU32Callbacks: invalid handle $handle")
+-        return impl.invoke(arg0.toUInt()).toInt()
++    fun call(handle: Long, arg0: ByteArray): ByteArray {
++        val impl = map[handle] ?: error("ClosureStringToStringCallbacks: invalid handle $handle")
++        val __boltffi_arg0_reader = WireReader(arg0)
++        val __boltffi_arg0_value = __boltffi_arg0_reader.readString()
++        val __boltffi_closure_result = impl.invoke(__boltffi_arg0_value)
++        val __boltffi_closure_wire = WireWriterPool.acquire(4 + Utf8Codec.maxBytes(__boltffi_closure_result))
++        val __boltffi_closure_writer = __boltffi_closure_wire.writer
++        __boltffi_closure_writer.writeString(__boltffi_closure_result)
++        val __boltffi_closure_bytes = __boltffi_closure_wire.bytes()
++        __boltffi_closure_wire.close()
++        return __boltffi_closure_bytes
+     }
+@@ -35,4 +43,4 @@
+ 
+-fun install(callback: ClosureU32ToU32) {
+-    Native.boltffi_function_4demo7install(ClosureU32ToU32Callbacks.insert(callback))
++fun install(callback: ClosureStringToString) {
++    Native.boltffi_function_4demo7install(ClosureStringToStringCallbacks.insert(callback))
+ }

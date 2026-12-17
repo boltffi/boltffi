@@ -18,7 +18,7 @@ impl Callback {
         for method in decl.protocol().methods() {
             let method_name = Name::new(method.name()).dart_identifier();
             let js_name = Name::new(method.name()).js_member_name();
-            let signature = callback_method_signature(method.callable(), context)?;
+            let signature = call_signature(method.callable(), context)?;
             let dart_params = signature.dart_params_decl();
             let public_return = signature.dart_return_signature();
 

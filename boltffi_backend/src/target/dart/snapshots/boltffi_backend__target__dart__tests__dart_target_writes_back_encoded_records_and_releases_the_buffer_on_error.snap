@@ -47,13 +47,15 @@ for (final _l$boltffiValue0 in history) {
     final _l$selfStorage = _$$BoltStoragePool.acquireStorage(_m$wireEncodedSize());
     final _l$selfWriter = _$$BoltWireEncoder(_$$BoltBufWriter.fromSpan(_l$selfStorage.ptr, _l$selfStorage.len));
     _m$wireEncode(_l$selfWriter);
-    final _l$selfOut = _$$BoltCallocPtr<_$$BoltFFIBuf>.alloc($$ffi.sizeOf<_$$BoltFFIBuf>());
+    final _l$selfWriteback = _$$BoltCallocPtr<_$$BoltFFIWriteback>.alloc($$ffi.sizeOf<_$$BoltFFIWriteback>());
+    _l$selfWriteback.ptr.ref.input.ptr = _l$selfStorage.ptr;
+    _l$selfWriteback.ptr.ref.input.len = _l$selfWriter.len;
     final _l$nameStorage = _$$BoltStoragePool.acquireStorage(4 + ((name).length * 3));
     final _l$nameLen = _$$BoltUtil.writeString(_l$nameStorage.ptr, _l$nameStorage.len, name);
     late final int _l$callResult;
     try {
-      final _l$result = _f$boltffi_method_record_8demo_api7Profile6rename(_l$selfStorage.ptr, _l$selfWriter.len, _l$selfOut.ptr, _l$nameStorage.ptr, _l$nameLen);
-      final _l$selfBuffer = _l$selfOut.ptr.ref;
+      final _l$result = _f$boltffi_method_data_8demo_api7Profile6rename(_l$selfWriteback.ptr, _$$BoltFFISpan.lent(1, _l$nameStorage.ptr, _l$nameLen));
+      final _l$selfBuffer = _l$selfWriteback.ptr.ref.output;
       final _l$selfReader = _$$BoltWireDecoder(_$$BoltBufReader.fromSpan(_l$selfBuffer.ptr, _l$selfBuffer.len));
       final _l$selfUpdated = Profile._m$wireDecode(_l$selfReader);
       this.name = _l$selfUpdated.name;
@@ -61,8 +63,8 @@ for (final _l$boltffiValue0 in history) {
       _l$callResult = _l$result;
     } finally {
       _$$BoltStoragePool.releaseStorage(_l$selfStorage);
-      _f$boltffi_free_buf(_l$selfOut.ptr.ref);
-      _l$selfOut.dispose();
+      _f$boltffi_free_buf(_l$selfWriteback.ptr.ref.output);
+      _l$selfWriteback.dispose();
       _$$BoltStoragePool.releaseStorage(_l$nameStorage);
     }
     return _l$callResult;
@@ -72,33 +74,34 @@ for (final _l$boltffiValue0 in history) {
     final _l$selfStorage = _$$BoltStoragePool.acquireStorage(_m$wireEncodedSize());
     final _l$selfWriter = _$$BoltWireEncoder(_$$BoltBufWriter.fromSpan(_l$selfStorage.ptr, _l$selfStorage.len));
     _m$wireEncode(_l$selfWriter);
-    final _l$selfOut = _$$BoltCallocPtr<_$$BoltFFIBuf>.alloc($$ffi.sizeOf<_$$BoltFFIBuf>());
+    final _l$selfWriteback = _$$BoltCallocPtr<_$$BoltFFIWriteback>.alloc($$ffi.sizeOf<_$$BoltFFIWriteback>());
+    _l$selfWriteback.ptr.ref.input.ptr = _l$selfStorage.ptr;
+    _l$selfWriteback.ptr.ref.input.len = _l$selfWriter.len;
     final _l$nameStorage = _$$BoltStoragePool.acquireStorage(4 + ((name).length * 3));
     final _l$nameLen = _$$BoltUtil.writeString(_l$nameStorage.ptr, _l$nameStorage.len, name);
-    final _l$resultOut = _$$BoltStoragePool.acquireStorage($$ffi.sizeOf<$$ffi.Uint32>());
     late final int _l$callResult;
     try {
-      final _l$error = _f$boltffi_method_record_8demo_api7Profile10try_rename(_l$selfStorage.ptr, _l$selfWriter.len, _l$selfOut.ptr, _l$nameStorage.ptr, _l$nameLen, _l$resultOut.ptr.cast<$$ffi.Uint32>());
-      if (_l$error.ptr != $$ffi.nullptr) {
+      final _l$fallible = _f$boltffi_method_data_8demo_api7Profile10try_rename(_l$selfWriteback.ptr, _$$BoltFFISpan.lent(1, _l$nameStorage.ptr, _l$nameLen));
+      if (_l$fallible.outcome != 0) {
         try {
-          final _l$errorReader = _$$BoltWireDecoder(_$$BoltBufReader.fromSpan(_l$error.ptr, _l$error.len));
+          if (_l$fallible.outcome != 1) { throw $$BoltException('BoltFFI rejected the call arguments'); }
+          final _l$errorReader = _$$BoltWireDecoder(_$$BoltBufReader.fromSpan(_l$fallible.error.ptr, _l$fallible.error.len));
           throw $$BoltException(_l$errorReader.readString());
         } finally {
-          _f$boltffi_free_buf(_l$error);
+          _f$boltffi_free_buf(_l$fallible.error);
         }
       }
-      final _l$result = _l$resultOut.ptr.cast<$$ffi.Uint32>().value;
-      final _l$selfBuffer = _l$selfOut.ptr.ref;
+      final _l$result = _l$fallible.success;
+      final _l$selfBuffer = _l$selfWriteback.ptr.ref.output;
       final _l$selfReader = _$$BoltWireDecoder(_$$BoltBufReader.fromSpan(_l$selfBuffer.ptr, _l$selfBuffer.len));
       final _l$selfUpdated = Profile._m$wireDecode(_l$selfReader);
       this.name = _l$selfUpdated.name;
       this.history = _l$selfUpdated.history;
       _l$callResult = _l$result;
     } finally {
-      _$$BoltStoragePool.releaseStorage(_l$resultOut);
       _$$BoltStoragePool.releaseStorage(_l$selfStorage);
-      _f$boltffi_free_buf(_l$selfOut.ptr.ref);
-      _l$selfOut.dispose();
+      _f$boltffi_free_buf(_l$selfWriteback.ptr.ref.output);
+      _l$selfWriteback.dispose();
       _$$BoltStoragePool.releaseStorage(_l$nameStorage);
     }
     return _l$callResult;

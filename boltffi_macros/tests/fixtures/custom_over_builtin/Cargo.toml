@@ -1,0 +1,10 @@
+[workspace]
+
+[package]
+name = "custom_over_builtin"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+boltffi = { path = "../../../../boltffi", default-features = false, features = ["uuid", "url", "system-time"] }

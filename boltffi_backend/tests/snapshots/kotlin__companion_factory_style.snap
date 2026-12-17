@@ -1,0 +1,12 @@
+---
+source: boltffi_backend/tests/kotlin.rs
+expression: "support::diff(&default, &variant)"
+---
+@@ -35,6 +35,4 @@
+ 
+-    constructor(value: Int) : this(new(value).__boltffi_handle)
+-
+     companion object {
+-        private fun new(value: Int): Engine {
++        fun new(value: Int): Engine {
+             return Engine(java.util.concurrent.atomic.AtomicLong(Native.boltffi_init_class_4demo6Engine3new(value)))

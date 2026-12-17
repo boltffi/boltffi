@@ -1,10 +1,8 @@
 use askama::Template as AskamaTemplate;
 use boltffi_binding::{
-    CallbackId, ClassId, ClosureReturn, DefaultValue, DirectValueType, DirectVectorElementType,
-    Direction, DocComment, EnumId, ErrorChannel, ErrorPlacement, ExecutionDecl, ExportedCallable,
-    FunctionDecl, HandlePresence, HandleTarget, IncomingParam, IntoRust, Native, NativeSymbol,
-    OutOfRust, ParamDecl, ParamPlan, ParamPlanRender, Primitive, Receive, RecordId,
-    ReturnPlanRender, ReturnValueSlot, Surface, TypeRef, native,
+    CallbackId, ClassId, Crossing, DefaultValue, DirectValueType, DirectVectorElementType,
+    DocComment, Encoded, EnumId, FunctionDecl, HandlePresence, HandleTarget, Native, NativeSymbol,
+    Param, Primitive, ReadPlan, Receive, RecordId, Signature, TypeRef, WritePlan, native,
 };
 
 use crate::{
@@ -101,10 +99,10 @@ struct ParameterMutation {
     destination: Identifier,
     reader: Identifier,
     result: Identifier,
-    read: <IntoRust as Direction>::Codec,
+    read: WritePlan,
 }
 
-struct FunctionReturn {
+pub struct FunctionReturn {
     ty: Option<TypeName>,
     conversion: ReturnConversion,
 }
@@ -123,6 +121,7 @@ pub enum ReceiverMutation {
 
 enum ReceiverBinding {
     None,
+    OwnedParameters,
     Package(KotlinPackage),
     Mutation(ReceiverMutation),
 }
@@ -158,7 +157,7 @@ impl ReceiverMutation {
 impl ReceiverBinding {
     fn package(&self) -> Option<&KotlinPackage> {
         match self {
-            Self::None => None,
+            Self::None | Self::OwnedParameters => None,
             Self::Package(package) => Some(package),
             Self::Mutation(receiver) => receiver.package(),
         }
@@ -167,18 +166,21 @@ impl ReceiverBinding {
     fn into_mutation(self) -> Option<ReceiverMutation> {
         match self {
             Self::Mutation(receiver) => Some(receiver),
-            Self::None | Self::Package(_) => None,
+            Self::None | Self::OwnedParameters | Self::Package(_) => None,
+        }
+    }
+
+    fn receive(&self, declared: Receive) -> Receive {
+        match self {
+            Self::OwnedParameters => Receive::ByValue,
+            Self::None | Self::Package(_) | Self::Mutation(_) => declared,
         }
     }
 }
 
 enum ErrorConversion {
     None,
-    Status,
-    Encoded {
-        ty: TypeRef,
-        codec: <OutOfRust as Direction>::Codec,
-    },
+    Encoded { ty: TypeRef, codec: ReadPlan },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -217,7 +219,7 @@ enum ReturnConversion {
     DirectEnum(TypeName),
     DirectVector(DirectVector),
     Encoded {
-        codec: <OutOfRust as Direction>::Codec,
+        codec: ReadPlan,
         package: Option<KotlinPackage>,
     },
     ClassHandle(ClassHandle),
@@ -317,23 +319,45 @@ impl<'render> ExportedCallRenderer<'render> {
         &self,
         name: Identifier,
         symbol: &NativeSymbol,
-        callable: &ExportedCallable<Native>,
+        callable: &Signature<Native>,
         receiver: Option<ReceiverCarrier>,
     ) -> Result<ExportedCall> {
-        self.build(name, symbol, callable, receiver, ReceiverBinding::None)
+        self.build(
+            name,
+            symbol.name().as_str(),
+            callable,
+            receiver,
+            ReceiverBinding::None,
+        )
+    }
+
+    pub fn callback_handle(
+        &self,
+        name: Identifier,
+        native: &str,
+        callable: &Signature<Native>,
+        receiver: ReceiverCarrier,
+    ) -> Result<ExportedCall> {
+        self.build(
+            name,
+            native,
+            callable,
+            Some(receiver),
+            ReceiverBinding::OwnedParameters,
+        )
     }
 
     pub fn with_package(
         &self,
         name: Identifier,
         symbol: &NativeSymbol,
-        callable: &ExportedCallable<Native>,
+        callable: &Signature<Native>,
         receiver: Option<ReceiverCarrier>,
         package: &KotlinPackage,
     ) -> Result<ExportedCall> {
         self.build(
             name,
-            symbol,
+            symbol.name().as_str(),
             callable,
             receiver,
             ReceiverBinding::Package(package.clone()),
@@ -344,13 +368,13 @@ impl<'render> ExportedCallRenderer<'render> {
         &self,
         name: Identifier,
         symbol: &NativeSymbol,
-        callable: &ExportedCallable<Native>,
+        callable: &Signature<Native>,
         receiver: ReceiverCarrier,
         receiver_mutation: ReceiverMutation,
     ) -> Result<ExportedCall> {
         self.build(
             name,
-            symbol,
+            symbol.name().as_str(),
             callable,
             Some(receiver),
             ReceiverBinding::Mutation(receiver_mutation),
@@ -360,8 +384,8 @@ impl<'render> ExportedCallRenderer<'render> {
     fn build(
         &self,
         name: Identifier,
-        symbol: &NativeSymbol,
-        callable: &ExportedCallable<Native>,
+        native: &str,
+        callable: &Signature<Native>,
         receiver_carrier: Option<ReceiverCarrier>,
         receiver: ReceiverBinding,
     ) -> Result<ExportedCall> {
@@ -372,6 +396,7 @@ impl<'render> ExportedCallRenderer<'render> {
             .map(|parameter| {
                 ExportedParameter::from_declaration(
                     parameter,
+                    receiver.receive(parameter.receive()),
                     package,
                     self.host,
                     self.bridge,
@@ -380,14 +405,7 @@ impl<'render> ExportedCallRenderer<'render> {
             })
             .collect::<Result<Vec<_>>>()?;
         let mut function_return =
-            callable
-                .returns()
-                .plan()
-                .render_with(&mut FunctionReturnPlan::new(
-                    self.context,
-                    package,
-                    callable,
-                ))?;
+            FunctionReturnPlan::new(self.context, package).render(callable.returns())?;
         if let Some(receiver_mutation) = receiver.into_mutation() {
             function_return = function_return.with_receiver_writeback(receiver_mutation)?;
         }
@@ -411,12 +429,9 @@ impl<'render> ExportedCallRenderer<'render> {
             .iter()
             .filter_map(|parameter| parameter.owned_class.as_ref())
             .collect::<Vec<_>>();
-        let native_call = OwnedCallTemplate::expression(
-            Identifier::escape(symbol.name().as_str())?,
-            native_arguments,
-            owned,
-        )?;
-        let error_conversion = ErrorConversion::from_channel(callable.error().channel())?;
+        let native_call =
+            OwnedCallTemplate::expression(Identifier::escape(native)?, native_arguments, owned)?;
+        let error_conversion = ErrorConversion::from_error(callable.error());
         let setup = receiver_setup
             .into_iter()
             .chain(
@@ -432,7 +447,7 @@ impl<'render> ExportedCallRenderer<'render> {
             .collect::<Vec<_>>();
         let returns = function_return.ty.clone();
         match callable.execution() {
-            ExecutionDecl::Synchronous(_) => Ok(ExportedCall {
+            None => Ok(ExportedCall {
                 name,
                 documentation: Documentation::default(),
                 parameters,
@@ -446,7 +461,7 @@ impl<'render> ExportedCallRenderer<'render> {
                 cleanup,
                 async_call: None,
             }),
-            ExecutionDecl::Asynchronous(native::AsyncProtocol::PollHandle {
+            Some(native::AsyncProtocol::PollHandle {
                 poll,
                 complete,
                 cancel,
@@ -469,10 +484,9 @@ impl<'render> ExportedCallRenderer<'render> {
                     self.context,
                 )?),
             }),
-            ExecutionDecl::Asynchronous(_) => Err(KotlinHost::unsupported(
+            Some(_) => Err(KotlinHost::unsupported(
                 "unsupported async function protocol",
             )),
-            _ => Err(KotlinHost::unsupported("unknown function execution")),
         }
     }
 }
@@ -572,7 +586,8 @@ impl ExportedCall {
 
 impl ExportedParameter {
     pub fn from_declaration(
-        parameter: &ParamDecl<Native, IntoRust>,
+        parameter: &Param<Native>,
+        receive: Receive,
         package: Option<&KotlinPackage>,
         host: &KotlinHost,
         bridge: &JniBridgeContract,
@@ -581,18 +596,26 @@ impl ExportedParameter {
         let source_name = Name::new(parameter.name());
         let name = source_name.parameter()?;
         let default = Self::default_for(parameter, context)?;
-        let (ty, native_argument) = match parameter.payload() {
-            IncomingParam::Value(plan) => (
-                Self::type_name(plan, package, context)?,
-                Self::native_argument_for(source_name, name.clone(), plan, host, context)?,
-            ),
-            IncomingParam::Closure(closure) => (
+        let (ty, native_argument) = match parameter.crossing() {
+            Crossing::Closure(closure) => (
                 Closure::type_name(closure, host, context)?,
                 NativeArgument::direct(Closure::native_argument(
                     closure,
                     Expression::identifier(name.clone()),
                     bridge,
                 )?),
+            ),
+            crossing => (
+                ParameterType::new(context)
+                    .package(package)
+                    .crossing(crossing)?,
+                NativeArgumentRender {
+                    source_name,
+                    name: name.clone(),
+                    host,
+                    context,
+                }
+                .crossing(crossing, receive)?,
             ),
         };
         Ok(Self {
@@ -631,18 +654,17 @@ impl ExportedParameter {
     /// value type the parameter crosses as. A closure has none: its only
     /// default is `null`, which lowering admits on an optional one alone.
     fn default_for(
-        parameter: &ParamDecl<Native, IntoRust>,
+        parameter: &Param<Native>,
         context: &RenderContext<Native>,
     ) -> Result<Option<Expression>> {
         let Some(value) = parameter.meta().default() else {
             return Ok(None);
         };
-        let ty = match parameter.payload() {
-            IncomingParam::Value(plan) => plan.value_type(),
-            IncomingParam::Closure(_) if matches!(value, DefaultValue::Null) => {
+        let ty = match parameter.crossing() {
+            Crossing::Closure(_) if matches!(value, DefaultValue::Null) => {
                 return Ok(Some(Expression::null()));
             }
-            IncomingParam::Closure(_) => None,
+            crossing => crossing.value_type(),
         }
         .ok_or_else(|| KotlinHost::unsupported("default value for this parameter type"))?;
         DefaultExpression::render(&ty, value, context).map(Some)
@@ -662,31 +684,6 @@ impl ExportedParameter {
 
     fn mutation(&self) -> Option<&ParameterMutation> {
         self.mutation.as_ref()
-    }
-
-    fn type_name(
-        plan: &ParamPlan<Native, IntoRust>,
-        package: Option<&KotlinPackage>,
-        context: &RenderContext<Native>,
-    ) -> Result<TypeName> {
-        plan.render_with(&mut ParameterType::new(context).package(package))
-    }
-}
-
-impl ExportedParameter {
-    fn native_argument_for(
-        source_name: Name,
-        name: Identifier,
-        plan: &ParamPlan<Native, IntoRust>,
-        host: &KotlinHost,
-        context: &RenderContext<Native>,
-    ) -> Result<NativeArgument> {
-        plan.render_with(&mut NativeArgumentRender {
-            source_name,
-            name,
-            host,
-            context,
-        })
     }
 }
 
@@ -724,25 +721,21 @@ impl ParameterMutation {
     fn from_encoded(
         source_name: &Name,
         destination: Identifier,
-        codec: &<IntoRust as Direction>::Codec,
+        codec: &WritePlan,
         shape: native::BufferShape,
         receive: Receive,
     ) -> Result<Option<Self>> {
         if receive != Receive::ByMutRef {
             return Ok(None);
         }
-        if shape != native::BufferShape::Slice {
+        if shape != native::BufferShape::Writeback {
             return Err(KotlinHost::unsupported("mutable encoded parameter"));
         }
         MutableParameter::validate(&codec.read_plan())?;
         Self::new(source_name, destination, codec).map(Some)
     }
 
-    fn new(
-        source_name: &Name,
-        destination: Identifier,
-        codec: &<IntoRust as Direction>::Codec,
-    ) -> Result<Self> {
+    fn new(source_name: &Name, destination: Identifier, codec: &WritePlan) -> Result<Self> {
         Ok(Self {
             destination,
             reader: source_name.generated("mutation_reader")?,
@@ -863,24 +856,11 @@ impl AsyncCall {
 }
 
 impl ErrorConversion {
-    fn from_channel(channel: ErrorChannel<'_, Native, OutOfRust>) -> Result<Self> {
-        match channel {
-            ErrorChannel::None => Ok(Self::None),
-            ErrorChannel::Status => Ok(Self::Status),
-            ErrorChannel::Encoded {
-                placement: ErrorPlacement::ReturnSlot,
-                ty,
-                codec,
-                ..
-            } => Ok(Self::Encoded {
-                ty: ty.clone(),
-                codec: codec.clone(),
-            }),
-            ErrorChannel::Encoded { .. } => {
-                Err(KotlinHost::unsupported("encoded error out-pointer"))
-            }
-            _ => Err(KotlinHost::unsupported("unknown function error channel")),
-        }
+    fn from_error(error: Option<&Encoded<Native>>) -> Self {
+        error.map_or(Self::None, |error| Self::Encoded {
+            ty: error.ty().clone(),
+            codec: error.read().clone(),
+        })
     }
 
     fn wrap(
@@ -891,33 +871,15 @@ impl ErrorConversion {
     ) -> Result<Expression> {
         match self {
             Self::None => Ok(call),
-            Self::Status => self.status(call),
             Self::Encoded { ty, codec } => self.encoded(call, ty, codec, host, context),
         }
-    }
-
-    fn status(&self, call: Expression) -> Result<Expression> {
-        let error = Identifier::parse("__boltffi_error")?;
-        let message = Expression::property(
-            Expression::identifier(error.clone()),
-            Identifier::parse("message")?,
-        )
-        .or_else(Expression::literal(Literal::string("BoltFFI call failed")));
-        Ok(call.try_catch(
-            error,
-            TypeName::new("RuntimeException"),
-            Expression::throwing(Expression::construct(
-                TypeName::new("FfiException"),
-                [message].into_iter().collect::<ArgumentList>(),
-            )),
-        ))
     }
 
     fn encoded(
         &self,
         call: Expression,
         ty: &TypeRef,
-        codec: &<OutOfRust as Direction>::Codec,
+        codec: &ReadPlan,
         host: &KotlinHost,
         context: &RenderContext<Native>,
     ) -> Result<Expression> {
@@ -973,56 +935,63 @@ impl AsyncProtocolFunctions {
     }
 }
 
-impl<'plan> ParamPlanRender<'plan, Native, IntoRust> for NativeArgumentRender<'_> {
-    type Output = Result<NativeArgument>;
-
-    fn direct(
-        &mut self,
-        ty: &'plan DirectValueType,
-        _receive: <IntoRust as Direction>::Receive,
-    ) -> Self::Output {
-        let value = Expression::identifier(self.name.clone());
-        match ty {
-            DirectValueType::Primitive(primitive) => KotlinPrimitive::new(*primitive)
-                .native_argument(value)
+impl NativeArgumentRender<'_> {
+    fn crossing(&self, crossing: &Crossing<Native>, receive: Receive) -> Result<NativeArgument> {
+        match crossing {
+            Crossing::Direct(_) if receive == Receive::ByMutRef => {
+                Err(KotlinHost::unsupported("mutable direct parameter"))
+            }
+            Crossing::Direct(ty) => {
+                let value = Expression::identifier(self.name.clone());
+                match ty {
+                    DirectValueType::Primitive(primitive) => KotlinPrimitive::new(*primitive)
+                        .native_argument(value)
+                        .map(NativeArgument::direct),
+                    DirectValueType::Record(_) => {
+                        Record::direct_buffer_expression(value).map(NativeArgument::direct)
+                    }
+                    DirectValueType::Enum(enumeration) => {
+                        Enumeration::native_argument(*enumeration, value, self.context)
+                            .map(NativeArgument::direct)
+                    }
+                }
+            }
+            Crossing::Encoded(encoded) => {
+                let mutation = ParameterMutation::from_encoded(
+                    &self.source_name,
+                    self.name.clone(),
+                    encoded.write(),
+                    encoded.shape(),
+                    receive,
+                )?;
+                WireBuffer::new(&self.source_name)
+                    .and_then(|buffer| buffer.write(encoded.write(), self.host, self.context))
+                    .map(|write| NativeArgument::encoded(write, mutation))
+            }
+            Crossing::Handle {
+                target, presence, ..
+            } => self.handle(target, *presence, receive),
+            Crossing::ScalarOption { primitive, .. } => ScalarOption::new(*primitive)
+                .argument(Expression::identifier(self.name.clone()))
                 .map(NativeArgument::direct),
-            DirectValueType::Record(_) => {
-                Record::direct_buffer_expression(value).map(NativeArgument::direct)
+            Crossing::DirectVec { element, .. } => {
+                DirectVector::from_element(element, self.context).and_then(|vector| {
+                    vector
+                        .native_argument(Expression::identifier(self.name.clone()))
+                        .map(NativeArgument::direct)
+                })
             }
-            DirectValueType::Enum(enumeration) => {
-                Enumeration::native_argument(*enumeration, value, self.context)
-                    .map(NativeArgument::direct)
-            }
-            _ => Err(KotlinHost::unsupported("unknown direct function parameter")),
+            Crossing::Closure(_) => Err(KotlinHost::unsupported("closure function parameter")),
+            Crossing::Custom { representation, .. } => self.crossing(representation, receive),
         }
     }
 
-    fn encoded(
-        &mut self,
-        _: &'plan TypeRef,
-        codec: &'plan <IntoRust as Direction>::Codec,
-        shape: <Native as Surface>::BufferShape,
-        receive: <IntoRust as Direction>::Receive,
-    ) -> Self::Output {
-        let mutation = ParameterMutation::from_encoded(
-            &self.source_name,
-            self.name.clone(),
-            codec,
-            shape,
-            receive,
-        )?;
-        WireBuffer::new(&self.source_name)
-            .and_then(|buffer| buffer.write(codec, self.host, self.context))
-            .map(|write| NativeArgument::encoded(write, mutation))
-    }
-
     fn handle(
-        &mut self,
-        target: &'plan HandleTarget,
-        _carrier: <Native as Surface>::HandleCarrier,
+        &self,
+        target: &HandleTarget,
         presence: HandlePresence,
-        receive: <IntoRust as Direction>::Receive,
-    ) -> Self::Output {
+        receive: Receive,
+    ) -> Result<NativeArgument> {
         match target {
             HandleTarget::Class(class) if receive == Receive::ByValue => {
                 let declaration = self.context.class(*class).ok_or_else(|| {
@@ -1052,140 +1021,84 @@ impl<'plan> ParamPlanRender<'plan, Native, IntoRust> for NativeArgumentRender<'_
                 })
             }
             HandleTarget::Stream(_) => Err(KotlinHost::unsupported("handle function parameter")),
-            _ => Err(KotlinHost::unsupported("unknown handle function parameter")),
         }
-    }
-
-    fn scalar_option(&mut self, primitive: Primitive) -> Self::Output {
-        ScalarOption::new(primitive)
-            .write(&self.source_name)
-            .map(|write| NativeArgument::encoded(write, None))
-    }
-
-    fn direct_vector(
-        &mut self,
-        element: &'plan DirectVectorElementType,
-        _: Receive,
-    ) -> Self::Output {
-        DirectVector::from_element(element, self.context).and_then(|vector| {
-            vector
-                .native_argument(Expression::identifier(self.name.clone()))
-                .map(NativeArgument::direct)
-        })
     }
 }
 
-struct FunctionReturnPlan<'context> {
+pub struct FunctionReturnPlan<'context> {
     context: &'context RenderContext<'context, Native>,
     package: Option<KotlinPackage>,
-    fallible_success_out: bool,
 }
 
 impl<'context> FunctionReturnPlan<'context> {
-    fn new(
+    pub fn new(
         context: &'context RenderContext<'context, Native>,
         package: Option<&KotlinPackage>,
-        callable: &ExportedCallable<Native>,
     ) -> Self {
-        let error_channel = callable.error().channel();
         Self {
             context,
             package: package.cloned(),
-            fallible_success_out: matches!(
-                error_channel,
-                ErrorChannel::Status
-                    | ErrorChannel::Encoded {
-                        placement: ErrorPlacement::ReturnSlot,
-                        ..
-                    }
-            ),
-        }
-    }
-
-    fn require_supported_slot(&self, slot: ReturnValueSlot, shape: &'static str) -> Result<()> {
-        match slot {
-            ReturnValueSlot::ReturnSlot => Ok(()),
-            ReturnValueSlot::OutPointer if self.fallible_success_out => Ok(()),
-            ReturnValueSlot::OutPointer => Err(KotlinHost::unsupported(shape)),
-            _ => Err(KotlinHost::unsupported("unknown function return slot")),
         }
     }
 }
 
-impl<'plan> ReturnPlanRender<'plan, Native, OutOfRust> for FunctionReturnPlan<'_> {
-    type Output = Result<FunctionReturn>;
-
-    fn void(&mut self) -> Self::Output {
-        Ok(FunctionReturn::void())
+impl FunctionReturnPlan<'_> {
+    pub fn render(&self, returns: Option<&Crossing<Native>>) -> Result<FunctionReturn> {
+        returns.map_or_else(
+            || Ok(FunctionReturn::void()),
+            |crossing| self.crossing(crossing),
+        )
     }
 
-    fn direct(&mut self, slot: ReturnValueSlot, ty: &'plan DirectValueType) -> Self::Output {
-        self.require_supported_slot(slot, "out-pointer function return")?;
-        match (slot, ty) {
-            (
-                ReturnValueSlot::ReturnSlot | ReturnValueSlot::OutPointer,
-                DirectValueType::Primitive(primitive),
-            ) => FunctionReturn::direct(*primitive),
-            (
-                ReturnValueSlot::ReturnSlot | ReturnValueSlot::OutPointer,
-                DirectValueType::Record(record),
-            ) => FunctionReturn::direct_record(*record, self.context, self.package.as_ref()),
-            (
-                ReturnValueSlot::ReturnSlot | ReturnValueSlot::OutPointer,
-                DirectValueType::Enum(enumeration),
-            ) => FunctionReturn::direct_enum(*enumeration, self.context),
-            _ => Err(KotlinHost::unsupported("unknown direct function return")),
-        }
-    }
-
-    fn encoded(
-        &mut self,
-        slot: ReturnValueSlot,
-        ty: &'plan TypeRef,
-        codec: &'plan <OutOfRust as Direction>::Codec,
-        _shape: <Native as Surface>::BufferShape,
-    ) -> Self::Output {
-        self.require_supported_slot(slot, "out-pointer encoded function return")?;
-        match slot {
-            ReturnValueSlot::ReturnSlot | ReturnValueSlot::OutPointer => {
-                FunctionReturn::encoded(ty, codec.clone(), self.context, self.package.as_ref())
+    fn crossing(&self, crossing: &Crossing<Native>) -> Result<FunctionReturn> {
+        match crossing {
+            Crossing::Direct(ty) => match ty {
+                DirectValueType::Primitive(primitive) => FunctionReturn::direct(*primitive),
+                DirectValueType::Record(record) => {
+                    FunctionReturn::direct_record(*record, self.context, self.package.as_ref())
+                }
+                DirectValueType::Enum(enumeration) => {
+                    FunctionReturn::direct_enum(*enumeration, self.context)
+                }
+            },
+            Crossing::Encoded(encoded) => FunctionReturn::encoded(
+                encoded.ty(),
+                encoded.read().clone(),
+                self.context,
+                self.package.as_ref(),
+            ),
+            Crossing::Handle {
+                target, presence, ..
+            } => match target {
+                HandleTarget::Class(class) => {
+                    FunctionReturn::class_handle(*class, *presence, self.context)
+                }
+                HandleTarget::Callback(callback) => {
+                    FunctionReturn::callback_handle(*callback, *presence, self.context)
+                }
+                HandleTarget::Stream(_) => Err(KotlinHost::unsupported("handle function return")),
+            },
+            Crossing::ScalarOption { primitive, .. } => FunctionReturn::scalar_option(*primitive),
+            Crossing::DirectVec { element, .. } => {
+                FunctionReturn::direct_vector(element, self.context)
             }
-            _ => Err(KotlinHost::unsupported("unknown encoded function return")),
+            Crossing::Closure(_) => Err(KotlinHost::unsupported("closure function return")),
+            Crossing::Custom { id, representation } => {
+                let returned = self.crossing(representation)?;
+                let ty = match &self.package {
+                    Some(package) => KotlinType::type_ref_with_package(
+                        &TypeRef::Custom(*id),
+                        self.context,
+                        package,
+                    )?,
+                    None => KotlinType::type_ref(&TypeRef::Custom(*id), self.context)?,
+                };
+                Ok(FunctionReturn {
+                    ty: returned.ty.map(|_| ty),
+                    conversion: returned.conversion,
+                })
+            }
         }
-    }
-
-    fn handle(
-        &mut self,
-        slot: ReturnValueSlot,
-        target: &'plan HandleTarget,
-        _carrier: <Native as Surface>::HandleCarrier,
-        presence: HandlePresence,
-    ) -> Self::Output {
-        self.require_supported_slot(slot, "out-pointer handle function return")?;
-        match (slot, target) {
-            (
-                ReturnValueSlot::ReturnSlot | ReturnValueSlot::OutPointer,
-                HandleTarget::Class(class),
-            ) => FunctionReturn::class_handle(*class, presence, self.context),
-            (
-                ReturnValueSlot::ReturnSlot | ReturnValueSlot::OutPointer,
-                HandleTarget::Callback(callback),
-            ) => FunctionReturn::callback_handle(*callback, presence, self.context),
-            (_, HandleTarget::Stream(_)) => Err(KotlinHost::unsupported("handle function return")),
-            _ => Err(KotlinHost::unsupported("unknown handle function return")),
-        }
-    }
-
-    fn scalar_option(&mut self, primitive: Primitive) -> Self::Output {
-        FunctionReturn::scalar_option(primitive)
-    }
-
-    fn direct_vector(&mut self, element: &'plan DirectVectorElementType) -> Self::Output {
-        FunctionReturn::direct_vector(element, self.context)
-    }
-
-    fn closure(&mut self, _closure: &'plan ClosureReturn<Native, OutOfRust>) -> Self::Output {
-        Err(KotlinHost::unsupported("closure function return"))
     }
 }
 
@@ -1246,7 +1159,7 @@ impl FunctionReturn {
 
     fn encoded(
         ty: &TypeRef,
-        codec: <OutOfRust as Direction>::Codec,
+        codec: ReadPlan,
         context: &RenderContext<Native>,
         package: Option<&KotlinPackage>,
     ) -> Result<Self> {
@@ -1322,7 +1235,7 @@ impl FunctionReturn {
         }
     }
 
-    fn return_statements(
+    pub fn return_statements(
         &self,
         call: Expression,
         host: &KotlinHost,
@@ -1412,9 +1325,9 @@ impl FunctionReturn {
             }
             ReturnConversion::ClassHandle(handle) => handle.value_statements(call),
             ReturnConversion::CallbackHandle(handle) => handle.value_statements(call),
-            ReturnConversion::ScalarOption(primitive) => {
-                ScalarOption::new(*primitive).read_value(call)
-            }
+            ReturnConversion::ScalarOption(primitive) => Ok(vec![Statement::expression(
+                ScalarOption::new(*primitive).value(call)?,
+            )]),
             ReturnConversion::ParameterMutation(mutation) => {
                 mutation.statements(call, host, context)
             }

@@ -1,18 +1,16 @@
 use askama::Template as AskamaTemplate;
 use boltffi_binding::{
-    DirectValueType, EnumDecl, OutgoingParam, ParamPlan, Primitive, ReturnPlan, TypeRef, Wasm32,
+    Crossing, DirectValueType, EnumDecl, Primitive, Signature, TypeRef, Wasm32,
     WasmIncomingClosure, wasm32,
 };
 
 use crate::core::{Error, RenderContext, Result};
 
 use super::super::{
-    codec::{Sizer, Writer},
     name_style::Name,
-    primitive::Scalar,
-    syntax::{ArgumentList, Expression, Identifier, Statement, StringLiteral, TypeName},
+    syntax::{ArgumentList, Expression, Identifier, StringLiteral, TypeName},
 };
-use super::imported::Parameter as ImportedParameter;
+use super::{foreign_return::ForeignReturn, imported::Parameter as ImportedParameter};
 
 #[derive(AskamaTemplate)]
 #[template(path = "target/typescript/closure.ts", escape = "none")]
@@ -25,16 +23,8 @@ pub struct ClosureAdapter {
     call_import: StringLiteral,
     free_import: StringLiteral,
     parameters: Vec<Parameter>,
-    public_return: TypeName,
-    carrier_return: TypeName,
     invocation: Expression,
-    returns_void: bool,
-    returns_string: bool,
-    returns_encoded: bool,
-    returns_direct_record: bool,
-    return_pointer: Option<Identifier>,
-    encoded_setup: Vec<Statement>,
-    fallible: Option<Fallible>,
+    returns: ForeignReturn,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -43,53 +33,45 @@ struct Parameter {
     imported: ImportedParameter,
 }
 
-struct Fallible {
-    success_pointer: Identifier,
-    success_write: Identifier,
-    error_setup: Vec<Statement>,
-}
-
 impl ClosureAdapter {
     pub fn from_closure(
         closure: WasmIncomingClosure<'_>,
         context: &RenderContext<Wasm32>,
     ) -> Result<Option<Self>> {
-        let Some(parameters) = closure
-            .invoke()
+        Self::from_parts(closure.invoke(), closure.registration(), context)
+    }
+
+    pub fn from_parts(
+        invoke: &Signature<Wasm32>,
+        registration: &wasm32::IncomingClosureRegistration,
+        context: &RenderContext<Wasm32>,
+    ) -> Result<Option<Self>> {
+        let Some(parameters) = invoke
             .params()
             .iter()
             .map(|parameter| {
-                let signature = match parameter.payload() {
-                    OutgoingParam::Value(ParamPlan::Direct {
-                        ty: DirectValueType::Primitive(primitive),
-                        ..
-                    }) => Self::primitive_signature(*primitive).map(str::to_owned),
-                    OutgoingParam::Value(ParamPlan::Direct {
-                        ty: DirectValueType::Record(id),
-                        ..
-                    }) => context
+                let signature = match parameter.crossing() {
+                    Crossing::Direct(DirectValueType::Primitive(primitive)) => {
+                        Self::primitive_signature(*primitive).map(str::to_owned)
+                    }
+                    Crossing::Direct(DirectValueType::Record(id)) => context
                         .record(*id)
                         .map(|record| Name::new(record.name()).type_name().to_string())
                         .ok_or(Error::UnsupportedTarget {
                             target: "typescript",
                             shape: "closure record without declaration",
                         }),
-                    OutgoingParam::Value(ParamPlan::Direct {
-                        ty: DirectValueType::Enum(id),
-                        ..
-                    }) => context
+                    Crossing::Direct(DirectValueType::Enum(id)) => context
                         .enumeration(*id)
                         .map(|enumeration| Name::new(enumeration.name()).type_name().to_string())
                         .ok_or(Error::UnsupportedTarget {
                             target: "typescript",
                             shape: "closure enum without declaration",
                         }),
-                    OutgoingParam::Value(ParamPlan::Encoded {
-                        ty,
-                        shape: wasm32::BufferShape::Slice,
-                        ..
-                    }) => Self::type_signature(ty, context),
-                    OutgoingParam::Value(_) | OutgoingParam::Closure(_) => return Ok(None),
+                    Crossing::Encoded(encoded) if encoded.shape() == wasm32::BufferShape::Span => {
+                        Self::type_signature(encoded.ty(), context)
+                    }
+                    _ => return Ok(None),
                 }?;
                 Ok(Some(Parameter {
                     signature,
@@ -100,180 +82,13 @@ impl ClosureAdapter {
         else {
             return Ok(None);
         };
-        let fallible = Self::fallible(closure, context)?;
-        let (
-            public_return,
-            return_signature,
-            carrier_return,
-            returns_void,
-            returns_string,
-            return_primitive,
-            encoded_setup,
-        ) = match &fallible {
-            Some((public_return, return_signature, _)) => (
-                public_return.clone(),
-                return_signature.clone(),
-                TypeName::bigint(),
-                false,
-                false,
-                None,
-                Vec::new(),
-            ),
-            None => match closure.invoke().returns().plan() {
-                ReturnPlan::Void => (
-                    TypeName::void(),
-                    String::new(),
-                    TypeName::void(),
-                    true,
-                    false,
-                    None,
-                    Vec::new(),
-                ),
-                ReturnPlan::DirectViaReturnSlot {
-                    ty: DirectValueType::Primitive(primitive),
-                } => {
-                    let scalar = Scalar::new(*primitive)?;
-                    (
-                        scalar.ty(),
-                        Self::primitive_signature(*primitive)?.to_owned(),
-                        scalar.carrier_type(),
-                        false,
-                        false,
-                        Some(*primitive),
-                        Vec::new(),
-                    )
-                }
-                ReturnPlan::DirectViaReturnSlot {
-                    ty: DirectValueType::Enum(id),
-                } => {
-                    let enumeration = context.enumeration(*id).ok_or(Error::UnsupportedTarget {
-                        target: "typescript",
-                        shape: "closure enum without declaration",
-                    })?;
-                    let EnumDecl::CStyle(enumeration) = enumeration else {
-                        return Err(Error::UnsupportedTarget {
-                            target: "typescript",
-                            shape: "direct data enum closure return",
-                        });
-                    };
-                    let name = Name::new(enumeration.name()).type_name();
-                    (
-                        name.clone(),
-                        name.to_string(),
-                        Scalar::new(enumeration.repr().primitive())?.carrier_type(),
-                        false,
-                        false,
-                        None,
-                        Vec::new(),
-                    )
-                }
-                ReturnPlan::DirectViaOutPointer {
-                    ty: DirectValueType::Record(id),
-                } => {
-                    let record = context.record(*id).ok_or(Error::UnsupportedTarget {
-                        target: "typescript",
-                        shape: "closure record without declaration",
-                    })?;
-                    let size = match record {
-                        boltffi_binding::RecordDecl::Direct(record) => record.layout().size().get(),
-                        _ => return Ok(None),
-                    };
-                    let codec = Name::new(record.name()).codec_identifier()?;
-                    let writer = Identifier::known("resultWriter");
-                    let result = Expression::identifier(Identifier::known("result"));
-                    (
-                        Name::new(record.name()).type_name(),
-                        Name::new(record.name()).type_name().to_string(),
-                        TypeName::void(),
-                        false,
-                        false,
-                        None,
-                        vec![
-                            Statement::constant(
-                                writer.clone(),
-                                Expression::call(
-                                    Expression::identifier(Identifier::known("_module")),
-                                    Identifier::known("writerFromMemory"),
-                                    [
-                                        Expression::identifier(Identifier::known("resultPointer")),
-                                        Expression::integer(size),
-                                    ]
-                                    .into_iter()
-                                    .collect::<ArgumentList>(),
-                                ),
-                            ),
-                            Statement::expression(Expression::call(
-                                Expression::identifier(codec),
-                                Identifier::known("encode"),
-                                [Expression::identifier(writer), result]
-                                    .into_iter()
-                                    .collect::<ArgumentList>(),
-                            )),
-                        ],
-                    )
-                }
-                ReturnPlan::EncodedViaReturnSlot {
-                    ty: TypeRef::String,
-                    shape: wasm32::BufferShape::Packed,
-                    ..
-                } => (
-                    TypeName::string(),
-                    "String".to_owned(),
-                    TypeName::bigint(),
-                    false,
-                    true,
-                    None,
-                    Vec::new(),
-                ),
-                ReturnPlan::EncodedViaReturnSlot {
-                    ty,
-                    codec,
-                    shape: wasm32::BufferShape::Packed,
-                } => {
-                    let result = Expression::identifier(Identifier::known("result"));
-                    let size = codec.size_with(&mut Sizer::new(result.clone(), context))?;
-                    let writer = Identifier::known("resultWriter");
-                    let writes = codec
-                        .render_with(&mut Writer::new(writer.clone(), result, context))
-                        .into_iter()
-                        .collect::<Result<Vec<_>>>()?;
-                    let setup = std::iter::once(Statement::constant(
-                        writer,
-                        Expression::call(
-                            Expression::identifier(Identifier::known("_module")),
-                            Identifier::known("allocOwnedWriter"),
-                            [size.into_expression()]
-                                .into_iter()
-                                .collect::<ArgumentList>(),
-                        ),
-                    ))
-                    .chain(writes.into_iter().map(|write| write.into_statement()))
-                    .collect();
-                    (
-                        super::Type::from_ref(ty, context)?,
-                        Self::type_signature(ty, context)?,
-                        TypeName::bigint(),
-                        false,
-                        false,
-                        None,
-                        setup,
-                    )
-                }
-                _ => return Ok(None),
-            },
-        };
-        if fallible.is_none()
-            && !matches!(
-                closure.invoke().error().channel(),
-                boltffi_binding::ErrorChannel::None
-            )
-            || !matches!(
-                closure.invoke().execution(),
-                boltffi_binding::ExecutionDecl::Synchronous(_)
-            )
-        {
+        if invoke.is_async() {
             return Ok(None);
         }
+        let Some(return_signature) = Self::return_signature(invoke, context)? else {
+            return Ok(None);
+        };
+        let returns = ForeignReturn::new(invoke.returns(), invoke.error(), context)?;
         let parameter_signature = parameters
             .iter()
             .map(|parameter| parameter.signature.as_str())
@@ -295,37 +110,17 @@ impl ClosureAdapter {
             .map(|parameter| parameter.imported.argument.clone())
             .collect::<ArgumentList>();
         let invocation = Expression::invoke(callback, arguments);
-        let invocation = match return_primitive {
-            Some(Primitive::Bool) => {
-                invocation.conditional(Expression::integer(1), Expression::integer(0))
-            }
-            Some(_) | None => invocation,
-        };
-        let returns_direct_record = matches!(
-            closure.invoke().returns().plan(),
-            ReturnPlan::DirectViaOutPointer {
-                ty: DirectValueType::Record(_)
-            }
-        );
         Ok(Some(Self {
             name,
             registry_name: StringLiteral::new(&closure_name),
             registry,
             register,
             unregister,
-            call_import: StringLiteral::new(closure.registration().call().name().as_str()),
-            free_import: StringLiteral::new(closure.registration().free().name().as_str()),
+            call_import: StringLiteral::new(registration.call().name().as_str()),
+            free_import: StringLiteral::new(registration.free().name().as_str()),
             parameters,
-            public_return,
-            carrier_return,
             invocation,
-            returns_void,
-            returns_string,
-            returns_encoded: !encoded_setup.is_empty() && !returns_direct_record,
-            returns_direct_record,
-            return_pointer: returns_direct_record.then(|| Identifier::known("resultPointer")),
-            encoded_setup,
-            fallible: fallible.map(|(_, _, fallible)| fallible),
+            returns,
         }))
     }
 
@@ -357,61 +152,55 @@ impl ClosureAdapter {
         self.register.clone()
     }
 
-    fn fallible(
-        closure: WasmIncomingClosure<'_>,
+    fn return_signature(
+        invoke: &Signature<Wasm32>,
         context: &RenderContext<Wasm32>,
-    ) -> Result<Option<(TypeName, String, Fallible)>> {
-        let ReturnPlan::DirectViaOutPointer {
-            ty: DirectValueType::Primitive(Primitive::I32),
-        } = closure.invoke().returns().plan()
-        else {
-            return Ok(None);
-        };
-        let boltffi_binding::ErrorDecl::EncodedViaReturnSlot {
-            ty,
-            codec,
-            shape: wasm32::BufferShape::Packed,
-        } = closure.invoke().error()
-        else {
-            return Ok(None);
-        };
-        let success = TypeName::number();
-        let error = super::Type::from_ref(ty, context)?;
-        let public_return = TypeName::union(
-            success.clone(),
-            TypeName::union(
-                TypeName::generic("WireResult", [success, error]),
-                TypeName::named("Error"),
-            ),
-        );
-        let error_value = Expression::identifier(Identifier::known("error"));
-        let size = codec.size_with(&mut Sizer::new(error_value.clone(), context))?;
-        let writer = Identifier::known("resultWriter");
-        let writes = codec
-            .render_with(&mut Writer::new(writer.clone(), error_value, context))
-            .into_iter()
-            .collect::<Result<Vec<_>>>()?;
-        let error_setup = std::iter::once(Statement::constant(
-            writer,
-            Expression::call(
-                Expression::identifier(Identifier::known("_module")),
-                Identifier::known("allocOwnedWriter"),
-                [size.into_expression()]
-                    .into_iter()
-                    .collect::<ArgumentList>(),
-            ),
-        ))
-        .chain(writes.into_iter().map(|write| write.into_statement()))
-        .collect();
-        Ok(Some((
-            public_return,
-            format!("ResultI32Err{}", Self::type_signature(ty, context)?),
-            Fallible {
-                success_pointer: Identifier::known("successPointer"),
-                success_write: Identifier::known("writeI32"),
-                error_setup,
+    ) -> Result<Option<String>> {
+        let plan = invoke.returns();
+        match invoke.error() {
+            Some(error) if error.shape() == wasm32::BufferShape::Buffer => {
+                return match plan {
+                    Some(Crossing::Direct(DirectValueType::Primitive(Primitive::I32))) => Ok(Some(
+                        format!("ResultI32Err{}", Self::type_signature(error.ty(), context)?),
+                    )),
+                    _ => Ok(None),
+                };
+            }
+            Some(_) => return Ok(None),
+            None => {}
+        }
+        Ok(Some(match plan {
+            None => String::new(),
+            Some(Crossing::Direct(DirectValueType::Primitive(primitive))) => {
+                Self::primitive_signature(*primitive)?.to_owned()
+            }
+            Some(Crossing::Direct(DirectValueType::Enum(id))) => {
+                let enumeration = context.enumeration(*id).ok_or(Error::UnsupportedTarget {
+                    target: "typescript",
+                    shape: "closure enum without declaration",
+                })?;
+                let EnumDecl::CStyle(enumeration) = enumeration else {
+                    return Ok(None);
+                };
+                Name::new(enumeration.name()).type_name().to_string()
+            }
+            Some(Crossing::Direct(DirectValueType::Record(id))) => match context.record(*id) {
+                Some(record @ boltffi_binding::RecordDecl::Direct(_)) => {
+                    Name::new(record.name()).type_name().to_string()
+                }
+                Some(_) => return Ok(None),
+                None => {
+                    return Err(Error::UnsupportedTarget {
+                        target: "typescript",
+                        shape: "closure record without declaration",
+                    });
+                }
             },
-        )))
+            Some(Crossing::Encoded(encoded)) if encoded.shape() == wasm32::BufferShape::Buffer => {
+                Self::type_signature(encoded.ty(), context)?
+            }
+            _ => return Ok(None),
+        }))
     }
 
     fn primitive_signature(primitive: Primitive) -> Result<&'static str> {
@@ -429,10 +218,6 @@ impl ClosureAdapter {
             Primitive::USize => Ok("USize"),
             Primitive::F32 => Ok("F32"),
             Primitive::F64 => Ok("F64"),
-            _ => Err(Error::UnsupportedTarget {
-                target: "typescript",
-                shape: "closure primitive signature",
-            }),
         }
     }
 

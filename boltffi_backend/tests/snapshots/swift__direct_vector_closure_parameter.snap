@@ -1,0 +1,26 @@
+---
+source: boltffi_backend/tests/swift.rs
+expression: snapshot
+---
+@@ -24,7 +24,9 @@
+ 
+-public func install(callback: @escaping (UInt32) -> UInt32) {
+-    let boltffiCallbackBox = BoltFFIClosureBox<(UInt32) -> UInt32>(callback)
++public func install(callback: @escaping ([UInt32]) -> UInt32) {
++    let boltffiCallbackBox = BoltFFIClosureBox<([UInt32]) -> UInt32>(callback)
+     let boltffiCallbackContext = Unmanaged.passRetained(boltffiCallbackBox).toOpaque()
+-    let boltffiCallbackCall: @convention(c) (UnsafeMutableRawPointer?, UInt32) -> UInt32 = { context, arg0 in
+-        return Unmanaged<BoltFFIClosureBox<(UInt32) -> UInt32>>.fromOpaque(context!).takeUnretainedValue().invoke(arg0)
++    let boltffiCallbackCall: @convention(c) (UnsafeMutableRawPointer?, FfiSpan) -> UInt32 = { context, arg0_span in
++        let arg0_count = Int(arg0_span.len)
++        let arg0_value = arg0_count == 0 ? [] : Array(UnsafeBufferPointer(start: UnsafeRawPointer(arg0_span.ptr!).assumingMemoryBound(to: UInt32.self), count: arg0_count))
++        return Unmanaged<BoltFFIClosureBox<([UInt32]) -> UInt32>>.fromOpaque(context!).takeUnretainedValue().invoke(arg0_value)
+     }
+@@ -32,5 +34,5 @@
+         guard let context = context else { return }
+-        Unmanaged<BoltFFIClosureBox<(UInt32) -> UInt32>>.fromOpaque(context).release()
++        Unmanaged<BoltFFIClosureBox<([UInt32]) -> UInt32>>.fromOpaque(context).release()
+     }
+-    boltffi_function_4demo7install(FfiClosure_U32ToU32(call: boltffiCallbackCall, context: boltffiCallbackContext, release: boltffiCallbackRelease))
++    boltffi_function_4demo7install(FfiClosure_VecU32ToU32(call: boltffiCallbackCall, context: boltffiCallbackContext, release: boltffiCallbackRelease))
+ }

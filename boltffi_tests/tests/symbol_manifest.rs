@@ -8,22 +8,9 @@ use boltffi_backend::bridge::c::CBridge;
 use boltffi_backend::core::bridge::BridgeBackend;
 #[cfg(not(miri))]
 use boltffi_binding::{
-    Bindings, Decl, EnumDecl, ErrorDecl, ExportedCallable, IncomingParam, IntoRust, Native,
-    OutOfRust, ParamPlan, Receive, RecordDecl, ReturnPlan, TypeRef, lower,
+    Bindings, Crossing, Decl, EnumDecl, Native, Param, Receive, RecordDecl, Signature, TypeRef,
+    lower,
 };
-
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-struct PendingExpansion {
-    item: &'static str,
-    row: &'static str,
-    failure: &'static str,
-}
-
-const PENDING_EXPANSIONS: &[PendingExpansion] = &[PendingExpansion {
-    item: "try_make_adder",
-    row: "return:closure:out-pointer+error:encoded:return-slot",
-    failure: "expected `FfiBuf`, found `FfiStatus`",
-}];
 
 #[cfg(not(miri))]
 fn source_contract() -> boltffi_ast::SourceContract {
@@ -65,7 +52,7 @@ fn native_symbol_names() -> BTreeSet<String> {
 #[cfg(not(miri))]
 fn native_bindings() -> Bindings<Native> {
     let source = source_contract();
-    lower::<Native>(&source).expect("lower test package")
+    lower::<Native>(&boltffi_testing::compiled(source)).expect("lower test package")
 }
 
 fn asserted_symbols() -> BTreeSet<String> {
@@ -171,24 +158,6 @@ fn c_harness_exercises_the_async_cancellation_path() {
 }
 
 #[test]
-fn quarantined_rows_have_registered_failures() {
-    let source = include_str!("../src/quarantine.rs");
-    let actual = PENDING_EXPANSIONS
-        .iter()
-        .inspect(|pending| assert!(source.contains(pending.item)))
-        .copied()
-        .collect::<BTreeSet<_>>();
-    let expected = [PendingExpansion {
-        item: "try_make_adder",
-        row: "return:closure:out-pointer+error:encoded:return-slot",
-        failure: "expected `FfiBuf`, found `FfiStatus`",
-    }]
-    .into_iter()
-    .collect::<BTreeSet<_>>();
-    assert_eq!(actual, expected);
-}
-
-#[test]
 fn generated_signature_assertions_cover_mutable_byte_fixture() {
     assert!(asserted_symbols().contains("boltffi_function_13boltffi_tests10fill_bytes"));
 }
@@ -216,11 +185,9 @@ fn mutable_byte_fixture_lowers_to_encoded_mutable_receive() {
         })
         .unwrap_or_else(|| panic!("fill_bytes function in {function_names:?}"));
     let parameter = &function.callable().params()[0];
-    match parameter.payload() {
-        IncomingParam::Value(ParamPlan::Encoded { ty, receive, .. }) => {
-            assert_eq!(ty, &TypeRef::Bytes);
-            assert_eq!(receive, &Receive::ByMutRef);
-        }
+    assert_eq!(parameter.receive(), Receive::ByMutRef);
+    match parameter.crossing() {
+        Crossing::Encoded(encoded) => assert_eq!(encoded.ty(), &TypeRef::Bytes),
         other => panic!("expected mutable encoded byte parameter, got {other:?}"),
     }
 }
@@ -243,6 +210,7 @@ fn lowering_produces_the_claimed_crossing_matrix() {
         "error:encoded:return-slot",
         "error:none",
         "param:closure",
+        "param:custom",
         "param:direct:by-mut-ref",
         "param:direct:by-ref",
         "param:direct:by-value",
@@ -255,13 +223,11 @@ fn lowering_produces_the_claimed_crossing_matrix() {
         "param:scalar-option",
         "receiver:by-mut-ref",
         "receiver:by-ref",
-        "return:closure:out-pointer",
-        "return:direct:out-pointer",
+        "return:closure:return-slot",
+        "return:custom",
         "return:direct:return-slot",
         "return:direct-vec:return-slot",
-        "return:encoded:out-pointer",
         "return:encoded:return-slot",
-        "return:handle:out-pointer",
         "return:handle:return-slot",
         "return:scalar-option:return-slot",
         "return:void",
@@ -313,7 +279,6 @@ fn collect_decl_rows(decl: &Decl<Native>, rows: &mut BTreeSet<&'static str>) {
         Decl::CustomType(_) => {
             rows.insert("decl:custom-type");
         }
-        other => panic!("unexpected declaration row {other:?}"),
     }
 }
 
@@ -342,7 +307,6 @@ fn collect_record_rows(record: &RecordDecl<Native>, rows: &mut BTreeSet<&'static
                 .iter()
                 .for_each(|method| collect_callable_rows(method.callable(), rows));
         }
-        other => panic!("unexpected record row {other:?}"),
     }
 }
 
@@ -371,12 +335,11 @@ fn collect_enum_rows(enumeration: &EnumDecl<Native>, rows: &mut BTreeSet<&'stati
                 .iter()
                 .for_each(|method| collect_callable_rows(method.callable(), rows));
         }
-        other => panic!("unexpected enum row {other:?}"),
     }
 }
 
 #[cfg(not(miri))]
-fn collect_callable_rows(callable: &ExportedCallable<Native>, rows: &mut BTreeSet<&'static str>) {
+fn collect_callable_rows(callable: &Signature<Native>, rows: &mut BTreeSet<&'static str>) {
     match callable.receiver() {
         Some(Receive::ByValue) => {
             rows.insert("receiver:by-value");
@@ -388,74 +351,42 @@ fn collect_callable_rows(callable: &ExportedCallable<Native>, rows: &mut BTreeSe
             rows.insert("receiver:by-mut-ref");
         }
         None => {}
-        other => panic!("unexpected receiver row {other:?}"),
     }
     callable
         .params()
         .iter()
-        .for_each(|param| collect_param_rows(param.payload(), rows));
-    collect_return_rows(callable.returns().plan(), rows);
-    collect_error_rows(callable.error(), rows);
-}
-
-#[cfg(not(miri))]
-fn collect_param_rows(param: &IncomingParam<Native>, rows: &mut BTreeSet<&'static str>) {
-    match param {
-        IncomingParam::Value(plan) => collect_value_param_rows(plan, rows),
-        IncomingParam::Closure(_) => {
-            rows.insert("param:closure");
-        }
-    }
-}
-
-#[cfg(not(miri))]
-fn collect_value_param_rows(plan: &ParamPlan<Native, IntoRust>, rows: &mut BTreeSet<&'static str>) {
-    match plan {
-        ParamPlan::Direct { receive, .. } => {
-            rows.insert(receive_row("param:direct", *receive));
-        }
-        ParamPlan::Encoded { receive, .. } => {
-            rows.insert(receive_row("param:encoded", *receive));
-        }
-        ParamPlan::Handle { receive, .. } => {
-            rows.insert(receive_row("param:handle", *receive));
-        }
-        ParamPlan::ScalarOption { .. } => {
-            rows.insert("param:scalar-option");
-        }
-        ParamPlan::DirectVec { .. } => {
-            rows.insert("param:direct-vec");
-        }
-        other => panic!("unexpected parameter row {other:?}"),
-    }
-}
-
-#[cfg(not(miri))]
-fn collect_return_rows(plan: &ReturnPlan<Native, OutOfRust>, rows: &mut BTreeSet<&'static str>) {
-    rows.insert(match plan {
-        ReturnPlan::Void => "return:void",
-        ReturnPlan::DirectViaReturnSlot { .. } => "return:direct:return-slot",
-        ReturnPlan::EncodedViaReturnSlot { .. } => "return:encoded:return-slot",
-        ReturnPlan::HandleViaReturnSlot { .. } => "return:handle:return-slot",
-        ReturnPlan::ScalarOptionViaReturnSlot { .. } => "return:scalar-option:return-slot",
-        ReturnPlan::DirectVecViaReturnSlot { .. } => "return:direct-vec:return-slot",
-        ReturnPlan::DirectViaOutPointer { .. } => "return:direct:out-pointer",
-        ReturnPlan::EncodedViaOutPointer { .. } => "return:encoded:out-pointer",
-        ReturnPlan::HandleViaOutPointer { .. } => "return:handle:out-pointer",
-        ReturnPlan::ClosureViaOutPointer(_) => "return:closure:out-pointer",
-        other => panic!("unexpected return row {other:?}"),
+        .for_each(|param| collect_param_rows(param, rows));
+    collect_return_rows(callable.returns(), rows);
+    rows.insert(match callable.error() {
+        None => "error:none",
+        Some(_) => "error:encoded:return-slot",
     });
 }
 
 #[cfg(not(miri))]
-fn collect_error_rows(error: &ErrorDecl<Native, OutOfRust>, rows: &mut BTreeSet<&'static str>) {
-    rows.insert(match error {
-        ErrorDecl::None(_) => "error:none",
-        ErrorDecl::StatusViaReturnSlot { .. } => "error:status:return-slot",
-        ErrorDecl::StatusViaOutPointer { .. } => "error:status:out-pointer",
-        ErrorDecl::EncodedViaReturnSlot { .. } => "error:encoded:return-slot",
-        ErrorDecl::EncodedViaOutPointer { .. } => "error:encoded:out-pointer",
-        other => panic!("unexpected error row {other:?}"),
+fn collect_param_rows(param: &Param<Native>, rows: &mut BTreeSet<&'static str>) {
+    rows.insert(match param.crossing() {
+        Crossing::Direct(_) => receive_row("param:direct", param.receive()),
+        Crossing::Encoded(_) => receive_row("param:encoded", param.receive()),
+        Crossing::Handle { .. } => receive_row("param:handle", param.receive()),
+        Crossing::ScalarOption { .. } => "param:scalar-option",
+        Crossing::DirectVec { .. } => "param:direct-vec",
+        Crossing::Closure(_) => "param:closure",
+        Crossing::Custom { .. } => "param:custom",
+    });
+}
+
+#[cfg(not(miri))]
+fn collect_return_rows(returns: Option<&Crossing<Native>>, rows: &mut BTreeSet<&'static str>) {
+    rows.insert(match returns {
+        None => "return:void",
+        Some(Crossing::Direct(_)) => "return:direct:return-slot",
+        Some(Crossing::Encoded(_)) => "return:encoded:return-slot",
+        Some(Crossing::Handle { .. }) => "return:handle:return-slot",
+        Some(Crossing::ScalarOption { .. }) => "return:scalar-option:return-slot",
+        Some(Crossing::DirectVec { .. }) => "return:direct-vec:return-slot",
+        Some(Crossing::Closure(_)) => "return:closure:return-slot",
+        Some(Crossing::Custom { .. }) => "return:custom",
     });
 }
 

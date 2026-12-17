@@ -1,11 +1,11 @@
 use askama::Template;
 
 use boltffi_binding::{
-    ConstantValueDecl, DeclarationRef, ExportedCallable, IncomingParam, InitializerDecl,
-    MethodDecl, Native, RustBody,
+    ConstantValueDecl, DeclarationRef, InitializerDecl, MethodDecl, Native, Signature,
 };
 
 use crate::{
+    bridge::c::{CBridgeContract, Type as CType, TypeFragment},
     core::{FileLayout, FilePath, FilePlan, GeneratedOutput, RenderedDeclaration, Result},
     target::swift::SwiftHost,
 };
@@ -15,6 +15,13 @@ use crate::{
 struct ModuleTemplate<'a> {
     module: &'a str,
     closure_box: bool,
+    options: Vec<TypeFragment>,
+    fallibles: Vec<FallibleView>,
+}
+
+struct FallibleView {
+    name: TypeFragment,
+    carries_value: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -22,8 +29,9 @@ struct ModuleFeatures {
     closure_box: bool,
 }
 
-pub struct Module<'host, 'decl> {
+pub struct Module<'host, 'bridge, 'decl> {
     host: &'host SwiftHost,
+    bridge: &'bridge CBridgeContract,
     declarations: Vec<RenderedDeclaration<'decl, Native>>,
 }
 
@@ -56,7 +64,6 @@ impl ModuleFeatures {
                 ConstantValueDecl::Accessor { callable, .. } => {
                     Self::callable_needs_closure_box(callable)
                 }
-                _ => false,
             },
             DeclarationRef::Callback(_)
             | DeclarationRef::Stream(_)
@@ -66,7 +73,7 @@ impl ModuleFeatures {
 
     fn associated_functions_need_closure_box<T>(
         initializers: &[InitializerDecl<Native>],
-        methods: &[MethodDecl<Native, RustBody, T>],
+        methods: &[MethodDecl<Native, T>],
     ) -> bool {
         initializers
             .iter()
@@ -75,20 +82,25 @@ impl ModuleFeatures {
             .any(Self::callable_needs_closure_box)
     }
 
-    fn callable_needs_closure_box(callable: &ExportedCallable<Native>) -> bool {
+    fn callable_needs_closure_box(callable: &Signature<Native>) -> bool {
         callable
             .params()
             .iter()
-            .any(|parameter| matches!(parameter.payload(), IncomingParam::Closure(_)))
+            .any(|parameter| parameter.crossing().as_closure().is_some())
     }
 }
 
-impl<'host, 'decl> Module<'host, 'decl> {
+impl<'host, 'bridge, 'decl> Module<'host, 'bridge, 'decl> {
     pub fn new(
         host: &'host SwiftHost,
+        bridge: &'bridge CBridgeContract,
         declarations: Vec<RenderedDeclaration<'decl, Native>>,
     ) -> Self {
-        Self { host, declarations }
+        Self {
+            host,
+            bridge,
+            declarations,
+        }
     }
 
     pub fn render(self) -> Result<GeneratedOutput> {
@@ -96,6 +108,24 @@ impl<'host, 'decl> Module<'host, 'decl> {
         let mut preamble = ModuleTemplate {
             module: self.host.module().as_str(),
             closure_box: features.closure_box,
+            options: self
+                .bridge
+                .options()
+                .map(TypeFragment::anonymous)
+                .collect::<Result<_>>()?,
+            fallibles: self
+                .bridge
+                .fallibles()
+                .map(|fallible| {
+                    Ok(FallibleView {
+                        name: TypeFragment::anonymous(fallible)?,
+                        carries_value: !matches!(
+                            fallible,
+                            CType::Fallible(success) if success.as_ref() == &CType::Void
+                        ),
+                    })
+                })
+                .collect::<Result<_>>()?,
         }
         .render()?
         .trim_end()

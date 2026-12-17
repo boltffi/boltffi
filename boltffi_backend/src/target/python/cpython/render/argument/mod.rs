@@ -1,7 +1,6 @@
 use boltffi_binding::{
-    CallbackId, DirectValueType, DirectVectorElementType, EnumId, HandlePresence, HandleTarget,
-    IncomingParam, IntoRust, Native, ParamDecl, ParamPlanRender, Primitive, Receive, RecordId,
-    TypeRef, WritePlan, native,
+    CallbackId, Closure, Crossing, DirectValueType, EnumId, HandlePresence, HandleTarget, Native,
+    Param, Receive, RecordId, native,
 };
 
 use crate::{
@@ -38,22 +37,23 @@ impl Conversion {
     pub fn from_parameter(
         owner: &str,
         index: usize,
-        parameter: &ParamDecl<Native, IntoRust>,
+        parameter: &Param<Native>,
         c_parameters: &[c::Parameter],
         bridge: &PythonCExtBridgeContract,
         context: &RenderContext<Native>,
     ) -> Result<Self> {
         let name = Identifier::escape(Name::new(parameter.name()).function_text()?)?;
-        match parameter.payload() {
-            IncomingParam::Value(plan) => plan.render_with(&mut ParameterConversion {
+        match parameter.crossing() {
+            Crossing::Closure(closure) => {
+                Self::from_closure(owner, index, name, closure, c_parameters, bridge, context)
+            }
+            crossing => ParameterConversion {
                 index,
                 name,
                 bridge,
                 context,
-            }),
-            IncomingParam::Closure(closure) => {
-                Self::from_closure(owner, index, name, closure, c_parameters, bridge, context)
             }
+            .crossing(crossing, parameter.receive()),
         }
     }
 
@@ -101,6 +101,7 @@ impl Conversion {
                 symbols.boxer().clone(),
             )),
         )
+        .map(|receiver| receiver.with_slots(Slots::received(receive)))
     }
 
     pub fn c_style_enum_receiver(
@@ -131,36 +132,16 @@ impl Conversion {
                 symbols.owned_decoder().clone(),
             )),
         )
+        .map(|receiver| receiver.with_slots(Slots::received(receive)))
     }
 
     pub fn call_args(&self) -> Result<Vec<c::Expression>> {
         match &self.kind {
-            Kind::Direct(direct) => Ok(std::iter::once(direct.call_arg(self.name.clone()))
-                .chain(
-                    direct
-                        .mutation
-                        .as_ref()
-                        .and_then(MutationOutput::buffer)
-                        .cloned()
-                        .map(c::Expression::identifier)
-                        .map(c::Expression::address_of),
-                )
-                .collect()),
+            Kind::Direct(direct) => Ok(vec![direct.call_arg(self.name.clone())]),
             Kind::Buffered(buffered) => buffered.call_args(),
-            Kind::Closure(closure) => closure
-                .call_args()
-                .into_iter()
-                .map(c::Expression::identifier)
-                .map(Ok)
-                .collect(),
-        }
-    }
-
-    pub fn c_arity(&self) -> usize {
-        match &self.kind {
-            Kind::Direct(direct) => 1 + usize::from(direct.mutation.is_some()),
-            Kind::Buffered(buffered) => buffered.c_arity(),
-            Kind::Closure(_) => closure::Parameter::c_arity(),
+            Kind::Closure(closure) => {
+                Ok(vec![c::Expression::identifier(closure.carrier().clone())])
+            }
         }
     }
 
@@ -218,23 +199,9 @@ impl Conversion {
         matches!(&self.kind, Kind::Closure(closure) if closure.has_raw_wire_argument())
     }
 
-    pub fn wire_primitive(&self) -> Option<primitive::Runtime> {
-        match &self.kind {
-            Kind::Buffered(buffered) => buffered.primitive(),
-            Kind::Closure(_) | Kind::Direct(_) => None,
-        }
-    }
-
     pub fn closure_primitives(&self) -> impl Iterator<Item = primitive::Runtime> + '_ {
         match &self.kind {
             Kind::Closure(closure) => EitherIter::left(closure.primitives()),
-            Kind::Direct(_) | Kind::Buffered(_) => EitherIter::right(std::iter::empty()),
-        }
-    }
-
-    pub fn closure_wire_primitives(&self) -> impl Iterator<Item = primitive::Runtime> + '_ {
-        match &self.kind {
-            Kind::Closure(closure) => EitherIter::left(closure.wire_primitives()),
             Kind::Direct(_) | Kind::Buffered(_) => EitherIter::right(std::iter::empty()),
         }
     }
@@ -303,13 +270,13 @@ impl Conversion {
         }
     }
 
-    pub fn has_mutation_buffer(&self) -> bool {
+    pub fn has_writeback(&self) -> bool {
         match &self.kind {
             Kind::Direct(direct) => direct.mutation.as_ref(),
             Kind::Buffered(buffered) => buffered.mutation.as_ref(),
             Kind::Closure(_) => None,
         }
-        .and_then(MutationOutput::buffer)
+        .and_then(MutationOutput::writeback)
         .is_some()
     }
 
@@ -317,14 +284,14 @@ impl Conversion {
         self.mutation().is_some()
     }
 
-    pub fn mutation_buffer(&self) -> &Identifier {
+    pub fn writeback(&self) -> &Identifier {
         match &self.kind {
             Kind::Buffered(buffered) => buffered.mutation.as_ref(),
             Kind::Direct(direct) => direct.mutation.as_ref(),
             Kind::Closure(_) => None,
         }
-        .and_then(MutationOutput::buffer)
-        .unwrap_or_else(|| unreachable!("parameter has no mutation output"))
+        .and_then(MutationOutput::writeback)
+        .unwrap_or_else(|| unreachable!("parameter has no writeback"))
     }
 
     pub fn mutation(&self) -> Option<MutationOutput> {
@@ -346,56 +313,20 @@ impl Conversion {
         }
     }
 
-    pub fn closure_call_declaration(&self) -> &c::Statement {
+    pub fn closure_carrier_declaration(&self) -> &c::Statement {
         match &self.kind {
-            Kind::Closure(closure) => closure.call_declaration(),
+            Kind::Closure(closure) => closure.carrier_declaration(),
             Kind::Direct(_) | Kind::Buffered(_) => {
-                unreachable!("non-closure parameter has no closure call declaration")
+                unreachable!("non-closure parameter has no closure carrier declaration")
             }
         }
     }
 
-    pub fn closure_call(&self) -> &Identifier {
+    pub fn closure_carrier(&self) -> &Identifier {
         match &self.kind {
-            Kind::Closure(closure) => closure.call(),
+            Kind::Closure(closure) => closure.carrier(),
             Kind::Direct(_) | Kind::Buffered(_) => {
-                unreachable!("non-closure parameter has no closure call")
-            }
-        }
-    }
-
-    pub fn closure_context_declaration(&self) -> &c::Statement {
-        match &self.kind {
-            Kind::Closure(closure) => closure.context_declaration(),
-            Kind::Direct(_) | Kind::Buffered(_) => {
-                unreachable!("non-closure parameter has no closure context declaration")
-            }
-        }
-    }
-
-    pub fn closure_context(&self) -> &Identifier {
-        match &self.kind {
-            Kind::Closure(closure) => closure.context(),
-            Kind::Direct(_) | Kind::Buffered(_) => {
-                unreachable!("non-closure parameter has no closure context")
-            }
-        }
-    }
-
-    pub fn closure_release_declaration(&self) -> &c::Statement {
-        match &self.kind {
-            Kind::Closure(closure) => closure.release_declaration(),
-            Kind::Direct(_) | Kind::Buffered(_) => {
-                unreachable!("non-closure parameter has no closure release declaration")
-            }
-        }
-    }
-
-    pub fn closure_release(&self) -> &Identifier {
-        match &self.kind {
-            Kind::Closure(closure) => closure.release(),
-            Kind::Direct(_) | Kind::Buffered(_) => {
-                unreachable!("non-closure parameter has no closure release")
+                unreachable!("non-closure parameter has no closure carrier")
             }
         }
     }
@@ -474,7 +405,7 @@ impl Conversion {
         owner: &str,
         index: usize,
         name: Identifier,
-        closure: &boltffi_binding::ClosureParameter<Native, IntoRust>,
+        closure: &Closure<Native>,
         c_parameters: &[c::Parameter],
         bridge: &PythonCExtBridgeContract,
         context: &RenderContext<Native>,
@@ -505,28 +436,33 @@ impl Conversion {
         Self::encoded_with_name(index, name, receive, encoded)
     }
 
+    fn with_slots(mut self, slots: Slots) -> Self {
+        if let Kind::Buffered(buffered) = &mut self.kind {
+            buffered.slots = slots;
+        }
+        self
+    }
+
     fn receiver_from_slot(direct: direct::NativeSlot, receive: Receive) -> Result<Self> {
-        let mutation = match receive {
-            Receive::ByMutRef => Some(MutationOutput::from_boxer(
-                Identifier::parse("receiver_out")?,
-                direct.boxer().clone(),
-            )),
-            Receive::ByValue | Receive::ByRef => None,
-            _ => {
-                return Err(Error::UnsupportedTarget {
-                    target: "python",
-                    shape: "unknown receiver receive mode",
-                });
-            }
+        let name = Identifier::parse("receiver")?;
+        let (mutation, passing) = match receive {
+            Receive::ByMutRef => (
+                Some(MutationOutput::in_place(
+                    name.clone(),
+                    direct.boxer().clone(),
+                )),
+                DirectPassing::Address,
+            ),
+            Receive::ByValue | Receive::ByRef => (None, DirectPassing::Value),
         };
         Ok(Self {
             index: 0,
-            name: Identifier::parse("receiver")?,
+            name,
             kind: Kind::Direct(Direct {
                 c_type: direct.c_type().clone(),
                 parser: direct.parser().clone(),
                 mutation,
-                passing: DirectPassing::Value,
+                passing,
             }),
             primitive: None,
         })
@@ -544,15 +480,8 @@ impl Conversion {
         let mutation = match receive {
             Receive::ByMutRef => encoded.mutation_output(&name, &pointer, &length)?,
             Receive::ByValue | Receive::ByRef => None,
-            _ => {
-                return Err(Error::UnsupportedTarget {
-                    target: "python",
-                    shape: "unknown encoded parameter receive mode",
-                });
-            }
         };
         let parser = encoded.parser()?;
-        let primitive = encoded.primitive();
         Ok(Self {
             index,
             name,
@@ -562,9 +491,10 @@ impl Conversion {
                 wire,
                 pointer,
                 length,
+                slots: Slots::Span,
                 mutation,
             })),
-            primitive,
+            primitive: None,
         })
     }
 }
@@ -657,82 +587,72 @@ impl<'render> ParameterConversion<'render> {
     }
 }
 
-impl<'plan, 'render> ParamPlanRender<'plan, Native, IntoRust> for ParameterConversion<'render> {
-    type Output = Result<Conversion>;
-
-    fn direct(&mut self, ty: &DirectValueType, receive: Receive) -> Self::Output {
-        self.direct_type(ty, receive)
-    }
-
-    fn encoded(
-        &mut self,
-        _: &TypeRef,
-        codec: &WritePlan,
-        shape: native::BufferShape,
-        receive: Receive,
-    ) -> Self::Output {
-        match shape {
-            native::BufferShape::Slice => {
-                let native = native_codec::NativeCodec::from_node(codec.root(), self.context)?;
-                Conversion::encoded(
-                    self.index,
-                    self.name.clone(),
-                    receive,
-                    match (native, EncodedCrossing::of(codec.root()), receive) {
-                        (Some(native), _, Receive::ByValue | Receive::ByRef) => {
-                            BufferedArgument::Native(native)
-                        }
-                        (_, EncodedCrossing::Utf8Text, Receive::ByValue | Receive::ByRef) => {
-                            BufferedArgument::Utf8Text
-                        }
-                        (_, EncodedCrossing::Bytes, Receive::ByValue | Receive::ByRef) => {
-                            BufferedArgument::Bytes
-                        }
-                        _ => BufferedArgument::RawWire,
-                    },
-                )
+impl<'render> ParameterConversion<'render> {
+    fn crossing(&self, crossing: &Crossing<Native>, receive: Receive) -> Result<Conversion> {
+        match crossing {
+            Crossing::Direct(ty) => self.direct_type(ty, receive),
+            Crossing::Encoded(encoded) => {
+                let shape = encoded.shape();
+                match shape {
+                    native::BufferShape::Span | native::BufferShape::Writeback => {
+                        let codec = encoded.write();
+                        let native =
+                            native_codec::NativeCodec::from_node(codec.root(), self.context)?;
+                        Conversion::encoded(
+                            self.index,
+                            self.name.clone(),
+                            receive,
+                            match (native, EncodedCrossing::of(codec.root()), receive) {
+                                (Some(native), _, Receive::ByValue | Receive::ByRef) => {
+                                    BufferedArgument::Native(native)
+                                }
+                                (
+                                    _,
+                                    EncodedCrossing::Utf8Text,
+                                    Receive::ByValue | Receive::ByRef,
+                                ) => BufferedArgument::Utf8Text,
+                                (_, EncodedCrossing::Bytes, Receive::ByValue | Receive::ByRef) => {
+                                    BufferedArgument::Bytes
+                                }
+                                _ => BufferedArgument::RawWire,
+                            },
+                        )
+                        .and_then(|conversion| Ok(conversion.with_slots(Slots::from_shape(shape)?)))
+                    }
+                    _ => Err(Error::UnsupportedTarget {
+                        target: "python",
+                        shape: "unsupported encoded parameter",
+                    }),
+                }
             }
-            _ => Err(Error::UnsupportedTarget {
+            Crossing::Handle {
+                target,
+                carrier,
+                presence,
+            } => self.handle_type(target, *carrier, *presence, receive),
+            Crossing::ScalarOption { primitive, .. } => Conversion::from_direct_slot_with_passing(
+                self.index,
+                self.name.clone(),
+                direct::NativeSlot::from_option(*primitive)?,
+                DirectPassing::Value,
+            ),
+            Crossing::DirectVec { element, shape } => Conversion::encoded(
+                self.index,
+                self.name.clone(),
+                receive,
+                BufferedArgument::DirectVector(direct_vector::Element::from_element(
+                    element,
+                    self.bridge,
+                    self.context,
+                )?),
+            )
+            .and_then(|conversion| Ok(conversion.with_slots(Slots::from_shape(*shape)?))),
+            Crossing::Closure(_) => Err(Error::UnsupportedTarget {
                 target: "python",
-                shape: "unsupported encoded parameter",
+                shape: "unsupported closure parameter",
             }),
+            Crossing::Custom { representation, .. } => self.crossing(representation, receive),
         }
-    }
-
-    fn handle(
-        &mut self,
-        target: &HandleTarget,
-        carrier: native::HandleCarrier,
-        presence: HandlePresence,
-        receive: Receive,
-    ) -> Self::Output {
-        self.handle_type(target, carrier, presence, receive)
-    }
-
-    fn scalar_option(&mut self, primitive: Primitive) -> Self::Output {
-        Conversion::encoded(
-            self.index,
-            self.name.clone(),
-            Receive::ByValue,
-            BufferedArgument::OptionalPrimitive(primitive::Runtime::new(primitive)),
-        )
-    }
-
-    fn direct_vector(
-        &mut self,
-        element: &DirectVectorElementType,
-        receive: Receive,
-    ) -> Self::Output {
-        Conversion::encoded(
-            self.index,
-            self.name.clone(),
-            receive,
-            BufferedArgument::DirectVector(direct_vector::Element::from_element(
-                element,
-                self.bridge,
-                self.context,
-            )?),
-        )
     }
 }
 
@@ -815,30 +735,60 @@ struct BufferedParam {
     wire: Identifier,
     pointer: Identifier,
     length: Identifier,
+    slots: Slots,
     mutation: Option<MutationOutput>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Slots {
+    Span,
+    SpanMut,
+    Writeback,
+}
+
+impl Slots {
+    fn from_shape(shape: native::BufferShape) -> Result<Self> {
+        match shape {
+            native::BufferShape::Span => Ok(Self::Span),
+            native::BufferShape::SpanMut => Ok(Self::SpanMut),
+            native::BufferShape::Writeback => Ok(Self::Writeback),
+            _ => Err(Error::UnsupportedTarget {
+                target: "python",
+                shape: "unsupported buffered parameter shape",
+            }),
+        }
+    }
+
+    fn received(receive: Receive) -> Self {
+        match receive {
+            Receive::ByMutRef => Self::Writeback,
+            _ => Self::Span,
+        }
+    }
 }
 
 impl BufferedParam {
     fn call_args(&self) -> Result<Vec<c::Expression>> {
-        self.argument
-            .call_args(&self.pointer, &self.length, self.mutation.as_ref())
-    }
-
-    fn c_arity(&self) -> usize {
-        2 + usize::from(
-            self.mutation
-                .as_ref()
-                .and_then(MutationOutput::buffer)
-                .is_some(),
-        )
+        match (
+            self.slots,
+            self.mutation.as_ref().and_then(MutationOutput::writeback),
+        ) {
+            (Slots::Span, None) => Ok(vec![self.argument.span_arg(&self.pointer, &self.length)]),
+            (Slots::SpanMut, None) => Ok(vec![
+                self.argument.span_mut_arg(&self.pointer, &self.length),
+            ]),
+            (Slots::Writeback, Some(writeback)) => Ok(vec![c::Expression::address_of(
+                c::Expression::identifier(writeback.clone()),
+            )]),
+            _ => Err(Error::UnsupportedTarget {
+                target: "python",
+                shape: "buffered argument slots disagree with its mutation output",
+            }),
+        }
     }
 
     fn is_raw_wire(&self) -> bool {
         self.argument.is_raw_wire()
-    }
-
-    fn primitive(&self) -> Option<primitive::Runtime> {
-        self.argument.primitive()
     }
 
     fn direct_vector_element(&self) -> Option<direct_vector::Element> {

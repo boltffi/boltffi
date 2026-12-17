@@ -8,6 +8,31 @@ interface BoltFfiStreamWait {
     int waitForItems(long stream, int timeout);
 }
 
+/** Frees the native handle once the owner and every in-flight native call have released it. */
+final class BoltFfiStreamHandle {
+    private final long stream;
+    private final BoltFfiFutureLifecycle free;
+    private final java.util.concurrent.atomic.AtomicInteger leases =
+        new java.util.concurrent.atomic.AtomicInteger(1);
+
+    BoltFfiStreamHandle(long stream, BoltFfiFutureLifecycle free) {
+        this.stream = stream;
+        this.free = free;
+    }
+
+    boolean acquire() {
+        while (true) {
+            int current = leases.get();
+            if (current == 0) return false;
+            if (leases.compareAndSet(current, current + 1)) return true;
+        }
+    }
+
+    void release() {
+        if (leases.decrementAndGet() == 0) free.apply(stream);
+    }
+}
+
 final class BoltFfiStream {
     private static final byte CLOSED = 1;
 
@@ -53,7 +78,7 @@ final class BoltFfiStream {
         private final BoltFfiStreamBatch<T> readBatch;
         private final BoltFfiFuturePoll poll;
         private final BoltFfiFutureLifecycle unsubscribe;
-        private final BoltFfiFutureLifecycle free;
+        private final BoltFfiStreamHandle handle;
         private final java.util.function.Consumer<T> deliver;
         private final java.util.concurrent.atomic.AtomicInteger lifecycle =
             new java.util.concurrent.atomic.AtomicInteger(ACTIVE);
@@ -74,7 +99,7 @@ final class BoltFfiStream {
             this.readBatch = readBatch;
             this.poll = poll;
             this.unsubscribe = unsubscribe;
-            this.free = free;
+            this.handle = new BoltFfiStreamHandle(stream, free);
             this.deliver = deliver;
         }
 
@@ -103,9 +128,13 @@ final class BoltFfiStream {
         }
 
         private void drive() {
-            while (lifecycle.get() == ACTIVE) {
-                java.util.concurrent.CompletableFuture<Byte> result =
-                    BoltFfiAsync.poll(stream, poll);
+            while (lifecycle.get() == ACTIVE && handle.acquire()) {
+                java.util.concurrent.CompletableFuture<Byte> result;
+                try {
+                    result = BoltFfiAsync.poll(stream, poll);
+                } finally {
+                    handle.release();
+                }
                 if (!result.isDone()) {
                     result.whenComplete(this::finishPoll);
                     return;
@@ -176,7 +205,7 @@ final class BoltFfiStream {
         private void finalizeIfIdle() {
             if (processing.get()) return;
             if (!lifecycle.compareAndSet(RELEASABLE, RELEASED)) return;
-            free.apply(stream);
+            handle.release();
         }
     }
 }
@@ -196,6 +225,7 @@ final class StreamSubscription<T> implements AutoCloseable {
     private final Mode mode;
     private final long stream;
     private final Runnable cancel;
+    private final BoltFfiStreamHandle handle;
     private final BoltFfiStreamBatch<T> readBatch;
     private final BoltFfiStreamWait waitForItems;
 
@@ -203,18 +233,20 @@ final class StreamSubscription<T> implements AutoCloseable {
         Mode mode,
         long stream,
         Runnable cancel,
+        BoltFfiStreamHandle handle,
         BoltFfiStreamBatch<T> readBatch,
         BoltFfiStreamWait waitForItems
     ) {
         this.mode = mode;
         this.stream = stream;
         this.cancel = cancel;
+        this.handle = handle;
         this.readBatch = readBatch;
         this.waitForItems = waitForItems;
     }
 
     static <T> StreamSubscription<T> callback(Runnable cancel) {
-        return new StreamSubscription<>(Mode.CALLBACK, 0L, cancel, null, null);
+        return new StreamSubscription<>(Mode.CALLBACK, 0L, cancel, null, null, null);
     }
 
     static <T> StreamSubscription<T> batch(
@@ -224,10 +256,12 @@ final class StreamSubscription<T> implements AutoCloseable {
         BoltFfiFutureLifecycle unsubscribe,
         BoltFfiFutureLifecycle free
     ) {
+        BoltFfiStreamHandle handle = new BoltFfiStreamHandle(stream, free);
         return new StreamSubscription<>(
             Mode.BATCH,
             stream,
-            () -> release(stream, unsubscribe, free),
+            () -> release(stream, unsubscribe, handle),
+            handle,
             readBatch,
             waitForItems
         );
@@ -235,14 +269,24 @@ final class StreamSubscription<T> implements AutoCloseable {
 
     public java.util.List<T> popBatch(long maxCount) {
         requireBatch("popBatch");
-        if (stream == 0L || closed.get()) return java.util.Collections.emptyList();
-        return readBatch.read(stream, maxCount);
+        if (stream == 0L || closed.get() || !handle.acquire()) {
+            return java.util.Collections.emptyList();
+        }
+        try {
+            return readBatch.read(stream, maxCount);
+        } finally {
+            handle.release();
+        }
     }
 
     public int waitForItems(int timeout) {
         requireBatch("waitForItems");
-        if (stream == 0L || closed.get()) return -1;
-        return waitForItems.waitForItems(stream, timeout);
+        if (stream == 0L || closed.get() || !handle.acquire()) return -1;
+        try {
+            return waitForItems.waitForItems(stream, timeout);
+        } finally {
+            handle.release();
+        }
     }
 
     public void unsubscribe() {
@@ -346,15 +390,9 @@ final class StreamSubscription<T> implements AutoCloseable {
                         continue;
                     }
                     long batchSize = Math.max(1L, Math.min(requested.get(), 256L));
-                    java.util.List<T> items = subscription.readBatch.read(
-                        subscription.stream,
-                        batchSize
-                    );
+                    java.util.List<T> items = subscription.popBatch(batchSize);
                     if (items.isEmpty()) {
-                        int waitResult = subscription.waitForItems.waitForItems(
-                            subscription.stream,
-                            WAIT_TIMEOUT_MILLIS
-                        );
+                        int waitResult = subscription.waitForItems(WAIT_TIMEOUT_MILLIS);
                         if (waitResult < 0) complete();
                         continue;
                     }
@@ -404,7 +442,7 @@ final class StreamSubscription<T> implements AutoCloseable {
     private static void release(
         long stream,
         BoltFfiFutureLifecycle unsubscribe,
-        BoltFfiFutureLifecycle free
+        BoltFfiStreamHandle handle
     ) {
         if (stream == 0L) return;
         Throwable failure = null;
@@ -414,7 +452,7 @@ final class StreamSubscription<T> implements AutoCloseable {
             failure = error;
         }
         try {
-            free.apply(stream);
+            handle.release();
         } catch (Throwable error) {
             if (failure == null) failure = error;
             else failure.addSuppressed(error);

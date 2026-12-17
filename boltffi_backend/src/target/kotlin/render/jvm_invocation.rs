@@ -1,6 +1,5 @@
 use boltffi_binding::{
-    DirectValueType, DirectVectorElementType, Direction, HandlePresence, HandleTarget, Native,
-    OutOfRust, OutgoingParam, ParamDecl, ParamPlanRender, Primitive, Surface, TypeRef,
+    Crossing, DirectValueType, HandlePresence, HandleTarget, Native, Param as BindingParam, TypeRef,
 };
 
 use crate::{
@@ -29,21 +28,19 @@ pub struct Parameter {
 
 impl Parameter {
     pub fn from_declaration(
-        parameter: &ParamDecl<Native, OutOfRust>,
+        parameter: &BindingParam<Native>,
         host: &KotlinHost,
         context: &RenderContext<Native>,
     ) -> Result<Self> {
-        let OutgoingParam::Value(plan) = parameter.payload() else {
-            return Err(KotlinHost::unsupported("jvm invocation closure parameter"));
-        };
         let source_name = Name::new(parameter.name());
         let name = source_name.parameter()?;
-        plan.render_with(&mut Renderer {
+        Renderer {
             source_name,
             name,
             host,
             context,
-        })
+        }
+        .crossing(parameter.crossing())
     }
 
     pub fn bind_argument(&mut self, local: Identifier) {
@@ -76,14 +73,77 @@ struct Renderer<'render> {
     context: &'render RenderContext<'render, Native>,
 }
 
-impl<'plan> ParamPlanRender<'plan, Native, OutOfRust> for Renderer<'_> {
-    type Output = Result<Parameter>;
+impl Renderer<'_> {
+    fn crossing(&self, crossing: &Crossing<Native>) -> Result<Parameter> {
+        match crossing {
+            Crossing::Direct(ty) => self.direct(ty),
+            Crossing::Encoded(encoded) => {
+                let reader = self.source_name.generated("reader")?;
+                let value = self.source_name.generated("value")?;
+                let expression = encoded
+                    .read()
+                    .render_with(&mut Reader::new(reader.clone(), self.host, self.context))?
+                    .into_expression();
+                Ok(Parameter {
+                    public: SignatureParameter::new(
+                        self.name.clone(),
+                        KotlinType::type_ref(encoded.ty(), self.context)?,
+                    ),
+                    jvm: SignatureParameter::new(self.name.clone(), TypeName::byte_array(false)),
+                    setup: vec![
+                        Statement::value(
+                            reader,
+                            Expression::construct(
+                                TypeName::new("WireReader"),
+                                [Expression::identifier(self.name.clone())]
+                                    .into_iter()
+                                    .collect::<ArgumentList>(),
+                            ),
+                        ),
+                        Statement::value(value.clone(), expression),
+                    ],
+                    argument: Expression::identifier(value),
+                })
+            }
+            Crossing::Handle {
+                target, presence, ..
+            } => self.handle(target, *presence),
+            Crossing::ScalarOption { primitive, .. } => {
+                let option = ScalarOption::new(*primitive);
+                Ok(Parameter {
+                    public: SignatureParameter::new(self.name.clone(), option.ty()?),
+                    jvm: SignatureParameter::new(self.name.clone(), option.carrier()?),
+                    setup: Vec::new(),
+                    argument: option.value(Expression::identifier(self.name.clone()))?,
+                })
+            }
+            Crossing::DirectVec { element, .. } => {
+                let vector = DirectVector::from_element(element, self.context)?;
+                let decoded = vector.decoded_argument(&self.source_name, self.name.clone())?;
+                Ok(Parameter {
+                    public: SignatureParameter::new(self.name.clone(), vector.ty().clone()),
+                    jvm: SignatureParameter::new(self.name.clone(), decoded.jvm_ty().clone()),
+                    setup: decoded.setup().to_vec(),
+                    argument: decoded.call_argument().clone(),
+                })
+            }
+            Crossing::Closure(_) => {
+                Err(KotlinHost::unsupported("jvm invocation closure parameter"))
+            }
+            Crossing::Custom { id, representation } => {
+                let parameter = self.crossing(representation)?;
+                Ok(Parameter {
+                    public: SignatureParameter::new(
+                        self.name.clone(),
+                        KotlinType::type_ref(&TypeRef::Custom(*id), self.context)?,
+                    ),
+                    ..parameter
+                })
+            }
+        }
+    }
 
-    fn direct(
-        &mut self,
-        ty: &'plan DirectValueType,
-        _receive: <OutOfRust as Direction>::Receive,
-    ) -> Self::Output {
+    fn direct(&self, ty: &DirectValueType) -> Result<Parameter> {
         match ty {
             DirectValueType::Primitive(primitive) => {
                 let value = Expression::identifier(self.name.clone());
@@ -131,51 +191,10 @@ impl<'plan> ParamPlanRender<'plan, Native, OutOfRust> for Renderer<'_> {
                     )?,
                 })
             }
-            _ => Err(KotlinHost::unsupported("jvm invocation direct parameter")),
         }
     }
 
-    fn encoded(
-        &mut self,
-        ty: &'plan TypeRef,
-        codec: &'plan <OutOfRust as Direction>::Codec,
-        _shape: <Native as Surface>::BufferShape,
-        _receive: <OutOfRust as Direction>::Receive,
-    ) -> Self::Output {
-        let reader = self.source_name.generated("reader")?;
-        let value = self.source_name.generated("value")?;
-        let expression = codec
-            .render_with(&mut Reader::new(reader.clone(), self.host, self.context))?
-            .into_expression();
-        Ok(Parameter {
-            public: SignatureParameter::new(
-                self.name.clone(),
-                KotlinType::type_ref(ty, self.context)?,
-            ),
-            jvm: SignatureParameter::new(self.name.clone(), TypeName::byte_array(false)),
-            setup: vec![
-                Statement::value(
-                    reader,
-                    Expression::construct(
-                        TypeName::new("WireReader"),
-                        [Expression::identifier(self.name.clone())]
-                            .into_iter()
-                            .collect::<ArgumentList>(),
-                    ),
-                ),
-                Statement::value(value.clone(), expression),
-            ],
-            argument: Expression::identifier(value),
-        })
-    }
-
-    fn handle(
-        &mut self,
-        target: &'plan HandleTarget,
-        _carrier: <Native as Surface>::HandleCarrier,
-        presence: HandlePresence,
-        _receive: <OutOfRust as Direction>::Receive,
-    ) -> Self::Output {
+    fn handle(&self, target: &HandleTarget, presence: HandlePresence) -> Result<Parameter> {
         let value = Expression::identifier(self.name.clone());
         match target {
             HandleTarget::Class(class) => {
@@ -200,45 +219,6 @@ impl<'plan> ParamPlanRender<'plan, Native, OutOfRust> for Renderer<'_> {
             HandleTarget::Stream(_) => {
                 Err(KotlinHost::unsupported("jvm invocation stream parameter"))
             }
-            _ => Err(KotlinHost::unsupported(
-                "unknown jvm invocation handle parameter",
-            )),
         }
-    }
-
-    fn scalar_option(&mut self, primitive: Primitive) -> Self::Output {
-        let reader = self.source_name.generated("reader")?;
-        let value = self.source_name.generated("value")?;
-        Ok(Parameter {
-            public: SignatureParameter::new(self.name.clone(), ScalarOption::new(primitive).ty()?),
-            jvm: SignatureParameter::new(self.name.clone(), TypeName::byte_array(false)),
-            setup: vec![
-                Statement::value(
-                    reader.clone(),
-                    Expression::construct(
-                        TypeName::new("WireReader"),
-                        [Expression::identifier(self.name.clone())]
-                            .into_iter()
-                            .collect::<ArgumentList>(),
-                    ),
-                ),
-                Statement::value(
-                    value.clone(),
-                    ScalarOption::new(primitive).read_expression(reader)?,
-                ),
-            ],
-            argument: Expression::identifier(value),
-        })
-    }
-
-    fn direct_vector(&mut self, element: &'plan DirectVectorElementType, _: ()) -> Self::Output {
-        let vector = DirectVector::from_element(element, self.context)?;
-        let decoded = vector.decoded_argument(&self.source_name, self.name.clone())?;
-        Ok(Parameter {
-            public: SignatureParameter::new(self.name.clone(), vector.ty().clone()),
-            jvm: SignatureParameter::new(self.name.clone(), decoded.jvm_ty().clone()),
-            setup: decoded.setup().to_vec(),
-            argument: decoded.call_argument().clone(),
-        })
     }
 }

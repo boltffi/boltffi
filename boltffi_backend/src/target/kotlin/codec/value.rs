@@ -3,7 +3,6 @@ use boltffi_binding::{BinderId, FieldKey, ValueRef, ValueRoot};
 use crate::{
     core::Result,
     target::kotlin::{
-        KotlinHost,
         name_style::Name,
         syntax::{Expression, Identifier},
     },
@@ -34,13 +33,8 @@ impl ValueExpression {
     pub fn render(self) -> Result<Expression> {
         let root = match self.value.root() {
             ValueRoot::SelfValue => self.current,
-            ValueRoot::Named(name) | ValueRoot::Local(name) => {
-                Name::new(name).parameter().map(Expression::identifier)?
-            }
+            ValueRoot::Named(name) => Name::new(name).parameter().map(Expression::identifier)?,
             ValueRoot::Binder(binder) => Expression::identifier(Self::binder(*binder)?),
-            _ => {
-                return Err(KotlinHost::unsupported("unknown codec value root"));
-            }
         };
         self.value.path().iter().try_fold(root, Self::field)
     }
@@ -52,7 +46,6 @@ impl ValueExpression {
                 .map(|field| Expression::property(expression, field)),
             FieldKey::Position(position) => Identifier::parse(format!("field{position}"))
                 .map(|field| Expression::property(expression, field)),
-            _ => Err(KotlinHost::unsupported("unknown codec value field")),
         }
     }
 }

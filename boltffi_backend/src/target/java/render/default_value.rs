@@ -1,6 +1,6 @@
 use boltffi_binding::{
-    BuiltinType, CustomTypeId, DefaultValue, FloatValue, HandlePresence, IntoRust, Native,
-    ParamDecl, Primitive as BindingPrimitive, TypeRef,
+    BuiltinType, CustomTypeId, DefaultValue, FloatValue, HandlePresence, Native, Param,
+    Primitive as BindingPrimitive, TypeRef,
 };
 
 use crate::{
@@ -24,17 +24,13 @@ pub struct DefaultExpression;
 
 impl DefaultExpression {
     pub fn parameter(
-        parameter: &ParamDecl<Native, IntoRust>,
+        parameter: &Param<Native>,
         value: &DefaultValue,
         java_type: &ValueType,
         version: JavaVersion,
         context: &RenderContext<Native>,
     ) -> Result<Expression> {
-        match parameter
-            .payload()
-            .as_value()
-            .and_then(|plan| plan.value_type())
-        {
+        match parameter.crossing().value_type() {
             Some(TypeRef::Optional(inner)) if matches!(*inner, TypeRef::Class(_)) => match value {
                 DefaultValue::Null => {
                     Ok(Expression::cast(java_type.type_name(), Expression::null()))
@@ -42,7 +38,7 @@ impl DefaultExpression {
                 _ => Err(JavaHost::unsupported("class parameter default")),
             },
             Some(ty) => Self::render(&ty, value, version, context),
-            None => match (parameter.payload().as_closure(), value) {
+            None => match (parameter.crossing().as_closure(), value) {
                 (Some(closure), DefaultValue::Null)
                     if closure.presence() == HandlePresence::Nullable =>
                 {
@@ -136,7 +132,6 @@ impl DefaultExpression {
                 _ => Err(JavaHost::unsupported("enum default type")),
             },
             DefaultValue::Null => Ok(Expression::null()),
-            _ => Err(JavaHost::unsupported("unknown default value")),
         }
     }
 
@@ -214,7 +209,6 @@ impl DefaultExpression {
             BindingPrimitive::Bool | BindingPrimitive::F32 | BindingPrimitive::F64 => {
                 return Err(JavaHost::unsupported("integer default type"));
             }
-            _ => return Err(JavaHost::unsupported("integer default type")),
         }
         .map_err(|_| JavaHost::unsupported("integer default range"))
     }

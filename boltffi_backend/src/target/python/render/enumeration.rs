@@ -1,7 +1,7 @@
 use boltffi_binding::{
     CStyleEnumDecl, CanonicalName, ConstantOwner, DataEnumDecl, DataVariantDecl,
-    DataVariantPayload, EncodedFieldDecl, ExportedMethodDecl, InitializerDecl, Native,
-    NativeSymbol, Receive,
+    DataVariantPayload, EncodedFieldDecl, InitializerDecl, MethodDecl, Native, NativeSymbol,
+    Receive,
 };
 
 use crate::{
@@ -217,7 +217,7 @@ impl EnumClass {
     }
 
     fn static_methods(
-        methods: &[ExportedMethodDecl<Native, NativeSymbol>],
+        methods: &[MethodDecl<Native, NativeSymbol>],
         symbols: &enumeration_render::Symbols,
         package: &Package,
     ) -> Result<Vec<AssociatedCallable>> {
@@ -240,7 +240,7 @@ impl EnumClass {
     }
 
     fn instance_methods(
-        methods: &[ExportedMethodDecl<Native, NativeSymbol>],
+        methods: &[MethodDecl<Native, NativeSymbol>],
         symbols: &enumeration_render::Symbols,
         package: &Package,
     ) -> Result<Vec<AssociatedCallable>> {
@@ -354,12 +354,6 @@ impl DataEnumVariant {
         Ok(match payload {
             DataVariantPayload::Unit => &[],
             DataVariantPayload::Tuple(fields) | DataVariantPayload::Struct(fields) => fields,
-            _ => {
-                return Err(Error::UnsupportedTarget {
-                    target: "python",
-                    shape: "unknown data enum payload",
-                });
-            }
         })
     }
 }

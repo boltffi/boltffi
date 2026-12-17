@@ -13,12 +13,10 @@ use quote::{ToTokens, format_ident, quote};
 use syn::punctuated::Punctuated;
 use syn::{Attribute, Item, Meta, Token};
 
-use crate::lane::Kind;
+use crate::invocation::Kind;
 
 const HELPER: &str = "boltffi_cfg_eval";
 
-/// Rewrites every nested `cfg_attr` as flat ones with the predicates joined, so
-/// `cfg_attr(a, cfg_attr(b, cfg(c)))` probes as `cfg_attr(all(a, b), cfg(c))`.
 #[derive(Default)]
 struct Flatten(bool);
 
@@ -114,8 +112,7 @@ fn flattened(attribute: Attribute) -> Vec<Attribute> {
         .collect()
 }
 
-/// Whether `item` or any of its members depends on configuration.
-pub(crate) fn is_conditional(item: &Item) -> bool {
+pub fn is_conditional(item: &Item) -> bool {
     use syn::visit::Visit;
     #[derive(Default)]
     struct Conditional(bool);
@@ -131,13 +128,7 @@ pub(crate) fn is_conditional(item: &Item) -> bool {
     conditional.0
 }
 
-/// Defers `item`'s invocation until the compiler has evaluated its configuration.
-pub(crate) fn defer(
-    kind: Kind,
-    attribute: TokenStream,
-    raw: TokenStream,
-    item: &Item,
-) -> TokenStream {
+pub fn defer(kind: Kind, attribute: TokenStream, raw: TokenStream, item: &Item) -> TokenStream {
     let mut flat = Flatten::default();
     let mut item = item.clone();
     syn::visit_mut::VisitMut::visit_item_mut(&mut flat, &mut item);
@@ -149,7 +140,7 @@ pub(crate) fn defer(
         "__BoltffiCfgEval_{}_{}_{}",
         kind.keyword(),
         item_name(item),
-        crate::lane::LANES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        crate::invocation::NUMBERING.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     );
     let item_cfgs = item_attrs(item)
         .iter()
@@ -187,15 +178,13 @@ pub(crate) fn defer(
     }
 }
 
-/// The deferred invocation, arriving with the members the compiler kept.
-pub(crate) struct Evaluated {
-    pub(crate) kind: Kind,
-    pub(crate) attribute: TokenStream,
-    pub(crate) item: Item,
+pub struct Evaluated {
+    pub kind: Kind,
+    pub attribute: TokenStream,
+    pub item: Item,
 }
 
-/// Rebuilds the deferred item from what survived configuration.
-pub(crate) fn evaluate(input: syn::DeriveInput) -> syn::Result<Evaluated> {
+pub fn evaluate(input: syn::DeriveInput) -> syn::Result<Evaluated> {
     let syn::Data::Enum(data) = &input.data else {
         return Err(syn::Error::new_spanned(
             &input,
@@ -275,7 +264,6 @@ fn item_attrs(item: &Item) -> &[Attribute] {
     }
 }
 
-/// Every member with its attributes, keyed the way the probe enum names it.
 fn members(item: &Item) -> Vec<(String, &[Attribute])> {
     match item {
         Item::Struct(item) => item
@@ -316,7 +304,6 @@ fn members(item: &Item) -> Vec<(String, &[Attribute])> {
     }
 }
 
-/// The first parameter attribute that decides whether its parameter exists.
 fn conditional_parameter(item: &Item) -> Option<&Attribute> {
     let signatures: Vec<&syn::Signature> = match item {
         Item::Fn(item) => vec![&item.sig],
@@ -376,7 +363,6 @@ fn is_cfg_attr(attribute: &Attribute) -> bool {
     attribute.path().is_ident("cfg_attr")
 }
 
-/// The part of an attribute that decides whether its member exists at all.
 fn presence(attribute: &Attribute) -> Option<TokenStream> {
     if is_cfg(attribute) {
         return Some(attribute.to_token_stream());
@@ -414,7 +400,6 @@ fn strip_item_level(item: &mut Item) {
     attrs.retain(|attribute| !is_cfg(attribute) && !is_cfg_attr(attribute));
 }
 
-/// Keeps the members the compiler kept, with their `cfg_attr`s applied as compiled.
 fn retain_members(item: &mut Item, active: &HashSet<String>) {
     match item {
         Item::Struct(item) => {
@@ -508,7 +493,6 @@ fn retain_fields(
     }
 }
 
-/// Drops `cfg`s that already held and expands each `cfg_attr` the way the compiler did.
 fn apply(attrs: &mut Vec<Attribute>, key: &str, active: &HashSet<String>) {
     let mut cfg_attr = 0;
     let evaluated = std::mem::take(attrs)
@@ -560,7 +544,7 @@ mod tests {
     use quote::ToTokens;
 
     use super::{conditional_parameter, defer, flattened, is_conditional};
-    use crate::lane::Kind;
+    use crate::invocation::Kind;
 
     #[test]
     fn nested_cfg_attr_flattens_into_joined_predicates() {

@@ -304,7 +304,7 @@ mod tests {
     use std::path::Path;
 
     use boltffi_ast::PackageInfo;
-    use boltffi_binding::{CanonicalName, NamePart, lower};
+    use boltffi_binding::lower;
 
     use super::*;
     use crate::core::CapabilityStatus;
@@ -314,12 +314,16 @@ mod tests {
     }
 
     fn bindings_with_version(source: &str, version: Option<&str>) -> Bindings<Native> {
+        bindings_named("demo", source, version)
+    }
+
+    fn bindings_named(name: &str, source: &str, version: Option<&str>) -> Bindings<Native> {
         let source = boltffi_test_source::scan_file(
             syn::parse_str(source).expect("valid source"),
-            PackageInfo::new("demo", version.map(str::to_owned)),
+            PackageInfo::new(name, version.map(str::to_owned)),
         )
         .expect("source should scan");
-        lower::<Native>(&source).expect("source should lower")
+        lower::<Native>(&boltffi_testing::compiled(source)).expect("source should lower")
     }
 
     fn render(host: RubyCExtHost, source: &str) -> GeneratedOutput {
@@ -361,13 +365,7 @@ mod tests {
 
     #[test]
     fn multipart_package_names_share_one_extension_stem() {
-        let mut serialized = serde_json::to_value(bindings("")).unwrap();
-        serialized["package"]["name"] = serde_json::to_value(CanonicalName::new(vec![
-            NamePart::new("my"),
-            NamePart::new("lib"),
-        ]))
-        .unwrap();
-        let bindings: Bindings<Native> = serde_json::from_value(serialized).unwrap();
+        let bindings = bindings_named("my_lib", "", Some("1.2.3"));
         let output = RubyCExtHost::new()
             .into_target(&bindings)
             .unwrap()

@@ -1,13 +1,12 @@
 use boltffi_binding::{
-    BinderId, BuiltinType, CallbackId, ClassId, CodecWrite, CustomTypeId, ElementCount, EnumId,
-    MapKind, Op, Primitive, RecordId, ValueRef,
+    BinderId, BuiltinType, CallbackId, ClassId, CodecWrite, CustomTypeId, EnumId, MapKind,
+    Primitive, RecordId, ValueRef,
 };
 
 use crate::{
     core::{Error, Result},
     target::python::{
         codec::{
-            operation::Operation,
             read::EnumCodec,
             value::{SelfPositionAccess, ValueExpression},
         },
@@ -235,17 +234,16 @@ impl<'package> CodecWrite for Writer<'package> {
     fn sequence(
         &mut self,
         value: &ValueRef,
-        len: &Op<ElementCount>,
         binder: BinderId,
         element: Vec<Self::Stmt>,
     ) -> Vec<Self::Stmt> {
         vec![self.value(value).and_then(|wire_value| {
-            let count = len.render_with(&mut Operation::new(value, self.self_position_access));
+            let count = Self::call(Identifier::parse("len")?, [wire_value.clone()])?;
             Self::call(
                 Identifier::parse("_boltffi_wire_sequence")?,
                 [
                     wire_value,
-                    count?,
+                    count,
                     Expression::lambda(Self::binder(binder)?, Self::single(element)?),
                 ],
             )

@@ -1,0 +1,37 @@
+---
+source: boltffi_backend/tests/kotlin.rs
+expression: snapshot
+---
+@@ -9,11 +9,11 @@
+ 
+-fun interface ClosureU32ToU32 {
+-    fun invoke(arg0: UInt): UInt
++fun interface ClosureU32U32ToU32 {
++    fun invoke(arg0: UInt, arg1: UInt): UInt
+ }
+ 
+-private object ClosureU32ToU32Callbacks {
+-    private val map = java.util.concurrent.ConcurrentHashMap<Long, ClosureU32ToU32>()
++private object ClosureU32_U32ToU32Callbacks {
++    private val map = java.util.concurrent.ConcurrentHashMap<Long, ClosureU32U32ToU32>()
+     private val counter = java.util.concurrent.atomic.AtomicLong(1L)
+ 
+-    fun insert(value: ClosureU32ToU32): Long {
++    fun insert(value: ClosureU32U32ToU32): Long {
+         val handle = counter.getAndAdd(2L)
+@@ -29,5 +29,5 @@
+     @JvmStatic
+-    fun call(handle: Long, arg0: Int): Int {
+-        val impl = map[handle] ?: error("ClosureU32ToU32Callbacks: invalid handle $handle")
+-        return impl.invoke(arg0.toUInt()).toInt()
++    fun call(handle: Long, arg0: Int, arg1: Int): Int {
++        val impl = map[handle] ?: error("ClosureU32_U32ToU32Callbacks: invalid handle $handle")
++        return impl.invoke(arg0.toUInt(), arg1.toUInt()).toInt()
+     }
+@@ -35,4 +35,4 @@
+ 
+-fun install(callback: ClosureU32ToU32) {
+-    Native.boltffi_function_4demo7install(ClosureU32ToU32Callbacks.insert(callback))
++fun install(callback: ClosureU32U32ToU32) {
++    Native.boltffi_function_4demo7install(ClosureU32_U32ToU32Callbacks.insert(callback))
+ }

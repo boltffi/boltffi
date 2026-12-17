@@ -1,0 +1,29 @@
+---
+source: boltffi_backend/tests/swift.rs
+expression: snapshot
+---
+@@ -17,3 +17,3 @@
+ public protocol Listener: AnyObject {
+-    func onValue(value: UInt32) -> UInt32
++    func name() -> String
+ }
+@@ -40,6 +40,10 @@
+         },
+-        on_value: { handle, value in
++        name: { handle in
+             guard handle != 0 else { fatalError("invalid callback handle") }
+             let wrapper = Unmanaged<ListenerWrapper>.fromOpaque(UnsafeRawPointer(bitPattern: UInt(handle))!).takeUnretainedValue()
+-            return wrapper.impl.onValue(value: value)
++            let boltffiResult = wrapper.impl.name()
++            let boltffiResultBytes = boltffiEncode { boltffiResultWriter in boltffiResultWriter.writeString(boltffiResult) }
++            return boltffiResultBytes.withUnsafeBufferPointer { boltffiResultBuffer in
++                boltffi_buf_from_bytes(boltffiResultBuffer.baseAddress, UInt(boltffiResultBuffer.count))
++            }
+         }
+@@ -59,6 +63,2 @@
+     }
+-}
+-
+-public func install(listener: Listener) {
+-    boltffi_function_4demo7install(ListenerBridge.create(listener))
+ }

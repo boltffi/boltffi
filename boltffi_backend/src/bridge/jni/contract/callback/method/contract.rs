@@ -1,24 +1,9 @@
-//! JNI dispatch contract for one callback vtable slot.
-//!
-//! The lower C bridge exposes a callback method as a vtable slot that Rust can
-//! call. The JNI bridge forwards that call to a static JVM method. Both sides
-//! must stay aligned: C parameter declarations, grouped Java arguments, the JVM
-//! method descriptor, cached method id, return behavior, and optional async
-//! completion.
-//!
-//! This module is the typed contract for that one slot. It is the value the
-//! callback template renders, so every callback method decision is made before
-//! source generation starts.
-
-mod arguments;
 mod slot;
 
+use crate::bridge::jni::contract::{CParameter, UpcallArgument, UpcallKind};
 use crate::bridge::{
-    c::{self, Identifier, TypeFragment},
-    jni::{
-        CallbackArgument, CallbackCParameter, CallbackClosureReturn, JvmMethodReturn,
-        SuccessOutArgument,
-    },
+    c::{ArgumentList, Expression, Identifier, TypeFragment},
+    jni::{CallbackCompletionArgument, JvmMethodReturn},
 };
 
 /// JNI method dispatch for one callback vtable slot.
@@ -30,20 +15,59 @@ pub struct CallbackMethod {
     method_id: Identifier,
     signature: String,
     returns: JvmMethodReturn,
-    return_channel: c::ReturnChannel,
-    c_parameters: Vec<CallbackCParameter>,
-    closure_return: Option<CallbackClosureReturn>,
-    arguments: Vec<CallbackArgument>,
-    transfers_classes: bool,
+    fallible: Option<TypeFragment>,
+    arguments: Vec<UpcallArgument>,
 }
 
 impl CallbackMethod {
-    pub(crate) fn transfers_classes(&self) -> bool {
-        self.transfers_classes
+    /// Whether the slot hands the JVM owned class handles. When it does, the generated
+    /// function appends a direct byte buffer through which the JVM acknowledges delivery;
+    /// handles it never acknowledged are released on the Rust side.
+    pub fn transfers_classes(&self) -> bool {
+        self.c_parameters()
+            .any(|parameter| parameter.class_release().is_some())
     }
 
-    pub(crate) fn returns_error(&self) -> bool {
-        self.return_channel == c::ReturnChannel::EncodedError
+    /// The slot's arguments in vtable order, starting with the callback handle.
+    pub fn arguments(&self) -> &[UpcallArgument] {
+        &self.arguments
+    }
+
+    /// The C parameters of the generated vtable function, one or more per argument.
+    pub fn c_parameters(&self) -> impl Iterator<Item = &CParameter> {
+        UpcallArgument::c_parameters(&self.arguments)
+    }
+
+    /// The arguments of the static JVM call, including the delivery buffer when classes are
+    /// transferred.
+    pub fn jni_arguments(&self) -> ArgumentList {
+        ArgumentList::from_iter(
+            self.arguments
+                .iter()
+                .flat_map(UpcallArgument::jvm_arguments)
+                .chain(self.transfers_classes().then(|| {
+                    Expression::identifier(
+                        Identifier::parse("__boltffi_class_delivery")
+                            .expect("generated delivery marker"),
+                    )
+                })),
+        )
+    }
+
+    /// Returns async callback completion arguments.
+    pub fn completions(&self) -> Vec<&CallbackCompletionArgument> {
+        self.arguments
+            .iter()
+            .filter_map(|argument| match argument.kind() {
+                UpcallKind::Completion(completion) => Some(completion),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Returns the C `FfiFallible_T` type when the vtable slot returns a `Result`.
+    pub fn fallible(&self) -> Option<&TypeFragment> {
+        self.fallible.as_ref()
     }
 
     /// Returns the generated C vtable method implementation.
@@ -68,63 +92,12 @@ impl CallbackMethod {
 
     /// Returns the C return type for the vtable slot implementation.
     pub fn c_return_type(&self) -> &TypeFragment {
-        self.returns.c_type()
+        self.fallible.as_ref().unwrap_or(self.returns.c_type())
     }
 
-    /// Returns whether the slot returns no value.
-    pub fn returns_void(&self) -> bool {
-        self.returns.is_void()
-    }
-
-    /// Returns whether the JVM callback method returns a byte array.
-    pub fn returns_byte_array(&self) -> bool {
-        self.returns.returns_byte_array()
-    }
-
-    /// Returns whether the JVM callback method returns owned encoded bytes.
-    pub fn returns_bytes(&self) -> bool {
-        self.returns.returns_bytes()
-    }
-
-    /// Returns whether the JVM callback method returns a direct record byte array.
-    pub fn returns_record(&self) -> bool {
-        self.returns.returns_record()
-    }
-
-    /// Returns whether the JVM callback method returns a callback handle token.
-    pub fn returns_callback_handle(&self) -> bool {
-        self.returns.returns_callback_handle()
-    }
-
-    /// Returns whether the JVM callback method returns an inline closure handle.
-    pub fn returns_closure(&self) -> bool {
-        self.returns.returns_closure()
-    }
-
-    /// Returns the C callback handle constructor for callback handle returns.
-    pub fn callback_handle_constructor(&self) -> Option<&Identifier> {
-        self.returns.callback_handle_constructor()
-    }
-
-    /// Returns the returned closure out-pointer contract.
-    pub fn closure_return(&self) -> Option<&CallbackClosureReturn> {
-        self.closure_return.as_ref()
-    }
-
-    /// Returns the `CallStatic*Method` suffix for non-void slots.
-    pub fn call_method_suffix(&self) -> Option<&'static str> {
-        self.returns.call_method_suffix()
-    }
-
-    /// Returns the C value returned when dispatch fails.
-    pub fn failure_value(&self) -> Option<c::Expression> {
-        self.returns.failure_value()
-    }
-
-    /// Returns the hidden success pointer argument for fallible callback methods.
-    pub fn success_out(&self) -> Option<SuccessOutArgument> {
-        self.arguments
-            .iter()
-            .find_map(CallbackArgument::success_out)
+    /// What the static JVM method returns, and so how the vtable function converts it back to
+    /// C.
+    pub fn returns(&self) -> &JvmMethodReturn {
+        &self.returns
     }
 }

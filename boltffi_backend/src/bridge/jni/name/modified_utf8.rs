@@ -3,6 +3,7 @@ use crate::bridge::c::Literal;
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ModifiedUtf8 {
     bytes: Vec<u8>,
+    utf8: Vec<u8>,
 }
 
 impl ModifiedUtf8 {
@@ -26,11 +27,18 @@ impl ModifiedUtf8 {
                     }
                     bytes
                 });
-        Self { bytes }
+        Self {
+            bytes,
+            utf8: value.as_bytes().to_vec(),
+        }
     }
 
-    pub fn literal(&self) -> Literal {
+    pub fn lookup(&self) -> Literal {
         Literal::byte_string(&self.bytes)
+    }
+
+    pub fn diagnostic(&self) -> Literal {
+        Literal::byte_string(&self.utf8)
     }
 }
 
@@ -41,8 +49,22 @@ mod tests {
     #[test]
     fn renders_jni_modified_utf8_as_unambiguous_c_bytes() {
         assert_eq!(
-            ModifiedUtf8::new("A\0😀??/").literal().to_string(),
+            ModifiedUtf8::new("A\0😀??/").lookup().to_string(),
             "\"A\\300\\200\\355\\240\\275\\355\\270\\200\\077\\077/\""
+        );
+    }
+
+    #[test]
+    fn separates_modified_utf8_lookups_from_utf8_diagnostics() {
+        let text = ModifiedUtf8::new("class_𐐀😀");
+
+        assert_eq!(
+            text.lookup().to_string(),
+            "\"class_\\355\\240\\201\\355\\260\\200\\355\\240\\275\\355\\270\\200\""
+        );
+        assert_eq!(
+            text.diagnostic().to_string(),
+            "\"class_\\360\\220\\220\\200\\360\\237\\230\\200\""
         );
     }
 }

@@ -1,26 +1,11 @@
-//! Contract for one registered closure signature.
-//!
-//! A closure signature can appear in many declarations, but the JNI bridge
-//! should generate one bridge class and one native call/release pair for it.
-//! That registration must know the C function pointer type, JVM class name,
-//! arguments, return path, and optional callback-handle helpers.
-//!
-//! This module stores that complete registration. Templates render from this
-//! contract instead of asking whether a closure came from a function parameter,
-//! callback method, nested closure, or returned closure. The origin is not the
-//! identity. The signature is the identity, and the registration is the one
-//! place that binds that signature to generated JNI symbols.
-
 mod build;
-mod index;
 
 use boltffi_binding::ClosureSignature;
 
+use crate::bridge::jni::contract::{CParameter, UpcallArgument};
 use crate::bridge::{
-    c::{self, Identifier, TypeFragment},
-    jni::{
-        CallbackClosureHandle, ClosureArgument, JvmClassPath, JvmMethodReturn, SuccessOutArgument,
-    },
+    c::{ArgumentList, Expression, Identifier, TypeFragment},
+    jni::{CallbackClosureHandle, JvmClassPath, JvmMethodReturn},
 };
 
 /// A JNI trampoline registration for one inline closure signature.
@@ -42,13 +27,14 @@ pub struct ClosureRegistration {
     release: Identifier,
     callback_handle: Option<CallbackClosureHandle>,
     returns: JvmMethodReturn,
-    return_channel: c::ReturnChannel,
-    arguments: Vec<ClosureArgument>,
+    fallible: Option<TypeFragment>,
+    arguments: Vec<UpcallArgument>,
 }
 
 impl ClosureRegistration {
-    pub(crate) fn returns_error(&self) -> bool {
-        self.return_channel == c::ReturnChannel::EncodedError
+    /// Returns the C `FfiFallible_T` type when the closure returns a `Result`.
+    pub fn fallible(&self) -> Option<&TypeFragment> {
+        self.fallible.as_ref()
     }
 
     /// Returns the closure invocation signature.
@@ -103,79 +89,57 @@ impl ClosureRegistration {
 
     /// Returns the C return type for the closure invoke function.
     pub fn c_return_type(&self) -> &TypeFragment {
-        self.returns.c_type()
+        self.fallible.as_ref().unwrap_or(self.returns.c_type())
     }
 
-    /// Returns the JNI return type for the native closure-call export.
-    pub fn callback_return_type(&self) -> TypeFragment {
-        self.returns.jni_type()
-    }
-
-    /// Returns whether the closure invoke function returns no value.
-    pub fn returns_void(&self) -> bool {
-        self.returns.is_void()
-    }
-
-    /// Returns whether the JVM closure method returns a byte array.
-    pub fn returns_byte_array(&self) -> bool {
-        self.returns.returns_byte_array()
-    }
-
-    /// Returns whether the JVM closure method returns owned encoded bytes.
-    pub fn returns_bytes(&self) -> bool {
-        self.returns.returns_bytes()
-    }
-
-    /// Returns whether the JVM closure method returns a direct record byte array.
-    pub fn returns_record(&self) -> bool {
-        self.returns.returns_record()
-    }
-
-    /// Returns whether the JVM closure method returns a callback handle token.
-    pub fn returns_callback_handle(&self) -> bool {
-        self.returns.returns_callback_handle()
-    }
-
-    /// Returns the C callback handle constructor for callback handle returns.
-    pub fn callback_handle_constructor(&self) -> Option<&Identifier> {
-        self.returns.callback_handle_constructor()
+    /// What the static JVM `call` method returns, and so how the trampoline converts it back
+    /// to C.
+    pub fn returns(&self) -> &JvmMethodReturn {
+        &self.returns
     }
 
     /// Returns the JNI method descriptor.
     pub fn method_signature(&self) -> String {
         format!(
             "(J{}){}",
-            self.arguments
-                .iter()
-                .map(ClosureArgument::jni_signature)
-                .collect::<Vec<_>>()
-                .join(""),
+            UpcallArgument::signature(&self.arguments),
             self.returns.signature()
         )
     }
 
-    /// Returns the `CallStatic*Method` suffix for non-void closure returns.
-    pub fn call_method_suffix(&self) -> Option<&'static str> {
-        self.returns.call_method_suffix()
-    }
-
-    /// Returns the C value returned when JVM dispatch fails.
-    pub fn failure_value(&self) -> Option<c::Expression> {
-        self.returns.failure_value()
-    }
-
-    /// Returns the JNI value returned when a Rust-owned closure call fails.
-    pub fn callback_failure_value(&self) -> Option<c::Expression> {
-        self.returns.jni_failure_value()
-    }
-
     /// Returns generated C closure arguments.
-    pub fn arguments(&self) -> &[ClosureArgument] {
+    pub fn arguments(&self) -> &[UpcallArgument] {
         &self.arguments
     }
 
-    /// Returns the success out argument for fallible closure success values.
-    pub fn success_out(&self) -> Option<SuccessOutArgument> {
-        self.arguments.iter().find_map(ClosureArgument::success_out)
+    /// The C parameters of the trampoline after its `user_data` pointer.
+    pub fn c_parameters(&self) -> impl Iterator<Item = &CParameter> {
+        UpcallArgument::c_parameters(&self.arguments)
+    }
+
+    /// The `Java_*` parameters of the entry point through which the JVM calls a Rust-owned
+    /// closure, after the closure handle.
+    pub fn handle_parameters(&self) -> impl Iterator<Item = CParameter> {
+        self.arguments
+            .iter()
+            .flat_map(UpcallArgument::handle_parameters)
+    }
+
+    /// The arguments of the static JVM `call`, starting with the closure handle held in
+    /// `user_data`.
+    pub fn jni_arguments(&self) -> ArgumentList {
+        ArgumentList::from_iter(
+            std::iter::once(Expression::new("handle")).chain(
+                self.arguments
+                    .iter()
+                    .flat_map(UpcallArgument::jvm_arguments),
+            ),
+        )
+    }
+
+    /// The arguments the entry point forwards to the Rust closure once converted from their
+    /// JVM form.
+    pub fn rust_arguments(&self) -> ArgumentList {
+        UpcallArgument::rust_list(&self.arguments)
     }
 }

@@ -1,7 +1,10 @@
-pub(crate) mod error;
+pub mod error;
 
 pub mod contract;
+pub mod crossing;
 pub mod expander;
 pub mod location;
 mod rust_api;
-mod wrapper;
+#[cfg(test)]
+mod testing;
+pub mod wrapper;

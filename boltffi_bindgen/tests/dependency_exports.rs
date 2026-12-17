@@ -156,7 +156,10 @@ impl Drop for Workspace {
 
 fn header(workspace: &Workspace) -> Result<String, GenerationError> {
     Generation::new(workspace.root.join("app/Cargo.toml"))
-        .cargo_environment([("CARGO_TARGET_DIR", workspace.target())])
+        .cargo_environment([
+            ("CARGO_TARGET_DIR", workspace.target()),
+            ("CARGO_BUILD_BUILD_DIR", workspace.target()),
+        ])
         .render(Target::C)
         .map(|output| {
             output
@@ -168,8 +171,10 @@ fn header(workspace: &Workspace) -> Result<String, GenerationError> {
 }
 
 fn typescript(workspace: &Workspace, triple: Option<&str>) -> Result<String, GenerationError> {
-    let generation = Generation::new(workspace.root.join("app/Cargo.toml"))
-        .cargo_environment([("CARGO_TARGET_DIR", workspace.target())]);
+    let generation = Generation::new(workspace.root.join("app/Cargo.toml")).cargo_environment([
+        ("CARGO_TARGET_DIR", workspace.target()),
+        ("CARGO_BUILD_BUILD_DIR", workspace.target()),
+    ]);
     triple
         .into_iter()
         .fold(generation, |generation, triple| generation.triple(triple))

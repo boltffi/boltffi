@@ -1,11 +1,9 @@
 use askama::Template;
-use boltffi_binding::{
-    ClosureReturn as BindingClosureReturn, HandlePresence, IncomingParam, Native, OutOfRust,
-};
+use boltffi_binding::{Closure as BindingClosure, HandlePresence, Native};
 
 use crate::{
-    bridge::c::{CBridgeContract, ClosureReturnParameter},
-    core::{Error, RenderContext, Result},
+    bridge::c::{CBridgeContract, ClosureCall},
+    core::{RenderContext, Result},
 };
 
 use super::{
@@ -14,7 +12,7 @@ use super::{
 };
 use crate::target::dart::{
     name_style::Name,
-    native::NativeFunctionSignature,
+    native::{NativeFunctionSignature, slot_positions},
     syntax::{Identifier, Parameter, TypeFragment},
 };
 
@@ -26,7 +24,6 @@ struct ReturnedClosureRegistrationTemplate<'a> {
 
 struct ReturnedClosureRegistration {
     presence: HandlePresence,
-    storage: Identifier,
     registration: Identifier,
     returned: Identifier,
     owner: Identifier,
@@ -36,42 +33,42 @@ struct ReturnedClosureRegistration {
 
 pub struct ReturnedClosure {
     pub public_type: TypeFragment,
-    pub before_call: Vec<String>,
-    pub arguments: Vec<String>,
+    pub call_result: String,
     pub after_call: Vec<String>,
     pub expression: String,
 }
 
 impl ReturnedClosure {
     pub fn from_declaration(
-        closure: &BindingClosureReturn<Native, OutOfRust>,
-        protocol: &ClosureReturnParameter,
+        closure: &BindingClosure<Native>,
+        protocol: &ClosureCall,
         bridge: &CBridgeContract,
         context: &RenderContext<Native>,
     ) -> Result<Self> {
         let invoke = closure.invoke();
-        if invoke.params().len() > protocol.parameter_groups().len() {
-            return broken("Dart returned closure parameter groups are incomplete");
-        }
-        let (parameter_groups, return_groups) =
-            protocol.parameter_groups().split_at(invoke.params().len());
         let parameters = invoke
             .params()
             .iter()
-            .zip(parameter_groups)
-            .map(|(parameter, group)| match parameter.payload() {
-                IncomingParam::Value(plan) => render_parameter(
-                    Name::new(parameter.name()).lower_camel()?,
-                    plan,
-                    group,
-                    protocol,
-                    bridge,
-                    context,
-                ),
-                IncomingParam::Closure(_) => {
-                    super::super::unsupported("nested returned-closure parameter")
-                }
-            })
+            .zip(
+                protocol
+                    .parameters()
+                    .iter()
+                    .zip(slot_positions(protocol.parameters(), 0)),
+            )
+            .map(
+                |(parameter, (c_parameter, position))| match parameter.crossing().as_closure() {
+                    None => render_parameter(
+                        Name::new(parameter.name()).lower_camel()?,
+                        parameter.crossing(),
+                        parameter.receive(),
+                        c_parameter,
+                        position,
+                        bridge,
+                        context,
+                    ),
+                    Some(_) => super::super::unsupported("nested returned-closure parameter"),
+                },
+            )
             .collect::<Result<Vec<_>>>()?;
         if parameters
             .iter()
@@ -81,10 +78,10 @@ impl ReturnedClosure {
         }
 
         let returns = render_return(
-            invoke.returns().plan(),
+            invoke.returns(),
             invoke.error(),
-            protocol,
-            return_groups,
+            protocol.returns(),
+            false,
             bridge,
             context,
         )?;
@@ -94,17 +91,12 @@ impl ReturnedClosure {
                 .iter()
                 .map(|parameter| parameter.public_type().clone()),
         );
-        let presence = match closure.presence() {
-            HandlePresence::Required => HandlePresence::Required,
-            HandlePresence::Nullable => HandlePresence::Nullable,
-            _ => return super::super::unsupported("unknown returned-closure presence"),
-        };
+        let presence = closure.presence();
         let public_type = match presence {
             HandlePresence::Nullable => closure_type.optional(),
             _ => closure_type,
         };
         let native_signature = NativeFunctionSignature::from_pointer(protocol.call_type())?;
-        let storage = Identifier::parse("_l$returnedClosureStorage")?;
         let registration = Identifier::parse("_l$returnedClosureRegistration")?;
         let returned = Identifier::parse("_l$returnedClosure")?;
         let owner = Identifier::parse("_l$returnedClosureOwner")?;
@@ -147,7 +139,6 @@ impl ReturnedClosure {
                 body.push(format!("return {expression};"));
             }
         } else {
-            // `after_call` can throw; pooled arg/return storage still releases.
             let mut inner = vec![match &returns.call_result {
                 Some(result) => format!("final {result} = {invocation};"),
                 None => format!("{invocation};"),
@@ -180,7 +171,6 @@ impl ReturnedClosure {
 
         let registration = ReturnedClosureRegistration {
             presence,
-            storage,
             registration,
             returned,
             owner,
@@ -194,11 +184,7 @@ impl ReturnedClosure {
 
         Ok(Self {
             public_type,
-            before_call: vec![format!(
-                "final {} = _$$BoltCallocPtr<_$$BoltReturnedClosureRegistration>.alloc($$ffi.sizeOf<_$$BoltReturnedClosureRegistration>());",
-                registration.storage
-            )],
-            arguments: vec![format!("{}.ptr.cast<$$ffi.Void>()", registration.storage)],
+            call_result: registration.registration.to_string(),
             after_call,
             expression: registration.returned.to_string(),
         })
@@ -223,11 +209,4 @@ impl ReturnedClosureRegistration {
     fn nested_body(&self) -> String {
         indent(&self.statements.join("\n"), 4)
     }
-}
-
-fn broken<T>(invariant: &'static str) -> Result<T> {
-    Err(Error::BrokenBridgeContract {
-        bridge: "c",
-        invariant,
-    })
 }

@@ -22,15 +22,15 @@ boltffi::custom_type!(
 boltffi::custom_type!(
     pub Window,
     remote = remote::Window,
-    repr = Stamp,
+    repr = remote::Stamp,
     into_ffi = |window: &remote::Window| window.0,
-    try_from_ffi = |stamp: Stamp| Ok(remote::Window(stamp)),
+    try_from_ffi = |stamp: remote::Stamp| Ok(remote::Window(stamp)),
 );
 
 boltffi::custom_type!(
     pub Timeline,
     remote = remote::Timeline,
-    repr = Vec<Stamp>,
+    repr = Vec<remote::Stamp>,
     into_ffi = |timeline: &remote::Timeline| timeline.0.clone(),
-    try_from_ffi = |stamps: Vec<Stamp>| Ok(remote::Timeline(stamps)),
+    try_from_ffi = |stamps: Vec<remote::Stamp>| Ok(remote::Timeline(stamps)),
 );

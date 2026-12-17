@@ -1,10 +1,8 @@
 use boltffi_ast::{BaseTrait, TypeExpr};
 
-use crate::{CodecNode, CodecPlan, FieldKey, Op, Primitive, ReadPlan, ValueRef, WritePlan};
+use crate::{Body, CodecNode, CodecPlan, Primitive, ReadPlan, ValueRef, WritePlan};
 
-use super::{
-    LowerError, enums, ids::DeclarationIds, index::Index, records, surface::SurfaceLower, types,
-};
+use super::{LowerError, enums, ids::DeclarationIds, index::Index, surface::SurfaceLower, types};
 
 #[derive(Clone, Copy)]
 pub enum RootEncoding {
@@ -18,12 +16,25 @@ pub enum RootEncoding {
 }
 
 impl RootEncoding {
+    pub fn param(body: Body) -> Self {
+        match body {
+            Body::Rust => Self::Surface,
+            Body::Foreign => Self::Framed,
+        }
+    }
+
+    pub fn returned(body: Body) -> Self {
+        match body {
+            Body::Rust => Self::SurfaceReturn,
+            Body::Foreign => Self::Framed,
+        }
+    }
+
     pub fn node<S: SurfaceLower>(
         self,
         index: &Index,
         ids: &DeclarationIds,
         type_expr: &TypeExpr,
-        value: ValueRef,
     ) -> Result<CodecNode, LowerError> {
         match (self, type_expr) {
             (Self::Surface | Self::SurfaceReturn, TypeExpr::String) => Ok(S::root_string_codec()),
@@ -34,7 +45,7 @@ impl RootEncoding {
             (Self::SurfaceReturn, TypeExpr::Vec(inner)) if types::is_byte_primitive(inner) => {
                 Ok(S::root_bytes_return_codec())
             }
-            _ => node(index, ids, type_expr, value),
+            _ => node(index, ids, type_expr),
         }
     }
 }
@@ -42,16 +53,10 @@ impl RootEncoding {
 /// Lowers a source type expression into one [`CodecNode`] in the
 /// codec tree.
 ///
-/// `value` names the already-bound value the resulting plan will read
-/// or write. The pass threads it through container nodes so a
-/// `Vec<T>` measures its element count from the outer value while the
-/// element codec recurses with [`ValueRef::self_value`] for the
-/// per-element binding.
 pub fn node(
     index: &Index,
     ids: &DeclarationIds,
     type_expr: &TypeExpr,
-    value: ValueRef,
 ) -> Result<CodecNode, LowerError> {
     Ok(match type_expr {
         TypeExpr::Primitive(primitive) => CodecNode::Primitive(Primitive::from(*primitive)),
@@ -68,7 +73,7 @@ pub fn node(
                 .record(id)
                 .ok_or_else(|| LowerError::unknown_record(id))?;
             let id = ids.record(id)?;
-            if records::is_direct(record) {
+            if index.crosses_as_memory(record)? {
                 CodecNode::DirectRecord(id)
             } else {
                 CodecNode::EncodedRecord(id)
@@ -126,31 +131,25 @@ pub fn node(
                 .ok_or_else(|| LowerError::unknown_custom(id))?;
             CodecNode::Custom {
                 id: ids.custom(id)?,
-                representation: Box::new(node(index, ids, &custom.repr, value)?),
+                representation: Box::new(node(index, ids, &custom.repr)?),
             }
         }
         TypeExpr::Vec(element) | TypeExpr::Slice(element) => {
-            let element = node(index, ids, element, ValueRef::self_value())?;
+            let element = node(index, ids, element)?;
             CodecNode::Sequence {
-                len: Op::sequence_len(value),
                 element: Box::new(element),
             }
         }
-        TypeExpr::Option(inner) => CodecNode::Optional(Box::new(node(index, ids, inner, value)?)),
+        TypeExpr::Option(inner) => CodecNode::Optional(Box::new(node(index, ids, inner)?)),
         TypeExpr::Tuple(elements) => CodecNode::Tuple(
             elements
                 .iter()
-                .enumerate()
-                .map(|(field_index, element)| {
-                    let field = FieldKey::position(field_index)
-                        .ok_or_else(LowerError::field_position_overflow)?;
-                    node(index, ids, element, value.clone().field(field))
-                })
+                .map(|element| node(index, ids, element))
                 .collect::<Result<Vec<_>, LowerError>>()?,
         ),
         TypeExpr::Result { ok, err } => CodecNode::Result {
-            ok: Box::new(node(index, ids, ok, ValueRef::self_value())?),
-            err: Box::new(node(index, ids, err, ValueRef::self_value())?),
+            ok: Box::new(node(index, ids, ok)?),
+            err: Box::new(node(index, ids, err)?),
         },
         TypeExpr::Map {
             kind,
@@ -158,8 +157,8 @@ pub fn node(
             value: item,
         } => CodecNode::Map {
             kind: *kind,
-            key: Box::new(node(index, ids, key, ValueRef::self_value())?),
-            value: Box::new(node(index, ids, item, ValueRef::self_value())?),
+            key: Box::new(node(index, ids, key)?),
+            value: Box::new(node(index, ids, item)?),
         },
         TypeExpr::Unit => {
             return Err(LowerError::unsupported_type(
@@ -182,17 +181,17 @@ pub fn node(
 /// Lowers a source type expression into a bidirectional [`CodecPlan`].
 ///
 /// Wraps [`node`] with the read/write framing every encoded field and
-/// whole-record codec carries. `value` is reused for the [`WritePlan`]
-/// so generated code does not have to re-derive the path expression.
+/// whole-record codec carries. `value` roots the [`WritePlan`] so
+/// generated code does not have to re-derive the path expression.
 pub fn plan(
     index: &Index,
     ids: &DeclarationIds,
     type_expr: &TypeExpr,
     value: ValueRef,
 ) -> Result<CodecPlan, LowerError> {
-    let root = node(index, ids, type_expr, value.clone())?;
-    Ok(CodecPlan::new(
-        ReadPlan::new(root.clone()),
-        WritePlan::new(value, root),
-    ))
+    Ok(rooted(node(index, ids, type_expr)?, value))
+}
+
+pub fn rooted(root: CodecNode, value: ValueRef) -> CodecPlan {
+    CodecPlan::new(ReadPlan::new(root.clone()), WritePlan::new(value, root))
 }

@@ -59,6 +59,40 @@ typedef struct {
     uintptr_t len;
 } FfiSpan;
 
+static inline FfiSpan boltffi_span(const uint8_t *ptr, uintptr_t len) {
+    FfiSpan span;
+    span.ptr = ptr;
+    span.len = len;
+    return span;
+}
+
+typedef struct {
+    uint8_t *ptr;
+    uintptr_t len;
+} FfiSpanMut;
+
+static inline FfiSpanMut boltffi_span_mut(uint8_t *ptr, uintptr_t len) {
+    FfiSpanMut span;
+    span.ptr = ptr;
+    span.len = len;
+    return span;
+}
+
+typedef struct {
+    FfiSpan input;
+    FfiBuf_u8 output;
+} FfiWriteback;
+
+static inline FfiWriteback boltffi_writeback(const uint8_t *ptr, uintptr_t len) {
+    FfiWriteback writeback;
+    writeback.input = boltffi_span(ptr, len);
+    writeback.output.ptr = NULL;
+    writeback.output.len = 0;
+    writeback.output.cap = 0;
+    writeback.output.align = 0;
+    return writeback;
+}
+
 typedef const void *RustFutureHandle;
 typedef int8_t StreamPollResult;
 typedef int32_t WaitResult;
@@ -130,6 +164,7 @@ FfiBuf_u8 boltffi_buf_with_len(uintptr_t len);
 FfiBuf_u8 boltffi_callback_error(const uint8_t *message, uintptr_t length);
 FfiStatus boltffi_last_error_message(FfiString *out);
 void boltffi_clear_last_error(void);
+typedef struct { bool is_some; int64_t value; } FfiOption_int64_t;
 typedef struct {
     double x;
     double y;
@@ -141,23 +176,38 @@ typedef uint32_t ___Shape;
 #define SHAPE_DOT ((___Shape)0)
 #define SHAPE_LABEL ((___Shape)1)
 typedef struct {
+    uint8_t outcome;
+    FfiBuf_u8 success;
+    FfiBuf_u8 error;
+} FfiFallible_FfiBuf_u8;
+typedef struct {
+    void (*call)(void *, uint32_t);
+    void *context;
+    void (*release)(void *);
+} FfiClosure_U32;
+typedef struct {
+    uint32_t (*call)(void *, uint32_t);
+    void *context;
+    void (*release)(void *);
+} FfiClosure_U32ToU32;
+typedef struct {
     void (*free)(uint64_t);
     uint64_t (*clone)(uint64_t);
     void (*notify)(uint64_t, uint32_t);
     int64_t (*on_value)(uint64_t, uint32_t);
     void (*load)(uint64_t, uint32_t, void (*)(void *, FfiStatus, FfiBuf_u8), void *);
     void (*locate)(uint64_t, ___Point, void (*)(void *, FfiStatus, ___Point), void *);
-    void (*maybe_value)(uint64_t, uint32_t, void (*)(void *, FfiStatus, FfiBuf_u8), void *);
+    void (*maybe_value)(uint64_t, uint32_t, void (*)(void *, FfiStatus, FfiOption_int64_t), void *);
     void (*values)(uint64_t, uint32_t, void (*)(void *, FfiStatus, FfiBuf_u8), void *);
-    void (*try_load)(uint64_t, uint32_t, void (*)(void *, FfiStatus, FfiBuf_u8), void *);
+    void (*try_load)(uint64_t, uint32_t, void (*)(void *, FfiStatus, FfiFallible_FfiBuf_u8), void *);
 } ___ListenerVTable;
 void boltffi_register_callback_4demo8Listener(const ___ListenerVTable *vtable);
 BoltFFICallbackHandle boltffi_create_callback_4demo8Listener(uint64_t handle);
-FfiBuf_u8 boltffi_method_record_4demo6Person6rename(const uint8_t *receiver_ptr, uintptr_t receiver_len, const uint8_t *name_ptr, uintptr_t name_len);
-___Point boltffi_init_record_4demo5Point6origin(void);
-double boltffi_method_record_4demo5Point8distance(___Point receiver, ___Point other);
-___Mode boltffi_init_enum_4demo4Mode7default(void);
-uint8_t boltffi_method_enum_4demo4Mode4code(___Mode receiver);
+FfiBuf_u8 boltffi_method_data_4demo6Person6rename(FfiSpan receiver, FfiSpan name);
+___Point boltffi_init_data_4demo5Point6origin(void);
+double boltffi_method_data_4demo5Point8distance(___Point receiver, ___Point other);
+___Mode boltffi_init_data_4demo4Mode7default(void);
+uint8_t boltffi_method_data_4demo4Mode4code(___Mode receiver);
 void boltffi_release_class_4demo6Engine(uint64_t handle);
 uint64_t boltffi_init_class_4demo6Engine3new(uint64_t seed);
 uint32_t boltffi_method_class_4demo6Engine7version(void);
@@ -170,17 +220,17 @@ uint32_t boltffi_async_function_4demo11fetch_count_complete(RustFutureHandle han
 FfiBuf_u8 boltffi_async_function_4demo11fetch_count_panic_message(RustFutureHandle handle);
 void boltffi_async_function_4demo11fetch_count_cancel(RustFutureHandle handle);
 void boltffi_async_function_4demo11fetch_count_free(RustFutureHandle handle);
-FfiBuf_u8 boltffi_function_4demo5greet(const uint8_t *name_ptr, uintptr_t name_len);
-FfiStatus boltffi_function_4demo7install(BoltFFICallbackHandle listener, uint32_t (*callback_call)(void *, uint32_t), void *callback_context, void (*callback_release)(void *));
-FfiStatus boltffi_function_4demo12install_void(void (*callback_call)(void *, uint32_t), void *callback_context, void (*callback_release)(void *));
-FfiBuf_u8 boltffi_function_4demo10keep_shape(const uint8_t *shape_ptr, uintptr_t shape_len);
+FfiBuf_u8 boltffi_function_4demo5greet(FfiSpan name);
+FfiStatus boltffi_function_4demo7install(BoltFFICallbackHandle listener, FfiClosure_U32ToU32 callback);
+FfiStatus boltffi_function_4demo12install_void(FfiClosure_U32 callback);
+FfiBuf_u8 boltffi_function_4demo10keep_shape(FfiSpan shape);
 RustFutureHandle boltffi_function_4demo7refresh(void);
 int8_t boltffi_async_function_4demo7refresh_poll(RustFutureHandle handle, uint64_t callback_data, void (*callback)(uint64_t, int8_t));
 void boltffi_async_function_4demo7refresh_complete(RustFutureHandle handle, FfiStatus *out_status);
 FfiBuf_u8 boltffi_async_function_4demo7refresh_panic_message(RustFutureHandle handle);
 void boltffi_async_function_4demo7refresh_cancel(RustFutureHandle handle);
 void boltffi_async_function_4demo7refresh_free(RustFutureHandle handle);
-FfiBuf_u8 boltffi_function_4demo8remember(const uint8_t *time_ptr, uintptr_t time_len);
+int64_t boltffi_function_4demo8remember(int64_t time);
 intptr_t boltffi_function_4demo5shift(intptr_t offset);
 uint64_t boltffi_stream_4demo6Engine5names_subscribe(uint64_t receiver);
 FfiBuf_u8 boltffi_stream_4demo6Engine5names_pop_batch(uint64_t subscription, uintptr_t max_count);
@@ -189,7 +239,7 @@ void boltffi_stream_4demo6Engine5names_poll(uint64_t subscription, uint64_t call
 void boltffi_stream_4demo6Engine5names_unsubscribe(uint64_t subscription);
 void boltffi_stream_4demo6Engine5names_free(uint64_t subscription);
 uint64_t boltffi_stream_4demo6Engine6points_subscribe(uint64_t receiver);
-uintptr_t boltffi_stream_4demo6Engine6points_pop_batch(uint64_t subscription, ___Point *output_ptr, uintptr_t output_capacity);
+uintptr_t boltffi_stream_4demo6Engine6points_pop_batch(uint64_t subscription, FfiSpanMut output);
 WaitResult boltffi_stream_4demo6Engine6points_wait(uint64_t subscription, uint32_t timeout_milliseconds);
 void boltffi_stream_4demo6Engine6points_poll(uint64_t subscription, uint64_t callback_data, void (*callback)(uint64_t, StreamPollResult));
 void boltffi_stream_4demo6Engine6points_unsubscribe(uint64_t subscription);

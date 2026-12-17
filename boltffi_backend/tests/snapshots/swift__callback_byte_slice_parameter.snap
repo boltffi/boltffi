@@ -1,0 +1,26 @@
+---
+source: boltffi_backend/tests/swift.rs
+expression: snapshot
+---
+@@ -17,3 +17,3 @@
+ public protocol Listener: AnyObject {
+-    func onValue(value: UInt32) -> UInt32
++    func onName(name: String)
+ }
+@@ -40,6 +40,7 @@
+         },
+-        on_value: { handle, value in
++        on_name: { handle, name in
+             guard handle != 0 else { fatalError("invalid callback handle") }
+             let wrapper = Unmanaged<ListenerWrapper>.fromOpaque(UnsafeRawPointer(bitPattern: UInt(handle))!).takeUnretainedValue()
+-            return wrapper.impl.onValue(value: value)
++            var boltffiNameReader: WireReader = WireReader(ptr: name.ptr!, len: Int(name.len))
++            wrapper.impl.onName(name: boltffiNameReader.readString())
+         }
+@@ -59,6 +60,2 @@
+     }
+-}
+-
+-public func install(listener: Listener) {
+-    boltffi_function_4demo7install(ListenerBridge.create(listener))
+ }

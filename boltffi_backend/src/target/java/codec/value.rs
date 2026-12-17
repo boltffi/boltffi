@@ -3,7 +3,7 @@ use boltffi_binding::{BinderId, FieldKey, ValueRef, ValueRoot};
 use crate::{
     core::Result,
     target::java::{
-        JavaHost, JavaVersion,
+        JavaVersion,
         name_style::Name,
         syntax::{ArgumentList, Expression, Identifier},
     },
@@ -51,13 +51,12 @@ impl ValueExpression {
         let self_value = matches!(self.value.root(), ValueRoot::SelfValue);
         let root = match self.value.root() {
             ValueRoot::SelfValue => self.current,
-            ValueRoot::Named(name) | ValueRoot::Local(name) => Name::new(name)
+            ValueRoot::Named(name) => Name::new(name)
                 .parameter(self.version)
                 .map(Expression::identifier)?,
             ValueRoot::Binder(binder) => {
                 Expression::identifier(Self::binder(*binder, self.version)?)
             }
-            _ => return Err(JavaHost::unsupported("unknown codec value root")),
         };
         self.value
             .path()
@@ -87,7 +86,6 @@ impl ValueMemberAccess {
                 ),
                 version,
             ),
-            _ => Err(JavaHost::unsupported("unknown codec value field")),
         }
     }
 

@@ -112,10 +112,6 @@ impl OpRender for Operation {
                 target: "python",
                 shape: "python wire-size operation",
             }),
-            _ => Err(Error::UnsupportedTarget {
-                target: "python",
-                shape: "unknown python operation",
-            }),
         }
     }
 
@@ -130,10 +126,6 @@ impl OpRender for Operation {
                     shape: "python type-size operation",
                 })
             }
-            _ => Err(Error::UnsupportedTarget {
-                target: "python",
-                shape: "unknown python type-size operation",
-            }),
         }
     }
 }

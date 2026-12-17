@@ -117,7 +117,7 @@ pub(crate) fn pack_wasm(
     let original = Module::parse(&original_bytes)?;
     let packaged_wasm_path = staging.join(format!("{module_name}_bg.wasm"));
     if let Some(version) = &original.bindgen_version {
-        original.validate_bindgen()?;
+        original.validate_bindgen("env")?;
         let bindgen = Bindgen::resolve(config, version, &build_cargo_args, reporter)?;
         let step = reporter.step("Processing wasm-bindgen imports");
         bindgen.process(&wasm_artifact_path, &staging, &module_name)?;
@@ -184,7 +184,6 @@ pub(crate) fn pack_wasm(
     let processed = Module::parse(&processed_bytes)?;
     original.validate_interface(&processed)?;
     if original.bindgen_version.is_some() {
-        processed.validate_bindgen()?;
         Bindgen::write_imports(
             &processed,
             &staging,

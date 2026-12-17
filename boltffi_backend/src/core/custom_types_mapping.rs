@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use boltffi_binding::{Bindings, CustomTypeDecl, CustomTypeId, DeclarationRef, Surface};
+use boltffi_binding::{Bindings, CustomTypeDecl, CustomTypeId, DeclarationRef, Surface, TypeRef};
 
 use crate::core::{Error, Result};
 
@@ -126,6 +126,12 @@ impl CustomTypeMappingSet {
                         target,
                         custom_type: custom_type.clone(),
                     })?;
+                if target_type.declaration.representation() != &TypeRef::String {
+                    return Err(Error::NonStringCustomTypeMapping {
+                        target,
+                        custom_type: custom_type.clone(),
+                    });
+                }
                 resolved.insert(target_type.id(), mapping.clone());
                 Ok::<_, Error>(resolved)
             },

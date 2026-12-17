@@ -1,21 +1,12 @@
-//! Async poll continuation parameters for JNI native methods.
-//!
-//! The lower C bridge polls async work with two values: caller-owned callback
-//! data and a completion function pointer. Java only supplies the callback data.
-//! The JNI bridge supplies the fixed native completion function because that
-//! function is part of the generated C source, not a Java value.
-//!
-//! This module keeps those two C arguments behind one Java parameter. Native
-//! method rendering can then pass a prepared continuation contract instead of
-//! remembering that one `jlong` Java argument expands to data plus callback.
-
 use crate::{
     bridge::{
         c::{self, Expression, Identifier, TypeFragment},
         jni::ScalarParameter,
     },
-    core::Result,
+    core::{Error, Result},
 };
+
+use crate::bridge::jni::JNI_BRIDGE;
 
 /// A Java callback-data token expanded to the C async poll continuation pair.
 ///
@@ -46,9 +37,13 @@ impl ContinuationParameter {
         ])
     }
 
-    /// Creates a JNI continuation parameter from a C continuation parameter group.
-    pub fn from_c_group(group: &c::ContinuationParameter, function: &c::Function) -> Result<Self> {
-        ScalarParameter::from_c_parameter(function.parameter(group.data()))
-            .map(|data| Self { data })
+    /// Creates a JNI continuation parameter from a C continuation parameter.
+    pub fn from_c_parameter(parameter: &c::Parameter) -> Result<Self> {
+        let slots = parameter.slots();
+        let data = slots.first().ok_or(Error::BrokenBridgeContract {
+            bridge: JNI_BRIDGE,
+            invariant: "continuation parameter has no data slot",
+        })?;
+        ScalarParameter::new(data.name(), data.ty()).map(|data| Self { data })
     }
 }

@@ -6,13 +6,16 @@ extern crate self as boltffi;
 boltffi_macros::scaffolding!();
 
 pub mod __private {
+    pub use boltffi_core::CfgEval;
     pub use boltffi_core::capture;
-    pub use boltffi_core::{CfgEval, lane_resume};
+    pub use boltffi_core::crossing;
     pub use boltffi_core::{
-        EventSubscription, FfiBuf, FfiSpan, FfiStatus, Passable, RustFutureContinuationCallback,
-        RustFutureHandle, StreamContinuationCallback, StreamPollResult, SubscriptionHandle,
-        VecTransport, WaitResult, WirePassable, rustfuture, wire,
+        ClassifiedCallbackError, DeclaredData, EventSubscription, FfiBuf, FfiSpan, FfiStatus,
+        InternedString, RustFutureContinuationCallback, RustFutureHandle,
+        StreamContinuationCallback, StreamPollResult, SubscriptionHandle, WaitResult, rustfuture,
+        wire,
     };
+    pub use boltffi_core::{if_url, if_uuid};
 
     macro_rules! source_record {
         ($($record:tt)*) => { $($record)* };

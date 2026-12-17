@@ -1,13 +1,12 @@
 use boltffi_binding::{DirectValueType, EnumDecl, EnumId, Native, Primitive};
 
 use crate::{
-    bridge::c::CBridgeContract,
+    bridge::c::{self, CBridgeContract},
     core::{Error, RenderContext, Result},
     target::swift::{
         SwiftHost,
-        primitive::SwiftPrimitive,
         render::SwiftType,
-        syntax::{ArgumentList, Expression, Identifier, Statement, TypeName},
+        syntax::{ArgumentList, Expression, TypeName},
     },
 };
 
@@ -23,6 +22,7 @@ pub struct DirectValue {
 enum Conversion {
     Identity,
     CValue,
+    Option,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -30,6 +30,7 @@ enum DirectPayload {
     Primitive(Primitive),
     Encodable,
     CStyleEnum(Primitive),
+    Option(Primitive),
 }
 
 impl DirectValue {
@@ -60,8 +61,16 @@ impl DirectValue {
                 conversion: Conversion::CValue,
                 payload: DirectPayload::CStyleEnum(Self::enum_repr(*enumeration, context)?),
             }),
-            _ => Err(SwiftHost::unsupported("unknown direct value")),
         }
+    }
+
+    pub fn scalar_option(primitive: Primitive) -> Result<Self> {
+        Ok(Self {
+            api_type: SwiftType::primitive(primitive)?.optional(),
+            storage_type: SwiftType::c_type(&c::Type::option(primitive)?)?,
+            conversion: Conversion::Option,
+            payload: DirectPayload::Option(primitive),
+        })
     }
 
     pub fn api_type(&self) -> &TypeName {
@@ -75,7 +84,7 @@ impl DirectValue {
     pub fn swift_value(&self, value: Expression) -> Expression {
         match self.conversion {
             Conversion::Identity => value,
-            Conversion::CValue => Expression::call(
+            Conversion::CValue | Conversion::Option => Expression::call(
                 &self.api_type,
                 [Expression::labeled("fromC", value)]
                     .into_iter()
@@ -88,34 +97,24 @@ impl DirectValue {
         match self.conversion {
             Conversion::Identity => value,
             Conversion::CValue => Expression::member(value, "cValue"),
+            Conversion::Option => Expression::call(
+                &self.storage_type,
+                [value].into_iter().collect::<ArgumentList>(),
+            ),
         }
     }
 
     pub fn default_storage_value(&self) -> Expression {
         match self.conversion {
             Conversion::Identity => Expression::new("0"),
-            Conversion::CValue => Expression::call(&self.storage_type, ArgumentList::default()),
+            Conversion::CValue | Conversion::Option => {
+                Expression::call(&self.storage_type, ArgumentList::default())
+            }
         }
     }
 
     pub fn converts_from_c(&self) -> bool {
-        matches!(self.conversion, Conversion::CValue)
-    }
-
-    pub fn write_statement(&self, writer: Identifier, value: Expression) -> Result<Statement> {
-        match self.payload {
-            DirectPayload::Primitive(primitive) => {
-                SwiftPrimitive::new(primitive).write_statement(writer, value)
-            }
-            DirectPayload::Encodable => Ok(Statement::expression(Expression::call(
-                Expression::member(value, "encode"),
-                [Expression::labeled("to", Expression::address(writer))]
-                    .into_iter()
-                    .collect::<ArgumentList>(),
-            ))),
-            DirectPayload::CStyleEnum(primitive) => SwiftPrimitive::new(primitive)
-                .write_statement(writer, Expression::member(value, "rawValue")),
-        }
+        matches!(self.conversion, Conversion::CValue | Conversion::Option)
     }
 
     fn enum_repr(enumeration: EnumId, context: &RenderContext<Native>) -> Result<Primitive> {

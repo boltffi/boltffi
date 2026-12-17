@@ -17,14 +17,12 @@
 
 {% if features.system_memory %}        internal static FfiBuf FromRawArray<T>(T[] values) where T : unmanaged =>
             FromBytes(global::System.Runtime.InteropServices.MemoryMarshal.AsBytes(global::System.MemoryExtensions.AsSpan(values)).ToArray());
-{% else %}        internal static FfiBuf FromRawArray<T>(T[] values) where T : unmanaged
+{% else %}        internal static unsafe FfiBuf FromRawArray<T>(T[] values) where T : unmanaged
         {
             byte[] bytes = new byte[checked(values.Length * {{ features.element_size("T") }})];
             if (bytes.Length != 0)
             {
-                global::System.Runtime.InteropServices.GCHandle pin = global::System.Runtime.InteropServices.GCHandle.Alloc(values, global::System.Runtime.InteropServices.GCHandleType.Pinned);
-                try { Marshal.Copy(pin.AddrOfPinnedObject(), bytes, 0, bytes.Length); }
-                finally { pin.Free(); }
+                fixed (T* source = values) Marshal.Copy((nint)source, bytes, 0, bytes.Length);
             }
             return FromBytes(bytes);
         }
@@ -35,6 +33,20 @@
             for (int index = 0; index < values.Length; index++) bytes[index] = values[index] ? (byte)1 : (byte)0;
             return FromBytes(bytes);
         }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct FfiSpan
+    {
+        internal nint ptr;
+        internal nuint len;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct FfiWriteback
+    {
+        internal FfiSpan input;
+        internal FfiBuf output;
     }
 
 {% if !features.array_empty %}    internal static class BoltFFIEmptyArray<T>
@@ -159,23 +171,24 @@
             return value;
         }
 
-        internal T[] ReadRawArray<T>() where T : unmanaged
+{% if !features.unsafe_class %}        internal static unsafe int SizeOf<T>() where T : unmanaged => sizeof(T);
+
+{% endif %}        internal unsafe T[] ReadRawArray<T>() where T : unmanaged
         {
             int byteCount = length - position;
             if (byteCount == 0) return {{ features.empty_array("T") }};
             int elementSize = {{ features.element_size("T") }};
             if (byteCount % elementSize != 0)
                 throw new global::System.InvalidOperationException("corrupt direct vector: partial element");
-            byte[] bytes = new byte[byteCount];
+            T[] values = new T[byteCount / elementSize];
+{% if features.system_memory %}            new global::System.ReadOnlySpan<byte>((void*)(pointer + position), byteCount)
+                .CopyTo(MemoryMarshal.AsBytes(global::System.MemoryExtensions.AsSpan(values)));
+{% else %}            byte[] bytes = new byte[byteCount];
             Marshal.Copy(pointer + position, bytes, 0, byteCount);
-            position += byteCount;
-{% if features.system_memory %}            return global::System.Runtime.InteropServices.MemoryMarshal.Cast<byte, T>(bytes).ToArray();
-{% else %}            T[] values = new T[byteCount / elementSize];
-            global::System.Runtime.InteropServices.GCHandle pin = global::System.Runtime.InteropServices.GCHandle.Alloc(values, global::System.Runtime.InteropServices.GCHandleType.Pinned);
-            try { Marshal.Copy(bytes, 0, pin.AddrOfPinnedObject(), byteCount); }
-            finally { pin.Free(); }
+            fixed (T* target = values) Marshal.Copy(bytes, 0, (nint)target, byteCount);
+{% endif %}            position += byteCount;
             return values;
-{% endif %}        }
+        }
 
         internal bool[] ReadRawBoolArray()
         {

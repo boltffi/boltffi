@@ -8,30 +8,27 @@ use crate::{
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Runtime {
     primitive: Primitive,
+    optional: bool,
 }
 
 pub struct Support {
     runtime: Runtime,
+    pub c_type: TypeFragment,
     pub parser: Identifier,
     pub boxer: Identifier,
-    pub wire_encoder: Identifier,
-    pub optional_wire_encoder: Identifier,
-    pub optional_owned_wire_decoder: Identifier,
-    pub owned_wire_decoder: Identifier,
-    pub wire_size: usize,
+    pub value_parser: Identifier,
+    pub value_boxer: Identifier,
 }
 
 impl Support {
     pub fn new(runtime: Runtime) -> Result<Self> {
         Ok(Self {
             runtime,
+            c_type: runtime.c_type()?,
             parser: runtime.parser()?,
             boxer: runtime.boxer()?,
-            wire_encoder: runtime.wire_encoder()?,
-            optional_wire_encoder: runtime.optional_wire_encoder()?,
-            optional_owned_wire_decoder: runtime.optional_owned_wire_decoder()?,
-            owned_wire_decoder: runtime.owned_wire_decoder()?,
-            wire_size: runtime.wire_size()?,
+            value_parser: runtime.value().parser()?,
+            value_boxer: runtime.value().boxer()?,
         })
     }
 
@@ -90,7 +87,25 @@ impl Support {
 
 impl Runtime {
     pub fn new(primitive: Primitive) -> Self {
-        Self { primitive }
+        Self {
+            primitive,
+            optional: false,
+        }
+    }
+
+    pub fn option(primitive: Primitive) -> Self {
+        Self {
+            primitive,
+            optional: true,
+        }
+    }
+
+    pub fn value(self) -> Self {
+        Self::new(self.primitive)
+    }
+
+    pub fn is_option(&self) -> bool {
+        self.optional
     }
 
     pub fn native_handle(carrier: native::HandleCarrier) -> Result<Self> {
@@ -103,21 +118,24 @@ impl Runtime {
                     shape: "callback handle carrier",
                 });
             }
-            _ => {
-                return Err(Error::UnsupportedTarget {
-                    target: "python",
-                    shape: "unknown native handle carrier",
-                });
-            }
         };
         Ok(Self::new(primitive))
     }
 
     pub fn c_type(self) -> Result<TypeFragment> {
-        TypeFragment::anonymous(&Type::primitive(self.primitive)?)
+        TypeFragment::anonymous(&match self.optional {
+            true => Type::option(self.primitive)?,
+            false => Type::primitive(self.primitive)?,
+        })
     }
 
     pub fn parser(self) -> Result<Identifier> {
+        if self.optional {
+            return Identifier::parse(format!(
+                "boltffi_python_parse_optional_{}",
+                self.wire_stem()?
+            ));
+        }
         Identifier::parse(match self.primitive {
             Primitive::Bool => "boltffi_python_parse_bool",
             Primitive::I8 => "boltffi_python_parse_i8",
@@ -132,16 +150,13 @@ impl Runtime {
             Primitive::USize => "boltffi_python_parse_usize",
             Primitive::F32 => "boltffi_python_parse_f32",
             Primitive::F64 => "boltffi_python_parse_f64",
-            _ => {
-                return Err(Error::UnsupportedTarget {
-                    target: "python",
-                    shape: "unknown primitive parser",
-                });
-            }
         })
     }
 
     pub fn boxer(self) -> Result<Identifier> {
+        if self.optional {
+            return Identifier::parse(format!("boltffi_python_box_optional_{}", self.wire_stem()?));
+        }
         Identifier::parse(match self.primitive {
             Primitive::Bool => "boltffi_python_box_bool",
             Primitive::I8 => "boltffi_python_box_i8",
@@ -156,35 +171,7 @@ impl Runtime {
             Primitive::USize => "boltffi_python_box_usize",
             Primitive::F32 => "boltffi_python_box_f32",
             Primitive::F64 => "boltffi_python_box_f64",
-            _ => {
-                return Err(Error::UnsupportedTarget {
-                    target: "python",
-                    shape: "unknown primitive boxer",
-                });
-            }
         })
-    }
-
-    pub fn wire_encoder(self) -> Result<Identifier> {
-        Identifier::parse(format!("boltffi_python_wire_{}", self.wire_stem()?))
-    }
-
-    pub fn optional_wire_encoder(self) -> Result<Identifier> {
-        Identifier::parse(format!(
-            "boltffi_python_wire_optional_{}",
-            self.wire_stem()?
-        ))
-    }
-
-    pub fn optional_owned_wire_decoder(self) -> Result<Identifier> {
-        Identifier::parse(format!(
-            "boltffi_python_decode_owned_optional_{}",
-            self.wire_stem()?
-        ))
-    }
-
-    pub fn owned_wire_decoder(self) -> Result<Identifier> {
-        Identifier::parse(format!("boltffi_python_decode_owned_{}", self.wire_stem()?))
     }
 
     pub fn wire_size(self) -> Result<usize> {
@@ -197,12 +184,6 @@ impl Runtime {
             | Primitive::ISize
             | Primitive::USize
             | Primitive::F64 => 8,
-            _ => {
-                return Err(Error::UnsupportedTarget {
-                    target: "python",
-                    shape: "unknown primitive wire size",
-                });
-            }
         })
     }
 
@@ -284,12 +265,6 @@ impl Runtime {
             Primitive::USize => "usize",
             Primitive::F32 => "f32",
             Primitive::F64 => "f64",
-            _ => {
-                return Err(Error::UnsupportedTarget {
-                    target: "python",
-                    shape: "unknown primitive wire support",
-                });
-            }
         })
     }
 }

@@ -6,7 +6,7 @@ use boltffi_binding::{CallbackDecl, CallbackId, CanonicalName, DeclarationId, Na
 
 use crate::core::Result;
 
-use super::{Field, Function, Identifier, Parameter, Record, Type, names::Names};
+use super::{Field, Function, Identifier, Parameter, ParameterKind, Record, Type, names::Names};
 
 /// A native callback vtable declaration.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -89,14 +89,19 @@ impl Callback {
             callback.protocol().register(),
             vec![Parameter::new(
                 "vtable",
-                Type::ConstPointer(Box::new(Type::Named(vtable_name.clone()))),
+                ParameterKind::Scalar(Type::ConstPointer(Box::new(Type::Named(
+                    vtable_name.clone(),
+                )))),
             )?],
             Type::Void,
         )?;
         let create_handle = Function::exported(
             declaration,
             callback.protocol().create_handle(),
-            vec![Parameter::new("handle", Type::Uint64)?],
+            vec![Parameter::new(
+                "handle",
+                ParameterKind::Scalar(Type::Uint64),
+            )?],
             Type::CallbackHandle(callback.id()),
         )?;
         Ok(Self {

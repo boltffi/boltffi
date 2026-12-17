@@ -97,6 +97,5 @@ pub fn render(
                 context,
             )
         }
-        _ => Ok(Emitted::primary(String::new())),
     }
 }

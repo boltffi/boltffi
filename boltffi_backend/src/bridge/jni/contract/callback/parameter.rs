@@ -1,20 +1,9 @@
-//! Callback-handle parameters accepted by generated native methods.
-//!
-//! Java passes a callback implementation through JNI as an opaque `jlong`
-//! handle. The C bridge does not want that Java token; it wants the native
-//! callback handle value used by Rust. The generated method must therefore wrap
-//! the token with the C bridge callback constructor before calling Rust.
-//!
-//! This module records that JNI parameter and the C call expression derived from
-//! it. Native method rendering can pass the expression forward without knowing
-//! how callback handles are stored.
-
 use crate::{
     bridge::c::{self, ArgumentList, Expression, Identifier, TypeFragment},
     core::{Error, Result},
 };
 
-const JNI_BRIDGE: &str = "jni";
+use crate::bridge::jni::JNI_BRIDGE;
 
 /// JNI callback handle parameter mapped through a C callback constructor.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -50,13 +39,13 @@ impl CallbackParameter {
         )
     }
 
-    /// Creates a callback parameter from one C callback-handle ABI parameter.
-    pub fn from_c_parameter(
-        parameter: &c::Parameter,
-        callbacks: &[c::Callback],
-    ) -> Result<Option<Self>> {
-        let c::Type::CallbackHandle(callback) = parameter.ty() else {
-            return Ok(None);
+    /// Creates the callback parameter `name` for its C callback-handle type.
+    pub fn new(name: &str, ty: &c::Type, callbacks: &[c::Callback]) -> Result<Self> {
+        let c::Type::CallbackHandle(callback) = ty else {
+            return Err(Error::BrokenBridgeContract {
+                bridge: JNI_BRIDGE,
+                invariant: "callback parameter has no callback handle type",
+            });
         };
         let declaration = callbacks
             .iter()
@@ -65,10 +54,10 @@ impl CallbackParameter {
                 bridge: JNI_BRIDGE,
                 invariant: "callback handle parameter has no C callback declaration",
             })?;
-        Ok(Some(Self {
-            name: Identifier::escape(parameter.name())?,
+        Ok(Self {
+            name: Identifier::escape(name)?,
             create_handle: Identifier::parse(declaration.create_handle().name())?,
             resolve_handle: Identifier::parse("boltffi_jni_callback_parameter")?,
-        }))
+        })
     }
 }

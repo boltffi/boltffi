@@ -1,8 +1,8 @@
 use askama::Template as AskamaTemplate;
 use boltffi_binding::{
     CStyleEnumDecl, CStyleVariantDecl, ConstantOwner, DataEnumDecl, DataVariantDecl,
-    DataVariantPayload, EnumDecl, EnumId, ExportedMethodDecl, InitializerDecl, Native,
-    NativeSymbol, Primitive, Receive,
+    DataVariantPayload, EnumDecl, EnumId, InitializerDecl, MethodDecl, Native, NativeSymbol,
+    Primitive, Receive,
 };
 
 use crate::{
@@ -148,7 +148,6 @@ impl Enumeration {
         match declaration {
             EnumDecl::CStyle(enumeration) => Self::from_c_style(enumeration, None, host, context),
             EnumDecl::Data(enumeration) => Self::from_data(enumeration, None, host, context, None),
-            _ => Err(KotlinHost::unsupported("unknown enum declaration")),
         }
     }
 
@@ -166,7 +165,6 @@ impl Enumeration {
             EnumDecl::Data(enumeration) => {
                 Self::from_data(enumeration, Some(bridge), host, context, package)
             }
-            _ => Err(KotlinHost::unsupported("unknown enum declaration")),
         }
     }
 
@@ -285,9 +283,6 @@ impl Enumeration {
             EnumDecl::CStyle(enumeration) => enumeration.repr().primitive(),
             EnumDecl::Data(_) => {
                 return Err(KotlinHost::unsupported("data enum direct argument"));
-            }
-            _ => {
-                return Err(KotlinHost::unsupported("unknown enum declaration"));
             }
         };
         KotlinPrimitive::new(primitive)
@@ -524,7 +519,7 @@ impl Enumeration {
     }
 
     fn methods(
-        methods: &[ExportedMethodDecl<Native, NativeSymbol>],
+        methods: &[MethodDecl<Native, NativeSymbol>],
         receiver: Option<Receiver>,
         bridge: Option<&JniBridgeContract>,
         host: &KotlinHost,
@@ -757,7 +752,6 @@ impl DataVariant {
                     })
                 })
                 .collect(),
-            _ => Err(KotlinHost::unsupported("unknown data enum payload")),
         }
     }
 

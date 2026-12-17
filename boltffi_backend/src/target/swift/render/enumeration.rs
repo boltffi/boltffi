@@ -1,7 +1,7 @@
 use askama::Template;
 use boltffi_binding::{
     CStyleEnumDecl, CStyleVariantDecl, DataEnumDecl, DataVariantDecl, DataVariantPayload,
-    EncodedFieldDecl, EnumDecl, ExportedMethodDecl, FieldKey, Native, NativeSymbol,
+    EncodedFieldDecl, EnumDecl, FieldKey, MethodDecl, Native, NativeSymbol,
 };
 
 use crate::{
@@ -89,7 +89,6 @@ impl Enumeration {
         match declaration {
             EnumDecl::CStyle(enumeration) => Self::from_c_style(enumeration, bridge, context),
             EnumDecl::Data(enumeration) => Self::from_data(enumeration, bridge, context),
-            _ => Err(SwiftHost::unsupported("unknown enum declaration")),
         }
     }
 
@@ -303,7 +302,7 @@ impl Enumeration {
     }
 
     fn methods(
-        methods: &[ExportedMethodDecl<Native, NativeSymbol>],
+        methods: &[MethodDecl<Native, NativeSymbol>],
         receiver: Option<Receiver>,
         bridge: &CBridgeContract,
         context: &RenderContext<Native>,
@@ -387,7 +386,6 @@ impl Payload {
                 .map(|field| DataField::from_declaration(field, context))
                 .collect::<Result<Vec<_>>>()
                 .map(Self::Struct),
-            _ => Err(SwiftHost::unsupported("unknown data enum payload")),
         }
     }
 
@@ -499,7 +497,6 @@ impl DataField {
         match key {
             FieldKey::Named(name) => Name::new(name).field(),
             FieldKey::Position(position) => Identifier::parse(format!("field{position}")),
-            _ => Err(SwiftHost::unsupported("unknown data enum field key")),
         }
     }
 }

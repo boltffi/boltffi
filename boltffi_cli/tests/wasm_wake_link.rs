@@ -29,6 +29,7 @@ fn a_crate_exporting_an_async_function_links_for_wasm() {
         // Keeps the fixture's artifacts out of the repository, and off the
         // package lock this test already holds.
         .env("CARGO_TARGET_DIR", env!("CARGO_TARGET_TMPDIR"))
+        .env("CARGO_BUILD_BUILD_DIR", env!("CARGO_TARGET_TMPDIR"))
         .output()
         .expect("the boltffi binary runs");
 

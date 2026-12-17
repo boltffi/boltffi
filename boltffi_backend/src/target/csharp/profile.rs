@@ -22,12 +22,13 @@ pub enum CSharpProfile {
     /// .NET 9 and newer.
     #[default]
     Modern,
-    /// .NET 8. Needs a polyfill for `OverloadResolutionPriorityAttribute`.
+    /// .NET 8. Needs a polyfill for `OverloadResolutionPriorityAttribute`, and like every
+    /// older profile passes only blittable, non-generic structs by value.
     Net8,
     /// .NET 5 through .NET 7. Also avoids the big-endian `Guid` overloads added in .NET 8.
     Net5,
-    /// .NET Core 3.x and .NET Standard 2.1. Also needs `IsExternalInit` and avoids
-    /// `Interlocked.Exchange(ref ulong)`.
+    /// .NET Core 3.x and .NET Standard 2.1. Also needs `IsExternalInit` and avoids the
+    /// `Unsafe` class, which .NET Standard 2.1 only offers as a package.
     NetStandard21,
     /// .NET Framework 4.6.1 and newer, and .NET Standard 2.0, with the
     /// `System.Memory`, `System.Threading.Tasks.Extensions` and
@@ -50,14 +51,17 @@ pub struct CSharpFeatures {
     pub unix_epoch: bool,
     /// `Guid` converts to and from big-endian bytes through `Span<byte>`.
     pub guid_big_endian: bool,
-    /// `Interlocked.Exchange` accepts `ref ulong`.
-    pub interlocked_ulong: bool,
+    /// P/Invoke marshals generic structs, and returns structs with `bool` fields by value.
+    /// The .NET Framework rejects both at run time.
+    pub flexible_struct_interop: bool,
     /// `System.Runtime.CompilerServices.IsExternalInit` ships with the runtime.
     pub is_external_init: bool,
     /// `System.Runtime.CompilerServices.OverloadResolutionPriorityAttribute` ships with the runtime.
     pub overload_resolution_priority: bool,
-    /// `Span<T>`, `MemoryMarshal`, `BinaryPrimitives` and `Unsafe` are available.
+    /// `Span<T>`, `MemoryMarshal` and `BinaryPrimitives` are available.
     pub system_memory: bool,
+    /// `System.Runtime.CompilerServices.Unsafe` is available.
+    pub unsafe_class: bool,
     /// The generic `Marshal.SizeOf<T>`, `PtrToStructure<T>` and `GetDelegateForFunctionPointer<T>` overloads are available.
     pub generic_marshal: bool,
     /// `TaskCreationOptions.RunContinuationsAsynchronously` and `TaskCompletionSource.TrySetCanceled(CancellationToken)` are available.
@@ -82,11 +86,34 @@ impl CSharpFeatures {
         }
     }
 
-    /// Spells the unmanaged byte size of a blittable element type.
+    /// Spells the in-memory byte size of an unmanaged element type.
     pub fn element_size(self, element: &str) -> String {
-        match self.system_memory {
+        match self.unsafe_class {
             true => format!("global::System.Runtime.CompilerServices.Unsafe.SizeOf<{element}>()"),
-            false => self.marshal_size_of(element),
+            false => format!("WireReader.SizeOf<{element}>()"),
+        }
+    }
+
+    /// Spells the struct that carries an optional value across the C ABI.
+    pub fn option_type(self, value: &str) -> String {
+        self.carrier_type("FfiOption", value)
+    }
+
+    /// Spells the struct that carries a fallible value across the C ABI.
+    pub fn fallible_type(self, success: &str) -> String {
+        self.carrier_type("FfiFallible", success)
+    }
+
+    /// The .NET Framework refuses to marshal generic structs, so each carried
+    /// type gets its own struct there. Generated type names never contain an
+    /// underscore followed by a type, which keeps these names free.
+    fn carrier_type(self, carrier: &str, value: &str) -> String {
+        match self.flexible_struct_interop {
+            true => format!("{carrier}<{value}>"),
+            false => format!(
+                "{carrier}_{}",
+                value.replace(|character: char| !character.is_alphanumeric(), "_")
+            ),
         }
     }
 
@@ -216,10 +243,11 @@ impl CSharpProfile {
                 bit_converter_single_bits: true,
                 unix_epoch: true,
                 guid_big_endian: true,
-                interlocked_ulong: true,
+                flexible_struct_interop: true,
                 is_external_init: true,
                 overload_resolution_priority: true,
                 system_memory: true,
+                unsafe_class: true,
                 generic_marshal: true,
                 run_continuations_asynchronously: true,
                 async_streams: true,
@@ -230,10 +258,11 @@ impl CSharpProfile {
                 bit_converter_single_bits: true,
                 unix_epoch: true,
                 guid_big_endian: true,
-                interlocked_ulong: true,
+                flexible_struct_interop: false,
                 is_external_init: true,
                 overload_resolution_priority: false,
                 system_memory: true,
+                unsafe_class: true,
                 generic_marshal: true,
                 run_continuations_asynchronously: true,
                 async_streams: true,
@@ -244,10 +273,11 @@ impl CSharpProfile {
                 bit_converter_single_bits: true,
                 unix_epoch: true,
                 guid_big_endian: false,
-                interlocked_ulong: true,
+                flexible_struct_interop: false,
                 is_external_init: true,
                 overload_resolution_priority: false,
                 system_memory: true,
+                unsafe_class: true,
                 generic_marshal: true,
                 run_continuations_asynchronously: true,
                 async_streams: true,
@@ -258,10 +288,11 @@ impl CSharpProfile {
                 bit_converter_single_bits: true,
                 unix_epoch: true,
                 guid_big_endian: false,
-                interlocked_ulong: false,
+                flexible_struct_interop: false,
                 is_external_init: false,
                 overload_resolution_priority: false,
                 system_memory: true,
+                unsafe_class: false,
                 generic_marshal: true,
                 run_continuations_asynchronously: true,
                 async_streams: true,
@@ -272,10 +303,11 @@ impl CSharpProfile {
                 bit_converter_single_bits: false,
                 unix_epoch: false,
                 guid_big_endian: false,
-                interlocked_ulong: false,
+                flexible_struct_interop: false,
                 is_external_init: false,
                 overload_resolution_priority: false,
                 system_memory: true,
+                unsafe_class: false,
                 generic_marshal: true,
                 run_continuations_asynchronously: true,
                 async_streams: true,
@@ -286,10 +318,11 @@ impl CSharpProfile {
                 bit_converter_single_bits: false,
                 unix_epoch: false,
                 guid_big_endian: false,
-                interlocked_ulong: false,
+                flexible_struct_interop: false,
                 is_external_init: false,
                 overload_resolution_priority: false,
                 system_memory: false,
+                unsafe_class: false,
                 generic_marshal: false,
                 run_continuations_asynchronously: false,
                 async_streams: false,
@@ -453,10 +486,13 @@ mod tests {
         );
         assert_eq!(legacy.empty_array("byte"), "BoltFFIEmptyArray<byte>.Value");
         assert!(modern.element_size("int").contains("Unsafe.SizeOf<int>()"));
-        assert!(
-            legacy
-                .element_size("int")
-                .ends_with("Marshal.SizeOf(typeof(int))")
+        assert_eq!(legacy.element_size("int"), "WireReader.SizeOf<int>()");
+        assert_eq!(modern.option_type("int"), "FfiOption<int>");
+        assert_eq!(legacy.option_type("int"), "FfiOption_int");
+        assert_eq!(modern.fallible_type("Point"), "FfiFallible<Point>");
+        assert_eq!(
+            legacy.fallible_type("FfiOption_int"),
+            "FfiFallible_FfiOption_int"
         );
         assert!(modern.marshal_size_of("Point").contains("SizeOf<Point>()"));
         assert!(
@@ -494,21 +530,32 @@ mod tests {
 
         assert!(modern.overload_resolution_priority && !modern.needs_polyfills());
         assert!(!net8.overload_resolution_priority && net8.needs_polyfills());
-        assert!(net8.guid_big_endian && net8.is_external_init && net8.interlocked_ulong);
-        assert!(!net5.guid_big_endian && net5.is_external_init && net5.interlocked_ulong);
+        assert!(
+            net8.guid_big_endian
+                && net8.is_external_init
+                && !net8.flexible_struct_interop
+                && net8.unsafe_class
+        );
+        assert!(
+            !net5.guid_big_endian
+                && net5.is_external_init
+                && !net5.flexible_struct_interop
+                && net5.unsafe_class
+        );
         assert!(
             netstandard21.marshal_utf8_strings
                 && netstandard21.bit_converter_single_bits
                 && netstandard21.unix_epoch
                 && !netstandard21.is_external_init
-                && !netstandard21.interlocked_ulong
+                && !netstandard21.flexible_struct_interop
+                && !netstandard21.unsafe_class
                 && !netstandard21.guid_big_endian
         );
         assert!(modern.marshal_utf8_strings && modern.bit_converter_single_bits);
         assert!(modern.is_external_init && !legacy.is_external_init);
         assert!(!legacy.overload_resolution_priority);
         assert!(!legacy.marshal_utf8_strings && !legacy.bit_converter_single_bits);
-        assert!(modern.unix_epoch && modern.guid_big_endian && modern.interlocked_ulong);
-        assert!(!legacy.unix_epoch && !legacy.guid_big_endian && !legacy.interlocked_ulong);
+        assert!(modern.unix_epoch && modern.guid_big_endian && modern.flexible_struct_interop);
+        assert!(!legacy.unix_epoch && !legacy.guid_big_endian && !legacy.flexible_struct_interop);
     }
 }

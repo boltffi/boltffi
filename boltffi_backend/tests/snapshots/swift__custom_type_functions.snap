@@ -1,0 +1,13 @@
+---
+source: boltffi_backend/tests/swift.rs
+expression: snapshot
+---
+@@ -16,4 +16,6 @@
+ 
+-public func add(left: Int32, right: Int32) -> Int32 {
+-    return boltffi_function_4demo3add(left, right)
++public func keepTimestamp(value: Timestamp) -> Timestamp {
++    return boltffi_function_4demo14keep_timestamp(value)
+ }
++
++public typealias Timestamp = Int64

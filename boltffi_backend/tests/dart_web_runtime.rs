@@ -31,6 +31,17 @@ fn run(command: &mut Command) {
 
 #[test]
 fn generated_web_bindings_execute() {
+    let ast = boltffi_test_source::scan_file(
+        syn::parse_str(include_str!("fixtures/dart_web/runtime.rs")).unwrap(),
+        PackageInfo::new("probe", None),
+    )
+    .unwrap();
+    let bindings = lower::<Wasm32>(&boltffi_testing::compiled(ast)).unwrap();
+    let output = DartWebHost::new("probe")
+        .unwrap()
+        .into_target()
+        .render(&bindings)
+        .unwrap();
     if !dart()
         .arg("--version")
         .output()
@@ -52,45 +63,33 @@ fn generated_web_bindings_execute() {
             .as_nanos()
     ));
     fs::create_dir_all(&directory).unwrap();
-    let ast = boltffi_test_source::scan_file(
-        syn::parse_str(include_str!("fixtures/dart_web/runtime.rs")).unwrap(),
-        PackageInfo::new("probe", None),
-    )
-    .unwrap();
-    let bindings = lower::<Wasm32>(&ast).unwrap();
-    let output = DartWebHost::new("probe")
-        .unwrap()
-        .into_target()
-        .render(&bindings)
-        .unwrap();
-    for file in output.files() {
-        fs::write(directory.join(file.path().as_path()), file.contents()).unwrap();
-    }
-    fs::write(
-        directory.join("main.dart"),
-        include_str!("fixtures/dart_web/main.dart"),
-    )
-    .unwrap();
-    fs::write(
-        directory.join("run.mjs"),
-        include_str!("fixtures/dart_web/run.mjs"),
-    )
-    .unwrap();
-    fs::write(
-        directory.join("support.mjs"),
-        include_str!("../templates/target/dart_web/support.js"),
-    )
-    .unwrap();
+    output
+        .files()
+        .iter()
+        .map(|file| (file.path().as_path().to_path_buf(), file.contents()))
+        .chain([
+            (
+                "main.dart".into(),
+                include_str!("fixtures/dart_web/main.dart"),
+            ),
+            ("run.mjs".into(), include_str!("fixtures/dart_web/run.mjs")),
+            (
+                "support.mjs".into(),
+                include_str!("../templates/target/dart_web/support.js"),
+            ),
+        ])
+        .for_each(|(path, contents)| fs::write(directory.join(path), contents).unwrap());
     let runtime = directory.join("runtime");
     fs::create_dir(&runtime).unwrap();
     fs::write(runtime.join("package.json"), "{\"type\":\"module\"}").unwrap();
     let vendor = Path::new(env!("CARGO_MANIFEST_DIR")).join("../boltffi_cli/vendor/runtime-js");
-    for entry in fs::read_dir(vendor).unwrap() {
-        let entry = entry.unwrap();
-        if entry.path().extension().is_some_and(|ext| ext == "js") {
+    fs::read_dir(vendor)
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "js"))
+        .for_each(|entry| {
             fs::copy(entry.path(), runtime.join(entry.file_name())).unwrap();
-        }
-    }
+        });
     run(dart()
         .current_dir(&directory)
         .args(["compile", "js", "main.dart", "-o", "main.js"]));

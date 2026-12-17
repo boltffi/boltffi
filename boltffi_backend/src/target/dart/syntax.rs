@@ -263,6 +263,11 @@ impl Parameter {
         }
     }
 
+    pub fn with_type(mut self, ty: TypeFragment) -> Self {
+        self.ty = ty;
+        self
+    }
+
     pub fn with_default(mut self, default: Literal) -> Self {
         self.default = Some(default);
         self

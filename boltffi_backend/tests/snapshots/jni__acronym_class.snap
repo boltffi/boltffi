@@ -1,0 +1,42 @@
+---
+source: boltffi_backend/tests/jni.rs
+expression: snapshot
+---
+@@ -2,3 +2,5 @@
+ <c abi support declarations>
+-int32_t boltffi_function_4demo3add(int32_t left, int32_t right);
++void boltffi_release_class_4demo12GPSSimulator(uint64_t handle);
++uint64_t boltffi_init_class_4demo12GPSSimulator3new(bool enabled);
++bool boltffi_method_class_4demo12GPSSimulator7enabled(uint64_t receiver);
+ 
+@@ -6,3 +8,21 @@
+ <jni source includes>
+-JNIEXPORT jint JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14demo3add(JNIEnv *env, jclass cls, jint left, jint right) {
++JNIEXPORT void JNICALL Java_com_boltffi_demo_Native_boltffi_1release_1class_14demo12GPSSimulator(JNIEnv *env, jclass cls, jlong handle) {
++    (void)cls;
++
++    (void)env;
++    boltffi_release_class_4demo12GPSSimulator(handle);
++
++    return;
++}
++
++JNIEXPORT jlong JNICALL Java_com_boltffi_demo_Native_boltffi_1init_1class_14demo12GPSSimulator3new(JNIEnv *env, jclass cls, jboolean enabled) {
++    (void)cls;
++
++    (void)env;
++    uint64_t __boltffi_result = boltffi_init_class_4demo12GPSSimulator3new(enabled);
++
++    return (jlong)__boltffi_result;
++}
++
++JNIEXPORT jboolean JNICALL Java_com_boltffi_demo_Native_boltffi_1method_1class_14demo12GPSSimulator7enabled(JNIEnv *env, jclass cls, jlong receiver) {
+     (void)cls;
+@@ -10,5 +30,5 @@
+     (void)env;
+-    int32_t __boltffi_result = boltffi_function_4demo3add(left, right);
++    bool __boltffi_result = boltffi_method_class_4demo12GPSSimulator7enabled(receiver);
+ 
+-    return (jint)__boltffi_result;
++    return (jboolean)__boltffi_result;
+ }

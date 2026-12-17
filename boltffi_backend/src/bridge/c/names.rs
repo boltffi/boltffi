@@ -7,7 +7,7 @@ use boltffi_binding::{
 
 use crate::core::{Error, Result};
 
-use super::{C_BRIDGE_CONTRACT, C_BRIDGE_LAYER, Identifier, Type, name};
+use super::{C_BRIDGE_CONTRACT, Identifier, Type, name};
 
 #[derive(Clone, Debug, Default)]
 pub struct Names {
@@ -90,10 +90,6 @@ impl Names {
                 name: self.enumeration(*enumeration)?,
                 repr: Box::new(self.c_style_enum_repr(*enumeration)?),
             }),
-            _ => Err(Error::UnexpectedBindingShape {
-                layer: C_BRIDGE_LAYER,
-                shape: "direct value type",
-            }),
         }
     }
 
@@ -105,7 +101,6 @@ impl Names {
                 self.direct_records.insert(id, name);
             }
             DeclarationRef::Record(RecordDecl::Encoded(_)) => {}
-            DeclarationRef::Record(_) => {}
             DeclarationRef::Enum(EnumDecl::CStyle(enumeration)) => {
                 let id = enumeration.id();
                 let name = Identifier::parse(name::Spelling::new(enumeration.name()).typedef())?;
@@ -117,12 +112,6 @@ impl Names {
                 let id = enumeration.id();
                 let name = Identifier::parse(name::Spelling::new(enumeration.name()).typedef())?;
                 self.enums.insert(id, name);
-            }
-            DeclarationRef::Enum(enumeration) => {
-                self.enums.insert(
-                    enumeration.id(),
-                    Identifier::parse(name::Spelling::new(enumeration.name()).typedef())?,
-                );
             }
             DeclarationRef::Class(class) => {
                 self.classes.insert(

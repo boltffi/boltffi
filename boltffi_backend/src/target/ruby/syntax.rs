@@ -34,10 +34,6 @@ pub struct ConstantPath(Vec<Constant>);
 pub struct Literal(String);
 
 impl LanguageSyntax for Syntax {
-    // Prism decides which names are keywords, through `StringQuery::is_keyword`.
-    // The keyword set follows the `ruby-prism` version that this crate pins.
-    // The table holds the names that Ruby reserves beyond Prism's keywords.
-    // `__END__` is not a keyword, but Ruby treats the marker as end of source.
     const KEYWORDS: &'static [&'static str] = &["__END__"];
 
     type Identifier = Identifier;

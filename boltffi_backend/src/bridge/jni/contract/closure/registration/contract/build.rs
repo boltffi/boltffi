@@ -1,30 +1,20 @@
-//! Registered closure contracts built from C bridge closure signatures.
-//!
-//! Inline closures appear in several places: exported function parameters,
-//! returned closures, callback method parameters, callback method returns, and
-//! nested closure arguments. The C bridge describes each occurrence as a
-//! signature with call, context, and release behavior.
-//!
-//! This module turns those repeated C shapes into deduplicated JNI closure
-//! registrations. Each registration owns the generated JVM class path, call and
-//! release symbols, argument contract, return contract, and optional callback
-//! handle wrapper for that signature.
+use std::collections::{BTreeMap, BTreeSet};
 
-use std::collections::BTreeSet;
-
-use boltffi_binding::{CallbackId, ClosureSignature};
+use boltffi_binding::CallbackId;
 
 use crate::{
     bridge::{
         c,
-        jni::{CallbackClosureHandle, ClosureArgument, JvmClassPath, JvmMethodReturn},
+        jni::{CallbackClosureHandle, JvmClassPath, JvmMethodReturn},
     },
     core::{Error, Result},
 };
 
 use super::super::super::names::ClosureNames;
 use super::ClosureRegistration;
-use super::index::ClosureRegistrationIndex;
+
+use crate::bridge::jni::JNI_BRIDGE;
+use crate::bridge::jni::contract::{UpcallArgument, UpcallKind};
 
 impl ClosureRegistration {
     /// Builds unique closure registrations from C functions and callback slots.
@@ -34,82 +24,77 @@ impl ClosureRegistration {
         callbacks: &[c::Callback],
         returned_callbacks: &BTreeSet<CallbackId>,
     ) -> Result<Vec<Self>> {
-        ClosureRegistrationIndex::from_c_bridge(class, functions, callbacks, returned_callbacks)
-            .map(ClosureRegistrationIndex::into_registrations)
+        let from_functions = functions
+            .iter()
+            .flat_map(|function| function.params())
+            .filter_map(closure_call)
+            .map(|call| (call, false));
+        let from_callbacks = callbacks.iter().flat_map(|callback| {
+            let returned = returned_callbacks.contains(&callback.id());
+            callback.methods().iter().flat_map(move |slot| {
+                slot.params()
+                    .iter()
+                    .filter_map(closure_call)
+                    .map(|call| (call, true))
+                    .chain(slot.returned_closure().map(|call| (call, returned)))
+            })
+        });
+        let mut reachable = Vec::new();
+        from_functions
+            .chain(from_callbacks)
+            .for_each(|(call, handle)| expand(call, handle, &mut reachable));
+        reachable
+            .into_iter()
+            .fold(
+                BTreeMap::<_, (&c::ClosureCall, bool)>::new(),
+                |mut merged, (call, handle)| {
+                    merged
+                        .entry(call.signature().clone())
+                        .or_insert((call, false))
+                        .1 |= handle;
+                    merged
+                },
+            )
+            .into_values()
+            .map(|(call, handle)| Self::new(class, call, handle, callbacks))
+            .collect()
     }
-}
 
-pub struct ClosureRegistrationConstructor;
-
-impl ClosureRegistrationConstructor {
-    pub fn from_closure_parameter(
+    fn new(
         class: &JvmClassPath,
-        call_type: &c::Type,
-        closure: &c::ClosureParameter,
-        callback_argument: bool,
-        callbacks: &[c::Callback],
-    ) -> Result<ClosureRegistration> {
-        Self::from_c_group(
-            class,
-            call_type,
-            closure.signature(),
-            closure.return_channel(),
-            callback_argument,
-            callbacks,
-            closure
-                .parameter_groups()
-                .iter()
-                .map(|group| ClosureArgument::from_closure_group(class, closure, group))
-                .collect::<Result<Vec<_>>>()?,
-        )
-    }
-
-    pub fn from_closure_return(
-        class: &JvmClassPath,
-        returned: &c::ClosureReturnParameter,
+        closure: &c::ClosureCall,
         callback_handle: bool,
         callbacks: &[c::Callback],
-    ) -> Result<ClosureRegistration> {
-        Self::from_c_group(
-            class,
-            returned.call_type(),
-            returned.signature(),
-            returned.return_channel(),
-            callback_handle,
-            callbacks,
-            returned
-                .parameter_groups()
-                .iter()
-                .map(|group| ClosureArgument::from_return_group(class, returned, group))
-                .collect::<Result<Vec<_>>>()?,
-        )
-    }
-
-    pub fn retain_callback_handle(
-        registration: &mut ClosureRegistration,
-        class: &JvmClassPath,
-        call_type: &c::Type,
-    ) -> Result<()> {
-        if registration.callback_handle.is_none() {
-            registration.callback_handle = Some(CallbackClosureHandle::new(
-                class,
-                &registration.signature,
-                call_type,
-            )?);
-        }
-        Ok(())
+    ) -> Result<Self> {
+        let arguments = closure
+            .parameters()
+            .iter()
+            .map(|parameter| {
+                UpcallArgument::new(parameter, callbacks).and_then(|argument| {
+                    match argument.kind() {
+                        UpcallKind::Callback { .. } | UpcallKind::Completion(_) => {
+                            Err(Error::UnsupportedBridge {
+                                bridge: JNI_BRIDGE,
+                                shape: "callback handle or async completion in a closure call",
+                            })
+                        }
+                        _ => Ok(argument),
+                    }
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Self::from_c_group(class, closure, callback_handle, callbacks, arguments)
     }
 
     fn from_c_group(
         class: &JvmClassPath,
-        call_type: &c::Type,
-        signature: &ClosureSignature,
-        return_channel: c::ReturnChannel,
+        closure: &c::ClosureCall,
         callback_argument: bool,
         callbacks: &[c::Callback],
-        arguments: Vec<ClosureArgument>,
-    ) -> Result<ClosureRegistration> {
-        let c::Type::FunctionPointer { returns, params } = call_type else {
+        arguments: Vec<UpcallArgument>,
+    ) -> Result<Self> {
+        let signature = closure.signature();
+        let c::Type::FunctionPointer { returns, params } = closure.call_type() else {
             return Err(Error::BrokenBridgeContract {
                 bridge: "jni",
                 invariant: "closure call parameter is not a function pointer",
@@ -124,8 +109,20 @@ impl ClosureRegistrationConstructor {
                 invariant: "closure call parameter does not start with void context",
             });
         }
+        let (value, fallible) = match returns.as_ref() {
+            c::Type::Fallible(success) => {
+                (success.as_ref(), Some(c::TypeFragment::anonymous(returns)?))
+            }
+            value => (value, None),
+        };
+        if matches!(value, c::Type::Closure { .. }) {
+            return Err(Error::UnsupportedBridge {
+                bridge: "jni",
+                shape: "closure returned from a closure",
+            });
+        }
         let names = ClosureNames::new(signature);
-        Ok(ClosureRegistration {
+        Ok(Self {
             signature: signature.clone(),
             class: class.closure_class(signature)?,
             global_class: names.global_class()?,
@@ -136,11 +133,30 @@ impl ClosureRegistrationConstructor {
             call: names.call()?,
             release: names.release()?,
             callback_handle: callback_argument
-                .then(|| CallbackClosureHandle::new(class, signature, call_type))
+                .then(|| CallbackClosureHandle::new(class, closure))
                 .transpose()?,
-            returns: JvmMethodReturn::from_c_type(returns, callbacks)?,
+            returns: JvmMethodReturn::from_c_type(value, callbacks, None)?,
             arguments,
-            return_channel,
+            fallible,
         })
     }
+}
+
+fn closure_call(parameter: &c::Parameter) -> Option<&c::ClosureCall> {
+    match parameter.kind() {
+        c::ParameterKind::Closure { call, .. } => Some(call),
+        _ => None,
+    }
+}
+
+fn expand<'bridge>(
+    call: &'bridge c::ClosureCall,
+    handle: bool,
+    reachable: &mut Vec<(&'bridge c::ClosureCall, bool)>,
+) {
+    reachable.push((call, handle));
+    call.parameters()
+        .iter()
+        .filter_map(closure_call)
+        .for_each(|nested| expand(nested, true, reachable));
 }

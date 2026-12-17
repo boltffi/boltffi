@@ -1,6 +1,6 @@
 use boltffi_binding::{
-    BuiltinType, CallbackId, ClassId, CodecRead, CustomTypeId, ElementCount, EnumDecl, EnumId,
-    MapKind, Native, Op, Primitive, ReadPlan, RecordId, TypeRef,
+    BuiltinType, CallbackId, ClassId, CodecRead, CustomTypeId, EnumDecl, EnumId, MapKind, Native,
+    Primitive, ReadPlan, RecordId, TypeRef,
 };
 
 use crate::{
@@ -238,7 +238,7 @@ impl CodecRead for Reader<'_, '_> {
         })
     }
 
-    fn sequence(&mut self, _: &Op<ElementCount>, element: Self::Expr) -> Self::Expr {
+    fn sequence(&mut self, element: Self::Expr) -> Self::Expr {
         let element = element?;
         let c_type = surface::value_type(&element.ty, self.context, surface::ValueUse::Field)?;
         let ty = TypeRef::Sequence(Box::new(element.ty.clone()));

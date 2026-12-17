@@ -1,0 +1,28 @@
+---
+source: boltffi_backend/tests/kotlin.rs
+expression: snapshot
+---
+@@ -6,7 +6,20 @@
+ private object Native {
+-    @JvmStatic external fun boltffi_function_4demo3add(left: Int, right: Int): Int
++    @JvmStatic external fun boltffi_function_4demo11echo_values(values: IntArray): ByteArray?
++    @JvmStatic external fun boltffi_function_4demo10echo_words(values: IntArray): ByteArray?
++    @JvmStatic external fun boltffi_function_4demo11make_ratios(): ByteArray?
+ }
+ 
+-fun add(left: Int, right: Int): Int {
+-    return Native.boltffi_function_4demo3add(left, right)
++fun echoValues(values: IntArray): IntArray {
++    val __boltffi_result = Native.boltffi_function_4demo11echo_values(values) ?: throw IllegalStateException("null buffer returned")
++    return DirectVectorCodec.readIntArray(__boltffi_result)
++}
++
++fun echoWords(values: UIntArray): UIntArray {
++    val __boltffi_result = Native.boltffi_function_4demo10echo_words(values.asIntArray()) ?: throw IllegalStateException("null buffer returned")
++    return DirectVectorCodec.readUIntArray(__boltffi_result)
++}
++
++fun makeRatios(): DoubleArray {
++    val __boltffi_result = Native.boltffi_function_4demo11make_ratios() ?: throw IllegalStateException("null buffer returned")
++    return DirectVectorCodec.readDoubleArray(__boltffi_result)
+ }

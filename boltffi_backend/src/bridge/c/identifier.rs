@@ -37,6 +37,11 @@ impl Identifier {
         &self.0
     }
 
+    /// This identifier with `suffix` appended.
+    pub fn suffixed(&self, suffix: &str) -> Self {
+        Self(format!("{}{suffix}", self.0))
+    }
+
     fn valid(identifier: &str) -> bool {
         let mut characters = identifier.chars();
         characters

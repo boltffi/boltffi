@@ -1,0 +1,83 @@
+---
+source: boltffi_backend/tests/kotlin.rs
+expression: snapshot
+---
+@@ -6,14 +6,25 @@
+ private object Native {
+-    @JvmStatic external fun boltffi_function_4demo7install(listener: Long): Unit
++    @JvmStatic external fun boltffi_function_4demo10map_status(mapper: Long, status: Byte): Byte
+ }
+ 
+-fun interface Listener {
+-    fun onValue(value: UInt): UInt
++
++enum class Status(val value: Byte) {
++    READY(1.toByte()),
++    BUSY(2.toByte());
++
++    companion object {
++        fun fromValue(value: Byte): Status =
++            entries.first { it.value == value }
++    }
+ }
+ 
+-private object ListenerMap {
+-    private val map = java.util.concurrent.ConcurrentHashMap<Long, Listener>()
++fun interface StatusMapper {
++    fun mapStatus(status: Status): Status
++}
++
++private object StatusMapperMap {
++    private val map = java.util.concurrent.ConcurrentHashMap<Long, StatusMapper>()
+     private val counter = java.util.concurrent.atomic.AtomicLong(1L)
+ 
+-    fun insert(value: Listener): Long {
++    fun insert(value: StatusMapper): Long {
+         val handle = counter.getAndAdd(2L)
+@@ -23,5 +34,5 @@
+ 
+-    fun get(handle: Long): Listener? = map[handle]
++    fun get(handle: Long): StatusMapper? = map[handle]
+ 
+-    fun remove(handle: Long): Listener? = map.remove(handle)
++    fun remove(handle: Long): StatusMapper? = map.remove(handle)
+ 
+@@ -33,6 +44,6 @@
+ 
+-object ListenerCallbacks {
++object StatusMapperCallbacks {
+     @JvmStatic
+     fun free(handle: Long) {
+-        ListenerMap.remove(handle)
++        StatusMapperMap.remove(handle)
+     }
+@@ -41,3 +52,3 @@
+     fun clone(handle: Long): Long {
+-        return ListenerMap.clone(handle)
++        return StatusMapperMap.clone(handle)
+     }
+@@ -45,5 +56,5 @@
+     @JvmStatic
+-    fun on_value(handle: Long, value: Int): Int {
+-        val impl = ListenerMap.get(handle) ?: error("ListenerMap: invalid handle $handle")
+-        return impl.onValue(value.toUInt()).toInt()
++    fun map_status(handle: Long, status: Byte): Byte {
++        val impl = StatusMapperMap.get(handle) ?: error("StatusMapperMap: invalid handle $handle")
++        return impl.mapStatus(Status.fromValue(status)).value.toByte()
+     }
+@@ -51,5 +62,5 @@
+ 
+-object ListenerBridge {
+-    fun create(value: Listener): Long {
+-        return ListenerMap.insert(value)
++object StatusMapperBridge {
++    fun create(value: StatusMapper): Long {
++        return StatusMapperMap.insert(value)
+     }
+@@ -57,4 +68,4 @@
+ 
+-fun install(listener: Listener) {
+-    Native.boltffi_function_4demo7install(ListenerBridge.create(listener))
++fun mapStatus(mapper: StatusMapper, status: Status): Status {
++    return Status.fromValue(Native.boltffi_function_4demo10map_status(StatusMapperBridge.create(mapper), status.value.toByte()))
+ }

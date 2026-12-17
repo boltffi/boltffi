@@ -1,44 +1,69 @@
-//! Arguments for generated async callback completion methods.
-//!
-//! Async callback methods return later, after the original C vtable call has
-//! already ended. The generated JVM side completes them by calling a native
-//! method with the original completion callback, failure status data, and an
-//! optional success payload.
-//!
-//! This module models the argument list for that completion method. It keeps the
-//! success payload and failure arguments together so completion rendering cannot
-//! forget either side of the protocol.
-
-use crate::bridge::{
-    c::{ArgumentList, Identifier},
-    jni::CallbackCompletionPayload,
+use crate::{
+    bridge::{
+        c::{self, ArgumentList, Expression, Identifier, Literal, TypeFragment},
+        jni::CallbackCompletionPayload,
+    },
+    core::{Error, Result},
 };
+
+use crate::bridge::jni::JNI_BRIDGE;
+use crate::bridge::jni::contract::CParameter;
 
 /// Completion callback invoked when async JVM callback dispatch fails.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
-pub struct CallbackCompletionArgument<'argument> {
-    callback: &'argument Identifier,
+pub struct CallbackCompletionArgument {
+    callback: Identifier,
     failure_arguments: ArgumentList,
     payload: Option<CallbackCompletionPayload>,
+    fallible: Option<TypeFragment>,
 }
 
-impl<'argument> CallbackCompletionArgument<'argument> {
-    pub(in crate::bridge::jni::contract::callback) fn new(
-        callback: &'argument Identifier,
-        failure_arguments: ArgumentList,
-        payload: Option<CallbackCompletionPayload>,
-    ) -> Self {
-        Self {
-            callback,
+impl CallbackCompletionArgument {
+    /// Reads the completion function and its context from the slot's `parameter`. `payload`
+    /// is the C type the function receives on success; a `Result` payload is split into its
+    /// `FfiFallible_T` wrapper and the success value.
+    pub fn new(
+        parameter: &c::Parameter,
+        payload: Option<&c::Type>,
+        callbacks: &[c::Callback],
+    ) -> Result<Self> {
+        let (fallible, payload) = CallbackCompletionPayload::from_completion(payload, callbacks)?;
+        let [callback, context] = <[CParameter; 2]>::try_from(CParameter::slots_of(parameter)?)
+            .map_err(|_| Error::BrokenBridgeContract {
+                bridge: JNI_BRIDGE,
+                invariant: "callback completion parameter is not a function and a context",
+            })?;
+        let status = |status| Expression::cast(TypeFragment::new("FfiStatus"), status);
+        let context = Expression::identifier(context.name().clone());
+        let failure_arguments = match &fallible {
+            Some(fallible) => ArgumentList::from_iter([
+                context,
+                status(Expression::literal(Literal::status_success())),
+                Expression::new(format!(
+                    "({fallible}){{ .outcome = 1, .error = boltffi_callback_error(NULL, 0) }}"
+                )),
+            ]),
+            None => ArgumentList::from_iter(
+                [
+                    context,
+                    status(Expression::literal(Literal::status_failure())),
+                ]
+                .into_iter()
+                .chain(payload.iter().map(CallbackCompletionPayload::failure_value)),
+            ),
+        };
+        Ok(Self {
+            callback: callback.name().clone(),
             failure_arguments,
             payload,
-        }
+            fallible,
+        })
     }
 
     /// Returns the C completion callback parameter.
     pub fn callback(&self) -> &Identifier {
-        self.callback
+        &self.callback
     }
 
     /// Returns arguments that complete the async callback with failure.
@@ -49,5 +74,10 @@ impl<'argument> CallbackCompletionArgument<'argument> {
     /// Returns the payload carried by successful callback completion.
     pub fn payload(&self) -> Option<&CallbackCompletionPayload> {
         self.payload.as_ref()
+    }
+
+    /// Returns the C `FfiFallible_T` payload when the method returns a `Result`.
+    pub fn fallible(&self) -> Option<&TypeFragment> {
+        self.fallible.as_ref()
     }
 }

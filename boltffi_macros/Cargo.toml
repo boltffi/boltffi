@@ -12,6 +12,12 @@ categories = ["development-tools::ffi", "development-tools::procedural-macro-hel
 [lib]
 proc-macro = true
 
+[features]
+duration = []
+system-time = []
+url = []
+uuid = []
+
 [dependencies]
 syn = { workspace = true, features = ["printing", "visit-mut"] }
 quote.workspace = true
@@ -25,6 +31,7 @@ serde_json = { workspace = true, features = ["raw_value"] }
 
 [dev-dependencies]
 boltffi_test_source.workspace = true
+boltffi_testing.workspace = true
 
 [lints]
 workspace = true

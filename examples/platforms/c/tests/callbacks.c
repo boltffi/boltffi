@@ -72,23 +72,22 @@ static void message_receiver_optional(uint64_t identity, uint64_t handle) {
     receiver->first._boltffi_handle = handle;
 }
 
-static FfiBuf_u8 message_receiver_pair(
-    uint64_t identity, int32_t *success, uint64_t first,
-    const uint8_t *label, uintptr_t label_length, uint64_t second
+static FfiFallible_int32_t message_receiver_pair(
+    uint64_t identity, uint64_t first, FfiSpan label, uint64_t second
 ) {
     MessageReceiverState *receiver = (MessageReceiverState *)(uintptr_t)identity;
     const uint8_t expected_label[] = {4, 0, 0, 0, 'p', 'a', 'i', 'r'};
     receiver->first._boltffi_handle = first;
     receiver->second._boltffi_handle = second;
-    receiver->valid_label = label_length == sizeof(expected_label)
-        && memcmp(label, expected_label, sizeof(expected_label)) == 0;
+    receiver->valid_label = label.len == sizeof(expected_label)
+        && memcmp(label.ptr, expected_label, sizeof(expected_label)) == 0;
     if (receiver->fail) {
         const uint8_t error[] = {1, 0, 0, 0};
-        return boltffi_buf_from_bytes(error, sizeof(error));
+        return (FfiFallible_int32_t){ .outcome = 1, .error = boltffi_buf_from_bytes(error, sizeof(error)) };
     }
-    *success = (int32_t)demo_owned_message_length(&receiver->first);
-    if (second != 0) *success += (int32_t)demo_owned_message_length(&receiver->second);
-    return (FfiBuf_u8){0};
+    int32_t length = (int32_t)demo_owned_message_length(&receiver->first);
+    if (second != 0) length += (int32_t)demo_owned_message_length(&receiver->second);
+    return (FfiFallible_int32_t){ .outcome = 0, .success = length };
 }
 
 bool test_callback_class_handles(void) {

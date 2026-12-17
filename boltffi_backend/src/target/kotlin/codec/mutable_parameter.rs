@@ -1,6 +1,6 @@
 use boltffi_binding::{
-    BuiltinType, CallbackId, ClassId, CodecRead, CustomTypeId, ElementCount, EnumId, MapKind, Op,
-    Primitive, ReadPlan, RecordId,
+    BuiltinType, CallbackId, ClassId, CodecRead, CustomTypeId, EnumId, MapKind, Primitive,
+    ReadPlan, RecordId,
 };
 
 use crate::{core::Result, target::kotlin::KotlinHost};
@@ -87,7 +87,7 @@ impl CodecRead for MutableParameter {
         Self::unsupported()
     }
 
-    fn sequence(&mut self, _len: &Op<ElementCount>, element: Self::Expr) -> Self::Expr {
+    fn sequence(&mut self, element: Self::Expr) -> Self::Expr {
         match element? {
             MutableParameterValue::PrimitiveElement => Ok(MutableParameterValue::Copyable),
             MutableParameterValue::Copyable => Self::unsupported(),

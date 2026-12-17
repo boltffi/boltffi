@@ -9,7 +9,6 @@ pub enum EnumShape {
     Supported,
     Associated(FunctionShape),
     MutableCStyleReceiver,
-    Unknown,
 }
 
 impl EnumShape {
@@ -25,7 +24,6 @@ impl EnumShape {
             }
             EnumDecl::CStyle(_) => Self::classify_calls(declaration, ReceiverSupport::Direct),
             EnumDecl::Data(_) => Self::classify_calls(declaration, ReceiverSupport::Encoded),
-            _ => Self::Unknown,
         }
     }
 
@@ -43,7 +41,6 @@ impl EnumShape {
             Self::Supported => None,
             Self::Associated(shape) => shape.unsupported_reason(),
             Self::MutableCStyleReceiver => Some("mutable c-style enum receiver"),
-            Self::Unknown => Some("unknown enum declaration"),
         }
     }
 

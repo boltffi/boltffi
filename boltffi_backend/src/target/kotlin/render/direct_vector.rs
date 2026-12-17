@@ -5,7 +5,6 @@ use boltffi_binding::{
 use crate::{
     core::{RenderContext, Result},
     target::kotlin::{
-        KotlinHost,
         name_style::Name,
         primitive::KotlinPrimitive,
         render::record::Record,
@@ -47,7 +46,6 @@ impl DirectVector {
         match element {
             DirectVectorElementType::Primitive(primitive) => Self::from_primitive(*primitive),
             DirectVectorElementType::Record(record) => Self::from_record(*record, context),
-            _ => Err(KotlinHost::unsupported("unknown direct-vector type")),
         }
     }
 
@@ -216,7 +214,6 @@ impl DirectVector {
             Primitive::U16 => Ok("readUShortArray"),
             Primitive::U32 => Ok("readUIntArray"),
             Primitive::U64 | Primitive::USize => Ok("readULongArray"),
-            _ => Err(KotlinHost::unsupported("unknown direct-vector primitive")),
         }
     }
 
@@ -233,7 +230,6 @@ impl DirectVector {
             Primitive::F32 => Ok("writeFloatArray"),
             Primitive::F64 => Ok("writeDoubleArray"),
             Primitive::U8 => Ok("writeByteArray"),
-            _ => Err(KotlinHost::unsupported("unknown direct-vector primitive")),
         }
     }
 

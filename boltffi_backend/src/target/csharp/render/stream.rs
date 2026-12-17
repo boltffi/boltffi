@@ -4,8 +4,8 @@ use boltffi_binding::{
 };
 
 use crate::{
-    bridge::c::CBridgeContract,
-    core::{AuxChunk, Emitted, Error, HelperId, RenderContext, Result},
+    bridge::c::{CBridgeContract, Stream as CStream},
+    core::{AuxChunk, Emitted, Error, HelperId, Result},
 };
 
 use super::super::{
@@ -15,7 +15,7 @@ use super::super::{
     type_name,
 };
 use super::Context;
-use super::{Documentation, FreeBufferTemplate, direct_type};
+use super::{Documentation, FreeBufferTemplate, Runtime, direct_type};
 use askama::Template;
 
 pub(in crate::target::csharp) struct Stream {
@@ -34,18 +34,17 @@ pub(in crate::target::csharp) struct Stream {
     unsubscribe: String,
     free: String,
     free_buffer: Literal,
-    interlocked_ulong: bool,
 }
 
 struct StreamItem {
     ty: TypeFragment,
     read_batch: String,
     encoded: bool,
-    bool_item: bool,
 }
 
 struct StreamItemRenderer<'a> {
-    context: &'a RenderContext<'a, Native>,
+    protocol: &'a CStream,
+    context: &'a Context<'a, 'a>,
 }
 
 impl Stream {
@@ -72,13 +71,12 @@ impl Stream {
         };
         let mut item = declaration
             .item()
-            .render_with(&mut StreamItemRenderer { context })?;
+            .render_with(&mut StreamItemRenderer { protocol, context })?;
         item.read_batch = item.read_batch.replace(
             "NativeStreamPopBatch",
             &format!("Native{qualified}PopBatch"),
         );
         Ok(Self {
-            interlocked_ulong: context.features().interlocked_ulong,
             documentation: Documentation::summary(declaration.meta().doc(), "        "),
             runtime: Identifier::parse(format!("{qualified}StreamRuntime"))?,
             subscription: Identifier::parse(format!("{qualified}Subscription"))?,
@@ -103,7 +101,6 @@ impl Stream {
             StreamMode::Batch => names.push(self.subscription.clone()),
             StreamMode::Callback => names.push(self.cancellable.clone()),
             StreamMode::Async => {}
-            _ => return super::super::unsupported("unknown stream mode"),
         }
         Ok(names)
     }
@@ -118,18 +115,17 @@ impl Stream {
                     self.qualified
                 ))),
                 text: self.native_source().into(),
-            });
+            })
+            .with_aux(Runtime::Wire.forward_decl());
         if self.item.encoded {
-            emitted = emitted
-                .with_aux(super::Runtime::Wire.forward_decl())
-                .with_aux(AuxChunk::Helper {
-                    id: HelperId::new(CanonicalName::single("csharp_free_buffer")),
-                    text: FreeBufferTemplate {
-                        entry_point: &self.free_buffer,
-                    }
-                    .render()?
-                    .into(),
-                });
+            emitted = emitted.with_aux(AuxChunk::Helper {
+                id: HelperId::new(CanonicalName::single("csharp_free_buffer")),
+                text: FreeBufferTemplate {
+                    entry_point: &self.free_buffer,
+                }
+                .render()?
+                .into(),
+            });
         }
         Ok(emitted)
     }
@@ -174,7 +170,6 @@ impl Stream {
                 self.runtime,
                 self.receiver_argument(),
             ),
-            _ => return super::super::unsupported("unknown stream mode"),
         };
         Ok(format!("{}{source}", self.documentation))
     }
@@ -219,36 +214,16 @@ impl Stream {
             self.free_method(),
             indent(&self.item.read_batch, 12),
         );
-        let (handle_type, store_handle, load_handle, take_handle) = match self.interlocked_ulong {
-            true => (
-                "ulong",
-                "handle",
-                "handle",
-                "global::System.Threading.Interlocked.Exchange(ref handle, 0)",
-            ),
-            false => (
-                "long",
-                "unchecked((long)handle)",
-                "unchecked((ulong)handle)",
-                "unchecked((ulong)global::System.Threading.Interlocked.Exchange(ref handle, 0))",
-            ),
-        };
         let delivery = match self.mode {
             StreamMode::Async => String::new(),
             StreamMode::Batch => format!(
-                "\n\n        internal static {} Create({receiver_only}) => new {}({});\n    }}\n\n    public sealed class {} : global::System.IDisposable\n    {{\n        private {handle_type} handle;\n        internal {}(ulong handle) => this.handle = {store_handle};\n\n        public {item}[] PopBatch(nuint maxCount = 16) => handle == 0 ? global::System.Array.Empty<{item}>() : {}.ReadBatch({load_handle}, maxCount);\n        public int Wait(uint timeoutMilliseconds) => handle == 0 ? -1 : NativeMethods.{}({load_handle}, timeoutMilliseconds);\n        public void Unsubscribe() {{ if (handle != 0) NativeMethods.{}({load_handle}); }}\n        public void Dispose()\n        {{\n            ulong released = {take_handle};\n            if (released == 0) return;\n            NativeMethods.{}(released);\n            NativeMethods.{}(released);\n            global::System.GC.SuppressFinalize(this);\n        }}\n        ~{}() {{ if (handle != 0) NativeMethods.{}({load_handle}); }}\n",
-                self.subscription,
-                self.subscription,
-                self.subscribe_call(),
-                self.subscription,
-                self.subscription,
-                self.runtime,
-                self.wait_method(),
-                self.unsubscribe_method(),
-                self.unsubscribe_method(),
-                self.free_method(),
-                self.subscription,
-                self.free_method(),
+                "\n\n        internal static {subscription} Create({receiver_only}) => new {subscription}({subscribe_call});\n    }}\n\n    public sealed class {subscription} : global::System.IDisposable\n    {{\n        private readonly ulong handle;\n        private int leases = 1;\n        private int disposed;\n        internal {subscription}(ulong handle) => this.handle = handle;\n\n        public {item}[] PopBatch(nuint maxCount = 16)\n        {{\n            if (!Acquire()) return global::System.Array.Empty<{item}>();\n            try {{ return {runtime}.ReadBatch(handle, maxCount); }} finally {{ Release(); }}\n        }}\n\n        public int Wait(uint timeoutMilliseconds)\n        {{\n            if (!Acquire()) return -1;\n            try {{ return NativeMethods.{wait}(handle, timeoutMilliseconds); }} finally {{ Release(); }}\n        }}\n\n        public void Unsubscribe()\n        {{\n            if (!Acquire()) return;\n            try {{ NativeMethods.{unsubscribe}(handle); }} finally {{ Release(); }}\n        }}\n\n        public void Dispose()\n        {{\n            if (handle == 0 || global::System.Threading.Interlocked.Exchange(ref disposed, 1) != 0) return;\n            global::System.GC.SuppressFinalize(this);\n            try {{ NativeMethods.{unsubscribe}(handle); }} finally {{ Release(); }}\n        }}\n\n        ~{subscription}() {{ if (handle != 0 && global::System.Threading.Volatile.Read(ref disposed) == 0) NativeMethods.{free}(handle); }}\n\n        private bool Acquire()\n        {{\n            while (handle != 0 && global::System.Threading.Volatile.Read(ref disposed) == 0)\n            {{\n                int current = global::System.Threading.Volatile.Read(ref leases);\n                if (current == 0) return false;\n                if (global::System.Threading.Interlocked.CompareExchange(ref leases, current + 1, current) == current) return true;\n            }}\n            return false;\n        }}\n\n        private void Release()\n        {{\n            if (global::System.Threading.Interlocked.Decrement(ref leases) == 0) NativeMethods.{free}(handle);\n        }}\n",
+                subscription = self.subscription,
+                subscribe_call = self.subscribe_call(),
+                runtime = self.runtime,
+                wait = self.wait_method(),
+                unsubscribe = self.unsubscribe_method(),
+                free = self.free_method(),
             ),
             StreamMode::Callback => format!(
                 "\n\n        internal static {} Subscribe({receiver_only}{})\n        {{\n            ulong subscription = {};\n            var cancellation = new global::System.Threading.CancellationTokenSource();\n            _ = global::System.Threading.Tasks.Task.Run(async () =>\n            {{\n                try\n                {{\n                    await foreach (var item in ReadAll(subscription, cancellation.Token)) callback(item);\n                }}\n                catch (global::System.OperationCanceledException) {{ }}\n            }});\n            return new {}(cancellation);\n        }}\n    }}\n\n    public sealed class {} : global::System.IDisposable\n    {{\n        private global::System.Threading.CancellationTokenSource? cancellation;\n        internal {}(global::System.Threading.CancellationTokenSource cancellation) => this.cancellation = cancellation;\n        public void Cancel() => global::System.Threading.Interlocked.Exchange(ref cancellation, null)?.Cancel();\n        public void Dispose() {{ Cancel(); global::System.GC.SuppressFinalize(this); }}\n        ~{}() => Cancel();\n",
@@ -262,7 +237,6 @@ impl Stream {
             )
             .replace("global::System.Action<)", &format!("global::System.Action<{item}> callback)"))
             .replace("global::System.Action<\n", &format!("global::System.Action<{item}> callback\n")),
-            _ => return super::super::unsupported("unknown stream mode"),
         };
         Ok(match self.mode {
             StreamMode::Async => format!("{async_runtime}\n    }}"),
@@ -314,14 +288,9 @@ impl Stream {
                 self.pop_batch,
             )
         } else {
-            let marshal = if self.item.bool_item {
-                "[global::System.Runtime.InteropServices.MarshalAs(global::System.Runtime.InteropServices.UnmanagedType.LPArray, ArraySubType = global::System.Runtime.InteropServices.UnmanagedType.U1)] "
-            } else {
-                ""
-            };
             format!(
-                "        [global::System.Runtime.InteropServices.DllImport(LibName, EntryPoint = \"{}\", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]\n        internal static extern nuint {method}(ulong subscription, {marshal}[global::System.Runtime.InteropServices.Out] {}[] output, nuint outputCapacity);",
-                self.pop_batch, self.item.ty,
+                "        [global::System.Runtime.InteropServices.DllImport(LibName, EntryPoint = \"{}\", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]\n        internal static extern nuint {method}(ulong subscription, FfiSpan output);",
+                self.pop_batch,
             )
         }
     }
@@ -331,15 +300,20 @@ impl<'plan> StreamItemPlanRender<'plan, Native> for StreamItemRenderer<'_> {
     type Output = Result<StreamItem>;
 
     fn direct(&mut self, ty: &'plan DirectValueType, _: ByteSize) -> Self::Output {
+        if self.protocol.direct_batch().is_none() {
+            return Err(Error::BrokenBridgeContract {
+                bridge: "c",
+                invariant: "C# direct stream item disagrees with the C bridge",
+            });
+        }
         let ty = direct_type(ty, self.context)?;
-        let method = "NativeStreamPopBatch";
+        let read_batch = format!(
+            "if (maxCount == 0) return global::System.Array.Empty<{ty}>();\n{ty}[] items = new {ty}[checked((int)maxCount)];\nnuint count;\nunsafe\n{{\n    fixed ({ty}* pointer = items)\n    {{\n        count = NativeMethods.NativeStreamPopBatch(subscription, new FfiSpan {{ ptr = (nint)pointer, len = maxCount }});\n    }}\n}}\nif (count > maxCount) throw new global::System.InvalidOperationException(\"stream batch exceeded capacity\");\nif (count != maxCount) global::System.Array.Resize(ref items, checked((int)count));\nreturn items;"
+        );
         Ok(StreamItem {
-            ty: ty.clone(),
-            read_batch: format!(
-                "if (maxCount == 0) return global::System.Array.Empty<{ty}>();\n{ty}[] items = new {ty}[checked((int)maxCount)];\nnuint count = NativeMethods.{method}(subscription, items, maxCount);\nif (count > maxCount) throw new global::System.InvalidOperationException(\"stream batch exceeded capacity\");\nif (count != maxCount) global::System.Array.Resize(ref items, checked((int)count));\nreturn items;"
-            ),
+            ty,
+            read_batch,
             encoded: false,
-            bool_item: matches!(ty.to_string().as_str(), "bool"),
         })
     }
 
@@ -363,7 +337,6 @@ impl<'plan> StreamItemPlanRender<'plan, Native> for StreamItemRenderer<'_> {
                 "FfiBuf buffer = NativeMethods.NativeStreamPopBatch(subscription, maxCount);\ntry\n{{\n    if (buffer.ptr == 0 || buffer.len == 0) return global::System.Array.Empty<{ty}>();\n    WireReader {reader} = new WireReader(buffer);\n    int count = checked((int){reader}.ReadU32());\n    {ty}[] items = new {ty}[count];\n    for (int index = 0; index < count; index++) items[index] = {decode};\n    return items;\n}}\nfinally\n{{\n    NativeMethods.FreeBuf(buffer);\n}}"
             ),
             encoded: true,
-            bool_item: false,
         })
     }
 }

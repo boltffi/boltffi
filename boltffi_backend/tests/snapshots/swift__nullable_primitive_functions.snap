@@ -1,0 +1,37 @@
+---
+source: boltffi_backend/tests/swift.rs
+expression: snapshot
+---
+@@ -16,4 +16,30 @@
+ 
+-public func add(left: Int32, right: Int32) -> Int32 {
+-    return boltffi_function_4demo3add(left, right)
++protocol BoltFFIOption {
++    associatedtype Value
++    init()
++    var is_some: Bool { get set }
++    var value: Value { get set }
++}
++
++extension BoltFFIOption {
++    init(_ optional: Value?) {
++        self.init()
++        if let optional = optional {
++            is_some = true
++            value = optional
++        }
++    }
++}
++
++extension Optional {
++    init<Carried: BoltFFIOption>(fromC carried: Carried) where Carried.Value == Wrapped {
++        self = carried.is_some ? carried.value : nil
++    }
++}
++
++extension FfiOption_int32_t: BoltFFIOption {}
++extension FfiOption_uint32_t: BoltFFIOption {}
++
++public func maybeAdd(value: Int32?) -> UInt32? {
++    return UInt32?(fromC: boltffi_function_4demo9maybe_add(FfiOption_int32_t(value)))
+ }

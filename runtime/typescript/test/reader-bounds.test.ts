@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { WireReader, WireWriter } from "../src/wire.js";
 import { createFakeModule } from "./support/fake-module.js";
 
@@ -72,11 +72,12 @@ describe("borrowed reads do not alias the payload", () => {
     writer.writeU8(2);
     writer.writeU8(3);
     writer.writeU8(4);
-    const packed = fake.pack(writer.getBytes());
-    const pointer = Number(packed & 0xffff_ffffn);
-    const length = Number(packed >> 32n);
+    const bytes = writer.getBytes();
+    const descriptor = fake.returned(bytes);
+    const pointer = new DataView(fake.memory.buffer).getUint32(descriptor, true);
+    const length = bytes.length;
 
-    const value = fake.module.readPackedBuffer(packed, (r) => r.readU8Array());
+    const value = fake.module.readBuffer(descriptor, (r) => r.readU8Array());
     fake.scribble(pointer, length);
 
     expect(Array.from(value)).toEqual([1, 2, 3, 4]);
@@ -96,21 +97,35 @@ describe("borrowed reads do not alias the payload", () => {
 });
 
 describe("memory growth", () => {
-  it("keeps reading the right bytes after wasm memory grows", () => {
-    const fake = createFakeModule();
-    const write = (n: number): bigint => {
-      const writer = new WireWriter();
-      writer.writeU32(n);
-      return fake.pack(writer.getBytes());
+  it("preserves UTF-8 across memory growth when the browser forbids shared encodeInto", ({ onTestFinished }) => {
+    const encodeInto = TextEncoder.prototype.encodeInto;
+    const browser = vi.spyOn(TextEncoder.prototype, "encodeInto").mockImplementation(function (value, target) {
+      if (target.buffer instanceof SharedArrayBuffer) throw new TypeError("Shared destination");
+      return encodeInto.call(this, value, target);
+    });
+    onTestFinished(() => browser.mockRestore());
+    const fake = createFakeModule({ initial: 1, maximum: 4, shared: true });
+    const street = "Kärntner Straße 🚋";
+    const writer = fake.module.allocWriter(64);
+    writer.writeString(street);
+    fake.module.exports.boltffi_wasm_alloc(fake.memory.buffer.byteLength);
+    const allocation = fake.module.allocWireString(street);
+    expect(fake.module.readerFromWriter(writer).readString()).toBe(street);
+    expect(new WireReader(fake.memory.buffer, allocation.ptr).readString()).toBe(street);
+  });
+
+  it.each([false, true])("exchanges values past the original memory (shared=%s)", (shared) => {
+    const fake = createFakeModule({ initial: 1, maximum: 4, shared });
+    const roundTrip = (value: number) => {
+      const allocation = fake.module.allocF64Array([value]);
+      const result = fake.returnedRaw(allocation.ptr, allocation.allocationSize);
+      return fake.module.readBuffer(result, (reader) => reader.readF64());
     };
 
-    expect(fake.module.readPackedBuffer(write(11), (r) => r.readU32())).toBe(11);
-
-    const before = fake.memory.buffer;
-    fake.memory.grow(2);
-    expect(fake.memory.buffer).not.toBe(before);
-
-    expect(fake.module.readPackedBuffer(write(22), (r) => r.readU32())).toBe(22);
+    expect(roundTrip(11)).toBe(11);
+    const originalSize = fake.memory.buffer.byteLength;
+    fake.module.exports.boltffi_wasm_alloc(originalSize);
+    expect(roundTrip(22)).toBe(22);
   });
 
   it("detaches a reader that outlives its payload", () => {
@@ -119,7 +134,7 @@ describe("memory growth", () => {
     writer.writeU32(5);
     let escaped: WireReader | undefined;
 
-    fake.module.readPackedBuffer(fake.pack(writer.getBytes()), (r) => {
+    fake.module.readBuffer(fake.returned(writer.getBytes()), (r) => {
       escaped = r;
       return r.readU32();
     });

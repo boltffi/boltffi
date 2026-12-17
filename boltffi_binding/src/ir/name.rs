@@ -1,4 +1,3 @@
-use serde::{Deserialize, Serialize};
 use std::{
     cmp::Ordering,
     fmt,
@@ -17,8 +16,7 @@ use std::{
 /// The Rust type `UserProfile` becomes two parts: `["user", "profile"]`. A
 /// PascalCase target joins them as `UserProfile`; a snake_case target as
 /// `user_profile`; a SCREAMING_SNAKE target as `USER_PROFILE`.
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-#[serde(transparent)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct NamePart(String);
 
 impl NamePart {
@@ -58,8 +56,7 @@ impl From<String> for NamePart {
 /// re-parsing the original Rust identifier in each target.
 ///
 /// Empty names are accepted by the constructor and rejected during
-/// validation, so a deserialized contract can still produce a precise
-/// diagnostic for the offending declaration instead of failing to load.
+/// validation, so a precise diagnostic can name the offending declaration.
 ///
 /// # Example
 ///
@@ -67,10 +64,9 @@ impl From<String> for NamePart {
 /// type `XmlParser`, the segments are `["xml", "parser"]`; the Swift
 /// renderer produces `XmlParser`, the snake_case renderer produces
 /// `xml_parser`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct CanonicalName {
     parts: Vec<NamePart>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     source_spelling: Option<Box<str>>,
 }
 

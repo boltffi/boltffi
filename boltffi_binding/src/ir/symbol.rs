@@ -1,4 +1,3 @@
-use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
 use crate::{BindingError, BindingErrorKind, Decl, Surface, SymbolId};
@@ -15,8 +14,7 @@ use crate::{BindingError, BindingErrorKind, Decl, Surface, SymbolId};
 ///
 /// `boltffi_demo_add` is a valid `SymbolName`. `1bad_name`, `with-dash`,
 /// and the empty string are not.
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-#[serde(transparent)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct SymbolName(String);
 
 impl SymbolName {
@@ -53,7 +51,7 @@ impl SymbolName {
 /// A Rust function `fn add(a: i32, b: i32) -> i32` exported as
 /// `boltffi_demo_add` is represented by a `NativeSymbol` carrying that
 /// name and the id the table assigned.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct NativeSymbol {
     id: SymbolId,
     name: SymbolName,
@@ -84,7 +82,7 @@ impl NativeSymbol {
 ///
 /// A held table is consistent: ids are unique, names are unique, and every
 /// name is callable.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct NativeSymbolTable {
     symbols: Vec<NativeSymbol>,
 }
@@ -205,8 +203,7 @@ impl<'text> IdentifierText<'text> {
 /// A callback trait with a `fn handle(self, event: Event)` method
 /// produces a vtable struct whose corresponding field is named
 /// `handle`; that field name is held as a `VTableSlot`.
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-#[serde(transparent)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct VTableSlot(String);
 
 impl VTableSlot {
@@ -231,8 +228,7 @@ impl VTableSlot {
 /// Wasm imports are addressed as a `(module, name)` pair. For boltffi
 /// bindings the module is typically `"env"`, but the type captures it
 /// explicitly so the renderer never invents a module name.
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-#[serde(transparent)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ImportModule(String);
 
 impl ImportModule {
@@ -260,7 +256,7 @@ impl ImportModule {
 /// imports are not linker symbols, and distinct from [`VTableSlot`]
 /// because they are not struct fields. The name is typically a
 /// generated identifier such as `__boltffi_callback_adder_add`.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct ImportSymbol {
     module: ImportModule,
     name: SymbolName,

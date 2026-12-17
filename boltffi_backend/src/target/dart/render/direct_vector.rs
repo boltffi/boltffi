@@ -46,7 +46,6 @@ impl PrimitiveVector {
                     self.native.native()
                 )
             }
-            _ => return super::super::unsupported("unknown direct-vector primitive"),
         })
     }
 
@@ -79,7 +78,6 @@ impl PrimitiveVector {
                     self.native.native()
                 )
             }
-            _ => return super::super::unsupported("unknown direct-vector primitive"),
         })
     }
 
@@ -124,7 +122,6 @@ impl PrimitiveVector {
             Primitive::F64 => format!(
                 "($$typed_data.Float64List({length})..setRange(0, {length}, {pointer}.cast<$$ffi.Double>().asTypedList({length})))"
             ),
-            _ => return super::super::unsupported("unknown direct-vector primitive"),
         };
         Ok(format!("({length}) == 0 ? {} : {copied}", self.empty()?))
     }
@@ -142,7 +139,6 @@ impl PrimitiveVector {
             Primitive::U64 | Primitive::USize => "$$typed_data.Uint64List(0)",
             Primitive::F32 => "$$typed_data.Float32List(0)",
             Primitive::F64 => "$$typed_data.Float64List(0)",
-            _ => return super::super::unsupported("unknown direct-vector primitive"),
         })
     }
 }

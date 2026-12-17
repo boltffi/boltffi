@@ -1,26 +1,6 @@
-//! Native methods that call Rust-owned callback handles from the JVM.
-//!
-//! When Rust returns a callback handle to Java, Java receives only an opaque
-//! `jlong`. Calling a method on that returned callback must go back through the
-//! stored native vtable, not through the JVM callback implementation class used
-//! for foreign callbacks.
-//!
-//! This module builds those handle-call methods from the same C callback slots
-//! used by the lower bridge. Each method takes the handle token, unwraps the
-//! stored callback, prepares the Java-provided arguments, and dispatches through
-//! the callback vtable slot. Synchronous methods return directly. Async methods
-//! receive completion callbacks. Closure returns use the shared closure-handle
-//! machinery instead of inventing a returned-callback-only path.
-//!
-//! Keeping this here matters because returned callbacks are not foreign
-//! callbacks. A foreign callback is implemented by the JVM and handed to Rust.
-//! A returned callback is owned by Rust and called later by the JVM. Both use the
-//! same callback declaration, but the ownership and dispatch direction are
-//! different.
-
 use crate::{
     bridge::{
-        c::{self, ArgumentList, Expression, Identifier, Statement, TypeFragment},
+        c::{self, ArgumentList, Expression, Identifier, TypeFragment},
         jni::{
             CallbackCompletionPayload, ClosureRegistration, JniSymbolName, JvmClassPath,
             NativeParameter, NativeReturn,
@@ -29,7 +9,8 @@ use crate::{
     core::{Error, Result},
 };
 
-const JNI_BRIDGE: &str = "jni";
+use crate::bridge::jni::JNI_BRIDGE;
+use crate::bridge::jni::contract::CParameter;
 
 /// A JNI native method that invokes one Rust-owned callback handle slot.
 ///
@@ -43,15 +24,8 @@ pub struct CallbackHandleMethod {
     method: Identifier,
     vtable_type: Identifier,
     slot: Identifier,
-    call: CallbackHandleMethodCall,
+    returns: NativeReturn,
     parameters: Vec<NativeParameter>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum CallbackHandleMethodCall {
-    Synchronous(NativeReturn),
-    Asynchronous(Box<CallbackHandleCompletion>),
-    ClosureReturn(CallbackHandleClosureReturn),
 }
 
 /// Completion callback used by an async Rust-owned callback handle method.
@@ -59,7 +33,7 @@ enum CallbackHandleMethodCall {
 /// The native handle method cannot return the async result directly. It gives
 /// Rust a completion function and context, and Rust calls that function later
 /// with either a success payload or a failure status.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub struct CallbackHandleCompletion {
     function: Identifier,
@@ -70,24 +44,24 @@ pub struct CallbackHandleCompletion {
     failure_method: Identifier,
     failure_method_id: Identifier,
     payload: Option<CallbackCompletionPayload>,
+    fallible: Option<TypeFragment>,
 }
 
 /// Closure returned by a Rust-owned callback handle method.
 ///
-/// The Rust callback vtable writes the native closure triple into a local
-/// out-pointer. The JNI method wraps that triple with the shared closure-handle
-/// allocator and returns the resulting `jlong` to Java.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// The Rust callback vtable returns one `FfiClosure` value. The JNI method
+/// wraps it with the shared closure-handle allocator and returns the resulting
+/// `jlong` to Java.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub struct CallbackHandleClosureReturn {
-    storage: Identifier,
-    invoke_field: Statement,
+    carrier: TypeFragment,
     local: Identifier,
     new_handle: Identifier,
 }
 
 impl CallbackHandleMethod {
-    /// Builds handle-call methods for a returned callback trait.
+    /// One method per vtable slot of `callback`, for callbacks Rust hands to the JVM as handles.
     pub fn from_callback(
         class: &JvmClassPath,
         callback: &c::Callback,
@@ -99,6 +73,52 @@ impl CallbackHandleMethod {
             .iter()
             .map(|slot| Self::from_slot(class, callback, slot, callbacks, closures))
             .collect()
+    }
+
+    fn from_slot(
+        class: &JvmClassPath,
+        callback: &c::Callback,
+        slot: &c::CallbackSlot,
+        callbacks: &[c::Callback],
+        closures: &[ClosureRegistration],
+    ) -> Result<Self> {
+        let completion = slot.completion();
+        let name = callback
+            .create_handle()
+            .name()
+            .strip_prefix("boltffi_create_callback_")
+            .unwrap_or_else(|| callback.create_handle().name());
+        let function = c::Function::new(
+            format!("boltffi_callback_handle_{name}_{slot}", slot = slot.name()),
+            slot.params().to_vec(),
+            match completion {
+                Some(_) => c::Type::Void,
+                None => slot.returns().clone(),
+            },
+        )?;
+        let returns = match (completion, slot.returned_closure()) {
+            (Some(completion), None) => NativeReturn::Deferred(Box::new(
+                CallbackHandleCompletion::from_parameter(callback, slot, completion, callbacks)?,
+            )),
+            (None, Some(returned)) => {
+                NativeReturn::Closure(CallbackHandleClosureReturn::from_call(returned, closures)?)
+            }
+            (None, None) => NativeReturn::from_c_type(function.returns())?,
+            (Some(_), Some(_)) => {
+                return Err(Error::BrokenBridgeContract {
+                    bridge: JNI_BRIDGE,
+                    invariant: "callback handle method has completion and closure return groups",
+                });
+            }
+        };
+        Ok(Self {
+            symbol: JniSymbolName::native_method(class, function.name())?,
+            vtable_type: Identifier::parse(callback.vtable().name())?,
+            slot: slot.name().clone(),
+            parameters: NativeParameter::from_c_function(&function, callbacks, closures)?,
+            method: Identifier::parse(function.name())?,
+            returns,
+        })
     }
 
     /// Returns the exported JNI symbol for this handle method.
@@ -126,216 +146,50 @@ impl CallbackHandleMethod {
         &self.parameters
     }
 
-    /// Returns the synchronous JNI return contract.
-    pub fn synchronous_return(&self) -> Option<&NativeReturn> {
-        match &self.call {
-            CallbackHandleMethodCall::Synchronous(returns) => Some(returns),
-            CallbackHandleMethodCall::Asynchronous(_)
-            | CallbackHandleMethodCall::ClosureReturn(_) => None,
-        }
-    }
-
-    /// Returns whether this method returns no value.
-    pub fn returns_void(&self) -> bool {
-        matches!(
-            &self.call,
-            CallbackHandleMethodCall::Synchronous(NativeReturn::Void)
-                | CallbackHandleMethodCall::Asynchronous(_)
-        )
-    }
-
-    /// Returns whether this method needs an explicit `jboolean` cast.
-    pub fn returns_boolean(&self) -> bool {
-        matches!(&self.call, CallbackHandleMethodCall::Synchronous(returns) if returns.is_boolean())
-    }
-
-    /// Returns whether this method returns an owned byte buffer.
-    pub fn returns_bytes(&self) -> bool {
-        matches!(&self.call, CallbackHandleMethodCall::Synchronous(returns) if returns.is_bytes())
-    }
-
-    /// Returns whether this method returns a direct record byte array.
-    pub fn returns_record(&self) -> bool {
-        matches!(&self.call, CallbackHandleMethodCall::Synchronous(returns) if returns.is_record())
-    }
-
-    /// Returns whether this method returns a callback handle token.
-    pub fn returns_callback(&self) -> bool {
-        matches!(&self.call, CallbackHandleMethodCall::Synchronous(returns) if returns.is_callback())
-    }
-
-    /// Returns whether this method returns a closure handle token.
-    pub fn returns_closure(&self) -> bool {
-        matches!(&self.call, CallbackHandleMethodCall::ClosureReturn(_))
-    }
-
-    /// Returns whether this method checks a returned `FfiStatus`.
-    pub fn checks_status(&self) -> bool {
-        matches!(
-            &self.call,
-            CallbackHandleMethodCall::Synchronous(
-                NativeReturn::Status | NativeReturn::StatusValue(_)
-            )
-        )
-    }
-
-    /// Returns whether this method checks an encoded error buffer.
-    pub fn checks_error_buffer(&self) -> bool {
-        matches!(
-            &self.call,
-            CallbackHandleMethodCall::Synchronous(NativeReturn::EncodedErrorValue(_))
-        )
-    }
-
-    /// Returns the success value written through `return_out`.
-    pub fn success_out(&self) -> Option<&crate::bridge::jni::SuccessOutReturn> {
-        match &self.call {
-            CallbackHandleMethodCall::Synchronous(returns) => returns.success_out(),
-            CallbackHandleMethodCall::Asynchronous(_)
-            | CallbackHandleMethodCall::ClosureReturn(_) => None,
-        }
+    /// How the slot's result reaches the JVM: its C return value, a closure stored behind a
+    /// handle, or nothing when the slot completes through a completion function.
+    pub fn returns(&self) -> &NativeReturn {
+        &self.returns
     }
 
     /// Returns the async completion contract when the vtable slot completes later.
     pub fn completion(&self) -> Option<&CallbackHandleCompletion> {
-        match &self.call {
-            CallbackHandleMethodCall::Synchronous(_) => None,
-            CallbackHandleMethodCall::Asynchronous(completion) => Some(completion.as_ref()),
-            CallbackHandleMethodCall::ClosureReturn(_) => None,
+        match &self.returns {
+            NativeReturn::Deferred(completion) => Some(completion),
+            _ => None,
         }
     }
 
-    /// Returns the closure-return contract when this method returns a closure.
-    pub fn closure_return(&self) -> Option<&CallbackHandleClosureReturn> {
-        match &self.call {
-            CallbackHandleMethodCall::Synchronous(_)
-            | CallbackHandleMethodCall::Asynchronous(_) => None,
-            CallbackHandleMethodCall::ClosureReturn(returned) => Some(returned),
-        }
-    }
-
-    fn from_slot(
-        class: &JvmClassPath,
-        callback: &c::Callback,
-        slot: &c::CallbackSlot,
-        callbacks: &[c::Callback],
-        closures: &[ClosureRegistration],
-    ) -> Result<Self> {
-        let completion = Self::completion_group(slot)?;
-        let closure_return = Self::closure_return_group(slot)?;
-        if completion.is_some() && closure_return.is_some() {
-            return Err(Error::BrokenBridgeContract {
-                bridge: JNI_BRIDGE,
-                invariant: "callback handle method has completion and closure return groups",
-            });
-        }
-        let method = Identifier::parse(Self::method_name(callback, slot.name()))?;
-        let function = c::Function::new(
-            method.as_str(),
-            Self::method_parameters(slot, completion, closure_return),
-            match completion {
-                Some(_) => c::Type::Void,
-                None if closure_return.is_some() => c::Type::Status,
-                None => slot.returns().clone(),
-            },
-        )?;
-        let call = match (completion, closure_return) {
-            (Some(completion), None) => CallbackHandleMethodCall::Asynchronous(Box::new(
-                CallbackHandleCompletion::from_group(callback, slot, completion, callbacks)?,
-            )),
-            (None, Some(returned)) => CallbackHandleMethodCall::ClosureReturn(
-                CallbackHandleClosureReturn::from_group(returned, closures)?,
-            ),
-            (None, None) => CallbackHandleMethodCall::Synchronous(NativeReturn::from_c_type(
-                function.returns(),
-            )?),
-            (Some(_), Some(_)) => {
-                return Err(Error::BrokenBridgeContract {
-                    bridge: JNI_BRIDGE,
-                    invariant: "callback handle method has completion and closure return groups",
-                });
-            }
-        };
-        Ok(Self {
-            symbol: JniSymbolName::native_method(class, function.name())?,
-            method,
-            vtable_type: Identifier::parse(callback.vtable().name())?,
-            slot: slot.name().clone(),
-            call,
-            parameters: NativeParameter::from_c_function(&function, callbacks, closures)?,
-        })
-    }
-
-    fn method_name(callback: &c::Callback, slot: &Identifier) -> String {
-        let callback = callback
-            .create_handle()
-            .name()
-            .strip_prefix("boltffi_create_callback_")
-            .unwrap_or_else(|| callback.create_handle().name());
-        format!("boltffi_callback_handle_{callback}_{slot}")
-    }
-
-    fn completion_group(slot: &c::CallbackSlot) -> Result<Option<&c::CallbackCompletionParameter>> {
-        let mut completions = slot
-            .parameter_groups()
+    /// The `Java_*` parameters that follow the callback handle.
+    pub fn jni_parameters(&self) -> impl Iterator<Item = CParameter> {
+        self.parameters
             .iter()
-            .filter_map(|group| match group {
-                c::ParameterGroup::CallbackCompletion(completion) => Some(completion),
-                _ => None,
-            });
-        let completion = completions.next();
-        if completions.next().is_some() {
-            return Err(Error::BrokenBridgeContract {
-                bridge: JNI_BRIDGE,
-                invariant: "callback handle method has more than one completion group",
-            });
-        }
-        Ok(completion)
+            .flat_map(NativeParameter::jni_parameters)
     }
 
-    fn closure_return_group(slot: &c::CallbackSlot) -> Result<Option<&c::ClosureReturnParameter>> {
-        let mut returns = slot
-            .parameter_groups()
-            .iter()
-            .filter_map(|group| match group {
-                c::ParameterGroup::ClosureReturn(returned) => Some(returned),
-                _ => None,
-            });
-        let returned = returns.next();
-        if returns.next().is_some() {
-            return Err(Error::BrokenBridgeContract {
-                bridge: JNI_BRIDGE,
-                invariant: "callback handle method has more than one closure return group",
-            });
-        }
-        Ok(returned)
+    /// The expression the generated function returns, built from its `__boltffi_result` local.
+    pub fn returned(&self) -> Result<Expression> {
+        self.returns
+            .return_expression(Expression::identifier(Identifier::parse(
+                "__boltffi_result",
+            )?))
     }
 
-    fn method_parameters(
-        slot: &c::CallbackSlot,
-        completion: Option<&c::CallbackCompletionParameter>,
-        closure_return: Option<&c::ClosureReturnParameter>,
-    ) -> Vec<c::Parameter> {
-        slot.parameters()
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| {
-                *index != 0
-                    && completion.is_none_or(|completion| {
-                        *index != completion.callback().position()
-                            && *index != completion.context().position()
-                    })
-                    && closure_return.is_none_or(|returned| *index != returned.output().position())
-            })
-            .map(|(_, parameter)| parameter.clone())
-            .collect()
+    /// The generated function's C return type; `void` when the slot completes later.
+    pub fn jni_type(&self) -> TypeFragment {
+        self.returns.jni_type()
+    }
+
+    /// The C type of the local that holds the slot's raw result before it is converted for the
+    /// JVM.
+    pub fn c_result_type(&self) -> Result<TypeFragment> {
+        self.returns.c_result_type()
     }
 
     /// Returns the C arguments passed to the callback vtable slot.
     pub fn arguments(&self) -> Result<ArgumentList> {
         Ok(ArgumentList::from_iter(
-            [Expression::new("callback_handle->handle")]
-                .into_iter()
+            std::iter::once(Expression::new("callback_handle->handle"))
                 .chain(
                     self.parameters
                         .iter()
@@ -348,40 +202,8 @@ impl CallbackHandleMethod {
                     self.completion()
                         .into_iter()
                         .flat_map(CallbackHandleCompletion::c_arguments),
-                )
-                .chain(
-                    self.closure_return()
-                        .into_iter()
-                        .map(CallbackHandleClosureReturn::c_argument),
                 ),
         ))
-    }
-
-    /// Returns the expression returned from the JNI method.
-    pub fn return_value(&self, value: Expression) -> Result<Expression> {
-        match &self.call {
-            CallbackHandleMethodCall::Synchronous(returns) => returns.return_expression(value),
-            CallbackHandleMethodCall::Asynchronous(_) => Ok(value),
-            CallbackHandleMethodCall::ClosureReturn(returned) => Ok(returned.handle_expression()),
-        }
-    }
-
-    /// Returns the JNI method return type as C syntax.
-    pub fn jni_type(&self) -> TypeFragment {
-        match &self.call {
-            CallbackHandleMethodCall::Synchronous(returns) => returns.jni_type(),
-            CallbackHandleMethodCall::Asynchronous(_) => TypeFragment::new("void"),
-            CallbackHandleMethodCall::ClosureReturn(_) => TypeFragment::new("jlong"),
-        }
-    }
-
-    /// Returns the temporary C result type used inside the method body.
-    pub fn c_result_type(&self) -> Result<TypeFragment> {
-        match &self.call {
-            CallbackHandleMethodCall::Synchronous(returns) => returns.c_result_type(),
-            CallbackHandleMethodCall::Asynchronous(_) => Ok(TypeFragment::new("void")),
-            CallbackHandleMethodCall::ClosureReturn(_) => TypeFragment::anonymous(&c::Type::Status),
-        }
     }
 }
 
@@ -426,14 +248,30 @@ impl CallbackHandleCompletion {
         self.payload.as_ref()
     }
 
-    fn from_group(
+    /// Returns the C `FfiFallible_T` payload when the completed method returns a `Result`.
+    pub fn fallible(&self) -> Option<&TypeFragment> {
+        self.fallible.as_ref()
+    }
+
+    /// Builds the completion contract from the slot's `completion` parameter. The JVM reports
+    /// the outcome through generated `complete_*` and `fail_*` methods.
+    pub fn from_parameter(
         callback: &c::Callback,
         slot: &c::CallbackSlot,
-        group: &c::CallbackCompletionParameter,
+        completion: &c::Parameter,
         callbacks: &[c::Callback],
     ) -> Result<Self> {
         let stem = callback.vtable().name();
-        let payload = Self::completion_payload(slot, group, callbacks)?;
+        let payload = match completion.kind() {
+            c::ParameterKind::CallbackCompletion { payload } => payload.as_ref(),
+            _ => {
+                return Err(Error::BrokenBridgeContract {
+                    bridge: JNI_BRIDGE,
+                    invariant: "callback handle completion is not a completion parameter",
+                });
+            }
+        };
+        let (fallible, payload) = CallbackCompletionPayload::from_completion(payload, callbacks)?;
         Ok(Self {
             function: Identifier::parse(format!(
                 "{stem}_{slot}_handle_completion",
@@ -452,38 +290,8 @@ impl CallbackHandleCompletion {
                 slot = slot.name()
             ))?,
             payload,
+            fallible,
         })
-    }
-
-    fn completion_payload(
-        slot: &c::CallbackSlot,
-        group: &c::CallbackCompletionParameter,
-        callbacks: &[c::Callback],
-    ) -> Result<Option<CallbackCompletionPayload>> {
-        match slot.parameter(group.callback()).ty() {
-            c::Type::FunctionPointer { returns, params } => match params.as_slice() {
-                [c::Type::MutPointer(context), c::Type::Status]
-                    if matches!(returns.as_ref(), c::Type::Void)
-                        && matches!(context.as_ref(), c::Type::Void) =>
-                {
-                    Ok(None)
-                }
-                [c::Type::MutPointer(context), c::Type::Status, payload]
-                    if matches!(returns.as_ref(), c::Type::Void)
-                        && matches!(context.as_ref(), c::Type::Void) =>
-                {
-                    CallbackCompletionPayload::from_c_type(payload, callbacks).map(Some)
-                }
-                _ => Err(Error::BrokenBridgeContract {
-                    bridge: JNI_BRIDGE,
-                    invariant: "callback handle completion has unsupported callback signature",
-                }),
-            },
-            _ => Err(Error::BrokenBridgeContract {
-                bridge: JNI_BRIDGE,
-                invariant: "callback handle completion parameter is not a function pointer",
-            }),
-        }
     }
 
     fn method_signature(payload: Option<&CallbackCompletionPayload>) -> String {
@@ -495,7 +303,9 @@ impl CallbackHandleCompletion {
         )
     }
 
-    fn c_arguments(&self) -> [Expression; 2] {
+    /// The completion function and context pointer passed to the vtable slot in place of a
+    /// result.
+    pub fn c_arguments(&self) -> [Expression; 2] {
         [
             Expression::identifier(self.function.clone()),
             Expression::cast(
@@ -510,14 +320,9 @@ impl CallbackHandleCompletion {
 }
 
 impl CallbackHandleClosureReturn {
-    /// Returns the C storage type used for the native closure triple.
-    pub fn storage(&self) -> &Identifier {
-        &self.storage
-    }
-
-    /// Returns the closure invoke field declaration.
-    pub fn invoke_field(&self) -> &Statement {
-        &self.invoke_field
+    /// Returns the `FfiClosure_*` type the callback slot returns.
+    pub fn carrier(&self) -> &TypeFragment {
+        &self.carrier
     }
 
     /// Returns the local closure-return storage identifier.
@@ -530,10 +335,9 @@ impl CallbackHandleClosureReturn {
         &self.new_handle
     }
 
-    fn from_group(
-        returned: &c::ClosureReturnParameter,
-        closures: &[ClosureRegistration],
-    ) -> Result<Self> {
+    /// Finds the handle allocator of the closure the slot returns. Fails when that closure has
+    /// no registration.
+    pub fn from_call(returned: &c::ClosureCall, closures: &[ClosureRegistration]) -> Result<Self> {
         let registration = closures
             .iter()
             .find(|registration| registration.signature() == returned.signature())
@@ -548,28 +352,19 @@ impl CallbackHandleClosureReturn {
                 invariant: "callback handle closure return has no closure handle registration",
             })?;
         Ok(Self {
-            storage: Identifier::parse(format!(
-                "BoltFFIJniClosureReturn{}",
-                returned.signature().as_str()
-            ))?,
-            invoke_field: TypeFragment::declaration(returned.call_type(), "invoke")?,
+            carrier: TypeFragment::anonymous(returned.carrier())?,
             local: Identifier::parse("__boltffi_return")?,
             new_handle: handle.new_function().clone(),
         })
     }
 
-    fn c_argument(&self) -> Expression {
-        Expression::address_of(Expression::identifier(self.local.clone()))
-    }
-
-    fn handle_expression(&self) -> Expression {
+    /// Stores the returned closure behind a new JNI handle, which is what the JVM receives.
+    pub fn handle_expression(&self) -> Expression {
         Expression::call(
             self.new_handle.clone(),
             ArgumentList::from_iter([
                 Expression::new("env"),
-                Expression::new(format!("{}.invoke", self.local)),
-                Expression::new(format!("{}.context", self.local)),
-                Expression::new(format!("{}.release", self.local)),
+                Expression::identifier(self.local.clone()),
             ]),
         )
     }

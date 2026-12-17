@@ -1,6 +1,6 @@
 use boltffi_binding::{
-    BinderId, BuiltinType, CallbackId, ClassId, CodecWrite, CustomTypeId, ElementCount, EnumDecl,
-    EnumId, MapKind, Native, Op, Primitive, RecordId, ValueRef, WritePlan,
+    BinderId, BuiltinType, CallbackId, ClassId, CodecWrite, CustomTypeId, EnumDecl, EnumId,
+    MapKind, Native, Primitive, RecordId, ValueRef, WritePlan,
 };
 
 use crate::{
@@ -199,7 +199,6 @@ impl CodecWrite for Writer<'_, '_> {
     fn sequence(
         &mut self,
         value: &ValueRef,
-        _: &Op<ElementCount>,
         binder: BinderId,
         element: Vec<Self::Stmt>,
     ) -> Vec<Self::Stmt> {

@@ -1,0 +1,18 @@
+---
+source: boltffi_backend/tests/jni.rs
+expression: snapshot
+---
+===== jni/demo.h =====
+<c abi support declarations>
+int32_t boltffi_function_4demo3add(int32_t left, int32_t right);
+
+===== jni/jni_glue.c =====
+<jni source includes>
+JNIEXPORT jint JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14demo3add(JNIEnv *env, jclass cls, jint left, jint right) {
+    (void)cls;
+
+    (void)env;
+    int32_t __boltffi_result = boltffi_function_4demo3add(left, right);
+
+    return (jint)__boltffi_result;
+}

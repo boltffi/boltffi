@@ -1,0 +1,56 @@
+---
+source: boltffi_backend/tests/swift.rs
+expression: snapshot
+---
+@@ -16,4 +16,49 @@
+ 
+-public func add(left: Int32, right: Int32) -> Int32 {
+-    return boltffi_function_4demo3add(left, right)
++public protocol Listener: AnyObject {
++    func onValue(value: UInt32) -> UInt32
++}
++
++private final class ListenerWrapper {
++    let impl: Listener
++
++    init(_ impl: Listener) {
++        self.impl = impl
++    }
++}
++
++private var boltffiListenerVtable: ___ListenerVTable = {
++    ___ListenerVTable(
++        free: { handle in
++            guard handle != 0 else { return }
++            Unmanaged<ListenerWrapper>.fromOpaque(UnsafeRawPointer(bitPattern: UInt(handle))!).release()
++        },
++        clone: { handle in
++            guard handle != 0 else { return 0 }
++            let wrapper = Unmanaged<ListenerWrapper>.fromOpaque(UnsafeRawPointer(bitPattern: UInt(handle))!)
++            _ = wrapper.retain()
++            return handle
++        },
++        on_value: { handle, value in
++            guard handle != 0 else { fatalError("invalid callback handle") }
++            let wrapper = Unmanaged<ListenerWrapper>.fromOpaque(UnsafeRawPointer(bitPattern: UInt(handle))!).takeUnretainedValue()
++            return wrapper.impl.onValue(value: value)
++        }
++    )
++}()
++
++private enum ListenerBridge {
++    private static let register: Void = {
++        boltffi_register_callback_4demo8Listener(&boltffiListenerVtable)
++    }()
++
++    static func create(_ impl: Listener) -> BoltFFICallbackHandle {
++        _ = register
++        let wrapper = ListenerWrapper(impl)
++        let handle = UInt64(UInt(bitPattern: Unmanaged.passRetained(wrapper).toOpaque()))
++        return boltffi_create_callback_4demo8Listener(handle)
++    }
++}
++
++public func install(listener: Listener) {
++    boltffi_function_4demo7install(ListenerBridge.create(listener))
+ }

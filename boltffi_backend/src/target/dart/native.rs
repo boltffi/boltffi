@@ -2,10 +2,7 @@ use askama::Template;
 use boltffi_binding::{Primitive, RecordId};
 
 use crate::{
-    bridge::c::{
-        CBridgeContract, CallbackSlot, ClosureParameter, ClosureReturnParameter, Function,
-        Parameter, ParameterIndex, Type,
-    },
+    bridge::c::{CBridgeContract, Function, Parameter, Type, TypeFragment},
     core::{Error, Result},
 };
 
@@ -19,51 +16,13 @@ pub fn direct_record_struct(bridge: &CBridgeContract, id: RecordId) -> Result<St
     Ok(format!("_$${}", record.name()))
 }
 
-pub trait NativeParameterSource {
-    fn parameter(&self, index: ParameterIndex) -> &Parameter;
-}
-
-pub trait NativeCallableSource: NativeParameterSource {
-    fn returns(&self) -> &Type;
-}
-
-impl NativeParameterSource for Function {
-    fn parameter(&self, index: ParameterIndex) -> &Parameter {
-        Function::parameter(self, index)
-    }
-}
-
-impl NativeCallableSource for Function {
-    fn returns(&self) -> &Type {
-        Function::returns(self)
-    }
-}
-
-impl NativeParameterSource for CallbackSlot {
-    fn parameter(&self, index: ParameterIndex) -> &Parameter {
-        CallbackSlot::parameter(self, index)
-    }
-}
-
-impl NativeParameterSource for ClosureParameter {
-    fn parameter(&self, index: ParameterIndex) -> &Parameter {
-        ClosureParameter::parameter(self, index)
-    }
-}
-
-impl NativeParameterSource for ClosureReturnParameter {
-    fn parameter(&self, index: ParameterIndex) -> &Parameter {
-        ClosureReturnParameter::parameter(self, index)
-    }
-}
-
-impl NativeCallableSource for ClosureReturnParameter {
-    fn returns(&self) -> &Type {
-        match self.call_type() {
-            Type::FunctionPointer { returns, .. } => returns,
-            _ => unreachable!("C closure return call type was validated as a function pointer"),
-        }
-    }
+/// The flat C slot position each parameter starts at, counting from `first`.
+pub fn slot_positions(parameters: &[Parameter], first: usize) -> impl Iterator<Item = usize> + '_ {
+    parameters.iter().scan(first, |position, parameter| {
+        let start = *position;
+        *position += parameter.slots().len();
+        Some(start)
+    })
 }
 
 use super::syntax::Identifier;
@@ -84,6 +43,20 @@ pub struct NativeFunctionSignature {
 #[template(path = "target/dart/native_function.dart", escape = "none")]
 struct NativeFunctionTemplate<'a> {
     function: &'a NativeFunction,
+}
+
+#[derive(Template)]
+#[template(path = "target/dart/option.dart", escape = "none")]
+struct OptionTemplate {
+    option: NativeType,
+    value: NativeType,
+}
+
+#[derive(Template)]
+#[template(path = "target/dart/fallible.dart", escape = "none")]
+struct FallibleTemplate {
+    fallible: NativeType,
+    success: Option<NativeType>,
 }
 
 struct NativeFunction {
@@ -168,7 +141,12 @@ impl NativeType {
             Type::Status => Ok(Self::same("_$$BoltFFIStatus")),
             Type::Buffer => Ok(Self::same("_$$BoltFFIBuf")),
             Type::String => Ok(Self::same("_$$BoltFFIString")),
-            Type::Span => Ok(Self::same("_$$BoltFFISpan")),
+            Type::Span | Type::SpanMut => Ok(Self::same("_$$BoltFFISpan")),
+            Type::Writeback => Ok(Self::same("_$$BoltFFIWriteback")),
+            Type::Option(_) | Type::Fallible(_) => {
+                Ok(Self::same(format!("_$${}", TypeFragment::anonymous(ty)?)))
+            }
+            Type::Closure { .. } => Ok(Self::same("_$$BoltFFIClosure")),
             Type::FutureHandle => Ok(Self::pointer(Self::new("$$ffi.Void", "void"))),
             Type::StreamPollResult => Ok(Self::integer("$$ffi.Int8")),
             Type::WaitResult => Ok(Self::integer("$$ffi.Int32")),
@@ -206,6 +184,20 @@ impl NativeType {
         Self::from_c(&Type::primitive(primitive)?)
     }
 
+    /// The option struct lent as argument `slot`, holding `value`.
+    pub fn lent_option(&self, slot: usize, value: &str) -> String {
+        format!("{}.lent({slot}, {value})", self.native)
+    }
+
+    /// The span struct lent as argument `slot`.
+    pub fn lent_span(&self, slot: usize, pointer: &str, length: &str) -> String {
+        format!("{}.lent({slot}, {pointer}, {length})", self.native)
+    }
+
+    pub fn option_value(option: &str) -> String {
+        format!("({option}.isSome ? {option}.value : null)")
+    }
+
     pub fn native(&self) -> &str {
         &self.native
     }
@@ -239,9 +231,40 @@ impl NativeType {
     }
 }
 
+pub fn option_struct(option: &Type) -> Result<String> {
+    let Type::Option(value) = option else {
+        return Err(Error::BrokenBridgeContract {
+            bridge: "c",
+            invariant: "option set holds a type that is not an option",
+        });
+    };
+    Ok(OptionTemplate {
+        option: NativeType::from_c(option)?,
+        value: NativeType::from_c(value)?,
+    }
+    .render()?)
+}
+
+pub fn fallible_struct(fallible: &Type) -> Result<String> {
+    let Type::Fallible(success) = fallible else {
+        return Err(Error::BrokenBridgeContract {
+            bridge: "c",
+            invariant: "fallible set holds a type that is not fallible",
+        });
+    };
+    Ok(FallibleTemplate {
+        fallible: NativeType::from_c(fallible)?,
+        success: match success.as_ref() {
+            Type::Void => None,
+            success => Some(NativeType::from_c(success)?),
+        },
+    }
+    .render()?)
+}
+
 pub fn declaration(function: &Function) -> Result<String> {
     let parameters = function
-        .params()
+        .slots()
         .iter()
         .map(|parameter| {
             NativeType::from_c(parameter.ty()).and_then(|ty| {
