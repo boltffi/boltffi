@@ -1,8 +1,7 @@
 use boltffi_binding::{
-    BuiltinType, CallbackId, ClassId, ClosureReturn, CustomTypeId, DirectValueType,
-    DirectVectorElementType, EnumId, HandlePresence, HandleTarget, IntoRust, Native, OutOfRust,
-    ParamPlan, ParamPlanRender, Primitive, ReadPlan, Receive, RecordId, ReturnPlan,
-    ReturnPlanRender, ReturnValueSlot, TypeRef, TypeRefRender, WritePlan, native,
+    BuiltinType, CallbackId, ClassId, Crossing, CustomTypeId, DirectValueType,
+    DirectVectorElementType, EnumId, HandlePresence, HandleTarget, Native, Primitive, RecordId,
+    TypeRef, TypeRefRender, native,
 };
 
 use crate::{
@@ -29,19 +28,98 @@ impl TypeHint {
             DirectValueType::Enum(enumeration) => Ok(Self::new(TypeAnnotation::identifier(
                 package.enum_name(*enumeration)?,
             ))),
-            _ => Err(Error::UnsupportedTarget {
-                target: "python",
-                shape: "direct value type hint",
-            }),
         }
     }
 
-    pub fn from_parameter(plan: &ParamPlan<Native, IntoRust>, package: &Package) -> Result<Self> {
-        plan.render_with(&mut ParameterHint { package })
+    pub fn from_parameter(crossing: &Crossing<Native>, package: &Package) -> Result<Self> {
+        match crossing {
+            Crossing::Direct(ty) => Self::from_direct_value(ty, package),
+            Crossing::Encoded(encoded) => {
+                if !matches!(
+                    encoded.shape(),
+                    native::BufferShape::Span
+                        | native::BufferShape::SpanMut
+                        | native::BufferShape::Writeback
+                ) {
+                    return Err(Error::UnsupportedTarget {
+                        target: "python",
+                        shape: "unsupported parameter stub",
+                    });
+                }
+                Self::from_parameter_type_ref(encoded.ty(), package)
+            }
+            Crossing::Handle {
+                target, presence, ..
+            } => match (target, presence) {
+                (HandleTarget::Class(class_id), HandlePresence::Required) => Ok(Self::new(
+                    TypeAnnotation::identifier(package.class_name(class_id)?),
+                )),
+                (HandleTarget::Class(class_id), HandlePresence::Nullable) => {
+                    Ok(Self::new(TypeAnnotation::optional(
+                        TypeAnnotation::identifier(package.class_name(class_id)?),
+                    )))
+                }
+                (HandleTarget::Callback(_), _) => Ok(Self::new(TypeAnnotation::object())),
+                _ => Err(Error::UnsupportedTarget {
+                    target: "python",
+                    shape: "unsupported parameter stub",
+                }),
+            },
+            Crossing::ScalarOption { primitive, .. } => Ok(Self::new(TypeAnnotation::optional(
+                Self::from_primitive(*primitive)?.into_annotation(),
+            ))),
+            Crossing::DirectVec { element, .. } => {
+                Self::from_direct_vector_parameter(element, package)
+            }
+            Crossing::Closure(_) => Err(Error::UnsupportedTarget {
+                target: "python",
+                shape: "unsupported parameter stub",
+            }),
+            Crossing::Custom { representation, .. } => {
+                Self::from_parameter(representation, package)
+            }
+        }
     }
 
-    pub fn from_return(plan: &ReturnPlan<Native, OutOfRust>, package: &Package) -> Result<Self> {
-        plan.render_with(&mut ReturnHint { package })
+    pub fn from_return(crossing: Option<&Crossing<Native>>, package: &Package) -> Result<Self> {
+        let Some(crossing) = crossing else {
+            return Ok(Self::new(TypeAnnotation::none()));
+        };
+        match crossing {
+            Crossing::Direct(ty) => Self::from_direct_value(ty, package),
+            Crossing::Encoded(encoded) => match encoded.shape() {
+                native::BufferShape::Buffer => Self::from_type_ref(encoded.ty(), package),
+                _ => Err(Error::UnsupportedTarget {
+                    target: "python",
+                    shape: "unsupported return stub",
+                }),
+            },
+            Crossing::Handle {
+                target, presence, ..
+            } => match (target, presence) {
+                (HandleTarget::Class(class_id), HandlePresence::Required) => Ok(Self::new(
+                    TypeAnnotation::identifier(package.class_name(class_id)?),
+                )),
+                (HandleTarget::Callback(_), _) => Ok(Self::new(TypeAnnotation::object())),
+                _ => Err(Error::UnsupportedTarget {
+                    target: "python",
+                    shape: "unsupported return stub",
+                }),
+            },
+            Crossing::ScalarOption { primitive, .. } => Ok(Self::new(TypeAnnotation::optional(
+                Self::from_primitive(*primitive)?.into_annotation(),
+            ))),
+            Crossing::DirectVec { element, .. } => {
+                Self::from_direct_vector_return(element, package)
+            }
+            Crossing::Closure(_) => Err(Error::UnsupportedTarget {
+                target: "python",
+                shape: "unsupported return stub",
+            }),
+            Crossing::Custom { representation, .. } => {
+                Self::from_return(Some(representation), package)
+            }
+        }
     }
 
     pub fn from_direct_vector_parameter(
@@ -66,12 +144,6 @@ impl TypeHint {
             | Primitive::U64
             | Primitive::ISize
             | Primitive::USize => Self::new(TypeAnnotation::int()),
-            _ => {
-                return Err(Error::UnsupportedTarget {
-                    target: "python",
-                    shape: "unsupported primitive type hint",
-                });
-            }
         })
     }
 
@@ -106,10 +178,6 @@ impl TypeHint {
             DirectVectorElementType::Record(record) => Ok(Self::new(TypeAnnotation::identifier(
                 package.record_name(*record)?,
             ))),
-            _ => Err(Error::UnsupportedTarget {
-                target: "python",
-                shape: "direct vector element type hint",
-            }),
         }
     }
 
@@ -259,147 +327,5 @@ impl<'package> TypeRefRender for TypeRefHint<'package> {
         let value = value?;
         let annotation = TypeAnnotation::dict(key.annotation.clone(), value.annotation.clone());
         Ok(TypeHint::compose(annotation, [key, value]))
-    }
-}
-
-struct ParameterHint<'package> {
-    package: &'package Package<'package>,
-}
-
-impl<'package> ParameterHint<'package> {
-    fn encoded_type_ref(&self, ty: &TypeRef, shape: native::BufferShape) -> Result<TypeHint> {
-        if shape != native::BufferShape::Slice {
-            return Err(Error::UnsupportedTarget {
-                target: "python",
-                shape: "unsupported parameter stub",
-            });
-        }
-        TypeHint::from_parameter_type_ref(ty, self.package)
-    }
-}
-
-impl<'plan, 'package> ParamPlanRender<'plan, Native, IntoRust> for ParameterHint<'package> {
-    type Output = Result<TypeHint>;
-
-    fn direct(&mut self, ty: &DirectValueType, _: Receive) -> Self::Output {
-        TypeHint::from_direct_value(ty, self.package)
-    }
-
-    fn encoded(
-        &mut self,
-        ty: &TypeRef,
-        _: &WritePlan,
-        shape: native::BufferShape,
-        _: Receive,
-    ) -> Self::Output {
-        self.encoded_type_ref(ty, shape)
-    }
-
-    fn handle(
-        &mut self,
-        target: &HandleTarget,
-        _: native::HandleCarrier,
-        presence: HandlePresence,
-        _: Receive,
-    ) -> Self::Output {
-        match (target, presence) {
-            (HandleTarget::Class(class_id), HandlePresence::Required) => Ok(TypeHint::new(
-                TypeAnnotation::identifier(self.package.class_name(class_id)?),
-            )),
-            (HandleTarget::Class(class_id), HandlePresence::Nullable) => {
-                Ok(TypeHint::new(TypeAnnotation::optional(
-                    TypeAnnotation::identifier(self.package.class_name(class_id)?),
-                )))
-            }
-            (HandleTarget::Callback(_), _) => Ok(TypeHint::new(TypeAnnotation::object())),
-            _ => Err(Error::UnsupportedTarget {
-                target: "python",
-                shape: "unsupported parameter stub",
-            }),
-        }
-    }
-
-    fn scalar_option(&mut self, primitive: Primitive) -> Self::Output {
-        Ok(TypeHint::new(TypeAnnotation::optional(
-            TypeHint::from_primitive(primitive)?.into_annotation(),
-        )))
-    }
-
-    fn direct_vector(&mut self, element: &DirectVectorElementType, _: Receive) -> Self::Output {
-        TypeHint::from_direct_vector_parameter(element, self.package)
-    }
-}
-
-struct ReturnHint<'package> {
-    package: &'package Package<'package>,
-}
-
-impl<'package> ReturnHint<'package> {
-    fn type_ref(&self, ty: &TypeRef) -> Result<TypeHint> {
-        TypeHint::from_type_ref(ty, self.package)
-    }
-}
-
-impl<'plan, 'package> ReturnPlanRender<'plan, Native, OutOfRust> for ReturnHint<'package> {
-    type Output = Result<TypeHint>;
-
-    fn void(&mut self) -> Self::Output {
-        Ok(TypeHint::new(TypeAnnotation::none()))
-    }
-
-    fn direct(&mut self, _: ReturnValueSlot, ty: &DirectValueType) -> Self::Output {
-        TypeHint::from_direct_value(ty, self.package)
-    }
-
-    fn encoded(
-        &mut self,
-        _: ReturnValueSlot,
-        ty: &TypeRef,
-        _: &ReadPlan,
-        shape: native::BufferShape,
-    ) -> Self::Output {
-        match shape {
-            native::BufferShape::Buffer => self.type_ref(ty),
-            _ => Err(Error::UnsupportedTarget {
-                target: "python",
-                shape: "unsupported return stub",
-            }),
-        }
-    }
-
-    fn handle(
-        &mut self,
-        _: ReturnValueSlot,
-        target: &HandleTarget,
-        _: native::HandleCarrier,
-        presence: HandlePresence,
-    ) -> Self::Output {
-        match (target, presence) {
-            (HandleTarget::Class(class_id), HandlePresence::Required) => Ok(TypeHint::new(
-                TypeAnnotation::identifier(self.package.class_name(class_id)?),
-            )),
-            (HandleTarget::Callback(_), _) => Ok(TypeHint::new(TypeAnnotation::object())),
-            _ => Err(Error::UnsupportedTarget {
-                target: "python",
-                shape: "unsupported return stub",
-            }),
-        }
-    }
-
-    fn scalar_option(&mut self, primitive: Primitive) -> Self::Output {
-        Ok(TypeHint::new(TypeAnnotation::optional(
-            TypeHint::from_primitive(primitive)?.into_annotation(),
-        )))
-    }
-
-    fn direct_vector(&mut self, element: &DirectVectorElementType) -> Self::Output {
-        TypeHint::from_direct_vector_return(element, self.package)
-    }
-
-    fn closure(&mut self, _: &ClosureReturn<Native, OutOfRust>) -> Self::Output {
-        Err(Error::UnsupportedTarget {
-            target: "python",
-            shape: "unsupported return stub",
-        })
     }
 }

@@ -1,10 +1,7 @@
 use std::collections::{BTreeMap, btree_map::Entry};
 
 use askama::Template as AskamaTemplate;
-use boltffi_binding::{
-    ClosureParameter, DeclarationRef, ExportedCallable, HandlePresence, IncomingParam, IntoRust,
-    Native,
-};
+use boltffi_binding::{Closure as IrClosure, DeclarationRef, HandlePresence, Native, Signature};
 
 use crate::{
     bridge::jni::{ClosureRegistration, JniBridgeContract},
@@ -12,7 +9,7 @@ use crate::{
     target::java::{
         JavaFile, JavaHost, JavaPackage, JavaVersion,
         codec::Runtime,
-        render::{callback::Method, native::Method as NativeMethod},
+        render::callback::Method,
         syntax::{ArgumentList, Expression, Identifier, TypeIdentifier, TypeName},
     },
 };
@@ -29,7 +26,6 @@ pub struct Closure {
     map_name: TypeIdentifier,
     callbacks_name: TypeIdentifier,
     method: Method,
-    native_methods: Vec<NativeMethod>,
 }
 
 pub struct ClosureHandle {
@@ -43,32 +39,16 @@ pub struct Closures {
 
 impl Closure {
     pub fn from_parameter(
-        closure: &ClosureParameter<Native, IntoRust>,
+        closure: &IrClosure<Native>,
         registration: &ClosureRegistration,
-        bridge: &JniBridgeContract,
         version: JavaVersion,
         context: &RenderContext<Native>,
     ) -> Result<Self> {
         let name = Self::type_identifier(closure, version)?;
-        let native_methods = registration
-            .success_out()
-            .map(|success_out| {
-                bridge
-                    .success_out_writers()
-                    .iter()
-                    .find(|writer| writer.method() == success_out.writer())
-                    .ok_or(JavaHost::broken_bridge_contract(
-                        "closure success out argument has a JNI writer",
-                    ))
-                    .and_then(|writer| NativeMethod::from_success_out_writer(writer, version))
-            })
-            .into_iter()
-            .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             map_name: TypeIdentifier::parse(format!("{name}Map"), version)?,
             callbacks_name: TypeIdentifier::parse(registration.class().class_name(), version)?,
             method: Method::from_closure(closure, registration, version, context)?,
-            native_methods,
             name,
         })
     }
@@ -89,11 +69,7 @@ impl Closure {
             true => emitted.with_aux(Runtime::direct_vector_helper()?),
             false => emitted,
         };
-        self.native_methods
-            .iter()
-            .try_fold(emitted, |emitted, method| {
-                Ok(emitted.with_aux(crate::core::AuxChunk::ForwardDecl(method.render()?.into())))
-            })
+        Ok(emitted)
     }
 
     pub fn file(&self, version: JavaVersion) -> Result<JavaFile> {
@@ -117,7 +93,7 @@ impl Closure {
     }
 
     fn type_identifier(
-        closure: &ClosureParameter<Native, IntoRust>,
+        closure: &IrClosure<Native>,
         version: JavaVersion,
     ) -> Result<TypeIdentifier> {
         TypeIdentifier::parse(format!("Closure{}", closure.signature().as_str()), version)
@@ -126,7 +102,7 @@ impl Closure {
 
 impl ClosureHandle {
     pub fn new(
-        closure: &ClosureParameter<Native, IntoRust>,
+        closure: &IrClosure<Native>,
         bridge: &JniBridgeContract,
         version: JavaVersion,
     ) -> Result<Self> {
@@ -147,7 +123,7 @@ impl ClosureHandle {
     }
 
     pub fn type_name(
-        closure: &ClosureParameter<Native, IntoRust>,
+        closure: &IrClosure<Native>,
         version: JavaVersion,
         package: Option<&JavaPackage>,
     ) -> Result<TypeName> {
@@ -171,7 +147,6 @@ impl ClosureHandle {
                 .clone()
                 .equal(Expression::null())
                 .conditional(Expression::long(0), insert(value))),
-            _ => Err(JavaHost::unsupported("closure parameter presence")),
         }
     }
 }
@@ -202,7 +177,6 @@ impl Closures {
                         entry.insert(Closure::from_parameter(
                             closure,
                             registration,
-                            bridge,
                             version,
                             context,
                         )?);
@@ -236,7 +210,7 @@ struct ClosureSource;
 impl ClosureSource {
     fn from_declaration<'binding>(
         declaration: DeclarationRef<'binding, Native>,
-    ) -> Box<dyn Iterator<Item = &'binding ClosureParameter<Native, IntoRust>> + 'binding> {
+    ) -> Box<dyn Iterator<Item = &'binding IrClosure<Native>> + 'binding> {
         match declaration {
             DeclarationRef::Function(function) => Self::from_callable(function.callable()),
             DeclarationRef::Class(class) => Box::new(
@@ -256,13 +230,13 @@ impl ClosureSource {
     }
 
     fn from_callable<'binding>(
-        callable: &'binding ExportedCallable<Native>,
-    ) -> Box<dyn Iterator<Item = &'binding ClosureParameter<Native, IntoRust>> + 'binding> {
-        Box::new(callable.params().iter().filter_map(|parameter| {
-            let IncomingParam::Closure(closure) = parameter.payload() else {
-                return None;
-            };
-            Some(closure)
-        }))
+        callable: &'binding Signature<Native>,
+    ) -> Box<dyn Iterator<Item = &'binding IrClosure<Native>> + 'binding> {
+        Box::new(
+            callable
+                .params()
+                .iter()
+                .filter_map(|parameter| parameter.crossing().as_closure()),
+        )
     }
 }

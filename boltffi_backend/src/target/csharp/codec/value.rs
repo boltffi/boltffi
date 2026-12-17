@@ -38,15 +38,12 @@ impl ValueExpression {
     pub(super) fn render(self) -> Result<Expression> {
         match self.value.root() {
             ValueRoot::SelfValue => self.scope.render(self.value.path()),
-            ValueRoot::Named(name) | ValueRoot::Local(name) => {
-                self.scope.render_named(name, self.value.path())
-            }
+            ValueRoot::Named(name) => self.scope.render_named(name, self.value.path()),
             ValueRoot::Binder(binder) => Self::render_path(
                 Expression::identifier(Self::binder(*binder)?),
                 self.value.path(),
                 PositionAccess::TupleElements,
             ),
-            _ => super::super::unsupported("unknown codec value root"),
         }
     }
 
@@ -72,7 +69,6 @@ impl ValueExpression {
                     Identifier::parse(format!("Item{}", position + 1))?
                 }
             },
-            _ => return super::super::unsupported("unknown codec value field"),
         };
         Ok(Expression::new(format!("{expression}.{field}")))
     }

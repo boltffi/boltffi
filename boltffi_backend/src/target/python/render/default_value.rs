@@ -56,12 +56,6 @@ impl DefaultExpression {
                     .map(Self::Deferred);
             }
             DefaultValue::Null => Expression::literal(Literal::none()),
-            _ => {
-                return Err(Error::UnsupportedTarget {
-                    target: "python",
-                    shape: "unknown constant literal",
-                });
-            }
         };
         Ok(Self::Immediate(expression))
     }
@@ -81,12 +75,6 @@ impl DefaultExpression {
                 let field = match record.field().key() {
                     FieldKey::Named(name) => Name::new(name).function()?,
                     FieldKey::Position(position) => Name::position_field(*position)?,
-                    _ => {
-                        return Err(Error::UnsupportedTarget {
-                            target: "python",
-                            shape: "custom type default field name",
-                        });
-                    }
                 };
                 Ok(Self::Deferred(Expression::call(
                     CallExpression::new(Expression::identifier(Identifier::parse(

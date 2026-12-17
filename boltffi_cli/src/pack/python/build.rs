@@ -32,7 +32,6 @@ impl<'a> PythonSharedLibraryBuilder<'a> {
     }
 
     pub fn build(&self, step: &Step) -> Result<BuiltPythonSharedLibrary> {
-        self.plan.expansion.prepare_record_store()?;
         let verbose = step.is_verbose();
         let on_output: Option<OutputCallback> =
             verbose.then(|| Box::new(|line: &str| print_cargo_line(line)) as OutputCallback);
@@ -57,8 +56,6 @@ impl<'a> PythonSharedLibraryBuilder<'a> {
             command.arg(toolchain_selector);
         }
 
-        // `cargo rustc` builds exactly the selected library target, like every
-        // other pack backend. See `build.rs`' `Builder::apply_expansion`.
         command.arg("rustc");
         command
             .arg("--manifest-path")
@@ -75,7 +72,6 @@ impl<'a> PythonSharedLibraryBuilder<'a> {
         // The expansion's parsed args, not the raw probe arguments: `LibraryCargoArgs`
         // drops `--lib` so appending it below cannot duplicate it, and rejects a `--`
         // tail, a package set and a non-library target up front — all three of which
-        // would otherwise reach cargo and fail obscurely.
         command.args(self.plan.expansion.cargo_args().as_slice());
         command.arg("--lib");
 

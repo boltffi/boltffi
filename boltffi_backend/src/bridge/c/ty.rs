@@ -5,7 +5,7 @@ use crate::core::{Error, Result};
 use super::{C_BRIDGE_LAYER, Identifier};
 
 /// A C ABI type.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[non_exhaustive]
 pub enum Type {
     /// `void`.
@@ -44,6 +44,23 @@ pub enum Type {
     String,
     /// `FfiSpan`.
     Span,
+    /// `FfiSpanMut`.
+    SpanMut,
+    /// `FfiWriteback`.
+    Writeback,
+    /// `FfiOption_<primitive>`: a presence flag beside a primitive value.
+    Option(Box<Type>),
+    /// `FfiFallible_<success>`: an outcome beside the success value or the
+    /// encoded error of a fallible call.
+    Fallible(Box<Type>),
+    /// `FfiClosure_<signature>`: the function that runs a closure, its
+    /// context and the function that releases the context.
+    Closure {
+        /// The C name of the closure struct.
+        name: Identifier,
+        /// The function pointer type that runs the closure.
+        call: Box<Type>,
+    },
     /// `RustFutureHandle`.
     FutureHandle,
     /// `StreamPollResult`.
@@ -98,11 +115,54 @@ impl Type {
             Primitive::USize => Ok(Self::PointerWidth),
             Primitive::F32 => Ok(Self::Float32),
             Primitive::F64 => Ok(Self::Float64),
-            _ => Err(Error::UnexpectedBindingShape {
-                layer: C_BRIDGE_LAYER,
-                shape: "unknown primitive",
-            }),
         }
+    }
+
+    /// Creates the `FfiOption_<primitive>` type for an optional primitive.
+    pub fn option(primitive: Primitive) -> Result<Self> {
+        Self::primitive(primitive).map(|value| Self::Option(Box::new(value)))
+    }
+
+    /// Returns this type followed by every type nested inside it.
+    pub fn parts(&self) -> Box<dyn Iterator<Item = &Self> + '_> {
+        let nested: Box<dyn Iterator<Item = &Self> + '_> = match self {
+            Self::Option(inner)
+            | Self::Fallible(inner)
+            | Self::ConstPointer(inner)
+            | Self::MutPointer(inner) => inner.parts(),
+            Self::Closure { call, .. } => call.parts(),
+            Self::FunctionPointer { returns, params } => {
+                Box::new(returns.parts().chain(params.iter().flat_map(Self::parts)))
+            }
+            Self::Void
+            | Self::Bool
+            | Self::Int8
+            | Self::Uint8
+            | Self::Int16
+            | Self::Uint16
+            | Self::Int32
+            | Self::Uint32
+            | Self::Int64
+            | Self::Uint64
+            | Self::Float32
+            | Self::Float64
+            | Self::SignedPointerWidth
+            | Self::PointerWidth
+            | Self::Status
+            | Self::Buffer
+            | Self::String
+            | Self::Span
+            | Self::SpanMut
+            | Self::Writeback
+            | Self::FutureHandle
+            | Self::StreamPollResult
+            | Self::WaitResult
+            | Self::CallbackHandle(_)
+            | Self::Named(_)
+            | Self::DirectRecord(_)
+            | Self::CStyleEnum { .. } => Box::new(std::iter::empty()),
+        };
+        Box::new(std::iter::once(self).chain(nested))
     }
 
     /// Creates the C ABI type for a native handle carrier.
@@ -113,10 +173,6 @@ impl Type {
             native::HandleCarrier::CallbackHandle => Err(Error::UnexpectedBindingShape {
                 layer: C_BRIDGE_LAYER,
                 shape: "callback handle carrier without target",
-            }),
-            _ => Err(Error::UnexpectedBindingShape {
-                layer: C_BRIDGE_LAYER,
-                shape: "unknown native handle carrier",
             }),
         }
     }

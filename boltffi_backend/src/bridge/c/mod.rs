@@ -23,14 +23,10 @@ mod ty;
 pub use callback::{Callback, CallbackSlot};
 pub use contract::CBridgeContract;
 pub use enumeration::{Enum, EnumVariant};
-pub use function::{Function, ReturnChannel};
+pub use function::Function;
 pub use header::{CBridge, HeaderInclude};
 pub use identifier::Identifier;
-pub use parameter::{
-    ByteSliceParameter, CallbackCompletionParameter, ClosureParameter, ClosureReturnParameter,
-    ContinuationParameter, DirectVectorElementAbi, DirectVectorParameter, DirectWritebackParameter,
-    EncodedWritebackParameter, Parameter, ParameterGroup, ParameterIndex,
-};
+pub use parameter::{ClosureCall, Parameter, ParameterKind, Slot, slots};
 pub use record::{Field, Record};
 pub use stream::{DirectStreamBatch, Stream, StreamBatch};
 pub use support::SupportFunctions;
@@ -47,13 +43,13 @@ mod tests {
 
     use crate::core::bridge::BridgeBackend;
 
-    use super::{CBridge, Identifier, ParameterGroup, Type};
+    use super::{CBridge, Identifier, ParameterKind, Type};
 
     fn bindings(source: &str) -> boltffi_binding::Bindings<Native> {
         let file = syn::parse_str(source).expect("valid source fixture");
         let source = boltffi_test_source::scan_file(file, PackageInfo::new("demo", None))
             .expect("fixture should scan");
-        lower::<Native>(&source).expect("fixture should lower")
+        lower::<Native>(&boltffi_testing::compiled(source)).expect("fixture should lower")
     }
 
     fn header(source: &str) -> String {
@@ -230,16 +226,17 @@ mod tests {
         [
             "void (*value)(uint64_t, int32_t, void (*)(void *, FfiStatus, int32_t), void *);",
             "void (*point)(uint64_t, ___Point, void (*)(void *, FfiStatus, ___Point), void *);",
-            "void (*maybe)(uint64_t, int32_t, void (*)(void *, FfiStatus, FfiBuf_u8), void *);",
+            "void (*maybe)(uint64_t, int32_t, void (*)(void *, FfiStatus, FfiOption_int64_t), void *);",
             "void (*numbers)(uint64_t, int32_t, void (*)(void *, FfiStatus, FfiBuf_u8), void *);",
-            "void (*fallible)(uint64_t, int32_t, void (*)(void *, FfiStatus, FfiBuf_u8), void *);",
+            "typedef struct {\n    uint8_t outcome;\n    FfiBuf_u8 success;\n    FfiBuf_u8 error;\n} FfiFallible_FfiBuf_u8;",
+            "void (*fallible)(uint64_t, int32_t, void (*)(void *, FfiStatus, FfiFallible_FfiBuf_u8), void *);",
         ]
         .into_iter()
         .for_each(|signature| assert!(header.contains(signature), "{signature}\n{header}"));
     }
 
     #[test]
-    fn c_header_renders_mutable_encoded_parameter_pointer() {
+    fn c_header_lends_a_writable_byte_slice_as_one_span() {
         let header = header(
             r#"
             #[export]
@@ -248,15 +245,13 @@ mod tests {
         );
 
         assert!(
-            header.contains(
-                "uint32_t boltffi_function_4demo4fill(uint8_t *out_ptr, uintptr_t out_len);"
-            ),
+            header.contains("uint32_t boltffi_function_4demo4fill(FfiSpanMut out);"),
             "{header}"
         );
     }
 
     #[test]
-    fn c_contract_groups_closure_parameter_triples() {
+    fn c_contract_passes_a_closure_parameter_as_one_carrier() {
         let contract = contract(
             r#"
             #[export]
@@ -268,25 +263,51 @@ mod tests {
             .iter()
             .find(|function| function.name() == "boltffi_function_4demo7install")
             .expect("exported function");
-        let [ParameterGroup::Closure(closure)] = function.parameter_groups() else {
-            panic!("expected one closure parameter group");
+        let [parameter] = function.params() else {
+            panic!("expected one closure parameter");
+        };
+        let ParameterKind::Closure { call, .. } = parameter.kind() else {
+            panic!("expected a closure parameter");
         };
 
-        assert_eq!(closure.name(), "callback");
-        assert_eq!(closure.signature().as_str(), "U32ToU32");
-        assert_eq!(function.parameter(closure.call()).name(), "callback_call");
-        assert_eq!(
-            function.parameter(closure.context()).name(),
-            "callback_context"
+        assert_eq!(parameter.name(), "callback");
+        assert_eq!(call.signature().as_str(), "U32ToU32");
+        assert_eq!(parameter.slots()[0].ty(), call.carrier());
+    }
+
+    #[test]
+    fn c_header_declares_one_closure_carrier_per_signature() {
+        let header = header(
+            r#"
+            #[export]
+            pub fn install(callback: impl Fn(u32) -> u32) {}
+
+            #[export]
+            pub fn replace(callback: impl Fn(u32) -> u32) {}
+            "#,
         );
+
         assert_eq!(
-            function.parameter(closure.release()).name(),
-            "callback_release"
+            header.matches("} FfiClosure_U32ToU32;").count(),
+            1,
+            "{header}"
+        );
+        assert!(
+            header.contains(
+                "FfiStatus boltffi_function_4demo7install(FfiClosure_U32ToU32 callback);"
+            ),
+            "{header}"
+        );
+        assert!(
+            header.contains(
+                "FfiStatus boltffi_function_4demo7replace(FfiClosure_U32ToU32 callback);"
+            ),
+            "{header}"
         );
     }
 
     #[test]
-    fn c_contract_preserves_closure_call_parameter_groups() {
+    fn c_contract_lends_a_closure_call_string_argument_as_one_span() {
         let contract = contract(
             r#"
             #[export]
@@ -298,20 +319,22 @@ mod tests {
             .iter()
             .find(|function| function.name() == "boltffi_function_4demo7install")
             .expect("exported function");
-        let [ParameterGroup::Closure(closure)] = function.parameter_groups() else {
-            panic!("expected one closure parameter group");
+        let [parameter] = function.params() else {
+            panic!("expected one closure parameter");
         };
-        let [ParameterGroup::ByteSlice(argument)] = closure.parameter_groups() else {
-            panic!("expected closure byte-slice argument group");
+        let ParameterKind::Closure { call, .. } = parameter.kind() else {
+            panic!("expected a closure parameter");
+        };
+        let [argument] = call.parameters() else {
+            panic!("expected one closure argument");
         };
 
         assert_eq!(argument.name(), "arg0");
-        assert_eq!(closure.parameter(argument.pointer()).name(), "arg0_ptr");
-        assert_eq!(closure.parameter(argument.length()).name(), "arg0_len");
+        assert_eq!(argument.kind(), &ParameterKind::Encoded(Type::Span));
     }
 
     #[test]
-    fn c_contract_preserves_closure_call_direct_vector_groups() {
+    fn c_contract_lends_a_closure_call_vector_argument_as_one_span() {
         let contract = contract(
             r#"
             #[export]
@@ -323,20 +346,28 @@ mod tests {
             .iter()
             .find(|function| function.name() == "boltffi_function_4demo7install")
             .expect("exported function");
-        let [ParameterGroup::Closure(closure)] = function.parameter_groups() else {
-            panic!("expected one closure parameter group");
+        let [parameter] = function.params() else {
+            panic!("expected one closure parameter");
         };
-        let [ParameterGroup::DirectVector(argument)] = closure.parameter_groups() else {
-            panic!("expected closure direct-vector argument group");
+        let ParameterKind::Closure { call, .. } = parameter.kind() else {
+            panic!("expected a closure parameter");
+        };
+        let [argument] = call.parameters() else {
+            panic!("expected one closure argument");
         };
 
         assert_eq!(argument.name(), "arg0");
-        assert_eq!(closure.parameter(argument.pointer()).name(), "arg0_ptr");
-        assert_eq!(closure.parameter(argument.length()).name(), "arg0_len");
+        assert_eq!(
+            argument.kind(),
+            &ParameterKind::DirectVector {
+                span: Type::Span,
+                element: Type::Uint32,
+            }
+        );
     }
 
     #[test]
-    fn c_contract_groups_callback_method_closure_parameter_triples() {
+    fn c_contract_passes_a_callback_method_closure_as_one_carrier() {
         let contract = contract(
             r#"
             #[export]
@@ -357,20 +388,21 @@ mod tests {
             .iter()
             .find(|slot| slot.name().as_str() == "on_event")
             .expect("callback method slot");
-        let [
-            ParameterGroup::Value(handle),
-            ParameterGroup::Closure(closure),
-        ] = slot.parameter_groups()
-        else {
-            panic!("expected handle plus closure parameter group");
+        let [parameter] = slot.params() else {
+            panic!("expected one closure parameter");
         };
+        let ParameterKind::Closure { call, .. } = parameter.kind() else {
+            panic!("expected a closure parameter");
+        };
+        let names = slot
+            .slots()
+            .iter()
+            .map(|slot| slot.name().to_owned())
+            .collect::<Vec<_>>();
 
-        assert_eq!(slot.parameter(*handle).name(), "handle");
-        assert_eq!(closure.name(), "callback");
-        assert_eq!(closure.signature().as_str(), "U32ToU32");
-        assert_eq!(slot.parameter(closure.call()).name(), "callback_call");
-        assert_eq!(slot.parameter(closure.context()).name(), "callback_context");
-        assert_eq!(slot.parameter(closure.release()).name(), "callback_release");
+        assert_eq!(names, ["handle", "callback"]);
+        assert_eq!(call.signature().as_str(), "U32ToU32");
+        assert_eq!(parameter.slots()[0].ty(), call.carrier());
     }
 
     #[test]
@@ -398,13 +430,12 @@ mod tests {
             .iter()
             .find(|function| function.name() == "boltffi_function_4demo7install")
             .expect("exported function");
-        let [ParameterGroup::Value(listener)] = function.parameter_groups() else {
+        let [listener] = function.params() else {
             panic!("expected one callback-handle parameter");
         };
-
         assert_eq!(
-            function.parameter(*listener).ty(),
-            &Type::CallbackHandle(callback.id())
+            listener.kind(),
+            &ParameterKind::Callback(Type::CallbackHandle(callback.id()))
         );
         assert_eq!(
             callback.create_handle().returns(),
@@ -413,7 +444,7 @@ mod tests {
     }
 
     #[test]
-    fn c_contract_groups_encoded_byte_slice_parameters() {
+    fn c_contract_passes_encoded_parameters_as_one_span() {
         let contract = contract(
             r#"
             #[export]
@@ -427,13 +458,11 @@ mod tests {
             .iter()
             .find(|function| function.name() == "boltffi_function_4demo5greet")
             .expect("exported function");
-        let [ParameterGroup::ByteSlice(bytes)] = function.parameter_groups() else {
-            panic!("expected one byte-slice parameter group");
+        let [name] = function.params() else {
+            panic!("expected one span parameter");
         };
-
-        assert_eq!(bytes.name(), "name");
-        assert_eq!(function.parameter(bytes.pointer()).name(), "name_ptr");
-        assert_eq!(function.parameter(bytes.length()).name(), "name_len");
+        assert_eq!(name.name(), "name");
+        assert_eq!(name.kind(), &ParameterKind::Encoded(Type::Span));
     }
 
     #[test]
@@ -479,41 +508,30 @@ mod tests {
             .find(|function| function.name() == "boltffi_function_4demo4echo")
             .expect("by-value direct record parameter function");
 
-        let [ParameterGroup::Value(distance_point)] = distance.parameter_groups() else {
+        let point = || Type::DirectRecord(Identifier::parse("___Point").expect("identifier"));
+        let [distance_point] = distance.params() else {
             panic!("expected one direct-record parameter");
         };
-        let [
-            ParameterGroup::Value(scale_point),
-            ParameterGroup::Value(scale_factor),
-        ] = scale.parameter_groups()
-        else {
+        let [scale_point, scale_factor] = scale.params() else {
             panic!("expected direct-record pointer and scalar parameter");
         };
-        let [ParameterGroup::Value(echo_point)] = echo.parameter_groups() else {
+        let [echo_point] = echo.params() else {
             panic!("expected one direct-record parameter");
         };
-
         assert_eq!(
-            distance.parameter(*distance_point).ty(),
-            &Type::ConstPointer(Box::new(Type::DirectRecord(
-                Identifier::parse("___Point").expect("identifier")
-            )))
+            distance_point.kind(),
+            &ParameterKind::Record(Type::ConstPointer(Box::new(point())))
         );
         assert_eq!(
-            scale.parameter(*scale_point).ty(),
-            &Type::MutPointer(Box::new(Type::DirectRecord(
-                Identifier::parse("___Point").expect("identifier")
-            )))
+            scale_point.kind(),
+            &ParameterKind::Record(Type::MutPointer(Box::new(point())))
         );
-        assert_eq!(scale.parameter(*scale_factor).name(), "factor");
-        assert_eq!(
-            echo.parameter(*echo_point).ty(),
-            &Type::DirectRecord(Identifier::parse("___Point").expect("identifier"))
-        );
+        assert_eq!(scale_factor.name(), "factor");
+        assert_eq!(echo_point.kind(), &ParameterKind::Record(point()));
     }
 
     #[test]
-    fn c_contract_groups_encoded_receiver_byte_slice_parameters() {
+    fn c_contract_passes_encoded_receivers_as_one_span() {
         let contract = contract(
             r#"
             #[data]
@@ -532,29 +550,19 @@ mod tests {
         let function = contract
             .functions()
             .iter()
-            .find(|function| function.name() == "boltffi_method_record_4demo6Person6rename")
+            .find(|function| function.name() == "boltffi_method_data_4demo6Person6rename")
             .expect("encoded record method");
-        let [
-            ParameterGroup::ByteSlice(receiver),
-            ParameterGroup::ByteSlice(name),
-        ] = function.parameter_groups()
-        else {
-            panic!("expected receiver and name byte-slice parameter groups");
+        let [receiver, name] = function.params() else {
+            panic!("expected receiver and name span parameters");
         };
-
         assert_eq!(receiver.name(), "receiver");
-        assert_eq!(
-            function.parameter(receiver.pointer()).name(),
-            "receiver_ptr"
-        );
-        assert_eq!(function.parameter(receiver.length()).name(), "receiver_len");
+        assert_eq!(receiver.kind(), &ParameterKind::Encoded(Type::Span));
         assert_eq!(name.name(), "name");
-        assert_eq!(function.parameter(name.pointer()).name(), "name_ptr");
-        assert_eq!(function.parameter(name.length()).name(), "name_len");
+        assert_eq!(name.kind(), &ParameterKind::Encoded(Type::Span));
     }
 
     #[test]
-    fn c_contract_groups_direct_record_writeback_parameters() {
+    fn c_contract_passes_a_mutable_direct_record_receiver_as_one_pointer() {
         let contract = contract(
             r#"
             #[repr(C)]
@@ -575,24 +583,18 @@ mod tests {
         let function = contract
             .functions()
             .iter()
-            .find(|function| function.name() == "boltffi_method_record_4demo5Point7move_by")
+            .find(|function| function.name() == "boltffi_method_data_4demo5Point7move_by")
             .expect("mutable direct record method");
-        let [
-            ParameterGroup::DirectWriteback(receiver),
-            ParameterGroup::Value(delta),
-        ] = function.parameter_groups()
-        else {
-            panic!("expected direct-record writeback and value parameter");
+        let [receiver, delta] = function.params() else {
+            panic!("expected one receiver pointer and one value parameter");
         };
-
         assert_eq!(receiver.name(), "receiver");
-        assert_eq!(function.parameter(receiver.input()).name(), "receiver");
-        assert_eq!(function.parameter(receiver.output()).name(), "receiver_out");
-        assert_eq!(
-            function.parameter(receiver.output()).ty(),
-            &Type::MutPointer(Box::new(function.parameter(receiver.input()).ty().clone()))
-        );
-        assert_eq!(function.parameter(*delta).name(), "dx");
+        assert!(matches!(
+            receiver.kind(),
+            ParameterKind::Record(Type::MutPointer(record))
+                if matches!(record.as_ref(), Type::DirectRecord(_))
+        ));
+        assert_eq!(delta.name(), "dx");
     }
 
     #[test]
@@ -610,23 +612,19 @@ mod tests {
             .iter()
             .find(|function| function.name() == "boltffi_async_function_4demo11fetch_count_poll")
             .expect("async poll function");
-        let [
-            ParameterGroup::Value(_),
-            ParameterGroup::Continuation(continuation),
-        ] = function.parameter_groups()
-        else {
-            panic!("expected handle plus continuation parameter groups");
+        let [_, continuation] = function.params() else {
+            panic!("expected handle plus continuation parameters");
         };
-
-        assert_eq!(continuation.name(), "callback");
+        let names = function
+            .slots()
+            .iter()
+            .map(|slot| slot.name().to_owned())
+            .collect::<Vec<_>>();
         assert_eq!(
-            function.parameter(continuation.data()).name(),
-            "callback_data"
+            continuation.kind(),
+            &ParameterKind::Continuation { result: Type::Int8 }
         );
-        assert_eq!(
-            function.parameter(continuation.callback()).name(),
-            "callback"
-        );
+        assert_eq!(names, ["handle", "callback_data", "callback"]);
     }
 
     #[test]
@@ -651,20 +649,15 @@ mod tests {
             .expect("async callback method");
 
         assert!(matches!(method.returns(), Type::Void));
-        let [
-            ParameterGroup::Value(_),
-            ParameterGroup::Value(_),
-            ParameterGroup::CallbackCompletion(completion),
-        ] = method.parameter_groups()
-        else {
-            panic!("expected handle, key, and callback completion groups");
-        };
-
-        assert_eq!(completion.name(), "complete");
-        assert_eq!(method.parameter(completion.callback()).name(), "complete");
-        assert_eq!(
-            method.parameter(completion.context()).name(),
-            "complete_context"
-        );
+        let names = method
+            .slots()
+            .iter()
+            .map(|slot| slot.name().to_owned())
+            .collect::<Vec<_>>();
+        assert!(matches!(
+            method.completion().map(|completion| completion.kind()),
+            Some(ParameterKind::CallbackCompletion { payload: Some(_) })
+        ));
+        assert_eq!(names, ["handle", "key", "complete", "complete_context"]);
     }
 }

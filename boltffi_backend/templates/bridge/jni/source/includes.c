@@ -1,16 +1,16 @@
 #include <jni.h>
 #include <stdint.h>
 #include <stdbool.h>
-{%- if uses_lifecycle %}
+{%- if helpers.contains(&Helper::Lifecycle) %}
 #include <stdio.h>
 {%- endif %}
-{%- if uses_limits %}
+{%- if helpers.contains(&Helper::Limits) %}
 #include <limits.h>
 {%- endif %}
-{%- if uses_direct_buffers %}
+{%- if helpers.contains(&Helper::DirectBuffers) %}
 #include <string.h>
 {%- endif %}
-{%- if uses_callback_handles || uses_closure_handles || uses_byte_arrays %}
+{%- if helpers.contains(&Helper::CallbackHandles) || helpers.contains(&Helper::ClosureHandles) || helpers.contains(&Helper::ByteArrays) %}
 #include <stdlib.h>
 {%- endif %}
 #if defined(__ANDROID__)

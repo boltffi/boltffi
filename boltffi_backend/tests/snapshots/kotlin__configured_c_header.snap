@@ -1,0 +1,13 @@
+---
+source: boltffi_backend/tests/kotlin.rs
+expression: "support::diff(&bridge(&default), &bridge(&configured))"
+---
+@@ -1,2 +1,2 @@
+-===== jni/boltffi.h =====
++===== jni/demo.h =====
+ #pragma once
+@@ -180,3 +180,3 @@
+ 
+-#include "boltffi.h"
++#include "demo.h"
+ JNIEXPORT jint JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14demo3add(JNIEnv *env, jclass cls, jint left, jint right) {

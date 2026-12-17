@@ -1,5 +1,7 @@
 use super::*;
-use crate::target::java::render::class::{OwnedCallTemplate, OwnedClassArgument};
+use crate::target::java::render::call::{
+    CallReturn, CallScope, ParameterReceive, PreparedCall, Receiver,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HandleMethod {
@@ -20,48 +22,6 @@ pub struct AsyncHandleMethod {
     completion: Vec<Statement>,
 }
 
-struct HandleParameter {
-    owned_class: Option<OwnedClassArgument>,
-    public: Parameter<ValueType>,
-    acquire: Vec<Statement>,
-    prepare: Vec<Statement>,
-    arguments: Vec<Expression>,
-    cleanup: Vec<Statement>,
-    wire_runtime: bool,
-    direct_vector_runtime: bool,
-}
-
-struct HandleParameterRender<'context> {
-    source: Name,
-    name: Identifier,
-    version: JavaVersion,
-    context: &'context RenderContext<'context, Native>,
-}
-
-enum HandleReturnConversion {
-    Void,
-    Direct,
-    DirectRecord(TypeName),
-    DirectEnum(TypeName),
-    Encoded(boltffi_binding::ReadPlan),
-    ScalarOption(Primitive),
-    DirectVector(DirectVector),
-    ClassHandle(ClassHandle),
-    CallbackHandle(CallbackHandle),
-}
-
-struct HandleReturn {
-    public: ReturnType,
-    conversion: HandleReturnConversion,
-    wire_runtime: bool,
-    direct_vector_runtime: bool,
-}
-
-struct HandleReturnRender<'context> {
-    version: JavaVersion,
-    context: &'context RenderContext<'context, Native>,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CallbackHandle {
     ty: TypeName,
@@ -73,8 +33,9 @@ pub struct CallbackHandle {
 
 impl HandleMethod {
     pub fn from_declaration(
-        source: &ImportedMethodDecl<Native, VTableSlot>,
+        source: &MethodDecl<Native, VTableSlot>,
         method: &JniCallbackHandleMethod,
+        bridge: &JniBridgeContract,
         version: JavaVersion,
         context: &RenderContext<Native>,
     ) -> Result<Self> {
@@ -84,111 +45,72 @@ impl HandleMethod {
             ));
         }
         let completion = match source.callable().execution() {
-            ExecutionDecl::Synchronous(_) if method.completion().is_none() => None,
-            ExecutionDecl::Asynchronous(native::AsyncProtocol::CallbackCompletion) => {
+            None if method.completion().is_none() => None,
+            Some(native::AsyncProtocol::CallbackCompletion) => {
                 Some(method.completion().ok_or(JavaHost::broken_bridge_contract(
                     "asynchronous callback handle method has a JNI completion",
                 ))?)
             }
-            ExecutionDecl::Synchronous(_) => {
+            None => {
                 return Err(JavaHost::broken_bridge_contract(
                     "synchronous callback handle method has no JNI completion",
                 ));
             }
-            ExecutionDecl::Asynchronous(_) => {
+            Some(_) => {
                 return Err(JavaHost::unsupported(
                     "asynchronous callback handle protocol",
                 ));
             }
-            _ => return Err(JavaHost::unsupported("callback handle method execution")),
         };
-        if !matches!(source.callable().error().channel(), ErrorChannel::None) {
+        if source.callable().error().is_some() {
             return Err(JavaHost::unsupported("fallible callback handle method"));
         }
-        let parameters = source
+        if source
             .callable()
             .params()
             .iter()
-            .map(|parameter| HandleParameter::from_declaration(parameter, version, context))
-            .collect::<Result<Vec<_>>>()?;
-        let returned = source
-            .callable()
-            .returns()
-            .plan()
-            .render_with(&mut HandleReturnRender { version, context })?;
-        let native = NativeMethod::from_callback_handle_method(method, version)?;
+            .any(|parameter| parameter.crossing().as_closure().is_some())
+        {
+            return Err(JavaHost::unsupported("callback handle closure parameter"));
+        }
+        let native_owner = TypeIdentifier::known("Native", version);
         let callback_data = completion
             .map(|completion| Identifier::parse_for(completion.context().as_str(), version))
             .transpose()?;
-        let owned = parameters
-            .iter()
-            .filter_map(|parameter| parameter.owned_class.as_ref())
-            .collect::<Vec<_>>();
-        let arguments = std::iter::once(
-            Expression::this().call(Identifier::known("rawHandle"), ArgumentList::default()),
-        )
-        .chain(
-            parameters
-                .iter()
-                .flat_map(|parameter| parameter.arguments.iter().cloned()),
-        )
-        .chain(
-            callback_data
-                .as_ref()
-                .map(|name| Expression::identifier(name.clone())),
-        )
-        .collect();
-        let (bindings, arguments) = if owned.is_empty() {
-            (Vec::new(), arguments)
-        } else {
-            native.bind_arguments(arguments, version)?
-        };
-        let native_owner = TypeIdentifier::known("Native", version);
-        let call = native.call(&native_owner, arguments)?;
+        let prepared = PreparedCall::new(
+            source.callable(),
+            NativeMethod::from_callback_handle_method(method, version)?,
+            Some(Receiver::callback_handle()),
+            callback_data.clone().map(Expression::identifier),
+            ParameterReceive::Owned,
+            CallScope::api(bridge, &native_owner, version, context, None),
+        )?;
         let invocation = match completion {
-            Some(_) => vec![Statement::expression(call)],
-            None => returned.statements(call, version, context)?,
+            Some(_) => vec![Statement::expression(prepared.call().clone())],
+            None => {
+                prepared
+                    .returned()
+                    .statements(prepared.call().clone(), version, context, None)?
+            }
         };
-        let invocation = if owned.is_empty() {
-            invocation
-        } else {
-            vec![Statement::from_template(&OwnedCallTemplate {
-                native_owner: &native_owner,
-                owned,
-                bindings: &bindings,
-                body: &invocation,
-            })?]
-        };
-        let protected = parameters
-            .iter()
-            .flat_map(|parameter| parameter.prepare.iter().cloned())
-            .chain(invocation)
-            .collect::<Vec<_>>();
-        let cleanup = parameters
-            .iter()
-            .flat_map(|parameter| parameter.cleanup.iter().cloned())
-            .collect::<Vec<_>>();
-        let protected = match cleanup.is_empty() {
-            true => protected,
-            false => vec![Statement::try_finally(protected, cleanup)],
-        };
+        let (acquire, protected) = prepared.guard(invocation, &native_owner)?;
         let asynchronous = completion
-            .map(|completion| AsyncHandleMethod::new(completion, &returned, version, context))
+            .map(|completion| {
+                AsyncHandleMethod::new(completion, prepared.returned(), version, context)
+            })
             .transpose()?;
-        let body = match (&asynchronous, callback_data) {
+        let (returns, body) = match (&asynchronous, callback_data) {
             (Some(_), Some(callback_data)) => {
                 let future = Identifier::known("__boltffi_future");
                 let failure = Identifier::known("__boltffi_failure");
-                let ReturnType::Value(ValueType::Reference(future_type)) =
-                    returned.public.future(version)
-                else {
+                let returns = prepared.returned().ty().future(version);
+                let ReturnType::Value(ValueType::Reference(future_type)) = returns.clone() else {
                     return Err(JavaHost::broken_bridge_contract(
                         "asynchronous callback handle return is a future",
                     ));
                 };
-                parameters
-                    .iter()
-                    .flat_map(|parameter| parameter.acquire.iter().cloned())
+                let body = acquire
+                    .into_iter()
                     .chain([
                         Statement::value(
                             future_type.clone(),
@@ -221,13 +143,13 @@ impl HandleMethod {
                         ),
                         Statement::return_value(Expression::identifier(future)),
                     ])
-                    .collect()
+                    .collect();
+                (returns, body)
             }
-            (None, None) => parameters
-                .iter()
-                .flat_map(|parameter| parameter.acquire.iter().cloned())
-                .chain(protected)
-                .collect(),
+            (None, None) => (
+                prepared.returned().ty().clone(),
+                acquire.into_iter().chain(protected).collect(),
+            ),
             _ => {
                 return Err(JavaHost::broken_bridge_contract(
                     "callback handle completion and context agree",
@@ -236,22 +158,12 @@ impl HandleMethod {
         };
         Ok(Self {
             name: Name::new(source.name()).function(version)?,
-            parameters: parameters
-                .iter()
-                .map(|parameter| parameter.public.clone())
-                .collect(),
-            returns: match asynchronous.as_ref() {
-                Some(_) => returned.public.future(version),
-                None => returned.public.clone(),
-            },
+            parameters: prepared.parameter_signatures(),
+            returns,
             body,
             asynchronous,
-            wire_runtime: returned.wire_runtime
-                || parameters.iter().any(|parameter| parameter.wire_runtime),
-            direct_vector_runtime: returned.direct_vector_runtime
-                || parameters
-                    .iter()
-                    .any(|parameter| parameter.direct_vector_runtime),
+            wire_runtime: prepared.requires_wire_runtime(),
+            direct_vector_runtime: prepared.requires_direct_vector_runtime(),
         })
     }
 
@@ -319,7 +231,7 @@ impl AsyncHandleMethod {
 
     fn new(
         completion: &CallbackHandleCompletion,
-        returned: &HandleReturn,
+        returned: &CallReturn,
         version: JavaVersion,
         context: &RenderContext<Native>,
     ) -> Result<Self> {
@@ -347,630 +259,13 @@ impl AsyncHandleMethod {
     fn payload_type(payload: CallbackCompletionPayloadValue) -> ValueType {
         match payload {
             CallbackCompletionPayloadValue::Scalar(ty) => ValueType::Primitive(Primitive::from(ty)),
+            CallbackCompletionPayloadValue::Option(element) => ValueType::Reference(
+                TypeName::array(TypeName::primitive(Primitive::from(element))),
+            ),
             CallbackCompletionPayloadValue::Bytes | CallbackCompletionPayloadValue::Record => {
                 ValueType::Reference(TypeName::array(TypeName::primitive(Primitive::Byte)))
             }
             CallbackCompletionPayloadValue::CallbackHandle => ValueType::Primitive(Primitive::Long),
-        }
-    }
-}
-
-impl HandleParameter {
-    fn from_declaration(
-        parameter: &ParamDecl<Native, OutOfRust>,
-        version: JavaVersion,
-        context: &RenderContext<Native>,
-    ) -> Result<Self> {
-        let source = Name::new(parameter.name());
-        let name = source.parameter(version)?;
-        let plan = parameter
-            .payload()
-            .as_value()
-            .ok_or(JavaHost::unsupported("callback handle closure parameter"))?;
-        plan.render_with(&mut HandleParameterRender {
-            source,
-            name,
-            version,
-            context,
-        })
-    }
-
-    fn direct(public: Parameter<ValueType>, argument: Expression) -> Self {
-        Self {
-            owned_class: None,
-            public,
-            acquire: Vec::new(),
-            prepare: Vec::new(),
-            arguments: vec![argument],
-            cleanup: Vec::new(),
-            wire_runtime: false,
-            direct_vector_runtime: false,
-        }
-    }
-
-    fn encoded(
-        public: Parameter<ValueType>,
-        write: crate::target::java::codec::EncodedWrite,
-    ) -> Self {
-        let (acquire, prepare, arguments, cleanup) = write.into_parts();
-        Self {
-            owned_class: None,
-            public,
-            acquire,
-            prepare,
-            arguments,
-            cleanup,
-            wire_runtime: true,
-            direct_vector_runtime: false,
-        }
-    }
-}
-
-impl<'plan> ParamPlanRender<'plan, Native, OutOfRust> for HandleParameterRender<'_> {
-    type Output = Result<HandleParameter>;
-
-    fn direct(
-        &mut self,
-        ty: &'plan DirectValueType,
-        _: <OutOfRust as Direction>::Receive,
-    ) -> Self::Output {
-        let value = Expression::identifier(self.name.clone());
-        match ty {
-            DirectValueType::Primitive(primitive) => Ok(HandleParameter::direct(
-                Parameter::new(
-                    self.name.clone(),
-                    ValueType::Primitive(Primitive::try_from(*primitive)?),
-                ),
-                value,
-            )),
-            DirectValueType::Record(record) => {
-                let record = Record::type_name_for(*record, self.context, self.version)?;
-                Ok(HandleParameter::direct(
-                    Parameter::new(
-                        self.name.clone(),
-                        ValueType::Reference(TypeName::named(record)),
-                    ),
-                    value.call(Identifier::known("toDirectBuffer"), ArgumentList::default()),
-                ))
-            }
-            DirectValueType::Enum(enumeration) => {
-                let enumeration =
-                    Enumeration::type_name_for(*enumeration, self.context, self.version)?;
-                Ok(HandleParameter::direct(
-                    Parameter::new(
-                        self.name.clone(),
-                        ValueType::Reference(TypeName::named(enumeration)),
-                    ),
-                    value.call(Identifier::known("nativeValue"), ArgumentList::default()),
-                ))
-            }
-            _ => Err(JavaHost::unsupported("callback handle direct parameter")),
-        }
-    }
-
-    fn encoded(
-        &mut self,
-        ty: &'plan TypeRef,
-        codec: &'plan <OutOfRust as Direction>::Codec,
-        _: native::BufferShape,
-        _: <OutOfRust as Direction>::Receive,
-    ) -> Self::Output {
-        let plan = codec.write_self_value();
-        let write = WireBuffer::new(&self.source, self.version)?.write(
-            &plan,
-            Expression::identifier(self.name.clone()),
-            self.context,
-        )?;
-        Ok(HandleParameter::encoded(
-            Parameter::new(
-                self.name.clone(),
-                ValueType::Reference(JavaType::type_ref(ty, self.version, self.context)?),
-            ),
-            write,
-        ))
-    }
-
-    fn handle(
-        &mut self,
-        target: &'plan HandleTarget,
-        carrier: native::HandleCarrier,
-        presence: HandlePresence,
-        _: <OutOfRust as Direction>::Receive,
-    ) -> Self::Output {
-        let value = Expression::identifier(self.name.clone());
-        match target {
-            HandleTarget::Class(class) => {
-                let handle =
-                    ClassHandle::new(*class, carrier, presence, self.version, self.context, None)?;
-                let declaration = self.context.class(*class).ok_or_else(|| {
-                    JavaHost::broken_bridge_contract(
-                        "missing class declaration for ownership transfer",
-                    )
-                })?;
-                let local = self.source.generated("owned_handle", self.version)?;
-                let mut parameter = HandleParameter::direct(
-                    Parameter::new(self.name.clone(), ValueType::Reference(handle.ty().clone())),
-                    Expression::identifier(local.clone()),
-                );
-                parameter.owned_class = Some(OwnedClassArgument {
-                    parameter: self.name.clone(),
-                    local,
-                    release: Identifier::parse_for(
-                        declaration.release().name().as_str(),
-                        self.version,
-                    )?,
-                    presence,
-                });
-                Ok(parameter)
-            }
-            HandleTarget::Callback(callback) => {
-                let handle = CallbackHandle::new(
-                    *callback,
-                    carrier,
-                    presence,
-                    self.version,
-                    self.context,
-                    None,
-                )?;
-                Ok(HandleParameter::direct(
-                    Parameter::new(self.name.clone(), ValueType::Reference(handle.ty().clone())),
-                    handle.native_argument(value)?,
-                ))
-            }
-            _ => Err(JavaHost::unsupported("callback handle parameter")),
-        }
-    }
-
-    fn scalar_option(&mut self, primitive: BindingPrimitive) -> Self::Output {
-        let primitive = Primitive::try_from(primitive)?;
-        let value = Expression::identifier(self.name.clone());
-        let writer = self.source.generated("writer", self.version)?;
-        let payload = self.source.generated("value", self.version)?;
-        let write = WireBuffer::new(&self.source, self.version)?.write_statements(
-            Expression::integer(1).add(
-                value
-                    .clone()
-                    .call(Identifier::known("isPresent"), ArgumentList::default())
-                    .conditional(
-                        Expression::integer(primitive.wire_size()),
-                        Expression::integer(0),
-                    ),
-            ),
-            vec![Statement::expression(
-                Expression::identifier(writer.clone()).call(
-                    Identifier::known("writeOptional"),
-                    [
-                        value,
-                        Expression::lambda_statement(
-                            [payload.clone()],
-                            Statement::expression(Expression::identifier(writer).call(
-                                Identifier::parse_for(
-                                    format!("write{}", primitive.wire_method_suffix()),
-                                    self.version,
-                                )?,
-                                [Expression::identifier(payload)].into_iter().collect(),
-                            )),
-                        ),
-                    ]
-                    .into_iter()
-                    .collect(),
-                ),
-            )],
-        )?;
-        Ok(HandleParameter::encoded(
-            Parameter::new(
-                self.name.clone(),
-                ValueType::Reference(JavaType::optional_primitive(primitive, self.version)),
-            ),
-            write,
-        ))
-    }
-
-    fn direct_vector(
-        &mut self,
-        element: &'plan boltffi_binding::DirectVectorElementType,
-        _: (),
-    ) -> Self::Output {
-        let vector = DirectVector::from_element(element, self.version, self.context)?;
-        Ok(HandleParameter {
-            owned_class: None,
-            public: Parameter::new(self.name.clone(), ValueType::Reference(vector.ty().clone())),
-            acquire: Vec::new(),
-            prepare: Vec::new(),
-            arguments: vec![vector.native_argument(Expression::identifier(self.name.clone()))],
-            cleanup: Vec::new(),
-            wire_runtime: false,
-            direct_vector_runtime: true,
-        })
-    }
-}
-
-impl<'plan> ReturnPlanRender<'plan, Native, IntoRust> for HandleReturnRender<'_> {
-    type Output = Result<HandleReturn>;
-
-    fn void(&mut self) -> Self::Output {
-        Ok(HandleReturn {
-            public: ReturnType::Void,
-            conversion: HandleReturnConversion::Void,
-            wire_runtime: false,
-            direct_vector_runtime: false,
-        })
-    }
-
-    fn direct(&mut self, slot: ReturnValueSlot, ty: &'plan DirectValueType) -> Self::Output {
-        if slot != ReturnValueSlot::ReturnSlot {
-            return Err(JavaHost::unsupported("callback handle out-pointer return"));
-        }
-        match ty {
-            DirectValueType::Primitive(primitive) => Ok(HandleReturn {
-                public: ReturnType::Value(ValueType::Primitive(Primitive::try_from(*primitive)?)),
-                conversion: HandleReturnConversion::Direct,
-                wire_runtime: false,
-                direct_vector_runtime: false,
-            }),
-            DirectValueType::Record(record) => {
-                let record = Record::type_name_for(*record, self.context, self.version)?;
-                Ok(HandleReturn {
-                    public: ReturnType::Value(ValueType::Reference(TypeName::named(
-                        record.clone(),
-                    ))),
-                    conversion: HandleReturnConversion::DirectRecord(TypeName::named(record)),
-                    wire_runtime: false,
-                    direct_vector_runtime: false,
-                })
-            }
-            DirectValueType::Enum(enumeration) => {
-                let enumeration =
-                    Enumeration::type_name_for(*enumeration, self.context, self.version)?;
-                Ok(HandleReturn {
-                    public: ReturnType::Value(ValueType::Reference(TypeName::named(
-                        enumeration.clone(),
-                    ))),
-                    conversion: HandleReturnConversion::DirectEnum(TypeName::named(enumeration)),
-                    wire_runtime: false,
-                    direct_vector_runtime: false,
-                })
-            }
-            _ => Err(JavaHost::unsupported("callback handle direct return")),
-        }
-    }
-
-    fn encoded(
-        &mut self,
-        slot: ReturnValueSlot,
-        ty: &'plan TypeRef,
-        codec: &'plan <IntoRust as Direction>::Codec,
-        _: native::BufferShape,
-    ) -> Self::Output {
-        if slot != ReturnValueSlot::ReturnSlot {
-            return Err(JavaHost::unsupported(
-                "callback handle encoded out-pointer return",
-            ));
-        }
-        Ok(HandleReturn {
-            public: ReturnType::Value(ValueType::Reference(JavaType::type_ref(
-                ty,
-                self.version,
-                self.context,
-            )?)),
-            conversion: HandleReturnConversion::Encoded(codec.read_plan()),
-            wire_runtime: true,
-            direct_vector_runtime: false,
-        })
-    }
-
-    fn handle(
-        &mut self,
-        slot: ReturnValueSlot,
-        target: &'plan HandleTarget,
-        carrier: native::HandleCarrier,
-        presence: HandlePresence,
-    ) -> Self::Output {
-        if slot != ReturnValueSlot::ReturnSlot {
-            return Err(JavaHost::unsupported(
-                "callback handle value out-pointer return",
-            ));
-        }
-        match target {
-            HandleTarget::Class(class) => {
-                let handle =
-                    ClassHandle::new(*class, carrier, presence, self.version, self.context, None)?;
-                Ok(HandleReturn {
-                    public: ReturnType::Value(ValueType::Reference(handle.ty().clone())),
-                    conversion: HandleReturnConversion::ClassHandle(handle),
-                    wire_runtime: false,
-                    direct_vector_runtime: false,
-                })
-            }
-            HandleTarget::Callback(callback) => {
-                let handle = CallbackHandle::new(
-                    *callback,
-                    carrier,
-                    presence,
-                    self.version,
-                    self.context,
-                    None,
-                )?;
-                Ok(HandleReturn {
-                    public: ReturnType::Value(ValueType::Reference(handle.ty().clone())),
-                    conversion: HandleReturnConversion::CallbackHandle(handle),
-                    wire_runtime: false,
-                    direct_vector_runtime: false,
-                })
-            }
-            _ => Err(JavaHost::unsupported("callback handle value return")),
-        }
-    }
-
-    fn scalar_option(&mut self, primitive: BindingPrimitive) -> Self::Output {
-        let primitive = Primitive::try_from(primitive)?;
-        Ok(HandleReturn {
-            public: ReturnType::Value(ValueType::Reference(JavaType::optional_primitive(
-                primitive,
-                self.version,
-            ))),
-            conversion: HandleReturnConversion::ScalarOption(primitive),
-            wire_runtime: true,
-            direct_vector_runtime: false,
-        })
-    }
-
-    fn direct_vector(
-        &mut self,
-        element: &'plan boltffi_binding::DirectVectorElementType,
-    ) -> Self::Output {
-        let vector = DirectVector::from_element(element, self.version, self.context)?;
-        Ok(HandleReturn {
-            public: ReturnType::Value(ValueType::Reference(vector.ty().clone())),
-            conversion: HandleReturnConversion::DirectVector(vector),
-            wire_runtime: false,
-            direct_vector_runtime: true,
-        })
-    }
-
-    fn closure(
-        &mut self,
-        _: &'plan boltffi_binding::ClosureReturn<Native, IntoRust>,
-    ) -> Self::Output {
-        Err(JavaHost::unsupported("callback handle closure return"))
-    }
-}
-
-impl HandleReturn {
-    fn completion_statements(
-        &self,
-        value: Option<Expression>,
-        payload: Option<CallbackCompletionPayloadValue>,
-        version: JavaVersion,
-        context: &RenderContext<Native>,
-    ) -> Result<Vec<Statement>> {
-        let required = || {
-            value.clone().ok_or(JavaHost::broken_bridge_contract(
-                "callback handle completion has its result parameter",
-            ))
-        };
-        match (&self.conversion, payload) {
-            (HandleReturnConversion::Void, None) => {
-                Ok(vec![Self::complete(Expression::null(), version)])
-            }
-            (HandleReturnConversion::Direct, Some(CallbackCompletionPayloadValue::Scalar(_))) => {
-                Ok(vec![Self::complete(required()?, version)])
-            }
-            (
-                HandleReturnConversion::DirectRecord(record),
-                Some(CallbackCompletionPayloadValue::Record),
-            ) => Ok(vec![Self::complete(
-                Expression::static_call(
-                    record.clone(),
-                    Identifier::known("fromByteArray"),
-                    [required()?].into_iter().collect(),
-                ),
-                version,
-            )]),
-            (
-                HandleReturnConversion::DirectEnum(enumeration),
-                Some(CallbackCompletionPayloadValue::Scalar(_)),
-            ) => Ok(vec![Self::complete(
-                Expression::static_call(
-                    enumeration.clone(),
-                    Identifier::known("fromValue"),
-                    [required()?].into_iter().collect(),
-                ),
-                version,
-            )]),
-            (
-                HandleReturnConversion::Encoded(codec),
-                Some(CallbackCompletionPayloadValue::Bytes),
-            ) => {
-                let reader = Identifier::known("__boltffi_reader");
-                let decoded = codec
-                    .render_with(&mut Reader::new(reader.clone(), version, context))?
-                    .into_expression();
-                Ok(vec![
-                    Statement::value(
-                        TypeName::named(TypeIdentifier::known("WireReader", version)),
-                        reader,
-                        Expression::construct(
-                            TypeName::named(TypeIdentifier::known("WireReader", version)),
-                            [required()?].into_iter().collect(),
-                        ),
-                    ),
-                    Self::complete(decoded, version),
-                ])
-            }
-            (
-                HandleReturnConversion::ScalarOption(primitive),
-                Some(CallbackCompletionPayloadValue::Bytes),
-            ) => {
-                let reader = Identifier::known("__boltffi_reader");
-                let reader_value = Expression::identifier(reader.clone());
-                Ok(vec![
-                    Statement::value(
-                        TypeName::named(TypeIdentifier::known("WireReader", version)),
-                        reader,
-                        Expression::construct(
-                            TypeName::named(TypeIdentifier::known("WireReader", version)),
-                            [required()?].into_iter().collect(),
-                        ),
-                    ),
-                    Self::complete(
-                        reader_value.clone().call(
-                            Identifier::known("readOptional"),
-                            [Expression::lambda(
-                                [],
-                                reader_value.call(
-                                    Identifier::parse_for(
-                                        format!("read{}", primitive.wire_method_suffix()),
-                                        version,
-                                    )?,
-                                    ArgumentList::default(),
-                                ),
-                            )]
-                            .into_iter()
-                            .collect(),
-                        ),
-                        version,
-                    ),
-                ])
-            }
-            (
-                HandleReturnConversion::DirectVector(vector),
-                Some(CallbackCompletionPayloadValue::Bytes),
-            ) => Ok(vec![Self::complete(
-                vector.returned_expression(required()?),
-                version,
-            )]),
-            (
-                HandleReturnConversion::ClassHandle(handle),
-                Some(CallbackCompletionPayloadValue::Scalar(_)),
-            ) => Ok(vec![Self::complete(
-                handle.value_expression(required()?)?,
-                version,
-            )]),
-            (
-                HandleReturnConversion::CallbackHandle(handle),
-                Some(CallbackCompletionPayloadValue::CallbackHandle),
-            ) => Ok(vec![Self::complete(
-                handle.value_expression(required()?)?,
-                version,
-            )]),
-            _ => Err(JavaHost::broken_bridge_contract(
-                "callback handle return matches its completion payload",
-            )),
-        }
-    }
-
-    fn complete(value: Expression, version: JavaVersion) -> Statement {
-        Statement::expression(Expression::static_call(
-            TypeName::named(TypeIdentifier::known("BoltFfiCallbackFutures", version)),
-            Identifier::known("success"),
-            [
-                Expression::identifier(Identifier::known("callbackData")),
-                value,
-            ]
-            .into_iter()
-            .collect(),
-        ))
-    }
-
-    fn statements(
-        &self,
-        call: Expression,
-        version: JavaVersion,
-        context: &RenderContext<Native>,
-    ) -> Result<Vec<Statement>> {
-        match &self.conversion {
-            HandleReturnConversion::Void => Ok(vec![Statement::expression(call)]),
-            HandleReturnConversion::Direct => Ok(vec![Statement::return_value(call)]),
-            HandleReturnConversion::DirectRecord(record) => {
-                Ok(vec![Statement::return_value(Expression::static_call(
-                    record.clone(),
-                    Identifier::known("fromByteArray"),
-                    [call].into_iter().collect(),
-                ))])
-            }
-            HandleReturnConversion::DirectEnum(enumeration) => {
-                Ok(vec![Statement::return_value(Expression::static_call(
-                    enumeration.clone(),
-                    Identifier::known("fromValue"),
-                    [call].into_iter().collect(),
-                ))])
-            }
-            HandleReturnConversion::Encoded(codec) => {
-                let bytes = Identifier::known("__boltffi_result");
-                let reader = Identifier::known("__boltffi_reader");
-                let decoded = codec
-                    .render_with(&mut Reader::new(reader.clone(), version, context))?
-                    .into_expression();
-                Ok(vec![
-                    Statement::value(
-                        TypeName::array(TypeName::primitive(Primitive::Byte)),
-                        bytes.clone(),
-                        call,
-                    ),
-                    Statement::value(
-                        TypeName::named(TypeIdentifier::known("WireReader", version)),
-                        reader,
-                        Expression::construct(
-                            TypeName::named(TypeIdentifier::known("WireReader", version)),
-                            [Expression::identifier(bytes)].into_iter().collect(),
-                        ),
-                    ),
-                    Statement::return_value(decoded),
-                ])
-            }
-            HandleReturnConversion::ScalarOption(primitive) => {
-                let bytes = Identifier::known("__boltffi_result");
-                let reader = Identifier::known("__boltffi_reader");
-                let reader_value = Expression::identifier(reader.clone());
-                Ok(vec![
-                    Statement::value(
-                        TypeName::array(TypeName::primitive(Primitive::Byte)),
-                        bytes.clone(),
-                        call,
-                    ),
-                    Statement::value(
-                        TypeName::named(TypeIdentifier::known("WireReader", version)),
-                        reader,
-                        Expression::construct(
-                            TypeName::named(TypeIdentifier::known("WireReader", version)),
-                            [Expression::identifier(bytes)].into_iter().collect(),
-                        ),
-                    ),
-                    Statement::return_value(
-                        reader_value.clone().call(
-                            Identifier::known("readOptional"),
-                            [Expression::lambda(
-                                [],
-                                reader_value.call(
-                                    Identifier::parse_for(
-                                        format!("read{}", primitive.wire_method_suffix()),
-                                        version,
-                                    )?,
-                                    ArgumentList::default(),
-                                ),
-                            )]
-                            .into_iter()
-                            .collect(),
-                        ),
-                    ),
-                ])
-            }
-            HandleReturnConversion::DirectVector(vector) => {
-                let bytes = Identifier::known("__boltffi_result");
-                Ok(vec![
-                    Statement::value(
-                        TypeName::array(TypeName::primitive(Primitive::Byte)),
-                        bytes.clone(),
-                        call,
-                    ),
-                    Statement::return_value(
-                        vector.returned_expression(Expression::identifier(bytes)),
-                    ),
-                ])
-            }
-            HandleReturnConversion::ClassHandle(handle) => handle.value_statements(call),
-            HandleReturnConversion::CallbackHandle(handle) => handle.value_statements(call),
         }
     }
 }
@@ -992,7 +287,6 @@ impl CallbackHandle {
         let ty = match presence {
             HandlePresence::Required => callback,
             HandlePresence::Nullable => JavaType::optional(callback, version),
-            _ => return Err(JavaHost::unsupported("callback handle presence")),
         };
         let bridge_name = TypeIdentifier::parse(format!("{name}Bridge"), version)?;
         let bridge = match package {
@@ -1038,7 +332,6 @@ impl CallbackHandle {
                     ),
                     Expression::long(0),
                 )),
-            _ => Err(JavaHost::unsupported("callback handle presence")),
         }
     }
 
@@ -1066,7 +359,6 @@ impl CallbackHandle {
                     ),
                 ])
             }
-            _ => Err(JavaHost::unsupported("callback handle presence")),
         }
     }
 
@@ -1081,7 +373,6 @@ impl CallbackHandle {
             HandlePresence::Nullable => Ok(value
                 .equal(Expression::long(0))
                 .conditional(self.empty(), self.present(wrapped))),
-            _ => Err(JavaHost::unsupported("callback handle presence")),
         }
     }
 

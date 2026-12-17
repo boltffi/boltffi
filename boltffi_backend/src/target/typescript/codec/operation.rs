@@ -87,7 +87,6 @@ impl OpRender for Operation {
                 Identifier::known("wireSize"),
                 ArgumentList::default(),
             )),
-            _ => Err(Self::error("unknown intrinsic operation")),
         }
     }
 

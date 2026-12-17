@@ -1,11 +1,11 @@
 use boltffi_binding::{
-    BuiltinType, CallbackId, ClassId, CustomTypeId, DirectValueType, DirectVectorElementType,
-    Direction, EnumId, HandlePresence, HandleTarget, IntoRust, Native, ParamPlanRender, Primitive,
-    Receive, RecordId, Surface, TypeRef, TypeRefRender,
+    BuiltinType, CallbackId, ClassId, Crossing, CustomTypeId, DirectValueType,
+    DirectVectorElementType, EnumId, HandleTarget, Native, Primitive, RecordId, TypeRef,
+    TypeRefRender,
 };
 
 use crate::{
-    bridge::jni::{CallbackHandleMethod, JniType, NativeReturn},
+    bridge::jni::{JniType, NativeReturn},
     core::{RenderContext, Result},
     target::kotlin::{
         KotlinHost,
@@ -61,26 +61,32 @@ impl KotlinType {
         }
     }
 
+    pub fn jni_array_of(jni_type: JniType) -> Result<Identifier> {
+        Identifier::parse(match jni_type {
+            JniType::Boolean => "booleanArrayOf",
+            JniType::Byte => "byteArrayOf",
+            JniType::Short => "shortArrayOf",
+            JniType::Int => "intArrayOf",
+            JniType::Long => "longArrayOf",
+            JniType::Float => "floatArrayOf",
+            JniType::Double => "doubleArrayOf",
+        })
+    }
+
     pub fn native_return(return_value: &NativeReturn) -> Result<TypeName> {
         match return_value {
-            NativeReturn::Void | NativeReturn::Status | NativeReturn::EncodedError => {
+            NativeReturn::Void | NativeReturn::Status | NativeReturn::Deferred(_) => {
                 Ok(TypeName::unit())
             }
             NativeReturn::Value(scalar) => Self::jni(scalar.jni_type()),
+            NativeReturn::Option(option) => {
+                Self::jni_array(option.element()).map(TypeName::nullable)
+            }
             NativeReturn::Bytes | NativeReturn::Record(_) | NativeReturn::StatusWriteback(_) => {
                 Ok(TypeName::byte_array(true))
             }
-            NativeReturn::Callback(_) => Ok(TypeName::long()),
-            NativeReturn::StatusValue(value) => Self::native_return(value.value()),
-            NativeReturn::EncodedErrorValue(value) => Self::native_return(value.success().value()),
-        }
-    }
-
-    pub fn callback_handle_return(method: &CallbackHandleMethod) -> Result<TypeName> {
-        match method.synchronous_return() {
-            Some(return_value) => Self::native_return(return_value),
-            None if method.returns_closure() => Ok(TypeName::long()),
-            None => Ok(TypeName::unit()),
+            NativeReturn::Callback(_) | NativeReturn::Closure(_) => Ok(TypeName::long()),
+            NativeReturn::Fallible(fallible) => Self::native_return(fallible.success()),
         }
     }
 
@@ -293,69 +299,46 @@ impl<'context> ParameterType<'context> {
     }
 }
 
-impl<'plan> ParamPlanRender<'plan, Native, IntoRust> for ParameterType<'_> {
-    type Output = Result<TypeName>;
-
-    fn direct(
-        &mut self,
-        ty: &'plan DirectValueType,
-        _receive: <IntoRust as Direction>::Receive,
-    ) -> Self::Output {
-        match ty {
-            DirectValueType::Primitive(primitive) => KotlinType::primitive(*primitive),
-            DirectValueType::Record(record) => {
-                Record::type_name_from_id(*record, self.context).map(|record| self.qualify(record))
+impl ParameterType<'_> {
+    pub fn crossing(&self, crossing: &Crossing<Native>) -> Result<TypeName> {
+        match crossing {
+            Crossing::Direct(ty) => match ty {
+                DirectValueType::Primitive(primitive) => KotlinType::primitive(*primitive),
+                DirectValueType::Record(record) => Record::type_name_from_id(*record, self.context)
+                    .map(|record| self.qualify(record)),
+                DirectValueType::Enum(enumeration) => {
+                    Enumeration::type_name_from_id(*enumeration, self.context)
+                        .map(|enumeration| self.qualify(enumeration))
+                }
+            },
+            Crossing::Encoded(encoded) => self.type_ref(encoded.ty()),
+            Crossing::Handle {
+                target, presence, ..
+            } => match target {
+                HandleTarget::Class(class) => {
+                    ClassHandle::new(*class, *presence, self.context).and_then(|handle| handle.ty())
+                }
+                HandleTarget::Callback(callback) => {
+                    CallbackHandle::new(*callback, *presence, self.context)
+                        .and_then(|handle| handle.ty())
+                }
+                HandleTarget::Stream(_) => {
+                    Err(KotlinHost::unsupported("handle function parameter"))
+                }
+            },
+            Crossing::ScalarOption { primitive, .. } => ScalarOption::new(*primitive).ty(),
+            Crossing::DirectVec { element, .. } => {
+                KotlinType::direct_vector_element(element, self.context)
             }
-            DirectValueType::Enum(enumeration) => {
-                Enumeration::type_name_from_id(*enumeration, self.context)
-                    .map(|enumeration| self.qualify(enumeration))
-            }
-            _ => Err(KotlinHost::unsupported("unknown direct function parameter")),
+            Crossing::Closure(_) => Err(KotlinHost::unsupported("closure function parameter")),
+            Crossing::Custom { id, .. } => self.type_ref(&TypeRef::Custom(*id)),
         }
     }
 
-    fn encoded(
-        &mut self,
-        ty: &'plan TypeRef,
-        _codec: &'plan <IntoRust as Direction>::Codec,
-        _shape: <Native as Surface>::BufferShape,
-        _receive: <IntoRust as Direction>::Receive,
-    ) -> Self::Output {
+    fn type_ref(&self, ty: &TypeRef) -> Result<TypeName> {
         match &self.package {
             Some(package) => KotlinType::type_ref_with_package(ty, self.context, package),
             None => KotlinType::type_ref(ty, self.context),
         }
-    }
-
-    fn handle(
-        &mut self,
-        target: &'plan HandleTarget,
-        _carrier: <Native as Surface>::HandleCarrier,
-        presence: HandlePresence,
-        _receive: <IntoRust as Direction>::Receive,
-    ) -> Self::Output {
-        match target {
-            HandleTarget::Class(class) => {
-                ClassHandle::new(*class, presence, self.context).and_then(|handle| handle.ty())
-            }
-            HandleTarget::Callback(callback) => {
-                CallbackHandle::new(*callback, presence, self.context)
-                    .and_then(|handle| handle.ty())
-            }
-            HandleTarget::Stream(_) => Err(KotlinHost::unsupported("handle function parameter")),
-            _ => Err(KotlinHost::unsupported("unknown handle function parameter")),
-        }
-    }
-
-    fn scalar_option(&mut self, primitive: Primitive) -> Self::Output {
-        ScalarOption::new(primitive).ty()
-    }
-
-    fn direct_vector(
-        &mut self,
-        element: &'plan DirectVectorElementType,
-        _: Receive,
-    ) -> Self::Output {
-        KotlinType::direct_vector_element(element, self.context)
     }
 }

@@ -1,15 +1,17 @@
-#[cfg(feature = "chrono")]
-use chrono::{DateTime, Utc};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+#[cfg(feature = "system-time")]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const NANOS_PER_SECOND: i128 = 1_000_000_000;
 
+#[cfg(feature = "duration")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DurationWireValue {
     pub(crate) seconds: u64,
     pub(crate) nanos: u32,
 }
 
+#[cfg(feature = "duration")]
 impl From<Duration> for DurationWireValue {
     fn from(duration: Duration) -> Self {
         Self {
@@ -19,6 +21,7 @@ impl From<Duration> for DurationWireValue {
     }
 }
 
+#[cfg(feature = "duration")]
 impl DurationWireValue {
     pub(crate) fn is_valid(self) -> bool {
         self.nanos < NANOS_PER_SECOND as u32
@@ -36,12 +39,14 @@ impl DurationWireValue {
     }
 }
 
+#[cfg(feature = "system-time")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EpochTimestampWireValue {
     pub(crate) seconds: i64,
     pub(crate) nanos: u32,
 }
 
+#[cfg(feature = "system-time")]
 impl From<SystemTime> for EpochTimestampWireValue {
     fn from(system_time: SystemTime) -> Self {
         let total_nanos = match system_time.duration_since(UNIX_EPOCH) {
@@ -61,16 +66,7 @@ impl From<SystemTime> for EpochTimestampWireValue {
     }
 }
 
-#[cfg(feature = "chrono")]
-impl From<DateTime<Utc>> for EpochTimestampWireValue {
-    fn from(date_time: DateTime<Utc>) -> Self {
-        Self {
-            seconds: date_time.timestamp(),
-            nanos: date_time.timestamp_subsec_nanos(),
-        }
-    }
-}
-
+#[cfg(feature = "system-time")]
 impl EpochTimestampWireValue {
     pub(crate) fn is_valid(self) -> bool {
         self.nanos < NANOS_PER_SECOND as u32
@@ -94,13 +90,6 @@ impl EpochTimestampWireValue {
             let absolute_fraction = (absolute_nanos % NANOS_PER_SECOND as u128) as u32;
             UNIX_EPOCH.checked_sub(Duration::new(absolute_seconds, absolute_fraction))
         }
-    }
-
-    #[cfg(feature = "chrono")]
-    pub(crate) fn into_date_time_utc(self) -> Option<DateTime<Utc>> {
-        self.is_valid()
-            .then(|| DateTime::from_timestamp(self.seconds, self.nanos))
-            .flatten()
     }
 
     pub(crate) fn write_to(self, buffer: &mut [u8]) -> usize {

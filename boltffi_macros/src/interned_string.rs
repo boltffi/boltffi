@@ -4,9 +4,9 @@ use quote::{format_ident, quote};
 use syn::parse::{Parse, ParseStream};
 use syn::{Ident, LitStr, Token, Visibility, braced};
 
-pub(crate) struct PoolSpec {
-    pub(crate) visibility: Visibility,
-    pub(crate) name: Ident,
+pub struct PoolSpec {
+    pub visibility: Visibility,
+    pub name: Ident,
     entries: Vec<PoolEntry>,
 }
 
@@ -58,20 +58,29 @@ fn expand(item: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
 }
 
 fn validate_unique_values(spec: &PoolSpec) -> syn::Result<()> {
-    let mut seen = std::collections::HashMap::<String, &LitStr>::new();
-    for entry in &spec.entries {
-        let value = entry.value.value();
-        if let Some(first) = seen.get(&value) {
-            let mut error = syn::Error::new(
-                entry.value.span(),
-                format!("duplicate interned string pool value: {value:?}"),
-            );
-            error.combine(syn::Error::new(first.span(), "first defined here"));
-            return Err(error);
-        }
-        seen.insert(value, &entry.value);
-    }
-    Ok(())
+    spec.entries
+        .iter()
+        .try_fold(
+            std::collections::HashMap::<String, &LitStr>::new(),
+            |mut seen, entry| {
+                let value = entry.value.value();
+                match seen.get(&value) {
+                    Some(first) => {
+                        let mut error = syn::Error::new(
+                            entry.value.span(),
+                            format!("duplicate interned string pool value: {value:?}"),
+                        );
+                        error.combine(syn::Error::new(first.span(), "first defined here"));
+                        Err(error)
+                    }
+                    None => {
+                        seen.insert(value, &entry.value);
+                        Ok(seen)
+                    }
+                }
+            },
+        )
+        .map(drop)
 }
 
 fn render(spec: PoolSpec) -> proc_macro2::TokenStream {
@@ -118,9 +127,6 @@ fn runtime_crate() -> proc_macro2::TokenStream {
 
 fn runtime_crate_named(name: &str) -> Option<proc_macro2::TokenStream> {
     match crate_name(name).ok()? {
-        // `crate` resolves to rustdoc's generated doctest crate, not the
-        // runtime crate. Both runtimes publish a canonical self alias so this
-        // absolute path works internally, from doctests, and for consumers.
         FoundCrate::Itself => {
             let name = format_ident!("{name}");
             Some(quote! { ::#name })

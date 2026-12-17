@@ -1,0 +1,39 @@
+---
+source: boltffi_backend/tests/swift.rs
+expression: snapshot
+---
+@@ -16,4 +16,32 @@
+ 
+-public func add(left: Int32, right: Int32) -> Int32 {
+-    return boltffi_function_4demo3add(left, right)
++public struct Point: Hashable, Equatable, Sendable {
++    public var x: Double
++    public var y: Double
++
++    public init(x: Double, y: Double) {
++        self.x = x
++        self.y = y
++    }
++
++    @usableFromInline init(fromC c: ___Point) {
++        self.init(x: c.x, y: c.y)
++    }
++
++    @usableFromInline var cValue: ___Point {
++        ___Point(x: x, y: y)
++    }
++}
++
++public func points() -> [Point] {
++    let boltffiResult = boltffi_function_4demo6points()
++    defer { boltffi_free_buf(boltffiResult) }
++    guard boltffiResult.len > 0, let boltffiResultPtr = boltffiResult.ptr else { return [] }
++    let boltffiResultCount = Int(boltffiResult.len) / MemoryLayout<___Point>.stride
++    let boltffiResultRaw = UnsafeRawPointer(boltffiResultPtr).assumingMemoryBound(to: ___Point.self)
++    var boltffiResultValue: [Point] = []
++    boltffiResultValue.reserveCapacity(boltffiResultCount)
++    for index in 0..<boltffiResultCount {
++        boltffiResultValue.append(Point(fromC: boltffiResultRaw[index]))
++    }
++    return boltffiResultValue
+ }

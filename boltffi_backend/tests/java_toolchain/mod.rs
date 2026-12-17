@@ -46,11 +46,6 @@ impl JavaCompiler {
         Some(Self { major, java_eight })
     }
 
-    pub fn configure_java_eight(&self, compiler: &mut Command) {
-        let configured = self.configure_release(compiler, 8);
-        debug_assert!(configured);
-    }
-
     pub fn configure_release(&self, compiler: &mut Command, release: u16) -> bool {
         if release == 8 {
             self.java_eight.configure(compiler);

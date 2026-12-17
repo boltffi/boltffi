@@ -45,7 +45,7 @@ impl ValueExpression {
     pub fn render(self) -> Result<Expression> {
         match self.value.root() {
             ValueRoot::SelfValue => self.scope.render(self.value.path()),
-            ValueRoot::Named(name) | ValueRoot::Local(name) => Self::render_path(
+            ValueRoot::Named(name) => Self::render_path(
                 Expression::identifier(Name::new(name).parameter()?),
                 self.value.path(),
                 PositionAccess::TupleElements,
@@ -55,7 +55,6 @@ impl ValueExpression {
                 self.value.path(),
                 PositionAccess::TupleElements,
             ),
-            _ => Err(SwiftHost::unsupported("unknown codec value root")),
         }
     }
 
@@ -83,7 +82,6 @@ impl ValueExpression {
                 expression,
                 Self::position_field(*position, positions, index),
             )),
-            _ => Err(SwiftHost::unsupported("unknown codec value field")),
         }
     }
 

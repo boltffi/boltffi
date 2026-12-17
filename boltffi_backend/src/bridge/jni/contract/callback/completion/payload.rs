@@ -1,41 +1,20 @@
-//! Success payloads carried by async callback completion.
-//!
-//! Async callback completion moves the callback result through a generated
-//! native method instead of through the original vtable return. That result can
-//! be void, a scalar, owned encoded bytes, a direct record, or a callback
-//! handle. Each shape has a different JNI parameter and C argument expression.
-//!
-//! This module owns the payload contract for that later completion call. It
-//! validates that the C return shape can be represented by a JVM completion
-//! method and records the exact argument fragments needed to call Rust back.
-
 use crate::{
     bridge::{
         c::{self, Identifier, TypeFragment},
-        jni::JniType,
+        jni::{JniType, JvmMethodReturn, OptionArray},
     },
     core::{Error, Result},
 };
 
-const JNI_BRIDGE: &str = "jni";
+use crate::bridge::jni::JNI_BRIDGE;
 
 /// Successful async callback completion payload carried from the JVM to Rust.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub struct CallbackCompletionPayload {
     suffix: String,
-    c_type: TypeFragment,
-    jni_type: TypeFragment,
-    jni_signature: String,
-    kind: CallbackCompletionPayloadKind,
-}
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-enum CallbackCompletionPayloadKind {
-    Scalar(JniType),
-    Bytes,
-    Record,
-    CallbackHandle { create_handle: Identifier },
+    value: CallbackCompletionPayloadValue,
+    returns: JvmMethodReturn,
 }
 
 /// JVM value shape accepted by an async callback completion method.
@@ -48,6 +27,8 @@ enum CallbackCompletionPayloadKind {
 pub enum CallbackCompletionPayloadValue {
     /// A primitive JNI value.
     Scalar(JniType),
+    /// An optional primitive carried as a nullable one-element array of this element.
+    Option(JniType),
     /// An owned encoded byte buffer.
     Bytes,
     /// A direct record copied through a byte array.
@@ -57,86 +38,72 @@ pub enum CallbackCompletionPayloadValue {
 }
 
 impl CallbackCompletionPayload {
-    /// Creates a completion payload from the C completion function pointer payload type.
-    pub fn from_c_type(ty: &c::Type, callbacks: &[c::Callback]) -> Result<Self> {
-        match ty {
-            c::Type::Buffer => Ok(Self {
-                suffix: "Bytes".to_owned(),
-                c_type: TypeFragment::anonymous(ty)?,
-                jni_type: TypeFragment::new("jbyteArray"),
-                jni_signature: "[B".to_owned(),
-                kind: CallbackCompletionPayloadKind::Bytes,
-            }),
-            c::Type::DirectRecord(name) => Ok(Self {
-                suffix: format!("Record_{}", name.as_str()),
-                c_type: TypeFragment::anonymous(ty)?,
-                jni_type: TypeFragment::new("jbyteArray"),
-                jni_signature: "[B".to_owned(),
-                kind: CallbackCompletionPayloadKind::Record,
-            }),
-            c::Type::CallbackHandle(callback) => {
-                let declaration = callbacks
-                    .iter()
-                    .find(|declaration| declaration.id() == *callback)
-                    .ok_or(Error::BrokenBridgeContract {
-                        bridge: JNI_BRIDGE,
-                        invariant: "async callback completion payload has no C callback declaration",
-                    })?;
-                let create_handle = Identifier::parse(declaration.create_handle().name())?;
-                let suffix = create_handle
-                    .as_str()
-                    .strip_prefix("boltffi_create_callback_")
-                    .unwrap_or_else(|| create_handle.as_str());
-                let c_type = TypeFragment::anonymous(ty)?;
-                Ok(Self {
-                    suffix: format!("Callback_{suffix}"),
-                    c_type,
-                    jni_type: TypeFragment::new("jlong"),
-                    jni_signature: "J".to_owned(),
-                    kind: CallbackCompletionPayloadKind::CallbackHandle { create_handle },
-                })
-            }
-            c::Type::Void
-            | c::Type::Status
-            | c::Type::String
-            | c::Type::Span
-            | c::Type::FutureHandle
-            | c::Type::Named(_)
-            | c::Type::ConstPointer(_)
-            | c::Type::MutPointer(_)
-            | c::Type::FunctionPointer { .. } => Err(Error::UnsupportedBridge {
-                bridge: JNI_BRIDGE,
-                shape: "async callback completion payload",
-            }),
-            ty @ (c::Type::Bool
-            | c::Type::Int8
-            | c::Type::Uint8
-            | c::Type::Int16
-            | c::Type::Uint16
-            | c::Type::Int32
-            | c::Type::Uint32
-            | c::Type::Int64
-            | c::Type::Uint64
-            | c::Type::SignedPointerWidth
-            | c::Type::PointerWidth
-            | c::Type::Float32
-            | c::Type::Float64
-            | c::Type::StreamPollResult
-            | c::Type::WaitResult
-            | c::Type::CStyleEnum { .. }) => {
-                let jni_type = JniType::from_c_type(ty)?;
-                Ok(Self {
-                    suffix: Self::scalar_suffix(ty)?,
-                    c_type: TypeFragment::anonymous(ty)?,
-                    jni_type: jni_type.as_type_fragment(),
-                    jni_signature: jni_type.signature().to_owned(),
-                    kind: CallbackCompletionPayloadKind::Scalar(jni_type),
-                })
-            }
+    /// Splits the C completion payload, if the completion carries one, into
+    /// its `FfiFallible_T` wrapper, when the method returns a `Result`, and the
+    /// success value the JVM sees.
+    pub fn from_completion(
+        payload: Option<&c::Type>,
+        callbacks: &[c::Callback],
+    ) -> Result<(Option<TypeFragment>, Option<Self>)> {
+        match payload {
+            None => Ok((None, None)),
+            Some(ty @ c::Type::Fallible(success)) => Ok((
+                Some(TypeFragment::anonymous(ty)?),
+                match success.as_ref() {
+                    c::Type::Void => None,
+                    success => Some(Self::from_c_type(success, callbacks)?),
+                },
+            )),
+            Some(ty) => Self::from_c_type(ty, callbacks).map(|payload| (None, Some(payload))),
         }
     }
 
-    pub(crate) fn failure_value(&self) -> c::Expression {
+    /// Creates a completion payload from the C completion function pointer payload type.
+    pub fn from_c_type(ty: &c::Type, callbacks: &[c::Callback]) -> Result<Self> {
+        let returns = JvmMethodReturn::from_c_type(ty, callbacks, None)?;
+        let (suffix, value) = match (&returns, ty) {
+            (JvmMethodReturn::Bytes { .. }, _) => {
+                ("Bytes".to_owned(), CallbackCompletionPayloadValue::Bytes)
+            }
+            (JvmMethodReturn::Record { .. }, c::Type::DirectRecord(name)) => (
+                format!("Record_{}", name.as_str()),
+                CallbackCompletionPayloadValue::Record,
+            ),
+            (JvmMethodReturn::Option { c_type, value }, _) => (
+                c_type.to_string(),
+                CallbackCompletionPayloadValue::Option(value.element()),
+            ),
+            (JvmMethodReturn::CallbackHandle { create_handle, .. }, _) => (
+                format!(
+                    "Callback_{}",
+                    create_handle
+                        .as_str()
+                        .strip_prefix("boltffi_create_callback_")
+                        .unwrap_or_else(|| create_handle.as_str())
+                ),
+                CallbackCompletionPayloadValue::CallbackHandle,
+            ),
+            (JvmMethodReturn::Value { jni_type, .. }, ty) => (
+                Self::scalar_suffix(ty)?,
+                CallbackCompletionPayloadValue::Scalar(*jni_type),
+            ),
+            _ => {
+                return Err(Error::UnsupportedBridge {
+                    bridge: JNI_BRIDGE,
+                    shape: "async callback completion payload",
+                });
+            }
+        };
+        Ok(Self {
+            suffix,
+            value,
+            returns,
+        })
+    }
+
+    /// The payload the Rust completion function receives when the JVM produced no value: an
+    /// empty error buffer for bytes, a zeroed value otherwise.
+    pub fn failure_value(&self) -> c::Expression {
         if self.is_bytes() {
             c::Expression::call(
                 c::Identifier::parse("boltffi_callback_error").expect("runtime symbol"),
@@ -147,7 +114,7 @@ impl CallbackCompletionPayload {
             )
         } else {
             c::Expression::cast(
-                self.c_type.clone(),
+                self.c_type().clone(),
                 c::Expression::literal(c::Literal::compound_zero()),
             )
         }
@@ -160,47 +127,46 @@ impl CallbackCompletionPayload {
 
     /// Returns the C payload type passed to the completion function pointer.
     pub fn c_type(&self) -> &TypeFragment {
-        &self.c_type
+        self.returns.c_type()
     }
 
     /// Returns the JNI parameter type accepted by the success invoker.
-    pub fn jni_type(&self) -> &TypeFragment {
-        &self.jni_type
+    pub fn jni_type(&self) -> TypeFragment {
+        self.returns.jni_type()
     }
 
     /// Returns the JVM method descriptor fragment for this payload.
-    pub fn jni_signature(&self) -> &str {
-        &self.jni_signature
+    pub fn jni_signature(&self) -> &'static str {
+        self.returns.signature()
     }
 
     /// Returns the JVM value shape carried by the completion method.
     pub fn value(&self) -> CallbackCompletionPayloadValue {
-        match self.kind {
-            CallbackCompletionPayloadKind::Scalar(jni_type) => {
-                CallbackCompletionPayloadValue::Scalar(jni_type)
-            }
-            CallbackCompletionPayloadKind::Bytes => CallbackCompletionPayloadValue::Bytes,
-            CallbackCompletionPayloadKind::Record => CallbackCompletionPayloadValue::Record,
-            CallbackCompletionPayloadKind::CallbackHandle { .. } => {
-                CallbackCompletionPayloadValue::CallbackHandle
-            }
-        }
+        self.value
     }
 
     /// Returns whether the payload is an owned byte buffer.
     pub fn is_bytes(&self) -> bool {
-        matches!(self.kind, CallbackCompletionPayloadKind::Bytes)
+        matches!(self.returns, JvmMethodReturn::Bytes { .. })
     }
 
     /// Returns whether the payload is a direct record value.
     pub fn is_record(&self) -> bool {
-        matches!(self.kind, CallbackCompletionPayloadKind::Record)
+        matches!(self.returns, JvmMethodReturn::Record { .. })
+    }
+
+    /// Returns the option carrier when the payload is an optional scalar.
+    pub fn option(&self) -> Option<&OptionArray> {
+        match &self.returns {
+            JvmMethodReturn::Option { value, .. } => Some(value),
+            _ => None,
+        }
     }
 
     /// Returns the C callback constructor needed for callback-handle payloads.
     pub fn callback_handle_constructor(&self) -> Option<&Identifier> {
-        match &self.kind {
-            CallbackCompletionPayloadKind::CallbackHandle { create_handle } => Some(create_handle),
+        match &self.returns {
+            JvmMethodReturn::CallbackHandle { create_handle, .. } => Some(create_handle),
             _ => None,
         }
     }
@@ -226,9 +192,14 @@ impl CallbackCompletionPayload {
             | c::Type::Buffer
             | c::Type::String
             | c::Type::Span
+            | c::Type::SpanMut
+            | c::Type::Writeback
+            | c::Type::Option(_)
+            | c::Type::Fallible(_)
             | c::Type::FutureHandle
             | c::Type::CallbackHandle(_)
             | c::Type::Named(_)
+            | c::Type::Closure { .. }
             | c::Type::DirectRecord(_)
             | c::Type::ConstPointer(_)
             | c::Type::MutPointer(_)

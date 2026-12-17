@@ -764,7 +764,7 @@ mod async_factory_foreign_failure {
     };
 
     #[tokio::test]
-    #[should_panic(expected = "required handle")]
+    #[should_panic(expected = "no value Rust can continue with")]
     async fn completion_failure_panics_for_a_required_handle_return() {
         unsafe {
             boltffi_register_callback_13boltffi_tests20AsyncCallbackFactory(&FAILING_VTABLE);

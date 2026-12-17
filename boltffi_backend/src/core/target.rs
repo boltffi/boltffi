@@ -340,7 +340,7 @@ mod tests {
             PackageInfo::new("demo", None),
         )
         .expect("source scans");
-        lower::<Native>(&source).expect("source lowers")
+        lower::<Native>(&boltffi_testing::compiled(source)).expect("source lowers")
     }
 
     #[derive(Clone)]
@@ -552,7 +552,7 @@ mod tests {
             PackageInfo::new("demo", None),
         )
         .expect("source scans");
-        lower::<Native>(&source).expect("source lowers")
+        lower::<Native>(&boltffi_testing::compiled(source)).expect("source lowers")
     }
 
     fn interned_named_type_bindings() -> Bindings<Native> {
@@ -612,7 +612,7 @@ mod tests {
             PackageInfo::new("demo", None),
         )
         .expect("source scans");
-        lower::<Native>(&source).expect("source lowers")
+        lower::<Native>(&boltffi_testing::compiled(source)).expect("source lowers")
     }
 
     /// A host that advertises declaration kinds but not `InternedString`.

@@ -12,30 +12,22 @@ static PyObject *{{ wrapper }}(PyObject *self, PyObject *const *args, Py_ssize_t
     int __boltffi_{{ param.name() }}_owned = 0;
 {%- endif %}
 {%- endif %}
-{%- if param.has_mutation() %}
-    {{ param.c_type() }} {{ param.mutation_buffer() }} = {0};
-{%- endif %}
 {%- endif %}
 {%- if param.is_encoded() %}
     PyObject *{{ param.wire() }} = NULL;
     const uint8_t *{{ param.pointer() }} = NULL;
     uintptr_t {{ param.length() }} = 0;
-{%- if param.has_mutation_buffer() %}
-    FfiBuf_u8 {{ param.mutation_buffer() }} = {0};
+{%- if param.has_writeback() %}
+    FfiWriteback {{ param.writeback() }} = {0};
 {%- endif %}
 {%- endif %}
 {%- if param.is_closure() %}
-    {{ param.closure_call_declaration() }} = NULL;
-    {{ param.closure_context_declaration() }} = NULL;
-    {{ param.closure_release_declaration() }} = NULL;
+    {{ param.closure_carrier_declaration() }} = {0};
     int {{ param.closure_release_needed() }} = 0;
 {%- endif %}
 {%- endfor %}
 {%- if let Some(fallible) = fallible %}
-{%- if let Some(success_declaration) = fallible.success_declaration %}
-    {{ success_declaration }};
-{%- endif %}
-    {{ fallible.error_type }} {{ fallible.error_value }} = {0};
+    {{ fallible.outcome_type }} {{ fallible.outcome }} = {0};
     PyObject *error = NULL;
 {%- endif %}
     PyObject *result = NULL;
@@ -58,12 +50,15 @@ static PyObject *{{ wrapper }}(PyObject *self, PyObject *const *args, Py_ssize_t
     if (!{{ param.parser() }}(args[{{ param.index() }}], &{{ param.wire() }}, &{{ param.pointer() }}, &{{ param.length() }})) {
         goto done;
     }
+{%- if param.has_writeback() %}
+    {{ param.writeback() }}.input = boltffi_span({{ param.pointer() }}, {{ param.length() }});
+{%- endif %}
 {%- endif %}
 {%- if param.is_closure() %}
-    if (!{{ param.parser() }}(args[{{ param.index() }}], &{{ param.closure_call() }}, &{{ param.closure_context() }}, &{{ param.closure_release() }})) {
+    if (!{{ param.parser() }}(args[{{ param.index() }}], &{{ param.closure_carrier() }})) {
         goto done;
     }
-    {{ param.closure_release_needed() }} = {{ param.closure_context() }} != NULL && {{ param.closure_release() }} != NULL;
+    {{ param.closure_release_needed() }} = {{ param.closure_carrier() }}.release != NULL;
 {%- endif %}
 {%- endfor %}
 {% include "target/python/class_arguments.c" %}
@@ -78,14 +73,8 @@ static PyObject *{{ wrapper }}(PyObject *self, PyObject *const *args, Py_ssize_t
 {%- endif %}
 {%- endfor %}
 {%- if let Some(fallible) = fallible %}
-    {{ fallible.error_value }} = {{ storage }}({%- for arg in call_args %}{{ arg }}{% if !loop.last %}, {% endif %}{%- endfor %});
-    if ({{ fallible.error_value }}.len != 0) {
-        error = {{ fallible.error.converter() }}({{ fallible.error_value }});
-        if (error != NULL) {
-            PyErr_SetObject(PyExc_RuntimeError, error);
-        }
-        goto done;
-    }
+    {{ fallible.outcome }} = {{ storage }}({%- for arg in call_args %}{{ arg }}{% if !loop.last %}, {% endif %}{%- endfor %});
+{% include "target/python/fallible_outcome.c" %}
 {%- if returns.is_void() %}
     Py_INCREF(Py_None);
     result = Py_None;
@@ -122,7 +111,7 @@ done:
 {%- endif %}
 {%- if param.is_closure() %}
     if ({{ param.closure_release_needed() }}) {
-        {{ param.closure_release() }}({{ param.closure_context() }});
+        {{ param.closure_carrier() }}.release({{ param.closure_carrier() }}.context);
     }
 {%- endif %}
 {%- endfor %}

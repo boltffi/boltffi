@@ -1,8 +1,9 @@
 use std::num::NonZeroUsize;
 
 use boltffi_ast::{
-    AdditionalBound, BaseTrait, BuiltinType, FnSig, FnTrait, FnTraitKind, MapKind, NamePart, Path,
-    PathRoot, PathSegment, Primitive, RecordId, ReturnDef, TraitBounds, TraitId, TypeExpr,
+    AdditionalBound, BaseTrait, BuiltinType, FnSig, FnTrait, FnTraitKind, GenericArgument, MapKind,
+    NamePart, Path, PathRoot, PathSegment, Primitive, RecordId, ReturnDef, TraitBounds, TraitId,
+    TypeExpr,
 };
 use quote::ToTokens;
 
@@ -205,7 +206,7 @@ impl<'a> Scanner<'a> {
             let index = self.declared_types.defer_slot(&type_path.path);
             return Ok(TypeExpr::record(
                 RecordId::new(format!("$slot:{index}")),
-                ast_path_without_arguments(&type_path.path),
+                ast_path_verbatim(&type_path.path),
             ));
         }
         let Some(segment) = type_path.path.segments.last() else {
@@ -224,7 +225,7 @@ impl<'a> Scanner<'a> {
         let index = self.declared_types.defer_slot(&type_path.path);
         Ok(TypeExpr::record(
             RecordId::new(format!("$slot:{index}")),
-            ast_path_without_arguments(&type_path.path),
+            ast_path_verbatim(&type_path.path),
         ))
     }
 
@@ -280,6 +281,15 @@ impl<'a> Scanner<'a> {
             syn::TypeParamBound::Lifetime(lifetime) => Ok(TraitBoundPart::Additional(
                 AdditionalBound::Lifetime(lifetime.to_token_stream().to_string()),
             )),
+            syn::TypeParamBound::PreciseCapture(capture) => {
+                Ok(TraitBoundPart::Additional(AdditionalBound::Captures(
+                    capture
+                        .params
+                        .iter()
+                        .map(|param| param.to_token_stream().to_string())
+                        .collect(),
+                )))
+            }
             _ => Err(ScanError::unsupported_type(source)),
         }
     }
@@ -467,6 +477,37 @@ impl<'a> Scanner<'a> {
 /// canonical qualified forms `std::primitive::i64` / `core::primitive::i64`.
 /// Any other qualified path may name a user type that shares the leaf
 /// spelling, so it does not resolve.
+/// What BoltFFI already crosses a type as without a declaration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KnownType {
+    /// A primitive, `String`, a tuple, or a standard container, which cross
+    /// in every build.
+    Always,
+    /// A builtin that crosses only while its feature is enabled.
+    Builtin(BuiltinType),
+}
+
+/// What BoltFFI already crosses `ty` as, or `None` for a type it only
+/// learns from a declaration such as `#[data]` or `custom_type!`.
+pub fn known_type(ty: &syn::Type) -> Option<KnownType> {
+    let path = match unwrapped(ty) {
+        syn::Type::Tuple(_) => return Some(KnownType::Always),
+        syn::Type::Path(type_path) if type_path.qself.is_none() => &type_path.path,
+        _ => return None,
+    };
+    if primitive_path(path).is_some() {
+        return Some(KnownType::Always);
+    }
+    let standard = StandardType::from_leaf(&path.segments.last()?.ident.to_string())?;
+    if !standard.accepts_path(&path_without_arguments(path)) {
+        return None;
+    }
+    Some(match standard {
+        StandardType::Builtin(builtin) => KnownType::Builtin(builtin),
+        _ => KnownType::Always,
+    })
+}
+
 pub fn primitive_path(path: &syn::Path) -> Option<Primitive> {
     if path
         .segments
@@ -563,6 +604,31 @@ fn is_auto_trait_path(path: &syn::Path) -> bool {
     })
 }
 
+fn ast_path_verbatim(path: &syn::Path) -> Path {
+    Path::new(
+        path_root(path),
+        written_segments(path)
+            .map(|segment| {
+                PathSegment::with_arguments(
+                    NamePart::new(segment.ident.to_string()),
+                    verbatim_arguments(&segment.arguments),
+                )
+            })
+            .collect(),
+    )
+}
+
+fn verbatim_arguments(arguments: &syn::PathArguments) -> Vec<GenericArgument> {
+    match arguments {
+        syn::PathArguments::AngleBracketed(arguments) => arguments
+            .args
+            .iter()
+            .map(|argument| GenericArgument::Verbatim(argument.to_token_stream().to_string()))
+            .collect(),
+        syn::PathArguments::None | syn::PathArguments::Parenthesized(_) => Vec::new(),
+    }
+}
+
 fn ast_path_without_arguments(path: &syn::Path) -> Path {
     Path::new(
         path_root(path),
@@ -593,16 +659,17 @@ fn path_root(path: &syn::Path) -> PathRoot {
     }
 }
 
-fn path_segments_without_arguments(path: &syn::Path) -> impl Iterator<Item = PathSegment> + '_ {
+fn written_segments(path: &syn::Path) -> impl Iterator<Item = &syn::PathSegment> {
     let skipped_root_segments = match path_root(path) {
         PathRoot::Relative | PathRoot::Absolute => 0,
         PathRoot::Crate | PathRoot::Self_ => 1,
         PathRoot::Super(count) => count.get(),
     };
-    path.segments
-        .iter()
-        .skip(skipped_root_segments)
-        .map(|segment| PathSegment::new(NamePart::new(segment.ident.to_string())))
+    path.segments.iter().skip(skipped_root_segments)
+}
+
+fn path_segments_without_arguments(path: &syn::Path) -> impl Iterator<Item = PathSegment> + '_ {
+    written_segments(path).map(|segment| PathSegment::new(NamePart::new(segment.ident.to_string())))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -886,6 +953,34 @@ mod tests {
                 FnTraitKind::FnOnce,
                 FnSig::new(vec![TypeExpr::Primitive(Primitive::U32)], ReturnDef::Void)
             ))))
+        );
+    }
+
+    #[test]
+    fn keeps_precise_capture_bounds_on_returned_closures() {
+        let adder = FnTrait::new(
+            FnTraitKind::Fn,
+            FnSig::new(
+                vec![TypeExpr::Primitive(Primitive::I32)],
+                ReturnDef::Value(TypeExpr::Primitive(Primitive::I32)),
+            ),
+        );
+        assert_eq!(
+            scan("impl Fn(i32) -> i32 + use<>"),
+            Ok(impl_fn_with_bounds(
+                adder.clone(),
+                vec![AdditionalBound::Captures(Vec::new())]
+            ))
+        );
+        assert_eq!(
+            scan("impl Fn(i32) -> i32 + use<'a, T>"),
+            Ok(impl_fn_with_bounds(
+                adder,
+                vec![AdditionalBound::Captures(vec![
+                    "'a".to_owned(),
+                    "T".to_owned()
+                ])]
+            ))
         );
     }
 

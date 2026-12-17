@@ -421,43 +421,16 @@ export function matchWireResult<T, E, R>(
 }
 
 export class WireWriter {
-  /**
-   * Only used when the writer is not bound to a wasm region. A region-bound
-   * writer never reads either, so both are left unallocated for it — they are
-   * two allocations per call on the callback trampoline, which builds one
-   * writer per element.
-   */
-  private localBuffer: ArrayBuffer | null;
-  private localView: DataView | null;
-  private wasmAllocator: WasmWireWriterAllocator | null;
-  private wasmPtr: number;
+  private view: DataView<ArrayBuffer> | null;
+  private wasmProbe: Uint8Array | null = null;
+  private wasmAllocator: WasmWireWriterAllocator | null = null;
+  private wasmPtr = 0;
   private allocationSize: number;
-  private offset: number;
-  private cachedWasmView: DataView | null;
-  private cachedWasmBuffer: ArrayBuffer | null;
-  /**
-   * Detachment probe for the two caches above. `allocator.buffer()` reads the
-   * `WebAssembly.Memory.prototype.buffer` *accessor*, and every scalar write
-   * went through it — 21 accessor reads per record on `countActiveUsers`.
-   * Growing wasm memory detaches the old buffer, so a cached `Uint8Array` over
-   * it reports `byteLength === 0`, which is a plain field read. It has to be a
-   * `Uint8Array`: `DataView.prototype.byteLength` throws when detached rather
-   * than reporting 0, so the view cannot probe itself.
-   */
-  private wasmProbe: Uint8Array | null;
+  private offset = 0;
 
   constructor(initialSize = 256, allocateLocal = true) {
-    const normalizedSize = Math.max(initialSize, 1);
-    this.localBuffer = allocateLocal ? new ArrayBuffer(normalizedSize) : null;
-    this.localView =
-      this.localBuffer === null ? null : new DataView(this.localBuffer);
-    this.wasmAllocator = null;
-    this.wasmPtr = 0;
-    this.allocationSize = normalizedSize;
-    this.offset = 0;
-    this.cachedWasmView = null;
-    this.cachedWasmBuffer = null;
-    this.wasmProbe = null;
+    this.allocationSize = Math.max(initialSize, 1);
+    this.view = allocateLocal ? new DataView(new ArrayBuffer(this.allocationSize)) : null;
   }
 
   static withWasmAllocation(
@@ -469,7 +442,7 @@ export class WireWriter {
     if (pointer === 0 && normalizedSize > 0) {
       throw new Error("Failed to allocate memory for writer");
     }
-    const writer = new WireWriter(1);
+    const writer = new WireWriter(1, false);
     writer.wasmAllocator = allocator;
     writer.wasmPtr = pointer;
     writer.allocationSize = normalizedSize;
@@ -525,65 +498,18 @@ export class WireWriter {
     return this.allocationSize;
   }
 
-  private ensureLocalBuffer(): ArrayBuffer {
-    let buffer = this.localBuffer;
-    if (buffer === null) {
-      buffer = new ArrayBuffer(Math.max(this.allocationSize, 1));
-      this.localBuffer = buffer;
-      this.localView = new DataView(buffer);
+  private currentView(): DataView<ArrayBuffer> {
+    if (this.view !== null && (this.wasmAllocator === null || this.wasmProbe?.byteLength)) {
+      return this.view;
     }
-    return buffer;
-  }
-
-  private inWasmMemory(): boolean {
-    return this.wasmAllocator !== null;
-  }
-
-  /** Only reached when the probe says the cached buffer is gone. */
-  private refreshWasmCaches(): ArrayBuffer {
-    const buffer = this.wasmAllocator!.buffer();
-    this.cachedWasmBuffer = buffer;
-    this.cachedWasmView = new DataView(buffer);
-    // Growing a *shared* memory replaces `memory.buffer` without detaching the
-    // old `SharedArrayBuffer`, so a probe over it would stay nonzero and the
-    // stale view would be reused — and if `realloc` moved the allocation past
-    // the old length, the next write throws. Leaving the probe unset makes the
-    // fast check fail every time, so shared memory keeps the buffer-identity
-    // refresh above, which handles it. Costs the unshared path nothing.
-    this.wasmProbe =
-      typeof SharedArrayBuffer !== "undefined" &&
-      buffer instanceof SharedArrayBuffer
-        ? null
-        : new Uint8Array(buffer);
-    return buffer;
-  }
-
-  private currentBuffer(): ArrayBuffer {
-    if (this.wasmAllocator === null) {
-      return this.ensureLocalBuffer();
-    }
-    const probe = this.wasmProbe;
-    if (probe !== null && probe.byteLength !== 0) {
-      return this.cachedWasmBuffer as ArrayBuffer;
-    }
-    return this.refreshWasmCaches();
-  }
-
-  private currentView(): DataView {
-    if (this.wasmAllocator === null) {
-      this.ensureLocalBuffer();
-      return this.localView as DataView;
-    }
-    const probe = this.wasmProbe;
-    if (probe !== null && probe.byteLength !== 0) {
-      return this.cachedWasmView as DataView;
-    }
-    this.refreshWasmCaches();
-    return this.cachedWasmView as DataView;
+    const buffer = this.wasmAllocator?.buffer() ?? new ArrayBuffer(this.allocationSize);
+    if (this.wasmAllocator !== null) this.wasmProbe = new Uint8Array(buffer);
+    this.view = new DataView(buffer);
+    return this.view;
   }
 
   private writePosition(): number {
-    return this.inWasmMemory() ? this.wasmPtr + this.offset : this.offset;
+    return this.wasmPtr + this.offset;
   }
 
   private ensureCapacity(additionalBytes: number): void {
@@ -598,19 +524,19 @@ export class WireWriter {
     while (newSize < required) {
       newSize *= 2;
     }
-    if (this.inWasmMemory()) {
-      const newPointer = this.wasmAllocator!.realloc(this.wasmPtr, this.allocationSize, newSize);
+    if (this.wasmAllocator !== null) {
+      const newPointer = this.wasmAllocator.realloc(this.wasmPtr, this.allocationSize, newSize);
       if (newPointer === 0 && newSize > 0) {
         throw new Error("Failed to reallocate memory for writer");
       }
+      this.wasmProbe = null;
       this.wasmPtr = newPointer;
       this.allocationSize = newSize;
       return;
     }
     const newBuffer = new ArrayBuffer(newSize);
-    new Uint8Array(newBuffer).set(new Uint8Array(this.ensureLocalBuffer()));
-    this.localBuffer = newBuffer;
-    this.localView = new DataView(newBuffer);
+    new Uint8Array(newBuffer).set(new Uint8Array(this.currentView().buffer));
+    this.view = new DataView(newBuffer);
     this.allocationSize = newSize;
   }
 
@@ -623,8 +549,7 @@ export class WireWriter {
   }
 
   getBytes(): Uint8Array {
-    const start = this.inWasmMemory() ? this.wasmPtr : 0;
-    return new Uint8Array(this.currentBuffer(), start, this.offset).slice();
+    return new Uint8Array(this.currentView().buffer, this.wasmPtr, this.offset).slice();
   }
 
   writeBool(value: boolean): void {
@@ -718,13 +643,8 @@ export class WireWriter {
     this.ensureCapacity(4 + byteLength);
     this.writeU32(byteLength);
     if (byteLength > 0) {
-      const target = new Uint8Array(this.currentBuffer(), this.writePosition(), byteLength);
-      const { written } = UTF8_ENCODER.encodeInto(value, target);
-      if (written !== byteLength) {
-        // encodeInto may stop short on an exactly sized buffer for some
-        // non-ASCII inputs; fall back to the allocating path.
-        target.set(UTF8_ENCODER.encode(value));
-      }
+      const target = new Uint8Array(this.currentView().buffer, this.writePosition(), byteLength);
+      writeUtf8(value, target);
     }
     this.offset += byteLength;
   }
@@ -732,7 +652,7 @@ export class WireWriter {
   writeBytes(value: Uint8Array): void {
     this.writeU32(value.length);
     this.ensureCapacity(value.length);
-    new Uint8Array(this.currentBuffer()).set(value, this.writePosition());
+    new Uint8Array(this.currentView().buffer).set(value, this.writePosition());
     this.offset += value.length;
   }
 
@@ -839,6 +759,14 @@ export function utf8ByteCount(value: string): number {
     }
   }
   return bytes;
+}
+
+export function writeUtf8(value: string, target: Uint8Array): void {
+  if (target.buffer instanceof ArrayBuffer) {
+    const { read } = UTF8_ENCODER.encodeInto(value, target);
+    if (read === value.length) return;
+  }
+  target.set(UTF8_ENCODER.encode(value));
 }
 
 export function wireOptionalSize<T>(value: T | null, size: (value: T) => number): number {

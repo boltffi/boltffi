@@ -256,6 +256,9 @@ pub enum BuiltinType {
 }
 
 impl BuiltinType {
+    /// Every builtin, in declaration order.
+    pub const ALL: [Self; 4] = [Self::Duration, Self::SystemTime, Self::Uuid, Self::Url];
+
     /// Returns the canonical Rust path for this builtin.
     pub const fn rust_path(self) -> &'static str {
         match self {
@@ -350,6 +353,9 @@ pub enum AdditionalBound {
     AutoTrait(Path),
     /// A lifetime bound such as `'static`.
     Lifetime(String),
+    /// A precise-capture bound such as `use<>`, naming the lifetimes and
+    /// type parameters an `impl Trait` may keep.
+    Captures(Vec<String>),
 }
 
 /// Which map constructor was written.

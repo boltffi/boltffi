@@ -1,4 +1,3 @@
-use serde::{Deserialize, Serialize};
 use std::{error::Error, fmt};
 
 use crate::FieldKey;
@@ -7,10 +6,7 @@ use crate::FieldKey;
 ///
 /// Distinct from [`ByteOffset`] and [`ByteAlignment`] so a layout cannot
 /// accidentally use a size where it meant an offset.
-#[derive(
-    Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize,
-)]
-#[serde(transparent)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ByteSize(u64);
 
 impl ByteSize {
@@ -29,10 +25,7 @@ impl ByteSize {
 ///
 /// Distinct from [`ByteSize`] so layout consumers cannot confuse where a
 /// field begins with how large the whole value is.
-#[derive(
-    Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize,
-)]
-#[serde(transparent)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ByteOffset(u64);
 
 impl ByteOffset {
@@ -49,16 +42,13 @@ impl ByteOffset {
 
 /// An ABI alignment in bytes.
 ///
-/// Always a non-zero power of two. The constructor enforces the invariant;
-/// a deserialized contract that produces an invalid alignment is rejected
-/// by [`Bindings::validate`](crate::Bindings::validate).
+/// Always a non-zero power of two. The constructor enforces the invariant.
 ///
 /// # Example
 ///
 /// `ByteAlignment::new(8)` succeeds. `ByteAlignment::new(0)` and
 /// `ByteAlignment::new(3)` return [`AlignmentError`].
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-#[serde(transparent)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ByteAlignment(u64);
 
 impl ByteAlignment {
@@ -115,7 +105,7 @@ impl Error for AlignmentError {}
 ///
 /// In a `Point { x: f64, y: f64 }` whose layout is the obvious one, `x` has
 /// offset `ByteOffset::new(0)` and `y` has offset `ByteOffset::new(8)`.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct FieldLayout {
     key: FieldKey,
     offset: ByteOffset,
@@ -152,7 +142,7 @@ impl FieldLayout {
 ///
 /// `struct Point { x: f64, y: f64 }` has size 16, alignment 8, and field
 /// offsets `x = 0`, `y = 8`.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct RecordLayout {
     size: ByteSize,
     alignment: ByteAlignment,

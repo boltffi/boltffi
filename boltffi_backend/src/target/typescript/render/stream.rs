@@ -12,7 +12,7 @@ use super::super::{
     primitive::Scalar,
     syntax::{Expression, Identifier, MemberName, TypeName},
 };
-use super::{Type, direct_vector::DirectVector};
+use super::{Type, direct_vector::DirectVector, returned::Layout};
 
 #[derive(AskamaTemplate)]
 #[template(path = "target/typescript/stream.ts", escape = "none")]
@@ -29,6 +29,7 @@ pub struct Stream {
     poll: Identifier,
     unsubscribe: Identifier,
     free: Identifier,
+    returned_buffer_size: u64,
 }
 
 struct Item {
@@ -77,6 +78,7 @@ impl Stream {
             poll: Identifier::parse(protocol.poll().name().as_str())?,
             unsubscribe: Identifier::parse(protocol.unsubscribe().name().as_str())?,
             free: Identifier::parse(protocol.free().name().as_str())?,
+            returned_buffer_size: Layout::BUFFER.size(),
         })
     }
 
@@ -151,7 +153,6 @@ impl<'plan> StreamItemPlanRender<'plan, Wasm32> for ItemRenderer<'_> {
                     encoded_array: None,
                 })
             }
-            _ => Err(Stream::unsupported("direct stream item")),
         }
     }
 
@@ -161,7 +162,7 @@ impl<'plan> StreamItemPlanRender<'plan, Wasm32> for ItemRenderer<'_> {
         read: &'plan boltffi_binding::ReadPlan,
         shape: wasm32::BufferShape,
     ) -> Self::Output {
-        if !matches!(shape, wasm32::BufferShape::Packed) {
+        if !matches!(shape, wasm32::BufferShape::Buffer) {
             return Err(Stream::unsupported("encoded stream item shape"));
         }
         let decoded =

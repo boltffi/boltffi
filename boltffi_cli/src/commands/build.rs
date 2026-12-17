@@ -151,8 +151,6 @@ fn build_dart(config: &Config, release: bool, cargo_args: &[String]) -> Result<V
     crate::pack::dart::build_dart_targets(config, release, cargo_args, false)
 }
 
-// resolve_preferred keeps the configured/default artifact selected even when
-// the package has more than one FFI-capable cargo target.
 fn expanded_builder(
     config: &Config,
     release: bool,

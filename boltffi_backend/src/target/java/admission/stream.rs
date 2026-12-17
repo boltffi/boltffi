@@ -13,7 +13,6 @@ pub enum StreamShape {
     Owner,
     Handle,
     Primitive,
-    DirectItem,
     EncodedShape,
 }
 
@@ -45,7 +44,6 @@ impl StreamShape {
             Self::Owner => Some("stream without a Java class owner"),
             Self::Handle => Some("stream handle carrier"),
             Self::Primitive => Some("primitive Java stream item"),
-            Self::DirectItem => Some("direct Java stream item"),
             Self::EncodedShape => Some("encoded Java stream item shape"),
         }
     }
@@ -61,7 +59,6 @@ impl<'plan> StreamItemPlanRender<'plan, Native> for ItemShape {
             }
             DirectValueType::Primitive(_) => StreamShape::Primitive,
             DirectValueType::Record(_) | DirectValueType::Enum(_) => StreamShape::Supported,
-            _ => StreamShape::DirectItem,
         }
     }
 

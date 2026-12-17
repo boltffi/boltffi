@@ -12,9 +12,12 @@ pub type Error = BackendError;
 #[derive(Clone, Debug, Eq, ThisError, PartialEq)]
 #[non_exhaustive]
 pub enum BackendError {
-    #[allow(missing_docs)]
+    /// Two C declarations would take the same generated name.
     #[error("C declarations require the same generated name `{name}`")]
-    CNameCollision { name: String },
+    CNameCollision {
+        /// The generated name both declarations need.
+        name: String,
+    },
     /// The generated C# module class conflicts with another type.
     #[error(
         "C# module class `{name}` conflicts with {declaration}; choose a different targets.csharp.module_class"
@@ -95,6 +98,15 @@ pub enum BackendError {
         /// Configured mapping key.
         custom_type: String,
     },
+    /// A configured custom type mapping named a custom type whose representation is not a
+    /// string, which the mapping's conversion requires.
+    #[error("{target} target cannot map `{custom_type}`: its representation is not a string")]
+    NonStringCustomTypeMapping {
+        /// Target language name.
+        target: &'static str,
+        /// Configured mapping key.
+        custom_type: String,
+    },
     /// A bridge contract index was missing data that construction should have recorded.
     #[error("{bridge} bridge contract invariant failed: {invariant}")]
     BrokenBridgeContract {
@@ -123,9 +135,12 @@ pub enum BackendError {
         /// Invalid identifier text.
         identifier: String,
     },
-    #[allow(missing_docs)]
+    /// A generated Dart identifier was invalid.
     #[error("invalid Dart identifier `{identifier}`")]
-    InvalidDartIdentifier { identifier: String },
+    InvalidDartIdentifier {
+        /// Invalid identifier text.
+        identifier: String,
+    },
     /// A generated C# namespace was invalid.
     #[error("invalid C# namespace `{namespace}`")]
     InvalidCSharpNamespace {
@@ -186,9 +201,12 @@ pub enum BackendError {
         /// Invalid identifier text.
         identifier: String,
     },
-    #[allow(missing_docs)]
+    /// A generated TypeScript identifier was invalid.
     #[error("invalid TypeScript identifier `{identifier}`")]
-    InvalidTypeScriptIdentifier { identifier: String },
+    InvalidTypeScriptIdentifier {
+        /// Invalid identifier text.
+        identifier: String,
+    },
     /// A generated Ruby method, member, or constant name was invalid.
     #[error("invalid Ruby identifier `{identifier}`")]
     InvalidRubyIdentifier {

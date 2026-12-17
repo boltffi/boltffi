@@ -230,7 +230,6 @@ impl Delivery {
         match mode {
             StreamMode::Async | StreamMode::Callback => Ok(Self::Callback),
             StreamMode::Batch => Ok(Self::Batch),
-            _ => Err(JavaHost::unsupported("unknown stream mode")),
         }
     }
 }
@@ -376,7 +375,6 @@ impl<'plan> StreamItemPlanRender<'plan, Native> for StreamItemRenderer<'_> {
             DirectValueType::Primitive(primitive) => self.direct_primitive(*primitive, size),
             DirectValueType::Record(record) => self.direct_record(*record, size),
             DirectValueType::Enum(enumeration) => self.direct_enum(*enumeration, size),
-            _ => Err(JavaHost::unsupported("unknown direct stream item")),
         }
     }
 

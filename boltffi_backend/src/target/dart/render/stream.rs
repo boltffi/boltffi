@@ -5,7 +5,7 @@ use boltffi_binding::{
 };
 
 use crate::{
-    bridge::c::{CBridgeContract, Stream as CStream},
+    bridge::c::{CBridgeContract, Stream as CStream, Type as CBridgeType},
     core::{Emitted, Error, RenderContext, Result},
     target::dart::syntax::{Identifier, TypeFragment},
 };
@@ -188,7 +188,6 @@ impl DartStreamMode {
             StreamMode::Async => Ok(Self::Async),
             StreamMode::Callback => Ok(Self::Callback),
             StreamMode::Batch => Ok(Self::Batch),
-            _ => super::super::unsupported("unknown stream mode"),
         }
     }
 
@@ -271,12 +270,12 @@ impl StreamItem {
                 ..
             } => Delivery {
                 setup: format!(
-                    "final _l$storage = _$$BoltCallocPtr<$$ffi.Uint8>.allocUnmanaged(batchSize * {byte_size});\nfinal _l$count = _f${}(handle, _l$storage.ptr.cast<{pop_native_type}>(), batchSize);",
+                    "final _l$storage = _$$BoltCallocPtr<$$ffi.Uint8>.allocUnmanaged(batchSize * {byte_size});\nfinal _l$output = $$ffi.Struct.create<{}>()..ptr = _l$storage.ptr..len = batchSize;\nfinal _l$count = _f${}(handle, _l$output);",
+                    NativeType::from_c(&CBridgeType::SpanMut)?.native(),
                     protocol.pop_batch().name(),
                 ),
                 has_items: "_l$count != 0".to_owned(),
                 prepare: None,
-                // `.sublist(0)` copies before `cleanup` disposes the buffer.
                 read: if *supports_typed_list {
                     format!(
                         "_l$storage.ptr.cast<{pop_native_type}>().asTypedList(_l$count).sublist(0)"
@@ -363,12 +362,7 @@ impl<'plan> StreamItemPlanRender<'plan, Native> for ItemRenderer<'_, '_, '_> {
                 "{}._m$fromStruct((_l$storage.ptr.cast<{decode_native_type}>() + _l$index).ref)",
                 type_name::direct_value(ty, self.context)?,
             ),
-            _ => return super::super::unsupported("unknown direct stream item"),
         };
-        // Every fixed-width numeric primitive maps onto a Dart typed-data
-        // class, so the batch reads with one `.asTypedList()` call. Excluded:
-        // `bool` (no typed-list view), `isize`/`usize` (platform-dependent
-        // width, no `Pointer<IntPtr>.asTypedList`).
         let supports_typed_list = matches!(
             ty,
             DirectValueType::Primitive(

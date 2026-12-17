@@ -1,0 +1,15 @@
+---
+source: boltffi_backend/tests/kotlin.rs
+expression: snapshot
+---
+@@ -6,7 +6,7 @@
+ private object Native {
+-    @JvmStatic external fun boltffi_function_4demo3add(left: Int, right: Int): Int
++    @JvmStatic external fun boltffi_function_4demo3sum(values: IntArray): Int
+ }
+ 
+-fun add(left: Int, right: Int): Int {
+-    return Native.boltffi_function_4demo3add(left, right)
++fun sum(values: IntArray): Int {
++    return Native.boltffi_function_4demo3sum(values)
+ }

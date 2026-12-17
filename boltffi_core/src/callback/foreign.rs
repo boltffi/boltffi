@@ -27,12 +27,6 @@ pub trait CallbackLocalHandle {
     fn local_callback_handle(callback: Arc<Self>) -> CallbackHandle;
 }
 
-/// Links an exported class to the handle type its export site generates.
-pub trait ClassHandle {
-    /// The generated handle type that owns one class instance across the boundary.
-    type Handle;
-}
-
 /// Links a callback trait's marker value to the foreign proxy its export site generates.
 ///
 /// The marker value lives under the trait's own name, so a use site reaches the proxy

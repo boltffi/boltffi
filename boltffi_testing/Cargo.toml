@@ -1,0 +1,16 @@
+[package]
+name = "boltffi_testing"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Test support that gives source-read BoltFFI contracts the record crossings rustc compiles"
+publish = false
+
+[dependencies]
+boltffi_ast.workspace = true
+boltffi_core = { workspace = true, default-features = true }
+
+[lints]
+workspace = true

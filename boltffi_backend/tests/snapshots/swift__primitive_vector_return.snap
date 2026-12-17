@@ -1,0 +1,38 @@
+---
+source: boltffi_backend/tests/swift.rs
+expression: snapshot
+---
+@@ -16,4 +16,31 @@
+ 
+-public func add(left: Int32, right: Int32) -> Int32 {
+-    return boltffi_function_4demo3add(left, right)
++public func echoValues(values: [Int32]) -> [Int32] {
++    return values.withUnsafeBufferPointer { boltffiValuesBuffer in
++        let boltffiResult = boltffi_function_4demo11echo_values(FfiSpan(ptr: UnsafeRawPointer(boltffiValuesBuffer.baseAddress)?.assumingMemoryBound(to: UInt8.self), len: UInt(boltffiValuesBuffer.count)))
++        defer { boltffi_free_buf(boltffiResult) }
++        guard boltffiResult.len > 0, let boltffiResultPtr = boltffiResult.ptr else { return [] }
++        let boltffiResultCount = Int(boltffiResult.len) / MemoryLayout<Int32>.stride
++        let boltffiResultRaw = UnsafeRawPointer(boltffiResultPtr).assumingMemoryBound(to: Int32.self)
++        return Array(UnsafeBufferPointer(start: boltffiResultRaw, count: boltffiResultCount))
++    }
++}
++
++public func echoWords(values: [UInt32]) -> [UInt32] {
++    return values.withUnsafeBufferPointer { boltffiValuesBuffer in
++        let boltffiResult = boltffi_function_4demo10echo_words(FfiSpan(ptr: UnsafeRawPointer(boltffiValuesBuffer.baseAddress)?.assumingMemoryBound(to: UInt8.self), len: UInt(boltffiValuesBuffer.count)))
++        defer { boltffi_free_buf(boltffiResult) }
++        guard boltffiResult.len > 0, let boltffiResultPtr = boltffiResult.ptr else { return [] }
++        let boltffiResultCount = Int(boltffiResult.len) / MemoryLayout<UInt32>.stride
++        let boltffiResultRaw = UnsafeRawPointer(boltffiResultPtr).assumingMemoryBound(to: UInt32.self)
++        return Array(UnsafeBufferPointer(start: boltffiResultRaw, count: boltffiResultCount))
++    }
++}
++
++public func makeRatios() -> [Double] {
++    let boltffiResult = boltffi_function_4demo11make_ratios()
++    defer { boltffi_free_buf(boltffiResult) }
++    guard boltffiResult.len > 0, let boltffiResultPtr = boltffiResult.ptr else { return [] }
++    let boltffiResultCount = Int(boltffiResult.len) / MemoryLayout<Double>.stride
++    let boltffiResultRaw = UnsafeRawPointer(boltffiResultPtr).assumingMemoryBound(to: Double.self)
++    return Array(UnsafeBufferPointer(start: boltffiResultRaw, count: boltffiResultCount))
+ }

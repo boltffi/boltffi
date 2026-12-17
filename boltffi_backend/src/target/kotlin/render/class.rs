@@ -2,8 +2,8 @@ use std::{collections::BTreeSet, fmt};
 
 use askama::Template as AskamaTemplate;
 use boltffi_binding::{
-    CanonicalName, ClassDecl, ClassId, ConstantOwner, ExportedMethodDecl, HandlePresence,
-    InitializerDecl, Native, NativeSymbol, Receive,
+    CanonicalName, ClassDecl, ClassId, ConstantOwner, HandlePresence, InitializerDecl, MethodDecl,
+    Native, NativeSymbol, Receive,
 };
 
 use crate::{
@@ -65,7 +65,6 @@ fn guarded_handle(receiver: impl fmt::Display, presence: HandlePresence) -> Resu
                     .or_else(Expression::long(0)),
             )
         }
-        _ => Err(KotlinHost::unsupported("unknown class handle presence")),
     }
 }
 
@@ -163,7 +162,7 @@ impl Class {
     }
 
     fn methods(
-        methods: &[ExportedMethodDecl<Native, NativeSymbol>],
+        methods: &[MethodDecl<Native, NativeSymbol>],
         receiver: Option<Expression>,
         host: &KotlinHost,
         bridge: &JniBridgeContract,
@@ -313,7 +312,6 @@ impl ClassHandle {
         match self.presence {
             HandlePresence::Required => Ok(self.ty.clone()),
             HandlePresence::Nullable => Ok(self.ty.clone().nullable()),
-            _ => Err(KotlinHost::unsupported("unknown class handle presence")),
         }
     }
 
@@ -338,7 +336,6 @@ impl ClassHandle {
                 Expression::null(),
                 owned_handle,
             )),
-            _ => Err(KotlinHost::unsupported("unknown class handle presence")),
         }
     }
 
@@ -357,7 +354,6 @@ impl ClassHandle {
                     ))?),
                 ])
             }
-            _ => Err(KotlinHost::unsupported("unknown class handle presence")),
         }
     }
 }

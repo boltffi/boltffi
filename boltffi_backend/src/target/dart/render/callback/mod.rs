@@ -69,9 +69,6 @@ impl Callback {
         if source_methods.len() != protocol.methods().len() {
             return broken("Dart callback method count disagrees with the C bridge");
         }
-        // `free`/`clone` are the callback handle's own vtable intrinsics and
-        // are also reserved by `render::shim` for its synthetic dispatch
-        // entries; a trait method with either name would collide.
         if protocol
             .methods()
             .iter()
@@ -84,9 +81,6 @@ impl Callback {
         }
 
         let name = declaration_name(declaration.name())?;
-        // Dual-path no_mangle symbols share the C register path
-        // (`boltffi_register_callback_<id>`), not the trait leaf name, so
-        // same-named traits in different modules stay unique at link time.
         let shim_key = protocol.register().name();
         let free_clone = free_clone_wiring(shim_key)?;
         let methods = source_methods
@@ -129,8 +123,6 @@ impl Callback {
             free_vtable_initializer: indent(&free_clone.free_vtable_initializer, 6),
             clone_vtable_initializer: indent(&free_clone.clone_vtable_initializer, 6),
             shim_declarations: {
-                // `free`/`clone` first, then every qualifying user method --
-                // must match `render::shim`'s hooks struct order.
                 let mut declarations = vec![free_clone.declarations.clone()];
                 declarations.extend(methods.iter().filter_map(CallbackMethod::shim_declarations));
                 declarations.push(shim_register_release_declaration(

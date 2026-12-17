@@ -1,7 +1,7 @@
-{%- if closure.returns_void %}
+{%- if let Some(fallible) = closure.fallible() %}
+        return ({{ fallible }}){ .outcome = 1, .error = callback_error };
+{%- else if let JvmMethodReturn::Void { .. } = closure.returns() %}
         return;
-{%- else if closure.returns_error %}
-        return callback_error;
 {%- else %}
-        return {{ closure.failure_value }};
+        return {{ closure.returns().failure_value() }};
 {%- endif %}

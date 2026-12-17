@@ -6,13 +6,13 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 pub mod callback;
 pub mod capture;
+pub mod crossing;
 pub mod custom_ffi;
-pub mod handle;
+pub mod declaration;
+pub mod instance;
 pub mod interned_string;
-pub mod passable;
 pub mod ringbuffer;
 pub mod runtime;
-pub mod safety;
 pub mod status;
 pub mod types;
 pub mod wasm;
@@ -23,6 +23,8 @@ pub use boltffi_macros::{
     skip,
 };
 
+#[doc(hidden)]
+pub use boltffi_macros::CfgEval;
 /// Defines a static interned-string pool.
 ///
 /// ```
@@ -36,19 +38,17 @@ pub use boltffi_macros::{
 /// assert_eq!(value, BrowserName::CHROME);
 /// ```
 pub use boltffi_macros::interned_string_pool;
-#[doc(hidden)]
-pub use boltffi_macros::{CfgEval, lane_resume};
 #[cfg(target_arch = "wasm32")]
 pub use callback::WasmCallbackOwner;
 pub use callback::{
-    ArcFromCallbackHandle, BoxFromCallbackHandle, CallbackForeignType, CallbackHandle,
-    CallbackLocalHandle, CallbackMarker, ClassHandle, NativeCallbackOwner, callback_arc,
-    callback_box,
+    ArcFromCallbackHandle, BoxFromCallbackHandle, CallbackErrorOf, CallbackForeignType,
+    CallbackHandle, CallbackLocalHandle, CallbackMarker, ClassifiedCallbackError,
+    ClassifyCallbackError, DeclaredCallbackError, NativeCallbackOwner, callback_arc, callback_box,
 };
-pub use custom_ffi::{CustomFfiConvertible, CustomReprTag, CustomType, ReprArg, ReprArgOf};
-pub use handle::HandleBox;
+pub use custom_ffi::{CustomFfiConvertible, CustomType};
+pub use declaration::{DeclaredData, SingleThreadedClass};
+pub use instance::{Instance, Retained};
 pub use interned_string::{InternedString, InternedStringPool, InternedStringRepr};
-pub use passable::{Passable, VecTransport, WirePassable};
 pub use ringbuffer::SpscRingBuffer;
 pub use runtime::ForeignCall;
 pub use runtime::async_callback;
@@ -70,21 +70,13 @@ pub use runtime::subscription::{
     EventSubscription, StreamContinuationCallback, StreamPollResult, StreamProducer,
     SubscriptionHandle, WaitResult,
 };
-pub use safety::catch_ffi_panic;
-pub use status::{
-    FfiStatus, clear_last_error, set_last_error, set_last_error_debug, set_last_error_display,
-    set_last_error_len, take_last_error,
-};
+pub use status::{FfiStatus, clear_last_error, set_last_error, take_last_error};
 
-pub use types::{FfiBuf, FfiError, FfiOption, FfiSlice, FfiSpan, FfiString};
-pub use wasm::WASM_ABI_VERSION;
-#[cfg(target_arch = "wasm32")]
-pub use wasm::WasmCallbackOutBuf;
-#[cfg(target_arch = "wasm32")]
-pub use wasm::{
-    take_packed_bytes, take_packed_utf8_string, take_return_slot_vec, write_option_f64_presence,
-    write_return_slot,
+pub use types::{
+    FfiBuf, FfiClosure, FfiFallible, FfiOption, FfiRelease, FfiSpan, FfiSpanMut, FfiString,
+    FfiWriteback,
 };
+pub use wasm::WASM_ABI_VERSION;
 
 /// Describes an error thrown by a foreign callback that was not its declared Rust error type.
 ///
@@ -381,11 +373,6 @@ pub unsafe extern "C" fn boltffi_last_error_message(out: *mut FfiString) -> FfiS
 #[unsafe(no_mangle)]
 pub extern "C" fn boltffi_clear_last_error() {
     clear_last_error();
-}
-
-pub fn fail_with_error(status: FfiStatus, message: impl Into<String>) -> FfiStatus {
-    set_last_error(message);
-    status
 }
 
 #[cfg(test)]

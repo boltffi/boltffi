@@ -1,0 +1,38 @@
+---
+source: boltffi_backend/tests/kotlin.rs
+expression: snapshot
+---
+@@ -6,7 +6,30 @@
+ private object Native {
+-    @JvmStatic external fun boltffi_function_4demo3add(left: Int, right: Int): Int
++    @JvmStatic external fun boltffi_function_4demo8echo_str(message: java.nio.ByteBuffer, __boltffi_message_len: Int): ByteArray?
++    @JvmStatic external fun boltffi_function_4demo11echo_string(message: java.nio.ByteBuffer, __boltffi_message_len: Int): ByteArray?
+ }
+ 
+-fun add(left: Int, right: Int): Int {
+-    return Native.boltffi_function_4demo3add(left, right)
++fun echoStr(message: String): String {
++    val __boltffi_message_wire = WireWriterPool.acquire(4 + Utf8Codec.maxBytes(message))
++    val __boltffi_message_writer = __boltffi_message_wire.writer
++    __boltffi_message_writer.writeString(message)
++    try {
++        val __boltffi_result = Native.boltffi_function_4demo8echo_str(__boltffi_message_wire.directBuffer(), __boltffi_message_wire.size()) ?: throw IllegalStateException("null buffer returned")
++        val __boltffi_reader = WireReader(__boltffi_result)
++        return __boltffi_reader.readString()
++    } finally {
++        __boltffi_message_wire.close()
++    }
++}
++
++fun echoString(message: String): String {
++    val __boltffi_message_wire = WireWriterPool.acquire(4 + Utf8Codec.maxBytes(message))
++    val __boltffi_message_writer = __boltffi_message_wire.writer
++    __boltffi_message_writer.writeString(message)
++    try {
++        val __boltffi_result = Native.boltffi_function_4demo11echo_string(__boltffi_message_wire.directBuffer(), __boltffi_message_wire.size()) ?: throw IllegalStateException("null buffer returned")
++        val __boltffi_reader = WireReader(__boltffi_result)
++        return __boltffi_reader.readString()
++    } finally {
++        __boltffi_message_wire.close()
++    }
+ }

@@ -91,12 +91,6 @@ pub fn scalar_struct_global(primitive: Primitive) -> Result<Identifier> {
         Primitive::U64 | Primitive::USize => "U64",
         Primitive::F32 => "F32",
         Primitive::F64 => "F64",
-        _ => {
-            return Err(Error::UnsupportedTarget {
-                target: "python",
-                shape: "unknown primitive wire struct",
-            });
-        }
     };
     Identifier::parse(format!("_BOLTFFI_STRUCT_{stem}"))
 }
@@ -114,11 +108,5 @@ fn struct_code(primitive: Primitive) -> Result<char> {
         Primitive::U64 | Primitive::USize => 'Q',
         Primitive::F32 => 'f',
         Primitive::F64 => 'd',
-        _ => {
-            return Err(Error::UnsupportedTarget {
-                target: "python",
-                shape: "unknown primitive wire struct",
-            });
-        }
     })
 }

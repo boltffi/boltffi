@@ -1,0 +1,28 @@
+---
+source: boltffi_backend/tests/swift.rs
+expression: snapshot
+---
+@@ -16,4 +16,21 @@
+ 
+-public func add(left: Int32, right: Int32) -> Int32 {
+-    return boltffi_function_4demo3add(left, right)
++private final class BoltFFIClosureBox<Invoke> {
++    let invoke: Invoke
++
++    init(_ invoke: Invoke) {
++        self.invoke = invoke
++    }
++}
++
++public func install(callback: @escaping (UInt32) -> UInt32) {
++    let boltffiCallbackBox = BoltFFIClosureBox<(UInt32) -> UInt32>(callback)
++    let boltffiCallbackContext = Unmanaged.passRetained(boltffiCallbackBox).toOpaque()
++    let boltffiCallbackCall: @convention(c) (UnsafeMutableRawPointer?, UInt32) -> UInt32 = { context, arg0 in
++        return Unmanaged<BoltFFIClosureBox<(UInt32) -> UInt32>>.fromOpaque(context!).takeUnretainedValue().invoke(arg0)
++    }
++    let boltffiCallbackRelease: @convention(c) (UnsafeMutableRawPointer?) -> Void = { context in
++        guard let context = context else { return }
++        Unmanaged<BoltFFIClosureBox<(UInt32) -> UInt32>>.fromOpaque(context).release()
++    }
++    boltffi_function_4demo7install(FfiClosure_U32ToU32(call: boltffiCallbackCall, context: boltffiCallbackContext, release: boltffiCallbackRelease))
+ }

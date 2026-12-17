@@ -80,7 +80,6 @@ pub(super) fn direct_primitive(ty: &DirectValueType) -> Result<TypeRef> {
         DirectValueType::Primitive(primitive) => Ok(TypeRef::Primitive(*primitive)),
         DirectValueType::Record(id) => Ok(TypeRef::Record(*id)),
         DirectValueType::Enum(id) => Ok(TypeRef::Enum(*id)),
-        _ => Err(unsupported("direct value type")),
     }
 }
 
@@ -88,52 +87,28 @@ fn direct_vector_type(element: &DirectVectorElementType) -> Result<TypeRef> {
     let ty = match element {
         DirectVectorElementType::Primitive(primitive) => TypeRef::Primitive(primitive.primitive()),
         DirectVectorElementType::Record(id) => TypeRef::Record(*id),
-        _ => return Err(unsupported("direct vector element type")),
     };
     Ok(TypeRef::Sequence(Box::new(ty)))
 }
 
-fn boundary_for_param<D: Direction>(
-    plan: &ParamPlan<Wasm32, D>,
-    context: &RenderContext<Wasm32>,
-) -> Result<Boundary> {
-    match plan {
-        ParamPlan::Direct { ty, .. } => {
-            let ty = direct_primitive(ty)?;
-            Ok(Boundary {
-                dart_type: interop::dart_type(&ty, context)?,
-                ty,
-            })
-        }
-        ParamPlan::Encoded { ty, .. } => Ok(Boundary {
-            dart_type: interop::dart_type(ty, context)?,
-            ty: ty.clone(),
-        }),
-        ParamPlan::Handle {
+fn boundary_for(crossing: &Crossing<Wasm32>, context: &RenderContext<Wasm32>) -> Result<Boundary> {
+    let ty = match crossing {
+        Crossing::Direct(ty) => direct_primitive(ty)?,
+        Crossing::Encoded(encoded) => encoded.ty().clone(),
+        Crossing::Handle {
             target, presence, ..
-        } => {
-            let ty = apply_handle_presence(handle_type_ref(target)?, *presence);
-            Ok(Boundary {
-                dart_type: interop::dart_type(&ty, context)?,
-                ty,
-            })
+        } => apply_handle_presence(handle_type_ref(target)?, *presence),
+        Crossing::ScalarOption { primitive, .. } => {
+            TypeRef::Optional(Box::new(TypeRef::Primitive(*primitive)))
         }
-        ParamPlan::ScalarOption { primitive } => {
-            let ty = TypeRef::Optional(Box::new(TypeRef::Primitive(*primitive)));
-            Ok(Boundary {
-                dart_type: interop::dart_type(&ty, context)?,
-                ty,
-            })
-        }
-        ParamPlan::DirectVec { element, .. } => {
-            let ty = direct_vector_type(element)?;
-            Ok(Boundary {
-                dart_type: interop::dart_type(&ty, context)?,
-                ty,
-            })
-        }
-        _ => Err(unsupported("param plan")),
-    }
+        Crossing::DirectVec { element, .. } => direct_vector_type(element)?,
+        Crossing::Custom { id, .. } => TypeRef::Custom(*id),
+        Crossing::Closure(_) => return Err(unsupported("closure return")),
+    };
+    Ok(Boundary {
+        dart_type: interop::dart_type(&ty, context)?,
+        ty,
+    })
 }
 
 fn handle_type_ref(target: &boltffi_binding::HandleTarget) -> Result<TypeRef> {
@@ -141,7 +116,6 @@ fn handle_type_ref(target: &boltffi_binding::HandleTarget) -> Result<TypeRef> {
         boltffi_binding::HandleTarget::Class(id) => Ok(TypeRef::Class(*id)),
         boltffi_binding::HandleTarget::Callback(id) => Ok(TypeRef::Callback(*id)),
         boltffi_binding::HandleTarget::Stream(_) => Err(unsupported("stream handle")),
-        _ => Err(unsupported("handle target")),
     }
 }
 
@@ -368,16 +342,29 @@ fn apply_parameter_default(
 }
 
 pub(super) fn call_signature(
-    callable: &ExportedCallable<Wasm32>,
+    callable: &Signature<Wasm32>,
     context: &RenderContext<Wasm32>,
 ) -> Result<CallSignature> {
+    let rust_body = callable.body() == Body::Rust;
+    let error_ty = match callable.error().map(Encoded::ty) {
+        None => None,
+        Some(ty) if rust_body => Some(ty.clone()),
+        Some(ty @ (TypeRef::String | TypeRef::Record(_) | TypeRef::Enum(_))) => Some(ty.clone()),
+        Some(_) => return Err(unsupported("callback method error channel")),
+    };
     let mut params = Vec::new();
 
     for (index, param) in callable.params().iter().enumerate() {
         let dart_name = Name::new(param.name()).dart_identifier();
-        match param.payload() {
-            boltffi_binding::IncomingParam::Value(plan) => {
-                let boundary = boundary_for_param(plan, context)?;
+        match param.crossing() {
+            Crossing::Closure(closure) if rust_body => {
+                params.push(closure_param_info(closure, &dart_name, context)?);
+            }
+            Crossing::Closure(_) => {
+                return Err(unsupported("closure parameter on a callback/closure body"));
+            }
+            crossing => {
+                let boundary = boundary_for(crossing, context)?;
                 let js_call_expr = interop::to_js(&dart_name, &boundary.ty, context)?;
                 params.push(ParamInfo {
                     name: dart_name.clone(),
@@ -389,36 +376,19 @@ pub(super) fn call_signature(
                     value_ty: Some(boundary.ty),
                 });
             }
-            boltffi_binding::IncomingParam::Closure(closure) => {
-                params.push(closure_param_info(closure, &dart_name, context)?);
-            }
         }
         let info = params.last_mut().unwrap();
-        if matches!(
-            param.payload(),
-            boltffi_binding::IncomingParam::Value(ParamPlan::Encoded {
-                receive: boltffi_binding::Receive::ByMutRef,
-                ..
-            })
-        ) {
+        let mutable = rust_body
+            && param.receive() == Receive::ByMutRef
+            && matches!(
+                param.crossing(),
+                Crossing::Direct(_) | Crossing::Encoded(_) | Crossing::DirectVec { .. }
+            );
+        if mutable && matches!(param.crossing(), Crossing::Encoded(_)) {
             return Err(unsupported("mutable encoded parameter"));
         }
         apply_parameter_default(info, param.meta().default(), context)?;
-        if let boltffi_binding::IncomingParam::Value(
-            ParamPlan::Direct {
-                receive: boltffi_binding::Receive::ByMutRef,
-                ..
-            }
-            | ParamPlan::Encoded {
-                receive: boltffi_binding::Receive::ByMutRef,
-                ..
-            }
-            | ParamPlan::DirectVec {
-                receive: boltffi_binding::Receive::ByMutRef,
-                ..
-            },
-        ) = param.payload()
-        {
+        if mutable {
             let raw = format!("__boltffiArg{index}");
             let conversion = format!("final {raw} = {};", info.js_call_expr);
             info.setup = Some(format!(
@@ -427,9 +397,7 @@ pub(super) fn call_signature(
             ));
             info.js_call_expr = raw.clone();
             match info.value_ty.as_ref().unwrap() {
-                TypeRef::Record(_)
-                    if matches!(callable.execution(), ExecutionDecl::Asynchronous(_)) =>
-                {
+                TypeRef::Record(_) if callable.is_async() => {
                     return Err(unsupported("asynchronous mutable record parameter"));
                 }
                 TypeRef::Record(_) => {
@@ -444,8 +412,13 @@ pub(super) fn call_signature(
         }
     }
 
-    let asynchronous = matches!(callable.execution(), ExecutionDecl::Asynchronous(_));
-    let (return_dart_type, return_ty) = return_boundary(callable.returns().plan(), context)?;
+    let (return_dart_type, return_ty) = match callable.returns() {
+        None => ("void".to_owned(), None),
+        Some(crossing) => {
+            let boundary = boundary_for(crossing, context)?;
+            (boundary.dart_type, Some(boundary.ty))
+        }
+    };
 
     Ok(CallSignature {
         cancellation_name: crate::target::dart::name_style::cancellation_token_name(
@@ -455,25 +428,20 @@ pub(super) fn call_signature(
         params,
         return_dart_type,
         return_ty,
-        error_ty: match callable.error() {
-            boltffi_binding::ErrorDecl::EncodedViaReturnSlot { ty, .. }
-            | boltffi_binding::ErrorDecl::EncodedViaOutPointer { ty, .. } => Some(ty.clone()),
-            boltffi_binding::ErrorDecl::None(_) => None,
-            _ => return Err(unsupported("outbound error channel")),
-        },
-        asynchronous,
+        error_ty,
+        asynchronous: callable.is_async(),
     })
 }
 
 fn closure_param_info(
-    closure: &boltffi_binding::ClosureParameter<Wasm32, boltffi_binding::IntoRust>,
+    closure: &Closure<Wasm32>,
     dart_name: &str,
     context: &RenderContext<Wasm32>,
 ) -> Result<ParamInfo> {
     if matches!(closure.presence(), HandlePresence::Nullable) {
         return Err(unsupported("nullable closure parameter"));
     }
-    let inner = callback_method_signature(closure.invoke(), context)?;
+    let inner = call_signature(closure.invoke(), context)?;
     if inner.error_ty.is_some() {
         return Err(unsupported("fallible closure parameter"));
     }
@@ -537,56 +505,6 @@ fn wrap_dart_callable_as_js_function(
     Ok(format!("(({js_params}) {body}).toJS"))
 }
 
-pub(super) fn callback_method_signature(
-    callable: &ImportedCallable<Wasm32>,
-    context: &RenderContext<Wasm32>,
-) -> Result<CallSignature> {
-    let error_ty = match callable.error() {
-        boltffi_binding::ErrorDecl::None(_) => None,
-        boltffi_binding::ErrorDecl::EncodedViaReturnSlot {
-            ty: ty @ (TypeRef::String | TypeRef::Record(_) | TypeRef::Enum(_)),
-            ..
-        } => Some(ty.clone()),
-        _ => return Err(unsupported("callback method error channel")),
-    };
-    let mut params = Vec::new();
-
-    for param in callable.params() {
-        let dart_name = Name::new(param.name()).dart_identifier();
-        let value = param
-            .payload()
-            .as_value()
-            .ok_or_else(|| unsupported("closure parameter on a callback/closure body"))?;
-        let boundary = boundary_for_param(value, context)?;
-        let js_call_expr = interop::to_js(&dart_name, &boundary.ty, context)?;
-        params.push(ParamInfo {
-            name: dart_name.clone(),
-            default: None,
-            setup: None,
-            writeback: None,
-            dart_type: boundary.dart_type,
-            js_call_expr,
-            value_ty: Some(boundary.ty),
-        });
-        apply_parameter_default(params.last_mut().unwrap(), param.meta().default(), context)?;
-    }
-
-    let asynchronous = matches!(callable.execution(), ExecutionDecl::Asynchronous(_));
-    let (return_dart_type, return_ty) = return_boundary(callable.returns().plan(), context)?;
-
-    Ok(CallSignature {
-        cancellation_name: crate::target::dart::name_style::cancellation_token_name(
-            params.iter().map(|p| p.name.as_str()),
-        )
-        .to_owned(),
-        params,
-        return_dart_type,
-        return_ty,
-        error_ty,
-        asynchronous,
-    })
-}
-
 pub(super) fn error_exception_type(
     ty: &TypeRef,
     context: &RenderContext<Wasm32>,
@@ -615,48 +533,4 @@ pub(super) fn error_caught_value(ty: &TypeRef, caught_expr: &str) -> String {
         TypeRef::String => format!("{caught_expr}.message"),
         _ => caught_expr.to_owned(),
     }
-}
-
-fn return_boundary<D: Direction>(
-    plan: &ReturnPlan<Wasm32, D>,
-    context: &RenderContext<Wasm32>,
-) -> Result<(String, Option<TypeRef>)>
-where
-    D::Opposite: ParamDirection<Wasm32>,
-{
-    Ok(match plan {
-        ReturnPlan::Void => ("void".to_owned(), None),
-        ReturnPlan::DirectViaReturnSlot { ty } | ReturnPlan::DirectViaOutPointer { ty } => {
-            let ty = direct_primitive(ty)?;
-            let dart_type = interop::dart_type(&ty, context)?;
-            (dart_type, Some(ty))
-        }
-        ReturnPlan::EncodedViaReturnSlot { ty, .. }
-        | ReturnPlan::EncodedViaOutPointer { ty, .. } => {
-            let dart_type = interop::dart_type(ty, context)?;
-            (dart_type, Some(ty.clone()))
-        }
-        ReturnPlan::HandleViaReturnSlot {
-            target, presence, ..
-        }
-        | ReturnPlan::HandleViaOutPointer {
-            target, presence, ..
-        } => {
-            let ty = apply_handle_presence(handle_type_ref(target)?, *presence);
-            let dart_type = interop::dart_type(&ty, context)?;
-            (dart_type, Some(ty))
-        }
-        ReturnPlan::ScalarOptionViaReturnSlot { primitive, .. } => {
-            let ty = TypeRef::Optional(Box::new(TypeRef::Primitive(*primitive)));
-            let dart_type = interop::dart_type(&ty, context)?;
-            (dart_type, Some(ty))
-        }
-        ReturnPlan::DirectVecViaReturnSlot { element } => {
-            let ty = direct_vector_type(element)?;
-            let dart_type = interop::dart_type(&ty, context)?;
-            (dart_type, Some(ty))
-        }
-        ReturnPlan::ClosureViaOutPointer(_) => return Err(unsupported("closure return")),
-        _ => return Err(unsupported("return plan")),
-    })
 }

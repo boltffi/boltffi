@@ -9,22 +9,29 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
     if (!boltffi_jni_lookup_global_class_with_diagnostic(env, {{ class_name.lookup() }}, {{ class_name.diagnostic() }}, &boltffi_jni_native_class)) {
         return JNI_ERR;
     }
-{%- if uses_continuations %}
+{%- if helpers.contains(&Helper::CaughtErrors) %}
+    if (!boltffi_jni_lookup_global_class_with_diagnostic(env, {{ error_buffer_exception_class }}, {{ error_buffer_exception_class }}, &boltffi_jni_error_buffer_class)) {
+        (*env)->DeleteGlobalRef(env, boltffi_jni_native_class);
+        boltffi_jni_native_class = NULL;
+        return JNI_ERR;
+    }
+{%- endif %}
+{%- if helpers.contains(&Helper::Continuations) %}
     if (!boltffi_jni_continuation_load(env)) {
         (*env)->DeleteGlobalRef(env, boltffi_jni_native_class);
         boltffi_jni_native_class = NULL;
         return JNI_ERR;
     }
 {%- endif %}
-{%- for callback in callbacks %}
-    if (!{{ callback.load }}(env)) {
-{%- for cleanup in callbacks %}
-        {{ cleanup.unload }}(env);
+{%- for callback in contract.callbacks() %}
+    if (!{{ callback.load() }}(env)) {
+{%- for cleanup in contract.callbacks() %}
+        {{ cleanup.unload() }}(env);
 {%- endfor %}
-{%- for cleanup in closures %}
-        {{ cleanup.unload }}(env);
+{%- for cleanup in contract.closures() %}
+        {{ cleanup.unload() }}(env);
 {%- endfor %}
-{%- if uses_continuations %}
+{%- if helpers.contains(&Helper::Continuations) %}
         boltffi_jni_continuation_unload(env);
 {%- endif %}
         (*env)->DeleteGlobalRef(env, boltffi_jni_native_class);
@@ -32,15 +39,15 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
         return JNI_ERR;
     }
 {%- endfor %}
-{%- for closure in closures %}
-    if (!{{ closure.load }}(env)) {
-{%- for cleanup in callbacks %}
-        {{ cleanup.unload }}(env);
+{%- for closure in contract.closures() %}
+    if (!{{ closure.load() }}(env)) {
+{%- for cleanup in contract.callbacks() %}
+        {{ cleanup.unload() }}(env);
 {%- endfor %}
-{%- for cleanup in closures %}
-        {{ cleanup.unload }}(env);
+{%- for cleanup in contract.closures() %}
+        {{ cleanup.unload() }}(env);
 {%- endfor %}
-{%- if uses_continuations %}
+{%- if helpers.contains(&Helper::Continuations) %}
         boltffi_jni_continuation_unload(env);
 {%- endif %}
         (*env)->DeleteGlobalRef(env, boltffi_jni_native_class);

@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use askama::Template as AskamaTemplate;
 
-use boltffi_binding::{BuiltinType, DeclarationRef, Native};
+use boltffi_binding::{BuiltinType, DeclarationRef, Native, Walk};
 
 use crate::{
     bridge::jni::JniBridgeContract,
@@ -133,7 +133,6 @@ impl<'host, 'bridge, 'decl> Module<'host, 'bridge, 'decl> {
             .flatten()
             .chain(methods.callback_handle_lifecycle()?)
             .chain(methods.callback_completions()?)
-            .chain(methods.success_out_writers()?)
             .collect::<Vec<_>>();
         Self::unique_native_functions(functions)
     }

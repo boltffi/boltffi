@@ -1,14 +1,3 @@
-//! Generated names for closure bridge classes and symbols.
-//!
-//! One closure signature needs several related names: a JVM bridge class, native
-//! call and release symbols, and helper symbols for closure handles. If those
-//! names are derived in multiple places, signatures that should share one
-//! registration can drift apart.
-//!
-//! This module derives the closure naming set from the signature and owner class
-//! once. Registration construction then carries those names as contract data
-//! instead of letting templates invent them.
-
 use boltffi_binding::ClosureSignature;
 
 use crate::{
@@ -56,10 +45,6 @@ impl ClosureNames {
 
     pub fn release(&self) -> Result<Identifier> {
         Identifier::parse(format!("boltffi_jni_{}_release", self.stem))
-    }
-
-    pub fn handle_type(&self) -> Result<Identifier> {
-        Identifier::parse(format!("BoltFFIJniClosure{}", self.stem))
     }
 
     pub fn handle_new(&self) -> Result<Identifier> {

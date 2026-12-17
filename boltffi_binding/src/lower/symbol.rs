@@ -53,8 +53,7 @@ impl<'source> SymbolOwner<'source> {
 
     fn family(self) -> &'static str {
         match self {
-            Self::Record(_) => "record",
-            Self::Enum(_) => "enum",
+            Self::Record(_) | Self::Enum(_) => "data",
             Self::Class(_) => "class",
             Self::Callback(_) => "callback",
         }
@@ -502,7 +501,7 @@ mod tests {
 
         assert_eq!(
             SymbolOwner::record("demo::MyRecord").method_symbol_name(&member),
-            "boltffi_method_record_4demo8MyRecord9translate"
+            "boltffi_method_data_4demo8MyRecord9translate"
         );
     }
 
@@ -524,7 +523,7 @@ mod tests {
 
         assert_eq!(
             SymbolOwner::record("demo::Point").initializer_symbol_name(&initializer),
-            "boltffi_init_record_4demo5Point3new"
+            "boltffi_init_data_4demo5Point3new"
         );
     }
 
@@ -619,7 +618,7 @@ mod tests {
 
         assert_eq!(
             SymbolOwner::record("demo::Token").method_symbol_name(&member),
-            "boltffi_method_record_4demo5Token4type"
+            "boltffi_method_data_4demo5Token4type"
         );
     }
 

@@ -7,18 +7,17 @@ pub use method::Method;
 
 use askama::Template as AskamaTemplate;
 use boltffi_binding::{
-    CallableDecl, CallbackDecl, CallbackId, CanonicalName, ClosureParameter as IrClosureParameter,
-    DataVariantPayload, DirectValueType, Direction, ErrorChannel, ErrorPlacement, ExecutionDecl,
-    ForeignBody, HandlePresence, HandleTarget, ImportedMethodDecl, IntoRust, Native, OutOfRust,
-    ParamDecl, ParamPlanRender, Primitive as BindingPrimitive, ReturnPlanRender, ReturnValueSlot,
-    TypeRef, VTableSlot, WritePlan, native,
+    CallbackDecl, CallbackId, CanonicalName, Closure as IrClosure, Crossing, DataVariantPayload,
+    DirectValueType, DirectVectorElementType, Encoded, HandlePresence, HandleTarget, MethodDecl,
+    Native, Param, Primitive as BindingPrimitive, ReadPlan, Signature, TypeRef, VTableSlot,
+    WritePlan, native,
 };
 
 use crate::{
     bridge::jni::{
         CallbackCompletionPayloadValue, CallbackHandleCompletion,
         CallbackHandleMethod as JniCallbackHandleMethod, CallbackMethod as JniCallbackMethod,
-        ClosureRegistration, JniBridgeContract, SuccessOutArgument,
+        ClosureRegistration, JniBridgeContract,
     },
     core::{Emitted, RenderContext, Result},
     target::java::{
@@ -28,7 +27,7 @@ use crate::{
         name_style::Name,
         primitive::Primitive,
         render::{
-            DirectVector, Enumeration, Record,
+            DirectVector, Enumeration, Record, ScalarOption,
             class::ClassHandle,
             native::Method as NativeMethod,
             signature::{ErasedSignature, Parameter, ReturnType, ValueType},
@@ -105,7 +104,7 @@ impl Callback {
             .iter()
             .zip(registration.handle_methods())
             .map(|(source, method)| {
-                HandleMethod::from_declaration(source, method, version, context)
+                HandleMethod::from_declaration(source, method, bridge, version, context)
             })
             .collect::<Result<Vec<_>>>()?;
         let lifecycle = bridge.callback_handle_lifecycle();
@@ -138,12 +137,6 @@ impl Callback {
                     .into_iter()
                     .flatten()
                     .map(Ok),
-            )
-            .chain(
-                bridge
-                    .success_out_writers()
-                    .iter()
-                    .map(|writer| NativeMethod::from_success_out_writer(writer, version)),
             )
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {

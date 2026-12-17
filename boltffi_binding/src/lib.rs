@@ -19,9 +19,9 @@
 //!         │
 //!         │  macros and backends consume the binding facts
 //!         ▼
-//!   Rust glue + serialized metadata in the user's .rlib
+//!   Rust glue + serialized source fragments in the user's .rlib
 //!         │
-//!         │  boltffi_bindgen reads the metadata back into Bindings
+//!         │  boltffi_bindgen aggregates the fragments and lowers them again
 //!         ▼
 //!   per-language source                   ← Swift, Kotlin, Python, C, …
 //! ```
@@ -44,17 +44,13 @@
 //!   `boltffi_macros` invokes [`lower`] while expanding the user's
 //!   crate.
 //! - [`ir`] is the data-only surface every downstream consumer
-//!   imports. `boltffi_bindgen` reconstructs a [`Bindings<S>`] from
-//!   the serialized metadata embedded in the user's compiled
-//!   artifact and reads it through the [`ir`] types.
-//! - [`direct_record_fields`] is the record classification rule on its
-//!   own: at least one field, every field an admissible fixed-width
-//!   primitive, byte layout agreement across the supported native ABI
-//!   alignment profiles, and a repr that keeps the natural `repr(C)`
-//!   layout. It is the single statement of the rule `is_direct` applies
-//!   during lowering, exported so a lane that cannot run the full pass,
-//!   such as the `#[data]` packing check, still classifies a record
-//!   identically to the compiled library.
+//!   imports. `boltffi_bindgen` lowers the source fragments embedded in
+//!   the user's compiled artifact and reads the result through the
+//!   [`ir`] types.
+//! - A record crosses the way rustc compiled it. Lowering reads that
+//!   decision, and a direct record's layout, from
+//!   [`boltffi_ast::RecordDef::compiled`]; it applies no layout rule of
+//!   its own.
 //!
 //! # What this crate does not do
 //!
@@ -70,10 +66,9 @@ pub mod ir;
 mod lower;
 
 pub use ir::*;
-pub use ir::{ErrorChannel, ErrorPlacement};
 pub use lower::{
     DeclarationFamily, DeclarationMap, LowerError, LowerErrorKind, LoweredBindings,
-    LoweredInvocation, SourceLocation, SourcePosition, SurfaceLower, UnsupportedType,
-    direct_record_fields, has_local_protocol, linkage_anchor, lower, lower_invocation,
-    lower_with_declarations,
+    LoweredInvocation, RecordCrossing, SourceLocation, SourcePosition, SurfaceLower,
+    UnsupportedType, has_local_protocol, linkage_anchor, lower, lower_invocation, lower_param,
+    lower_return, lower_stream_item, lower_with_declarations,
 };

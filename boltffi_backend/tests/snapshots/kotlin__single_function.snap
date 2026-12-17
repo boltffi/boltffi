@@ -1,0 +1,16 @@
+---
+source: boltffi_backend/tests/kotlin.rs
+expression: snapshot
+---
+===== com/boltffi/demo/Demo.kt =====
+@file:OptIn(kotlin.ExperimentalUnsignedTypes::class)
+
+package com.boltffi.demo
+@Suppress("FunctionName")
+private object Native {
+    @JvmStatic external fun boltffi_function_4demo3add(left: Int, right: Int): Int
+}
+
+fun add(left: Int, right: Int): Int {
+    return Native.boltffi_function_4demo3add(left, right)
+}

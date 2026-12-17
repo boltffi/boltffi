@@ -1,11 +1,11 @@
 use std::{error::Error, fmt};
 
-use crate::{ContractVersion, DeclarationId, DeclarationShape, SymbolId};
+use crate::{DeclarationId, DeclarationShape, SymbolId};
 
 /// A reason a binding contract could not be exposed.
 ///
-/// Returned only at construction boundaries: deserialization, symbol-table
-/// building, validation. Once a [`Bindings`](crate::Bindings) value is
+/// Returned only at construction boundaries: symbol-table building and
+/// validation. Once a [`Bindings`](crate::Bindings) value is
 /// held, the failures listed in [`BindingErrorKind`] cannot occur.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct BindingError {
@@ -27,14 +27,6 @@ impl BindingError {
 impl fmt::Display for BindingError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.kind {
-            BindingErrorKind::UnsupportedVersion { actual, current } => write!(
-                formatter,
-                "binding contract version {}.{} cannot be read by {}.{}",
-                actual.major(),
-                actual.minor(),
-                current.major(),
-                current.minor()
-            ),
             BindingErrorKind::DuplicateDeclarationId(id) => {
                 write!(formatter, "duplicate declaration id {id:?}")
             }
@@ -80,13 +72,10 @@ impl fmt::Display for BindingError {
                     "native symbol `{name}` is not referenced by a declaration"
                 )
             }
-            BindingErrorKind::ReturnSlotConflict => {
-                formatter.write_str("callable return and error both claim the native return slot")
-            }
-            BindingErrorKind::PackedInParamPosition => formatter
-                .write_str("BufferShape::Packed cannot appear on a parameter encoded crossing"),
-            BindingErrorKind::SliceInReturnPosition => formatter.write_str(
-                "BufferShape::Slice cannot appear on a return or error encoded crossing",
+            BindingErrorKind::ReturnBufferInParamPosition => formatter
+                .write_str("a returned buffer shape cannot appear on a parameter encoded crossing"),
+            BindingErrorKind::BorrowedBufferInReturnPosition => formatter.write_str(
+                "a borrowed buffer shape cannot appear on a return or error encoded crossing",
             ),
             BindingErrorKind::MutableClassReceiverRequiresUnsafeSingleThreaded => formatter
                 .write_str("mutable class receivers require UnsafeSingleThreaded class export"),
@@ -103,13 +92,6 @@ impl Error for BindingError {}
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum BindingErrorKind {
-    /// The contract was written with a schema this crate cannot read.
-    UnsupportedVersion {
-        /// Version found in the serialized contract.
-        actual: ContractVersion,
-        /// Highest version this crate understands.
-        current: ContractVersion,
-    },
     /// Two top-level declarations share the same id.
     DuplicateDeclarationId(DeclarationId),
     /// A requested declaration id is not present in the contract.
@@ -144,16 +126,13 @@ pub enum BindingErrorKind {
     UnregisteredSymbol(String),
     /// The symbol table contains a native symbol not referenced by a declaration.
     UnreferencedSymbol(String),
-    /// A callable's return shape and error channel both claim the native
-    /// return slot.
-    ReturnSlotConflict,
-    /// A parameter's encoded crossing was tagged `BufferShape::Packed`,
-    /// but packing is only meaningful in return position.
-    PackedInParamPosition,
-    /// A return or error's encoded crossing was tagged
-    /// `BufferShape::Slice`, but a borrowed slice cannot be returned to
-    /// foreign code with no owner to free it.
-    SliceInReturnPosition,
+    /// A parameter's encoded crossing was tagged with a returned buffer
+    /// shape, which only an owned result can carry.
+    ReturnBufferInParamPosition,
+    /// A return or error's encoded crossing was tagged with a borrowed
+    /// buffer shape, but borrowed bytes cannot be returned to foreign code
+    /// with no owner to free them.
+    BorrowedBufferInReturnPosition,
     /// A class requires `Send + Sync` but exposes a `&mut self` method.
     MutableClassReceiverRequiresUnsafeSingleThreaded,
 }

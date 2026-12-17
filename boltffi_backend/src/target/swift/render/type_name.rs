@@ -4,7 +4,7 @@ use boltffi_binding::{
 };
 
 use crate::{
-    bridge::c::{CBridgeContract, Type as CType},
+    bridge::c::{CBridgeContract, Type as CType, TypeFragment},
     core::{Error, RenderContext, Result},
     target::swift::{SwiftHost, name_style::Name, primitive::SwiftPrimitive, syntax::TypeName},
 };
@@ -71,7 +71,6 @@ impl SwiftType {
             native::HandleCarrier::U64 => Ok(TypeName::uint64()),
             native::HandleCarrier::USize => Ok(TypeName::uint()),
             native::HandleCarrier::CallbackHandle => Ok(TypeName::new("BoltFFICallbackHandle")),
-            _ => Err(SwiftHost::unsupported("unknown handle carrier")),
         }
     }
 
@@ -115,6 +114,11 @@ impl SwiftType {
             CType::Buffer => Ok(TypeName::new("FfiBuf_u8")),
             CType::String => Ok(TypeName::new("FfiString")),
             CType::Span => Ok(TypeName::new("FfiSpan")),
+            CType::SpanMut => Ok(TypeName::new("FfiSpanMut")),
+            CType::Writeback => Ok(TypeName::new("FfiWriteback")),
+            CType::Option(_) | CType::Fallible(_) | CType::Closure { .. } => {
+                Ok(TypeName::new(TypeFragment::anonymous(ty)?.to_string()))
+            }
             CType::FutureHandle => Ok(TypeName::new("RustFutureHandle")),
             CType::StreamPollResult => Ok(TypeName::new("StreamPollResult")),
             CType::WaitResult => Ok(TypeName::new("WaitResult")),

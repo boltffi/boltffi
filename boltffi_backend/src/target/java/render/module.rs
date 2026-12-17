@@ -4,7 +4,7 @@ use std::{
 };
 
 use askama::Template as AskamaTemplate;
-use boltffi_binding::{DeclarationRef, Native};
+use boltffi_binding::{DeclarationRef, Native, Walk};
 
 use crate::{
     bridge::jni::{JniBridgeContract, JvmClassPath},

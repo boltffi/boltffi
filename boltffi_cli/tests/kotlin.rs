@@ -39,10 +39,13 @@ impl KotlinRuntime {
             .expect("shared Rust demo manifest");
         let cargo_target = directory.path().join("rust");
         let source = BindingMetadataBuild::new(&manifest)
-            .cargo_args([format!(
-                "--target-dir={}",
-                cargo_target.join("metadata").display()
-            )])
+            .cargo_args([
+                format!("--target-dir={}", cargo_target.join("metadata").display()),
+                format!(
+                    "--config=build.build-dir=\"{}\"",
+                    cargo_target.join("metadata").display()
+                ),
+            ])
             .read_source()
             .expect("compile the shared Rust fixture and read its source records");
         let native_build = Command::new(env!("CARGO"))
@@ -50,6 +53,7 @@ impl KotlinRuntime {
             .arg(&manifest)
             .arg("--target-dir")
             .arg(&cargo_target)
+            .env("CARGO_BUILD_BUILD_DIR", &cargo_target)
             .output()
             .expect("compile the shared Rust runtime library");
         assert!(
@@ -494,7 +498,8 @@ output = "resources/native"
         Command::new(env!("CARGO_BIN_EXE_boltffi"))
             .args(["generate", "kotlin"])
             .current_dir(fixture.path())
-            .env("CARGO_TARGET_DIR", &cargo_target),
+            .env("CARGO_TARGET_DIR", &cargo_target)
+            .env("CARGO_BUILD_BUILD_DIR", &cargo_target),
     );
     let compiler = which::which("kotlinc").unwrap().canonicalize().unwrap();
     let kotlin_home = compiler.parent().and_then(Path::parent).unwrap();
@@ -576,7 +581,8 @@ output = "resources/native"
         Command::new(env!("CARGO_BIN_EXE_boltffi"))
             .args(["pack", "android"])
             .current_dir(fixture.path())
-            .env("CARGO_TARGET_DIR", &cargo_target),
+            .env("CARGO_TARGET_DIR", &cargo_target)
+            .env("CARGO_BUILD_BUILD_DIR", &cargo_target),
     );
     assert_eq!(fs::read(other_native).unwrap(), b"application resource");
     assert_eq!(

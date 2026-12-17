@@ -27,6 +27,7 @@ pub struct Bindgen {
 struct ImportsModule<'module> {
     runtime_package: &'module str,
     glue_module: &'module str,
+    shared_memory: bool,
     modules: BTreeMap<&'module str, BTreeSet<&'module str>>,
 }
 
@@ -97,6 +98,7 @@ impl Bindgen {
         runtime_package: &str,
     ) -> Result<()> {
         let glue_module = format!("./{module_name}_bg.js");
+        module.validate_bindgen(&glue_module)?;
         let mut javascript = JavaScriptModules::new(directory)?;
         javascript.validate(&glue_module)?;
         let mut imports = BTreeMap::<_, BTreeSet<_>>::new();
@@ -123,6 +125,7 @@ impl Bindgen {
         let imports = ImportsModule {
             runtime_package,
             glue_module: &glue_module,
+            shared_memory: module.shared_memory,
             modules: imports,
         }
         .render()

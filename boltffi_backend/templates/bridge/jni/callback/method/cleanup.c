@@ -1,7 +1,7 @@
-{%- if method.transfers_classes %}
+{%- if method.transfers_classes() %}
     if (!__boltffi_classes_delivered) {
         boltffi_jni_clear_exception(env);
-{%- for parameter in method.c_parameters %}
+{%- for parameter in method.c_parameters() %}
 {%- if let Some(release) = parameter.class_release() %}
         {{ release }}({{ parameter.name() }});
 {%- endif %}
@@ -13,33 +13,27 @@
         __boltffi_class_delivery = NULL;
     }
 {%- endif %}
-{%- for bytes in method.byte_arrays %}
-    if ({{ bytes.name }} != NULL) {
-        (*env)->DeleteLocalRef(env, {{ bytes.name }});
-        {{ bytes.name }} = NULL;
+{%- for argument in UpcallArgument::in_phase_order(method.arguments()) %}
+{%- match argument.kind() %}
+{%- when UpcallKind::Callback { handle } %}
+    if ({{ handle }} != 0) {
+        boltffi_jni_callback_handle_release(boltffi_jni_callback_handle_ref({{ handle }}));
+        {{ handle }} = 0;
     }
-{% endfor %}
-{%- for vector in method.direct_vectors %}
-    if ({{ vector.array }} != NULL) {
-        (*env)->DeleteLocalRef(env, {{ vector.array }});
-        {{ vector.array }} = NULL;
+{# #}
+{%- when UpcallKind::Closure { handle, release, .. } %}
+    if ({{ handle }} != 0) {
+        {{ release }}({{ handle }});
+        {{ handle }} = 0;
     }
-{% endfor %}
-{%- for record in method.record_arrays %}
-    if ({{ record.array }} != NULL) {
-        (*env)->DeleteLocalRef(env, {{ record.array }});
-        {{ record.array }} = NULL;
+{# #}
+{%- else %}
+{%- if let Some(array) = argument.array() %}
+    if ({{ array }} != NULL) {
+        (*env)->DeleteLocalRef(env, {{ array }});
+        {{ array }} = NULL;
     }
-{% endfor %}
-{%- for handle in method.callback_handles %}
-    if ({{ handle.handle }} != 0) {
-        boltffi_jni_callback_handle_release(boltffi_jni_callback_handle_ref({{ handle.handle }}));
-        {{ handle.handle }} = 0;
-    }
-{% endfor %}
-{%- for handle in method.closure_handles %}
-    if ({{ handle.handle }} != 0) {
-        {{ handle.handle_release }}({{ handle.handle }});
-        {{ handle.handle }} = 0;
-    }
-{% endfor %}
+{# #}
+{%- endif %}
+{%- endmatch %}
+{%- endfor %}

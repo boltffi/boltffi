@@ -1,6 +1,6 @@
 use boltffi_binding::{
-    BinderId, BuiltinType, CallbackId, ClassId, CodecSize, CustomTypeId, ElementCount, EnumId,
-    MapKind, Native, Op, Primitive, RecordId, ValueRef,
+    BinderId, BuiltinType, CallbackId, ClassId, CodecSize, CustomTypeId, EnumId, MapKind, Native,
+    Primitive, RecordId, ValueRef,
 };
 
 use crate::{
@@ -216,13 +216,7 @@ impl CodecSize for Sizer<'_> {
         ))
     }
 
-    fn sequence(
-        &mut self,
-        value: &ValueRef,
-        _len: &Op<ElementCount>,
-        binder: BinderId,
-        element: Self::Expr,
-    ) -> Self::Expr {
+    fn sequence(&mut self, value: &ValueRef, binder: BinderId, element: Self::Expr) -> Self::Expr {
         let value = self.value(value)?;
         let binder = ValueExpression::binder(binder)?;
         let element = element?;

@@ -9,21 +9,19 @@ description = "Core runtime types for BoltFFI - high-performance FFI bindings ge
 keywords = ["ffi", "runtime", "bindings", "interop"]
 categories = ["development-tools::ffi"]
 
-[lib]
-crate-type = ["cdylib", "staticlib", "rlib"]
-
 [features]
-default = ["uuid", "url"]
+default = ["uuid", "url", "duration", "system-time"]
 fast-alloc = ["mimalloc"]
 uuid = ["dep:uuid"]
-chrono = ["dep:chrono"]
+chrono = []
+duration = []
+system-time = []
 url = ["dep:url"]
 
 [dependencies]
 boltffi_macros.workspace = true
 mimalloc = { version = "0.1", default-features = false, optional = true }
 uuid = { version = "1.10.0", default-features = false, features = ["std"], optional = true }
-chrono = { version = "0.4", default-features = false, features = ["std"], optional = true }
 url = { version = "2.5.4", default-features = false, features = ["std"], optional = true }
 
 [lints]

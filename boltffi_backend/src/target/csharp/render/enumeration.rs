@@ -76,10 +76,6 @@ impl Enumeration {
                 Self::from_c_style(enumeration, namespace, bridge, context)
             }
             EnumDecl::Data(enumeration) => Self::from_data(enumeration, namespace, bridge, context),
-            _ => Err(Error::UnexpectedBindingShape {
-                layer: "csharp enum",
-                shape: "unknown enum declaration",
-            }),
         }
     }
 
@@ -253,12 +249,6 @@ impl Enumeration {
                             })
                             .collect::<Result<Vec<_>>>()?
                     }
-                    _ => {
-                        return Err(Error::UnexpectedBindingShape {
-                            layer: "csharp enum",
-                            shape: "unknown data enum payload",
-                        });
-                    }
                 };
                 Ok(DataVariant {
                     documentation: Documentation::summary(variant.meta().doc(), "        "),
@@ -369,10 +359,6 @@ fn data_field_name(key: &FieldKey) -> Result<Identifier> {
     match key {
         FieldKey::Named(name) => Name::new(name).pascal(),
         FieldKey::Position(position) => Identifier::parse(format!("Field{position}")),
-        _ => Err(Error::UnexpectedBindingShape {
-            layer: "csharp enum",
-            shape: "unknown data enum field key",
-        }),
     }
 }
 

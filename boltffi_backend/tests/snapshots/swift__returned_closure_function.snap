@@ -1,0 +1,27 @@
+---
+source: boltffi_backend/tests/swift.rs
+expression: snapshot
+---
+@@ -16,4 +16,20 @@
+ 
+-public func add(left: Int32, right: Int32) -> Int32 {
+-    return boltffi_function_4demo3add(left, right)
++public func makeCounter() -> (UInt32) -> UInt32 {
++    final class BoltFFIReturnedClosureU32ToU32 {
++        var closure: FfiClosure_U32ToU32
++        init(_ closure: FfiClosure_U32ToU32) {
++            self.closure = closure
++        }
++        deinit {
++            closure.release?(closure.context)
++        }
++    }
++    let boltffiResult = boltffi_function_4demo12make_counter()
++    let boltffiResultOwner = BoltFFIReturnedClosureU32ToU32(boltffiResult)
++    return { arg0 in
++        guard let boltffiClosureInvoke = boltffiResultOwner.closure.call else {
++            fatalError("returned closure was released")
++        }
++        return boltffiClosureInvoke(boltffiResultOwner.closure.context, arg0)
++    }
+ }

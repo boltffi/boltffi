@@ -1,7 +1,7 @@
 use boltffi_binding::{BinderId, FieldKey, ValueRef, ValueRoot};
 
 use crate::{
-    core::{Error, Result},
+    core::Result,
     target::python::{
         name_style::Name,
         syntax::{Expression, Identifier, Literal},
@@ -33,14 +33,8 @@ impl ValueExpression {
     pub fn root(value: &ValueRef) -> Result<Expression> {
         match value.root() {
             ValueRoot::SelfValue => Identifier::parse("self").map(Expression::identifier),
-            ValueRoot::Named(name) | ValueRoot::Local(name) => {
-                Name::new(name).function().map(Expression::identifier)
-            }
+            ValueRoot::Named(name) => Name::new(name).function().map(Expression::identifier),
             ValueRoot::Binder(binder) => Ok(Expression::identifier(Self::binder(*binder)?)),
-            _ => Err(Error::UnsupportedTarget {
-                target: "python",
-                shape: "unknown codec value root",
-            }),
         }
     }
 
@@ -68,12 +62,6 @@ impl ValueExpression {
                 expression,
                 Expression::literal(Literal::integer(i128::from(*position))),
             ),
-            _ => {
-                return Err(Error::UnsupportedTarget {
-                    target: "python",
-                    shape: "unknown codec value field",
-                });
-            }
         })
     }
 
@@ -82,12 +70,6 @@ impl ValueExpression {
             FieldKey::Named(name) => Expression::attribute(expression, Name::new(name).function()?),
             FieldKey::Position(position) => {
                 Expression::attribute(expression, Name::position_field(*position)?)
-            }
-            _ => {
-                return Err(Error::UnsupportedTarget {
-                    target: "python",
-                    shape: "unknown codec value field",
-                });
             }
         })
     }

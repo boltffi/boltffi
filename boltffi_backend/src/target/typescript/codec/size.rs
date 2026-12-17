@@ -1,6 +1,6 @@
 use boltffi_binding::{
-    BinderId, BuiltinType, CallbackId, ClassId, CodecSize, CustomTypeId, ElementCount, EnumDecl,
-    EnumId, MapKind, Op, Primitive, RecordId, ValueRef, Wasm32,
+    BinderId, BuiltinType, CallbackId, ClassId, CodecSize, CustomTypeId, EnumDecl, EnumId, MapKind,
+    Primitive, RecordId, ValueRef, Wasm32,
 };
 
 use crate::core::{Error, RenderContext, Result};
@@ -9,7 +9,6 @@ use super::super::{
     name_style::Name,
     syntax::{ArgumentList, Expression, Identifier},
 };
-use super::operation::Operation;
 use super::value::{RecordDefaults, ValueExpression};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -98,7 +97,6 @@ impl<'context> Sizer<'context> {
                 Identifier::known("size"),
                 [self.value(value)?].into_iter().collect::<ArgumentList>(),
             ))),
-            _ => Self::unsupported("unknown enum declaration"),
         }
     }
 }
@@ -245,19 +243,16 @@ impl CodecSize for Sizer<'_> {
         )))
     }
 
-    fn sequence(
-        &mut self,
-        value: &ValueRef,
-        len: &Op<ElementCount>,
-        binder: BinderId,
-        element: Self::Expr,
-    ) -> Self::Expr {
+    fn sequence(&mut self, value: &ValueRef, binder: BinderId, element: Self::Expr) -> Self::Expr {
         let element = element?;
         match element.kind() {
             Some(SizeKind::Primitive(primitive)) => Ok(SizeExpression::dynamic(
                 Expression::integer(4).add(
-                    len.render_with(&mut Operation::new(self.current.clone(), value)?)?
-                        .multiply(Expression::integer(primitive.byte_size::<Wasm32>().get())),
+                    Expression::property(
+                        ValueExpression::new(value, self.current.clone()).render()?,
+                        Identifier::known("length"),
+                    )
+                    .multiply(Expression::integer(primitive.byte_size::<Wasm32>().get())),
                 ),
             )),
             _ => Ok(SizeExpression::dynamic(Expression::invoke(

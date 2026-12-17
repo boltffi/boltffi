@@ -30,6 +30,11 @@ pub fn next_status(status: FixtureStatus) -> FixtureStatus {
 }
 
 #[export]
+pub fn status_after(status: Option<FixtureStatus>) -> Option<FixtureStatus> {
+    status.map(next_status)
+}
+
+#[export]
 pub fn area(shape: FixtureShape) -> f64 {
     match shape {
         FixtureShape::Dot => 0.0,

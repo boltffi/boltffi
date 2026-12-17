@@ -260,7 +260,7 @@ mod tests {
             PackageInfo::new("demo", None),
         )
         .expect("source scans");
-        lower::<Wasm32>(&source).expect("source lowers")
+        lower::<Wasm32>(&boltffi_testing::compiled(source)).expect("source lowers")
     }
 
     fn fallible_callback_bindings() -> Bindings<Wasm32> {
@@ -282,7 +282,7 @@ mod tests {
             PackageInfo::new("demo", None),
         )
         .expect("source scans");
-        lower::<Wasm32>(&source).expect("source lowers")
+        lower::<Wasm32>(&boltffi_testing::compiled(source)).expect("source lowers")
     }
 
     #[test]
@@ -349,7 +349,7 @@ mod tests {
             PackageInfo::new("demo", None),
         )
         .expect("source scans");
-        lower::<Wasm32>(&source).expect("source lowers")
+        lower::<Wasm32>(&boltffi_testing::compiled(source)).expect("source lowers")
     }
 
     #[test]
@@ -384,7 +384,7 @@ mod tests {
             PackageInfo::new("demo", None),
         )
         .expect("source scans");
-        lower::<Wasm32>(&source).expect("source lowers")
+        lower::<Wasm32>(&boltffi_testing::compiled(source)).expect("source lowers")
     }
 
     #[test]
@@ -448,7 +448,7 @@ mod tests {
             PackageInfo::new("demo", None),
         )
         .expect("source scans");
-        lower::<Wasm32>(&source).expect("source lowers")
+        lower::<Wasm32>(&boltffi_testing::compiled(source)).expect("source lowers")
     }
 
     fn stream_bindings() -> Bindings<Wasm32> {
@@ -485,7 +485,7 @@ mod tests {
             PackageInfo::new("demo", None),
         )
         .expect("source scans");
-        lower::<Wasm32>(&source).expect("source lowers")
+        lower::<Wasm32>(&boltffi_testing::compiled(source)).expect("source lowers")
     }
 
     fn constant_bindings() -> Bindings<Wasm32> {
@@ -506,7 +506,7 @@ mod tests {
             PackageInfo::new("demo", None),
         )
         .expect("source scans");
-        lower::<Wasm32>(&source).expect("source lowers")
+        lower::<Wasm32>(&boltffi_testing::compiled(source)).expect("source lowers")
     }
 
     fn class_bindings() -> Bindings<Wasm32> {
@@ -538,7 +538,7 @@ mod tests {
             PackageInfo::new("demo", None),
         )
         .expect("source scans");
-        lower::<Wasm32>(&source).expect("source lowers")
+        lower::<Wasm32>(&boltffi_testing::compiled(source)).expect("source lowers")
     }
 
     fn source_of(output: &crate::core::GeneratedOutput) -> String {
@@ -638,7 +638,7 @@ mod tests {
             PackageInfo::new("demo", None),
         )
         .expect("source scans");
-        lower::<Wasm32>(&source).expect("source lowers")
+        lower::<Wasm32>(&boltffi_testing::compiled(source)).expect("source lowers")
     }
 
     #[test]
@@ -729,7 +729,7 @@ mod tests {
             PackageInfo::new("demo", None),
         )
         .expect("source scans");
-        let bindings = lower::<Wasm32>(&source).expect("source lowers");
+        let bindings = lower::<Wasm32>(&boltffi_testing::compiled(source)).expect("source lowers");
 
         let output = DartWebHost::new("demo")
             .expect("host constructs")
@@ -917,7 +917,7 @@ mod tests {
             PackageInfo::new("demo", None),
         )
         .expect("source scans");
-        let bindings = lower::<Wasm32>(&source).expect("source lowers");
+        let bindings = lower::<Wasm32>(&boltffi_testing::compiled(source)).expect("source lowers");
 
         let output = DartWebHost::new("demo")
             .expect("host constructs")
@@ -951,7 +951,7 @@ mod tests {
             PackageInfo::new("demo", None),
         )
         .expect("source scans");
-        let bindings = lower::<Wasm32>(&source).expect("source lowers");
+        let bindings = lower::<Wasm32>(&boltffi_testing::compiled(source)).expect("source lowers");
 
         let output = DartWebHost::new("demo")
             .expect("host constructs")
@@ -1054,7 +1054,7 @@ mod tests {
             PackageInfo::new("demo", None),
         )
         .expect("source scans");
-        lower::<Wasm32>(&source).expect("source lowers")
+        lower::<Wasm32>(&boltffi_testing::compiled(source)).expect("source lowers")
     }
 
     #[test]
@@ -1090,7 +1090,7 @@ mod tests {
             PackageInfo::new("demo", None),
         )
         .expect("source scans");
-        lower::<Wasm32>(&source).expect("source lowers")
+        lower::<Wasm32>(&boltffi_testing::compiled(source)).expect("source lowers")
     }
 
     #[test]
@@ -1138,7 +1138,7 @@ mod tests {
             PackageInfo::new("demo", None),
         )
         .expect("source scans");
-        lower::<Wasm32>(&source).expect("source lowers")
+        lower::<Wasm32>(&boltffi_testing::compiled(source)).expect("source lowers")
     }
 
     #[test]

@@ -1,13 +1,10 @@
 use std::collections::BTreeSet;
 
 use super::{
-    BinderId, BuiltinType, ByteSize, CallbackId, ClassId, ClosureReturn, CodecPlan, CodecRead,
-    CodecWrite, CustomTypeId, DataVariantPayload, Decl, DeclarationRef, DirectValueType,
-    DirectVectorElementType, ElementCount, EncodedFieldDecl, EnumDecl, EnumId, ErrorChannel,
-    ExportedCallable, HandlePresence, HandleTarget, ImportedCallable, IncomingParam, IntoRust,
-    MapKind, Op, OutOfRust, OutgoingParam, ParamPlanRender, Primitive, ReadPlan, Receive,
-    RecordDecl, RecordId, ReturnPlanRender, ReturnValueSlot, StreamItemPlanRender, Surface,
-    TypeRef, TypeRefRender, ValueRef, WritePlan,
+    BuiltinType, ByteSize, CallbackId, ClassId, CodecPlan, CodecRead, Crossing, CustomTypeId,
+    DataVariantPayload, Decl, DeclarationRef, DirectValueType, EncodedFieldDecl, EnumDecl, EnumId,
+    MapKind, Primitive, ReadPlan, RecordDecl, RecordId, Signature, StreamItemPlanRender, Surface,
+    TypeRef, TypeRefRender,
 };
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -17,29 +14,27 @@ pub enum ErrorPayloadReference {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct ErrorPayloadTypes {
+pub struct ErrorPayloadTypes {
     records: BTreeSet<RecordId>,
     enumerations: BTreeSet<EnumId>,
     codec_records: BTreeSet<RecordId>,
 }
 
 impl ErrorPayloadTypes {
-    pub(crate) fn from_decls<S: Surface>(decls: &[Decl<S>]) -> Self {
+    pub fn from_decls<S: Surface>(decls: &[Decl<S>]) -> Self {
         decls
             .iter()
             .fold(Self::default(), |mut payloads, declaration| {
                 payloads.insert_declaration_shape(DeclarationRef::from(declaration));
                 declaration
                     .exported_callables()
-                    .for_each(|callable| payloads.insert_exported_callable(callable));
-                declaration
-                    .imported_callables()
-                    .for_each(|callable| payloads.insert_imported_callable(callable));
+                    .chain(declaration.imported_callables())
+                    .for_each(|signature| payloads.insert_signature(signature));
                 payloads
             })
     }
 
-    pub(crate) fn apply_decls<S: Surface>(&self, decls: &mut [Decl<S>]) {
+    pub fn apply_decls<S: Surface>(&self, decls: &mut [Decl<S>]) {
         decls.iter_mut().for_each(|decl| match decl {
             Decl::Record(record) => {
                 record.set_codec_payload(self.codec_records.contains(&record.id()));
@@ -90,37 +85,33 @@ impl ErrorPayloadTypes {
         });
     }
 
-    fn insert_exported_callable<S: Surface>(&mut self, callable: &ExportedCallable<S>) {
-        callable
+    fn insert_signature<S: Surface>(&mut self, signature: &Signature<S>) {
+        signature
             .params()
             .iter()
-            .for_each(|parameter| match parameter.payload() {
-                IncomingParam::Value(plan) => plan.render_with(self),
-                IncomingParam::Closure(closure) => {
-                    self.insert_imported_callable(closure.invoke());
-                }
-            });
-        callable.returns().plan().render_with(self);
-        if let ErrorChannel::Encoded { ty, codec, .. } = callable.error().channel() {
-            self.insert_error_payload(ty);
-            self.insert_read_plan(codec);
+            .for_each(|param| self.insert_crossing(param.crossing()));
+        signature
+            .returns()
+            .into_iter()
+            .for_each(|crossing| self.insert_crossing(crossing));
+        if let Some(error) = signature.error() {
+            self.insert_error_payload(error.ty());
+            self.insert_read_plan(error.read());
         }
     }
 
-    fn insert_imported_callable<S: Surface>(&mut self, callable: &ImportedCallable<S>) {
-        callable
-            .params()
-            .iter()
-            .for_each(|parameter| match parameter.payload() {
-                OutgoingParam::Value(plan) => plan.render_with(self),
-                OutgoingParam::Closure(closure) => {
-                    self.insert_exported_callable(closure.invoke());
-                }
-            });
-        callable.returns().plan().render_with(self);
-        if let ErrorChannel::Encoded { ty, codec, .. } = callable.error().channel() {
-            self.insert_error_payload(ty);
-            self.insert_write_plan(codec);
+    fn insert_crossing<S: Surface>(&mut self, crossing: &Crossing<S>) {
+        match crossing {
+            Crossing::Encoded(encoded) => {
+                self.insert_result_errors(encoded.ty());
+                self.insert_read_plan(encoded.read());
+            }
+            Crossing::Closure(closure) => self.insert_signature(closure.invoke()),
+            Crossing::Custom { representation, .. } => self.insert_crossing(representation),
+            Crossing::Direct(_)
+            | Crossing::Handle { .. }
+            | Crossing::ScalarOption { .. }
+            | Crossing::DirectVec { .. } => {}
         }
     }
 
@@ -147,14 +138,9 @@ impl ErrorPayloadTypes {
 
     fn insert_codec_plan(&mut self, plan: &CodecPlan) {
         self.insert_read_plan(plan.read());
-        self.insert_write_plan(plan.write());
     }
 
     fn insert_read_plan(&mut self, plan: &ReadPlan) {
-        plan.render_with(self);
-    }
-
-    fn insert_write_plan(&mut self, plan: &WritePlan) {
         plan.render_with(self);
     }
 }
@@ -257,228 +243,13 @@ impl CodecRead for ErrorPayloadTypes {
 
     fn optional(&mut self, _: Self::Expr) {}
 
-    fn sequence(&mut self, _: &Op<ElementCount>, _: Self::Expr) {}
+    fn sequence(&mut self, _: Self::Expr) {}
 
     fn tuple(&mut self, _: Vec<Self::Expr>) {}
 
     fn result(&mut self, _: Self::Expr, _: Self::Expr) {}
 
     fn map(&mut self, _: MapKind, _: Self::Expr, _: Self::Expr) {}
-}
-
-impl CodecWrite for ErrorPayloadTypes {
-    type Stmt = ();
-
-    fn primitive(&mut self, _: Primitive, _: &ValueRef) -> Vec<Self::Stmt> {
-        Vec::new()
-    }
-
-    fn string(&mut self, _: &ValueRef) -> Vec<Self::Stmt> {
-        Vec::new()
-    }
-
-    fn interned_string(&mut self, _: &[String], _: &ValueRef) -> Vec<Self::Stmt> {
-        Vec::new()
-    }
-
-    fn bytes(&mut self, _: &ValueRef) -> Vec<Self::Stmt> {
-        Vec::new()
-    }
-
-    fn direct_record(&mut self, id: RecordId, _: &ValueRef) -> Vec<Self::Stmt> {
-        self.codec_records.insert(id);
-        Vec::new()
-    }
-
-    fn encoded_record(&mut self, _: RecordId, _: &ValueRef) -> Vec<Self::Stmt> {
-        Vec::new()
-    }
-
-    fn c_style_enum(&mut self, _: EnumId, _: &ValueRef) -> Vec<Self::Stmt> {
-        Vec::new()
-    }
-
-    fn data_enum(&mut self, _: EnumId, _: &ValueRef) -> Vec<Self::Stmt> {
-        Vec::new()
-    }
-
-    fn class_handle(&mut self, _: ClassId, _: &ValueRef) -> Vec<Self::Stmt> {
-        Vec::new()
-    }
-
-    fn callback_handle(&mut self, _: CallbackId, _: &ValueRef) -> Vec<Self::Stmt> {
-        Vec::new()
-    }
-
-    fn custom<F>(&mut self, _: CustomTypeId, value: &ValueRef, representation: F) -> Vec<Self::Stmt>
-    where
-        F: FnOnce(&mut Self, &ValueRef) -> Vec<Self::Stmt>,
-    {
-        representation(self, value)
-    }
-
-    fn builtin(&mut self, _: BuiltinType, _: &ValueRef) -> Vec<Self::Stmt> {
-        Vec::new()
-    }
-
-    fn optional(&mut self, _: &ValueRef, _: BinderId, _: Vec<Self::Stmt>) -> Vec<Self::Stmt> {
-        Vec::new()
-    }
-
-    fn sequence(
-        &mut self,
-        _: &ValueRef,
-        _: &Op<ElementCount>,
-        _: BinderId,
-        _: Vec<Self::Stmt>,
-    ) -> Vec<Self::Stmt> {
-        Vec::new()
-    }
-
-    fn tuple(&mut self, _: &ValueRef, _: Vec<Vec<Self::Stmt>>) -> Vec<Self::Stmt> {
-        Vec::new()
-    }
-
-    fn result(
-        &mut self,
-        _: &ValueRef,
-        _: BinderId,
-        _: Vec<Self::Stmt>,
-        _: Vec<Self::Stmt>,
-    ) -> Vec<Self::Stmt> {
-        Vec::new()
-    }
-
-    fn map(
-        &mut self,
-        _: MapKind,
-        _: &ValueRef,
-        _: BinderId,
-        _: Vec<Self::Stmt>,
-        _: BinderId,
-        _: Vec<Self::Stmt>,
-    ) -> Vec<Self::Stmt> {
-        Vec::new()
-    }
-}
-
-impl<'plan, S: Surface> ParamPlanRender<'plan, S, IntoRust> for ErrorPayloadTypes {
-    type Output = ();
-
-    fn direct(&mut self, _: &'plan DirectValueType, _: Receive) {}
-
-    fn encoded(
-        &mut self,
-        ty: &'plan TypeRef,
-        codec: &'plan WritePlan,
-        _: S::BufferShape,
-        _: Receive,
-    ) {
-        self.insert_result_errors(ty);
-        self.insert_write_plan(codec);
-    }
-
-    fn handle(
-        &mut self,
-        _: &'plan HandleTarget,
-        _: S::HandleCarrier,
-        _: HandlePresence,
-        _: Receive,
-    ) {
-    }
-
-    fn scalar_option(&mut self, _: Primitive) {}
-
-    fn direct_vector(&mut self, _: &'plan DirectVectorElementType, _: Receive) {}
-}
-
-impl<'plan, S: Surface> ParamPlanRender<'plan, S, OutOfRust> for ErrorPayloadTypes {
-    type Output = ();
-
-    fn direct(&mut self, _: &'plan DirectValueType, _: ()) {}
-
-    fn encoded(&mut self, ty: &'plan TypeRef, codec: &'plan ReadPlan, _: S::BufferShape, _: ()) {
-        self.insert_result_errors(ty);
-        self.insert_read_plan(codec);
-    }
-
-    fn handle(&mut self, _: &'plan HandleTarget, _: S::HandleCarrier, _: HandlePresence, _: ()) {}
-
-    fn scalar_option(&mut self, _: Primitive) {}
-
-    fn direct_vector(&mut self, _: &'plan DirectVectorElementType, _: ()) {}
-}
-
-impl<'plan, S: Surface> ReturnPlanRender<'plan, S, IntoRust> for ErrorPayloadTypes {
-    type Output = ();
-
-    fn void(&mut self) {}
-
-    fn direct(&mut self, _: ReturnValueSlot, _: &'plan DirectValueType) {}
-
-    fn encoded(
-        &mut self,
-        _: ReturnValueSlot,
-        ty: &'plan TypeRef,
-        codec: &'plan WritePlan,
-        _: S::BufferShape,
-    ) {
-        self.insert_result_errors(ty);
-        self.insert_write_plan(codec);
-    }
-
-    fn handle(
-        &mut self,
-        _: ReturnValueSlot,
-        _: &'plan HandleTarget,
-        _: S::HandleCarrier,
-        _: HandlePresence,
-    ) {
-    }
-
-    fn scalar_option(&mut self, _: Primitive) {}
-
-    fn direct_vector(&mut self, _: &'plan DirectVectorElementType) {}
-
-    fn closure(&mut self, closure: &'plan ClosureReturn<S, IntoRust>) {
-        self.insert_imported_callable(closure.invoke());
-    }
-}
-
-impl<'plan, S: Surface> ReturnPlanRender<'plan, S, OutOfRust> for ErrorPayloadTypes {
-    type Output = ();
-
-    fn void(&mut self) {}
-
-    fn direct(&mut self, _: ReturnValueSlot, _: &'plan DirectValueType) {}
-
-    fn encoded(
-        &mut self,
-        _: ReturnValueSlot,
-        ty: &'plan TypeRef,
-        codec: &'plan ReadPlan,
-        _: S::BufferShape,
-    ) {
-        self.insert_result_errors(ty);
-        self.insert_read_plan(codec);
-    }
-
-    fn handle(
-        &mut self,
-        _: ReturnValueSlot,
-        _: &'plan HandleTarget,
-        _: S::HandleCarrier,
-        _: HandlePresence,
-    ) {
-    }
-
-    fn scalar_option(&mut self, _: Primitive) {}
-
-    fn direct_vector(&mut self, _: &'plan DirectVectorElementType) {}
-
-    fn closure(&mut self, closure: &'plan ClosureReturn<S, OutOfRust>) {
-        self.insert_exported_callable(closure.invoke());
-    }
 }
 
 impl<'plan, S: Surface> StreamItemPlanRender<'plan, S> for ErrorPayloadTypes {

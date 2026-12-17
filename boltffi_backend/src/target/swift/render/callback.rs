@@ -2,29 +2,23 @@ use std::collections::BTreeSet;
 
 use askama::Template;
 use boltffi_binding::{
-    Bindings, CallbackDecl, CallbackId, CallbackProtocolIntrospect, ClosureParameter,
-    ClosureReturn, DirectValueType, DirectVectorElementType, Direction, ErrorChannel,
-    ErrorPlacement, ExecutionDecl, ExportedCallable, HandlePresence, HandleTarget,
-    ImportedCallable, ImportedMethodDecl, IncomingParam, IntoRust, Native, OutOfRust,
-    OutgoingParam, ParamDecl, ParamPlanRender, Primitive, Receive, ReturnPlanRender,
-    ReturnValueSlot, Surface, TypeRef, VTableSlot, native,
+    Bindings, Body, CallbackDecl, CallbackId, CallbackLocalMethodDecl, CallbackProtocolIntrospect,
+    Crossing, DirectValueType, DirectVectorElementType, Encoded, HandlePresence, HandleTarget,
+    MethodDecl, Native, Param, Primitive, Signature, TypeRef, VTableSlot, WritePlan, native,
 };
 
 use crate::{
-    bridge::c::{CBridgeContract, CallbackSlot, ParameterGroup, Type as CType},
+    bridge::c::{self as c, CBridgeContract, CallbackSlot, ParameterKind, Type as CType},
     core::{Emitted, Error, RenderContext, Result},
     target::swift::{
         SwiftHost,
-        c_abi::{BorrowedVector, CopiedVector, DirectValue, DirectVector, ReturnedVector},
-        codec::{
-            ArgumentBuffer, OwnedBuffer, ReadExpression, Reader, ScalarOption, WriteStatement,
-            Writer,
-        },
+        c_abi::{CopiedVector, DirectValue, DirectVector, ReturnedVector},
+        codec::{ArgumentBuffer, ReadExpression, Reader, WriteStatement, Writer},
         name_style::{GeneratedLocal, Name},
         render::{
             Documentation, SwiftType,
-            class::{ClassHandle, OwnedCallTemplate, OwnedClassArgument},
-            function::AssociatedFunction,
+            class::ClassHandle,
+            function::{self, AssociatedFunction},
         },
         syntax::{ArgumentList, Expression, Identifier, ParameterList, Statement, TypeName},
     },
@@ -74,7 +68,6 @@ struct Method {
     wrapper: TypeName,
     vtable: TypeName,
     execution: MethodExecution,
-    return_bindings: Vec<Identifier>,
     parameters: Vec<Parameter>,
     returns: Return,
     error: CallbackError,
@@ -96,24 +89,28 @@ struct AsyncCompletion {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct Parameter {
-    owned_class: Option<OwnedClassArgument>,
+pub struct Parameter {
+    owns_class: bool,
     name: Identifier,
     ty: TypeName,
-    bindings: Vec<Identifier>,
+    bindings: Vec<ParameterBinding>,
     setup: Vec<Statement>,
     argument: Expression,
-    proxy_arguments: Vec<Expression>,
-    proxy_scopes: Vec<ProxyArgumentScope>,
     requires_wire_runtime: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct Return {
+pub struct ParameterBinding {
+    name: Identifier,
+    ty: TypeName,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Return {
     ty: Option<TypeName>,
     conversion: ReturnConversion,
     result: Identifier,
-    success_out: Option<Identifier>,
+    fallible: Option<TypeName>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -128,13 +125,6 @@ enum ReturnConversion {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct DirectReturn {
     value: DirectValue,
-    encoded_completion: Option<EncodedDirectCompletion>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct EncodedDirectCompletion {
-    buffer: ArgumentBuffer,
-    copy: Identifier,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -149,62 +139,61 @@ struct EncodedReturn {
     result: Identifier,
     buffer: ArgumentBuffer,
     copy: Identifier,
-    proxy: EncodedProxyReturn,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ErrorDelivery {
+    Throws,
+    Result,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct EncodedProxyReturn {
-    buffer: OwnedBuffer,
-    decode: Expression,
-    free: Identifier,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct EncodedProxyArgument {
-    buffer: ArgumentBuffer,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum ProxyArgumentScope {
-    Encoded(EncodedProxyArgument),
-    DirectVector(BorrowedVector),
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum CallbackError {
+pub enum CallbackError {
     None,
-    Encoded(EncodedCallbackError),
+    Encoded(Box<EncodedCallbackError>),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct EncodedCallbackError {
+pub struct EncodedCallbackError {
     buffer: ArgumentBuffer,
     copy: Identifier,
-    typed_error: Option<TypeName>,
+    catching: Catching,
+    outcome: TypeName,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Catching {
+    Throws {
+        typed_error: Option<TypeName>,
+    },
+    Result {
+        error_ty: TypeName,
+        success: Identifier,
+        value: Identifier,
+    },
+}
+
+pub enum ParameterSource<'context> {
+    Slot(&'context c::Parameter),
+    Indexed(usize),
 }
 
 struct ParameterPlan<'context, 'bindings> {
     source_name: Name,
     name: Identifier,
-    group: &'context ParameterGroup,
-    slot: &'context CallbackSlot,
+    source: ParameterSource<'context>,
     bridge: &'context CBridgeContract,
     context: &'context RenderContext<'bindings, Native>,
 }
 
 struct ReturnPlan<'context, 'bindings> {
     bridge: &'context CBridgeContract,
-    slot: &'context CallbackSlot,
-    fallible: bool,
-    asynchronous: bool,
+    fallible: Option<TypeName>,
+    delivery: ErrorDelivery,
     context: &'context RenderContext<'bindings, Native>,
 }
 
-struct ProxyParameterSupport<'context, 'bindings> {
-    context: &'context RenderContext<'bindings, Native>,
-}
-
-struct ProxyReturnSupport<'context, 'bindings> {
+struct ProxySupport<'context, 'bindings> {
     context: &'context RenderContext<'bindings, Native>,
 }
 
@@ -238,10 +227,21 @@ impl Callback {
         let wrapper = TypeName::new(format!("{type_name}Wrapper"));
         let vtable_type = TypeName::new(c_callback.vtable().name());
         let proxy_required = ProxyRequirements::from_context(context).contains(declaration.id());
+        let local_methods = declaration
+            .local_protocol()
+            .map_or(&[][..], |protocol| protocol.methods());
         let methods = source_methods
             .iter()
             .zip(c_callback.methods())
             .map(|(source, slot)| {
+                let proxied = proxy_required
+                    .then(|| local_methods.iter().find(|local| local.id() == source.id()))
+                    .map(|local| {
+                        local.ok_or(SwiftHost::unsupported(
+                            "callback proxy without a Rust implementation",
+                        ))
+                    })
+                    .transpose()?;
                 Method::from_declaration(
                     source,
                     slot,
@@ -249,7 +249,7 @@ impl Callback {
                     vtable_type.clone(),
                     bridge,
                     context,
-                    proxy_required,
+                    proxied,
                 )
             })
             .collect::<Result<Vec<_>>>()?;
@@ -459,7 +459,6 @@ impl CallbackPresence {
         match presence {
             HandlePresence::Required => Ok(Self::Required),
             HandlePresence::Nullable => Ok(Self::Nullable),
-            _ => Err(SwiftHost::unsupported("unknown callback handle presence")),
         }
     }
 }
@@ -480,10 +479,10 @@ impl ProxyRequirements {
         bindings.decls().iter().for_each(|declaration| {
             declaration
                 .exported_callables()
-                .for_each(|callable| self.collect_exported_callable(callable));
+                .for_each(|callable| self.collect_signature(callable));
             declaration
                 .imported_callables()
-                .for_each(|callable| self.collect_imported_callable_params(callable));
+                .for_each(|callable| self.collect_params(callable));
         });
     }
 
@@ -498,210 +497,113 @@ impl ProxyRequirements {
                 .into_iter()
                 .filter_map(|callback| context.callback(callback))
                 .flat_map(|callback| callback.protocol().method_callables())
-                .for_each(|callable| self.collect_imported_callable_return(callable));
+                .for_each(|callable| self.collect_returns(callable));
         }
     }
 
-    fn collect_exported_callable(&mut self, callable: &ExportedCallable<Native>) {
-        callable.params().iter().for_each(|parameter| {
-            if let IncomingParam::Closure(closure) = parameter.payload() {
-                self.collect_incoming_closure(closure);
-            }
-        });
-        callable.returns().plan().render_with(self);
+    fn collect_signature(&mut self, signature: &Signature<Native>) {
+        self.collect_params(signature);
+        self.collect_returns(signature);
     }
 
-    fn collect_imported_callable_params(&mut self, callable: &ImportedCallable<Native>) {
-        callable
+    fn collect_params(&mut self, signature: &Signature<Native>) {
+        signature
             .params()
             .iter()
-            .for_each(|parameter| match parameter.payload() {
-                OutgoingParam::Value(plan) => plan.render_with(self),
-                OutgoingParam::Closure(closure) => self.collect_outgoing_closure(closure),
-            });
+            .map(Param::crossing)
+            .filter(|crossing| signature.body() == Body::Foreign || crossing.as_closure().is_some())
+            .for_each(|crossing| self.collect_crossing(crossing));
     }
 
-    fn collect_imported_callable_return(&mut self, callable: &ImportedCallable<Native>) {
-        callable.returns().plan().render_with(self);
+    fn collect_returns(&mut self, signature: &Signature<Native>) {
+        signature
+            .returns()
+            .into_iter()
+            .for_each(|crossing| self.collect_crossing(crossing));
     }
 
-    fn collect_incoming_closure(&mut self, closure: &ClosureParameter<Native, IntoRust>) {
-        self.collect_imported_callable_params(closure.invoke());
-        self.collect_imported_callable_return(closure.invoke());
-    }
-
-    fn collect_outgoing_closure(&mut self, closure: &ClosureParameter<Native, OutOfRust>) {
-        self.collect_exported_callable(closure.invoke());
-    }
-}
-
-impl<'plan> ParamPlanRender<'plan, Native, OutOfRust> for ProxyRequirements {
-    type Output = ();
-
-    fn direct(&mut self, _: &'plan DirectValueType, _: ()) -> Self::Output {}
-
-    fn encoded(
-        &mut self,
-        _: &'plan TypeRef,
-        _: &'plan <OutOfRust as Direction>::Codec,
-        _: <Native as Surface>::BufferShape,
-        _: (),
-    ) -> Self::Output {
-    }
-
-    fn handle(
-        &mut self,
-        target: &'plan HandleTarget,
-        _: <Native as Surface>::HandleCarrier,
-        _: HandlePresence,
-        _: (),
-    ) -> Self::Output {
-        if let HandleTarget::Callback(callback) = target {
-            self.callbacks.insert(*callback);
+    fn collect_crossing(&mut self, crossing: &Crossing<Native>) {
+        match crossing {
+            Crossing::Handle {
+                target: HandleTarget::Callback(callback),
+                ..
+            } => {
+                self.callbacks.insert(*callback);
+            }
+            Crossing::Closure(closure) => self.collect_signature(closure.invoke()),
+            Crossing::Custom { representation, .. } => self.collect_crossing(representation),
+            _ => {}
         }
-    }
-
-    fn scalar_option(&mut self, _: Primitive) -> Self::Output {}
-
-    fn direct_vector(&mut self, _: &'plan DirectVectorElementType, _: ()) -> Self::Output {}
-}
-
-impl<'plan> ReturnPlanRender<'plan, Native, OutOfRust> for ProxyRequirements {
-    type Output = ();
-
-    fn void(&mut self) -> Self::Output {}
-
-    fn direct(&mut self, _: ReturnValueSlot, _: &'plan DirectValueType) -> Self::Output {}
-
-    fn encoded(
-        &mut self,
-        _: ReturnValueSlot,
-        _: &'plan TypeRef,
-        _: &'plan <OutOfRust as Direction>::Codec,
-        _: <Native as Surface>::BufferShape,
-    ) -> Self::Output {
-    }
-
-    fn handle(
-        &mut self,
-        _: ReturnValueSlot,
-        target: &'plan HandleTarget,
-        _: <Native as Surface>::HandleCarrier,
-        _: HandlePresence,
-    ) -> Self::Output {
-        if let HandleTarget::Callback(callback) = target {
-            self.callbacks.insert(*callback);
-        }
-    }
-
-    fn scalar_option(&mut self, _: Primitive) -> Self::Output {}
-
-    fn direct_vector(&mut self, _: &'plan DirectVectorElementType) -> Self::Output {}
-
-    fn closure(&mut self, closure: &'plan ClosureReturn<Native, OutOfRust>) -> Self::Output {
-        self.collect_exported_callable(closure.invoke());
-    }
-}
-
-impl<'plan> ReturnPlanRender<'plan, Native, IntoRust> for ProxyRequirements {
-    type Output = ();
-
-    fn void(&mut self) -> Self::Output {}
-
-    fn direct(&mut self, _: ReturnValueSlot, _: &'plan DirectValueType) -> Self::Output {}
-
-    fn encoded(
-        &mut self,
-        _: ReturnValueSlot,
-        _: &'plan TypeRef,
-        _: &'plan <IntoRust as Direction>::Codec,
-        _: <Native as Surface>::BufferShape,
-    ) -> Self::Output {
-    }
-
-    fn handle(
-        &mut self,
-        _: ReturnValueSlot,
-        target: &'plan HandleTarget,
-        _: <Native as Surface>::HandleCarrier,
-        _: HandlePresence,
-    ) -> Self::Output {
-        if let HandleTarget::Callback(callback) = target {
-            self.callbacks.insert(*callback);
-        }
-    }
-
-    fn scalar_option(&mut self, _: Primitive) -> Self::Output {}
-
-    fn direct_vector(&mut self, _: &'plan DirectVectorElementType) -> Self::Output {}
-
-    fn closure(&mut self, closure: &'plan ClosureReturn<Native, IntoRust>) -> Self::Output {
-        self.collect_imported_callable_params(closure.invoke());
-        self.collect_imported_callable_return(closure.invoke());
     }
 }
 
 impl Method {
     fn from_declaration(
-        source: &ImportedMethodDecl<Native, VTableSlot>,
+        source: &MethodDecl<Native, VTableSlot>,
         slot: &CallbackSlot,
         wrapper: TypeName,
         vtable: TypeName,
         bridge: &CBridgeContract,
         context: &RenderContext<Native>,
-        proxy_required: bool,
+        proxied: Option<&CallbackLocalMethodDecl<Native>>,
     ) -> Result<Self> {
         let execution = MethodExecution::from_declaration(source, slot)?;
-        let error =
-            CallbackError::from_channel(source.callable().error().channel(), bridge, context)?;
-        let parameter_groups = slot.source_parameter_groups();
-        if source.callable().params().len() != parameter_groups.len() {
-            return Err(Error::BrokenBridgeContract {
-                bridge: SwiftHost::TARGET,
-                invariant: "callback method parameter count does not match C callback slot",
-            });
-        }
+        let outcome = execution.outcome(slot)?;
+        let error = CallbackError::from_error(
+            source.callable().error(),
+            outcome.clone(),
+            ErrorDelivery::Throws,
+            bridge,
+            context,
+        )?;
         let parameters = source
             .callable()
             .params()
             .iter()
-            .zip(parameter_groups)
-            .map(|(parameter, group)| {
-                Parameter::from_declaration(parameter, group, slot, bridge, context)
+            .zip(slot.params())
+            .map(|(parameter, c_parameter)| {
+                Parameter::from_declaration(
+                    parameter,
+                    ParameterSource::Slot(c_parameter),
+                    bridge,
+                    context,
+                )
             })
             .collect::<Result<Vec<_>>>()?;
-        let returns = source
-            .callable()
-            .returns()
-            .plan()
-            .render_with(&mut ReturnPlan {
-                bridge,
-                slot,
-                fallible: error.fallible(),
-                asynchronous: execution.asynchronous(),
-                context,
-            })?;
+        let returns = Return::lowered(
+            source.callable().returns(),
+            outcome,
+            ErrorDelivery::Throws,
+            bridge,
+            context,
+        )?;
         let requires_wire_runtime = parameters.iter().any(Parameter::requires_wire_runtime)
             || returns.requires_wire_runtime()
             || error.requires_wire_runtime();
-        let mut method = Self {
+        let proxy_body = proxied
+            .map(|local| {
+                Self::validate_proxy(source, context)?;
+                let guard = format!(
+                    "        guard let vtable = self.handle.vtable?.assumingMemoryBound(to: {vtable}.self),\n              let invoke = vtable.pointee.{slot} else {{\n            fatalError(\"missing callback vtable entry\")\n        }}",
+                    slot = slot.name(),
+                );
+                function::Invocation::proxy(local.callable(), bridge, context)
+                    .map(|body| format!("{guard}\n{body}"))
+            })
+            .transpose()?
+            .unwrap_or_default();
+        Ok(Self {
             name: Name::new(source.name()).function()?,
             slot: Identifier::parse(slot.name().as_str())?,
             wrapper,
             vtable,
             execution,
-            return_bindings: returns.bindings(),
             parameters,
             returns,
             error,
             requires_wire_runtime,
-            proxy_body: String::new(),
-        };
-        if proxy_required {
-            Self::validate_proxy(source, context)?;
-            method.proxy_body = method.render_proxy_body()?;
-        }
-        Ok(method)
+            proxy_body,
+        })
     }
 
     fn name(&self) -> &Identifier {
@@ -721,10 +623,6 @@ impl Method {
             .render("        ", "    ")
     }
 
-    fn return_bindings(&self) -> &[Identifier] {
-        &self.return_bindings
-    }
-
     fn completion_bindings(&self) -> Vec<Identifier> {
         self.execution.bindings()
     }
@@ -742,86 +640,23 @@ impl Method {
         &self.proxy_body
     }
 
-    fn render_proxy_body(&self) -> Result<String> {
-        let invocation = self.proxy_invocation();
-        let arguments = self
-            .parameters
-            .iter()
-            .filter_map(|parameter| parameter.owned_class.as_ref())
-            .collect::<Vec<_>>();
-        let invocation = if arguments.is_empty() {
-            invocation
-        } else {
-            Expression::new(
-                OwnedCallTemplate {
-                    arguments,
-                    invocation,
-                }
-                .render()?,
-            )
-        };
-        let statement = self.returns.proxy_statement(invocation)?;
-        let body = self
-            .parameters
-            .iter()
-            .flat_map(Parameter::proxy_scopes)
-            .rev()
-            .fold(statement.to_string(), |body, scope| {
-                scope.wrap(body, self.returns.returns_value())
-            });
-        Ok([
-            format!(
-                "guard let vtable = self.handle.vtable?.assumingMemoryBound(to: {}.self),\n      let invoke = vtable.pointee.{} else {{\n    fatalError(\"missing callback vtable entry\")\n}}",
-                self.vtable,
-                self.slot
-            ),
-            body,
-        ]
-        .join("\n")
-        .lines()
-        .map(|line| format!("        {line}"))
-        .collect::<Vec<_>>()
-        .join("\n"))
-    }
-
     fn validate_proxy(
-        source: &ImportedMethodDecl<Native, VTableSlot>,
+        source: &MethodDecl<Native, VTableSlot>,
         context: &RenderContext<Native>,
     ) -> Result<()> {
-        if matches!(
-            source.callable().execution(),
-            ExecutionDecl::Asynchronous(_)
-        ) {
+        if source.callable().is_async() {
             return Err(SwiftHost::unsupported("async callback proxy method"));
         }
-        if !matches!(source.callable().error().channel(), ErrorChannel::None) {
+        if source.callable().error().is_some() {
             return Err(SwiftHost::unsupported("fallible callback proxy method"));
         }
+        let support = ProxySupport { context };
         source
             .callable()
             .params()
             .iter()
-            .try_for_each(|parameter| {
-                parameter
-                    .payload()
-                    .as_value()
-                    .ok_or(SwiftHost::unsupported("callback proxy closure parameter"))?
-                    .render_with(&mut ProxyParameterSupport { context })
-            })?;
-        source
-            .callable()
-            .returns()
-            .plan()
-            .render_with(&mut ProxyReturnSupport { context })
-    }
-
-    fn proxy_invocation(&self) -> Expression {
-        Expression::call(
-            "invoke",
-            std::iter::once(Expression::member("self.handle", "handle"))
-                .chain(self.parameters.iter().flat_map(Parameter::proxy_arguments))
-                .collect::<ArgumentList>(),
-        )
+            .try_for_each(|parameter| support.parameter(parameter.crossing()))?;
+        support.returns(source.callable().returns())
     }
 
     fn body(&self) -> String {
@@ -836,7 +671,7 @@ impl Method {
         let body = [
             self.parameters
                 .iter()
-                .filter(|parameter| parameter.owned_class.is_some())
+                .filter(|parameter| parameter.owns_class)
                 .flat_map(Parameter::setup)
                 .map(|statement| statement.indented("            "))
                 .collect::<Vec<_>>()
@@ -848,7 +683,7 @@ impl Method {
             ),
             self.parameters
                 .iter()
-                .filter(|parameter| parameter.owned_class.is_none())
+                .filter(|parameter| !parameter.owns_class)
                 .flat_map(Parameter::setup)
                 .map(|statement| statement.indented("            "))
                 .collect::<Vec<_>>()
@@ -865,39 +700,48 @@ impl Method {
 }
 
 impl Parameter {
-    fn from_declaration(
-        declaration: &ParamDecl<Native, OutOfRust>,
-        group: &ParameterGroup,
-        slot: &CallbackSlot,
+    pub fn from_declaration(
+        declaration: &Param<Native>,
+        source: ParameterSource,
         bridge: &CBridgeContract,
         context: &RenderContext<Native>,
     ) -> Result<Self> {
         let source_name = Name::new(declaration.name());
         let name = source_name.parameter()?;
-        declaration
-            .payload()
-            .as_value()
-            .ok_or(SwiftHost::unsupported("callback closure parameter"))?
-            .render_with(&mut ParameterPlan {
-                source_name,
-                name,
-                group,
-                slot,
-                bridge,
-                context,
-            })
+        ParameterPlan {
+            source_name,
+            name,
+            source,
+            bridge,
+            context,
+        }
+        .crossing(declaration.crossing())
     }
 
     fn signature(&self) -> String {
         format!("{}: {}", self.name, self.ty)
     }
 
-    fn bindings(&self) -> &[Identifier] {
+    fn bindings(&self) -> &[ParameterBinding] {
         &self.bindings
     }
 
-    fn setup(&self) -> Vec<Statement> {
+    pub fn setup(&self) -> Vec<Statement> {
         self.setup.clone()
+    }
+
+    pub fn public_type(&self) -> &TypeName {
+        &self.ty
+    }
+
+    pub fn value(&self) -> Expression {
+        self.argument.clone()
+    }
+
+    pub fn closure_bindings(&self) -> impl Iterator<Item = (&Identifier, &TypeName)> {
+        self.bindings
+            .iter()
+            .map(|binding| (&binding.name, &binding.ty))
     }
 
     fn call_argument(&self) -> Expression {
@@ -907,27 +751,16 @@ impl Parameter {
     fn requires_wire_runtime(&self) -> bool {
         self.requires_wire_runtime
     }
-
-    fn proxy_arguments(&self) -> Vec<Expression> {
-        self.proxy_arguments.clone()
-    }
-
-    fn proxy_scopes(&self) -> &[ProxyArgumentScope] {
-        &self.proxy_scopes
-    }
 }
 
 impl MethodExecution {
     fn from_declaration(
-        source: &ImportedMethodDecl<Native, VTableSlot>,
+        source: &MethodDecl<Native, VTableSlot>,
         slot: &CallbackSlot,
     ) -> Result<Self> {
-        match source.callable().execution() {
-            ExecutionDecl::Synchronous(_) => Ok(Self::Synchronous),
-            ExecutionDecl::Asynchronous(_) => {
-                AsyncCompletion::from_slot(slot).map(Self::Asynchronous)
-            }
-            _ => Err(SwiftHost::unsupported("unknown callback execution")),
+        match source.callable().is_async() {
+            false => Ok(Self::Synchronous),
+            true => AsyncCompletion::from_slot(slot).map(Self::Asynchronous),
         }
     }
 
@@ -939,6 +772,17 @@ impl MethodExecution {
         match self {
             Self::Synchronous => Vec::new(),
             Self::Asynchronous(completion) => completion.bindings(),
+        }
+    }
+
+    fn outcome(&self, slot: &CallbackSlot) -> Result<Option<TypeName>> {
+        let carried = match self {
+            Self::Synchronous => Some(slot.returns()),
+            Self::Asynchronous(completion) => completion.payload.as_ref(),
+        };
+        match carried {
+            Some(outcome @ CType::Fallible(_)) => SwiftType::c_type(outcome).map(Some),
+            _ => Ok(None),
         }
     }
 
@@ -966,27 +810,18 @@ impl MethodExecution {
 
 impl AsyncCompletion {
     fn from_slot(slot: &CallbackSlot) -> Result<Self> {
-        let mut completions = slot
-            .parameter_groups()
-            .iter()
-            .filter_map(|group| match group {
-                ParameterGroup::CallbackCompletion(completion) => Some(completion),
-                _ => None,
-            });
-        let completion = completions.next().ok_or(Error::BrokenBridgeContract {
-            bridge: SwiftHost::TARGET,
-            invariant: "async callback method has no completion parameter group",
-        })?;
-        if completions.next().is_some() {
+        let Some(ParameterKind::CallbackCompletion { payload }) =
+            slot.completion().map(c::Parameter::kind)
+        else {
             return Err(Error::BrokenBridgeContract {
                 bridge: SwiftHost::TARGET,
-                invariant: "async callback method has more than one completion parameter group",
+                invariant: "async callback method has no completion parameter group",
             });
-        }
+        };
         Ok(Self {
             callback: Identifier::parse("completion")?,
             context: Identifier::parse("completionContext")?,
-            payload: completion.payload().cloned(),
+            payload: payload.clone(),
         })
     }
 
@@ -999,7 +834,11 @@ impl AsyncCompletion {
     }
 
     fn failure_statement(&self, returns: &Return) -> Statement {
-        Statement::expression(self.call(Self::failure_status(), returns.default_payload(self)))
+        let status = match returns.fallible {
+            Some(_) => Self::success_status(),
+            None => Self::failure_status(),
+        };
+        Statement::expression(self.call(status, returns.default_payload()))
     }
 
     fn call(&self, status: Expression, payload: Option<Expression>) -> Expression {
@@ -1028,13 +867,57 @@ impl AsyncCompletion {
                 .collect::<ArgumentList>(),
         )
     }
+}
 
-    fn expects_buffer_payload(&self) -> bool {
-        matches!(self.payload, Some(CType::Buffer))
+impl ErrorDelivery {
+    fn result_local(self) -> GeneratedLocal {
+        match self {
+            Self::Throws => GeneratedLocal::ReturnBuffer,
+            Self::Result => GeneratedLocal::ClosureResult,
+        }
+    }
+
+    fn error_local(self) -> GeneratedLocal {
+        match self {
+            Self::Throws => GeneratedLocal::ErrorBuffer,
+            Self::Result => GeneratedLocal::ClosureError,
+        }
     }
 }
 
 impl Return {
+    pub fn lowered(
+        returns: Option<&Crossing<Native>>,
+        fallible: Option<TypeName>,
+        delivery: ErrorDelivery,
+        bridge: &CBridgeContract,
+        context: &RenderContext<Native>,
+    ) -> Result<Self> {
+        ReturnPlan {
+            bridge,
+            fallible,
+            delivery,
+            context,
+        }
+        .returns(returns)
+    }
+
+    pub fn public_type(&self) -> Option<&TypeName> {
+        self.ty.as_ref()
+    }
+
+    pub fn c_type(&self) -> TypeName {
+        match (&self.fallible, &self.conversion) {
+            (Some(outcome), _) => outcome.clone(),
+            (None, ReturnConversion::Void) => TypeName::void(),
+            (None, ReturnConversion::Direct(direct)) => direct.value.storage_type().clone(),
+            (None, ReturnConversion::Encoded(_) | ReturnConversion::DirectVector(_)) => {
+                TypeName::new("FfiBuf_u8")
+            }
+            (None, ReturnConversion::CallbackHandle(_)) => TypeName::new("BoltFFICallbackHandle"),
+        }
+    }
+
     fn signature(&self, fallible: bool, asynchronous: bool) -> String {
         match (&self.ty, fallible, asynchronous) {
             (Some(ty), true, true) => format!(" async throws -> {ty}"),
@@ -1048,67 +931,74 @@ impl Return {
         }
     }
 
-    fn statement(&self, call: Expression) -> Statement {
+    pub fn statement(&self, call: Expression) -> Statement {
+        self.returning_statement(call, |value| value)
+    }
+
+    fn returning_statement(
+        &self,
+        call: Expression,
+        wrap: impl FnOnce(Expression) -> Expression,
+    ) -> Statement {
         match &self.conversion {
             ReturnConversion::Void => Statement::expression(call),
-            ReturnConversion::Direct(direct) => Statement::returns(direct.c_value(call)),
-            ReturnConversion::Encoded(encoded) => encoded.statement(call),
-            ReturnConversion::DirectVector(vector) => vector.statement(call),
-            ReturnConversion::CallbackHandle(handle) => Statement::returns(handle.create(call)),
+            ReturnConversion::Direct(direct) => Statement::returns(wrap(direct.c_value(call))),
+            ReturnConversion::Encoded(encoded) => encoded.returning_statement(call, wrap),
+            ReturnConversion::DirectVector(vector) => vector.returning_statement(call, wrap),
+            ReturnConversion::CallbackHandle(handle) => {
+                Statement::returns(wrap(handle.create(call)))
+            }
         }
+    }
+
+    fn consume_statement(
+        &self,
+        call: Expression,
+        consume: impl FnOnce(Option<Expression>) -> Statement,
+    ) -> Statement {
+        let result = Expression::identifier(self.result.clone());
+        let value = match &self.conversion {
+            ReturnConversion::Void => {
+                return Statement::new(
+                    [
+                        Statement::expression(call).to_string(),
+                        consume(None).to_string(),
+                    ]
+                    .join("\n"),
+                );
+            }
+            ReturnConversion::Encoded(encoded) => {
+                return encoded.consume_statement(call, |value| consume(Some(value)));
+            }
+            ReturnConversion::DirectVector(vector) => {
+                return vector.consume_statement(call, |value| consume(Some(value)));
+            }
+            ReturnConversion::Direct(direct) => direct.c_value(result),
+            ReturnConversion::CallbackHandle(handle) => handle.create(result),
+        };
+        Statement::new(
+            [
+                Statement::let_value(&self.result, call).to_string(),
+                consume(Some(value)).to_string(),
+            ]
+            .join("\n"),
+        )
     }
 
     fn requires_wire_runtime(&self) -> bool {
+        matches!(self.conversion, ReturnConversion::Encoded(_))
+    }
+
+    fn success_statement(&self, call: Expression, fallible: &TypeName) -> Statement {
         match &self.conversion {
-            ReturnConversion::Direct(direct) => direct.requires_wire_runtime(),
-            ReturnConversion::Encoded(_) => true,
-            _ => false,
-        }
-    }
-
-    fn returns_value(&self) -> bool {
-        self.ty.is_some()
-    }
-
-    fn proxy_statement(&self, call: Expression) -> Result<Statement> {
-        match &self.conversion {
-            ReturnConversion::Void => Ok(Statement::expression(call)),
-            ReturnConversion::Direct(direct) => Ok(Statement::returns(direct.swift_value(call))),
-            ReturnConversion::Encoded(encoded) => Ok(encoded.proxy_statement(call)),
-            ReturnConversion::DirectVector(vector) => vector.proxy_statement(call),
-            ReturnConversion::CallbackHandle(handle) => Ok(Statement::returns(handle.wrap(call))),
-        }
-    }
-
-    fn bindings(&self) -> Vec<Identifier> {
-        self.success_out.iter().cloned().collect()
-    }
-
-    fn success_statement(&self, call: Expression) -> Statement {
-        let Some(success_out) = &self.success_out else {
-            return Statement::new(
+            ReturnConversion::Void => Statement::new(
                 [
                     Statement::expression(call).to_string(),
-                    Statement::returns(Self::empty_error()).to_string(),
+                    Statement::returns(succeeded(fallible, None)).to_string(),
                 ]
                 .join("\n"),
-            );
-        };
-        match &self.conversion {
-            ReturnConversion::Void => Statement::returns(Self::empty_error()),
-            ReturnConversion::Direct(direct) => self.direct_success(
-                call,
-                success_out,
-                direct.c_value(Expression::identifier(self.result.clone())),
             ),
-            ReturnConversion::Encoded(encoded) => encoded.success_statement(call, success_out),
-            ReturnConversion::DirectVector(vector) => {
-                vector.success_statement(call, success_out, Self::empty_error())
-            }
-            ReturnConversion::CallbackHandle(handle) => {
-                let value = handle.create(Expression::identifier(self.result.clone()));
-                self.direct_success(call, success_out, value)
-            }
+            _ => self.returning_statement(call, |value| succeeded(fallible, Some(value))),
         }
     }
 
@@ -1117,166 +1007,72 @@ impl Return {
         call: Expression,
         completion: &AsyncCompletion,
     ) -> Statement {
-        match &self.conversion {
-            ReturnConversion::Void => Statement::new(
-                [
-                    Statement::expression(call).to_string(),
-                    completion
-                        .success_statement(
-                            completion.expects_buffer_payload().then(Self::empty_error),
-                        )
-                        .to_string(),
-                ]
-                .join("\n"),
-            ),
-            ReturnConversion::Direct(direct) => {
-                direct.completion_statement(call, &self.result, completion)
-            }
-            ReturnConversion::Encoded(encoded) => encoded.completion_statement(call, completion),
-            ReturnConversion::DirectVector(vector) => {
-                vector.consume_statement(call, |value| completion.success_statement(Some(value)))
-            }
-            ReturnConversion::CallbackHandle(handle) => self.direct_completion(
-                call,
-                completion,
-                handle.create(Expression::identifier(self.result.clone())),
-            ),
-        }
+        self.consume_statement(call, |value| {
+            completion.success_statement(match &self.fallible {
+                Some(fallible) => Some(succeeded(fallible, value)),
+                None => value,
+            })
+        })
     }
 
-    fn direct_completion(
-        &self,
-        call: Expression,
-        completion: &AsyncCompletion,
-        value: Expression,
-    ) -> Statement {
-        Statement::new(
-            [
-                Statement::let_value(&self.result, call).to_string(),
-                completion.success_statement(Some(value)).to_string(),
-            ]
-            .join("\n"),
-        )
-    }
-
-    fn default_payload(&self, completion: &AsyncCompletion) -> Option<Expression> {
-        if completion.expects_buffer_payload() {
-            return Some(Self::empty_error());
+    fn default_payload(&self) -> Option<Expression> {
+        if let Some(fallible) = &self.fallible {
+            return Some(failed(
+                fallible,
+                Expression::new("boltffi_callback_error(nil, 0)"),
+            ));
         }
         match &self.conversion {
             ReturnConversion::Void => None,
             ReturnConversion::Direct(direct) => Some(direct.default_storage_value()),
             ReturnConversion::Encoded(_) | ReturnConversion::DirectVector(_) => {
-                Some(Self::empty_error())
+                Some(Expression::call("FfiBuf_u8", ArgumentList::default()))
             }
             ReturnConversion::CallbackHandle(_) => Some(CallbackHandle::empty()),
-        }
-    }
-
-    fn direct_success(
-        &self,
-        call: Expression,
-        success_out: &Identifier,
-        value: Expression,
-    ) -> Statement {
-        Statement::new(
-            [
-                Statement::let_value(&self.result, call).to_string(),
-                Statement::assign(
-                    Expression::optional_chain_member(success_out, "pointee"),
-                    value,
-                )
-                .to_string(),
-                Statement::returns(Self::empty_error()).to_string(),
-            ]
-            .join("\n"),
-        )
-    }
-
-    fn empty_error() -> Expression {
-        Expression::call("FfiBuf_u8", ArgumentList::default())
-    }
-}
-
-impl EncodedProxyArgument {
-    fn new(
-        source_name: &Name,
-        value: Identifier,
-        codec: &<OutOfRust as Direction>::Codec,
-        context: &RenderContext<Native>,
-    ) -> Result<Self> {
-        let buffer = ArgumentBuffer::new(source_name)?;
-        let write = codec
-            .write_self_value()
-            .render_with(&mut Writer::new(
-                buffer.writer().clone(),
-                Expression::identifier(value),
-                context,
-            ))
-            .into_iter()
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .map(WriteStatement::into_statement)
-            .collect::<Vec<_>>();
-        Ok(Self {
-            buffer: buffer.with_statements(write),
-        })
-    }
-
-    fn scalar_option(source_name: &Name, value: Identifier, primitive: Primitive) -> Result<Self> {
-        Ok(Self {
-            buffer: ScalarOption::new(primitive)
-                .write(source_name, Expression::identifier(value))?,
-        })
-    }
-
-    fn arguments(&self) -> Vec<Expression> {
-        self.buffer.arguments()
-    }
-
-    fn wrap(&self, body: String, returns_value: bool) -> String {
-        let body = Statement::new(Statement::new(body).indented("    "));
-        [
-            self.buffer.bytes_statement().to_string(),
-            match returns_value {
-                true => self.buffer.returning_scope(body, "", false),
-                false => self.buffer.effect_scope(body, "", false),
-            },
-        ]
-        .join("\n")
-    }
-}
-
-impl ProxyArgumentScope {
-    fn wrap(&self, body: String, returns_value: bool) -> String {
-        match self {
-            Self::Encoded(encoded) => encoded.wrap(body, returns_value),
-            Self::DirectVector(vector) => {
-                vector.wrap(Statement::new(body).indented("    "), "", returns_value)
-            }
         }
     }
 }
 
 impl CallbackError {
-    fn from_channel(
-        channel: ErrorChannel<'_, Native, IntoRust>,
+    pub fn from_error(
+        error: Option<&Encoded<Native>>,
+        outcome: Option<TypeName>,
+        delivery: ErrorDelivery,
         bridge: &CBridgeContract,
         context: &RenderContext<Native>,
     ) -> Result<Self> {
-        match channel {
-            ErrorChannel::None => Ok(Self::None),
-            ErrorChannel::Encoded {
-                placement: ErrorPlacement::ReturnSlot,
-                ty,
-                codec,
-                shape: native::BufferShape::Buffer,
-            } => EncodedCallbackError::new(ty, codec, bridge, context).map(Self::Encoded),
-            ErrorChannel::Encoded { .. } => {
-                Err(SwiftHost::unsupported("callback encoded error channel"))
+        match (error, outcome) {
+            (None, None) => Ok(Self::None),
+            (None, Some(_)) => Err(Error::BrokenBridgeContract {
+                bridge: SwiftHost::TARGET,
+                invariant: "infallible upcall carries an outcome",
+            }),
+            (Some(encoded), Some(outcome)) if encoded.shape() == native::BufferShape::Buffer => {
+                EncodedCallbackError::new(
+                    encoded.ty(),
+                    encoded.write(),
+                    outcome,
+                    delivery,
+                    bridge,
+                    context,
+                )
+                .map(|error| Self::Encoded(Box::new(error)))
             }
-            ErrorChannel::Status => Err(SwiftHost::unsupported("callback status error channel")),
-            _ => Err(SwiftHost::unsupported("unknown callback error channel")),
+            (Some(_), None) => Err(Error::BrokenBridgeContract {
+                bridge: SwiftHost::TARGET,
+                invariant: "fallible upcall does not carry an outcome",
+            }),
+            (Some(_), _) => Err(SwiftHost::unsupported("encoded error channel")),
+        }
+    }
+
+    pub fn public_type(&self) -> Option<&TypeName> {
+        match self {
+            Self::Encoded(error) => match &error.catching {
+                Catching::Result { error_ty, .. } => Some(error_ty),
+                Catching::Throws { .. } => None,
+            },
+            Self::None => None,
         }
     }
 
@@ -1288,10 +1084,10 @@ impl CallbackError {
         matches!(self, Self::Encoded(_))
     }
 
-    fn statement(&self, call: Expression, returns: &Return) -> Statement {
+    pub fn statement(&self, call: Expression, returns: &Return) -> Statement {
         match self {
             Self::None => returns.statement(call),
-            Self::Encoded(error) => error.statement(Expression::trying(call), returns),
+            Self::Encoded(error) => error.statement(call, returns),
         }
     }
 
@@ -1317,12 +1113,14 @@ impl CallbackError {
 impl EncodedCallbackError {
     fn new(
         ty: &TypeRef,
-        codec: &<IntoRust as Direction>::Codec,
+        codec: &WritePlan,
+        outcome: TypeName,
+        delivery: ErrorDelivery,
         bridge: &CBridgeContract,
         context: &RenderContext<Native>,
     ) -> Result<Self> {
-        let buffer = Self::buffer()?;
-        let (error_value, typed_error) = Self::error_value(ty, context)?;
+        let buffer = Self::buffer(delivery)?;
+        let (error_value, catching) = Self::error_value(ty, delivery, context)?;
         let write = codec
             .render_with(&mut Writer::new(
                 buffer.writer().clone(),
@@ -1337,16 +1135,34 @@ impl EncodedCallbackError {
         Ok(Self {
             buffer: buffer.with_statements(write),
             copy: Identifier::parse(bridge.support().buffer_from_bytes()?.name())?,
-            typed_error,
+            catching,
+            outcome,
         })
     }
 
     fn statement(&self, call: Expression, returns: &Return) -> Statement {
-        Statement::new(format!(
-            "do {{\n{}\n}} {}",
-            returns.success_statement(call).indented("    "),
-            self.catch_handlers(self.catch_statement(), self.unexpected_catch_statement())
-        ))
+        match &self.catching {
+            Catching::Throws { .. } => Statement::new(format!(
+                "do {{\n{}\n}} {}",
+                returns
+                    .success_statement(Expression::trying(call), &self.outcome)
+                    .indented("    "),
+                self.catch_handlers(self.catch_statement(), self.unexpected_catch_statement())
+            )),
+            Catching::Result { success, value, .. } => {
+                let (binding, success) = match returns.public_type() {
+                    Some(_) => (success.to_string(), Expression::identifier(success.clone())),
+                    None => ("_".to_owned(), Expression::new("()")),
+                };
+                Statement::new(format!(
+                    "switch {call} {{\ncase .success(let {binding}):\n{}\ncase .failure(let {value}):\n{}\n}}",
+                    returns
+                        .success_statement(success, &self.outcome)
+                        .indented("    "),
+                    self.catch_statement().indented("    ")
+                ))
+            }
+        }
     }
 
     fn catch_statement(&self) -> Statement {
@@ -1373,27 +1189,28 @@ impl EncodedCallbackError {
 
     /// Renders a typed catch before the fallback catch when the declared error is a record or enum.
     fn catch_handlers(&self, declared: Statement, unexpected: Statement) -> String {
-        match &self.typed_error {
-            Some(typed_error) => format!(
+        match &self.catching {
+            Catching::Throws {
+                typed_error: Some(typed_error),
+            } => format!(
                 "catch let error as {typed_error} {{\n{}\n}} catch {{\n{}\n}}",
                 declared.indented("    "),
                 unexpected.indented("    ")
             ),
-            None => format!("catch {{\n{}\n}}", declared.indented("    ")),
+            _ => format!("catch {{\n{}\n}}", declared.indented("    ")),
         }
     }
 
     fn unexpected_catch_statement(&self) -> Statement {
-        Statement::new("return boltffiEncodeUnexpectedCallbackError(error)")
+        Statement::returns(failed(&self.outcome, Self::unexpected_error()))
     }
 
     fn unexpected_completion_statement(&self, completion: &AsyncCompletion) -> Statement {
-        Statement::expression(completion.call(
-            AsyncCompletion::failure_status(),
-            Some(Expression::new(
-                "boltffiEncodeUnexpectedCallbackError(error)",
-            )),
-        ))
+        completion.success_statement(Some(failed(&self.outcome, Self::unexpected_error())))
+    }
+
+    fn unexpected_error() -> Expression {
+        Expression::new("boltffiEncodeUnexpectedCallbackError(error)")
     }
 
     /// Returns encoded callback error bytes from a synchronous callback invocation.
@@ -1402,7 +1219,10 @@ impl EncodedCallbackError {
             [
                 bytes.to_string(),
                 self.buffer.returning_scope(
-                    Statement::new(Statement::expression(self.copy_expression()).indented("    ")),
+                    Statement::new(
+                        Statement::expression(failed(&self.outcome, self.copy_expression()))
+                            .indented("    "),
+                    ),
                     "",
                     false,
                 ),
@@ -1426,148 +1246,8 @@ impl EncodedCallbackError {
                 bytes.to_string(),
                 self.buffer.unsafe_buffer_scope(
                     Statement::new(
-                        Statement::expression(completion.call(
-                            AsyncCompletion::failure_status(),
-                            Some(self.copy_expression()),
-                        ))
-                        .indented("    "),
-                    ),
-                    "",
-                ),
-            ]
-            .join("\n"),
-        )
-    }
-
-    fn copy_expression(&self) -> Expression {
-        self.buffer.copy_expression(&self.copy)
-    }
-
-    fn buffer() -> Result<ArgumentBuffer> {
-        let bytes = GeneratedLocal::ErrorBuffer.suffixed("bytes")?;
-        Ok(ArgumentBuffer::from_parts(
-            bytes,
-            GeneratedLocal::ErrorBuffer.suffixed("buffer")?,
-            GeneratedLocal::ErrorBuffer.suffixed("writer")?,
-        ))
-    }
-
-    /// Returns the value to encode and the typed catch required to bind that value safely.
-    fn error_value(
-        ty: &TypeRef,
-        context: &RenderContext<Native>,
-    ) -> Result<(Expression, Option<TypeName>)> {
-        match ty {
-            TypeRef::String => Ok((
-                Expression::nil_coalescing(
-                    Expression::optional_chain_member(
-                        Expression::new("(error as? FfiError)"),
-                        "message",
-                    ),
-                    Expression::call(
-                        "String",
-                        [Expression::labeled("describing", "error")]
-                            .into_iter()
-                            .collect::<ArgumentList>(),
-                    ),
-                ),
-                None,
-            )),
-            TypeRef::Record(_) | TypeRef::Enum(_) => {
-                let typed_error = SwiftType::type_ref(ty, context)?;
-                Ok((Expression::new("error"), Some(typed_error)))
-            }
-            _ => Err(SwiftHost::unsupported("callback encoded error type")),
-        }
-    }
-}
-
-impl DirectReturn {
-    fn new(
-        value: DirectValue,
-        result: &Identifier,
-        bridge: &CBridgeContract,
-        encoded_completion: bool,
-    ) -> Result<Self> {
-        let encoded_completion = match encoded_completion {
-            true => Some(EncodedDirectCompletion::new(&value, result, bridge)?),
-            false => None,
-        };
-        Ok(Self {
-            value,
-            encoded_completion,
-        })
-    }
-
-    fn c_value(&self, value: Expression) -> Expression {
-        self.value.c_value(value)
-    }
-
-    fn swift_value(&self, value: Expression) -> Expression {
-        self.value.swift_value(value)
-    }
-
-    fn default_storage_value(&self) -> Expression {
-        self.value.default_storage_value()
-    }
-
-    fn requires_wire_runtime(&self) -> bool {
-        self.encoded_completion.is_some()
-    }
-
-    fn completion_statement(
-        &self,
-        call: Expression,
-        result: &Identifier,
-        completion: &AsyncCompletion,
-    ) -> Statement {
-        match (
-            &self.encoded_completion,
-            completion.expects_buffer_payload(),
-        ) {
-            (Some(encoded), true) => encoded.statement(call, result, completion),
-            _ => Statement::new(
-                [
-                    Statement::let_value(result, call).to_string(),
-                    completion
-                        .success_statement(Some(
-                            self.c_value(Expression::identifier(result.clone())),
-                        ))
-                        .to_string(),
-                ]
-                .join("\n"),
-            ),
-        }
-    }
-}
-
-impl EncodedDirectCompletion {
-    fn new(value: &DirectValue, result: &Identifier, bridge: &CBridgeContract) -> Result<Self> {
-        let buffer = EncodedReturn::buffer()?;
-        let write = value.write_statement(
-            buffer.writer().clone(),
-            Expression::identifier(result.clone()),
-        )?;
-        Ok(Self {
-            buffer: buffer.with_statement(write),
-            copy: Identifier::parse(bridge.support().buffer_from_bytes()?.name())?,
-        })
-    }
-
-    fn statement(
-        &self,
-        call: Expression,
-        result: &Identifier,
-        completion: &AsyncCompletion,
-    ) -> Statement {
-        Statement::new(
-            [
-                Statement::let_value(result, call).to_string(),
-                self.buffer.bytes_statement().to_string(),
-                self.buffer.unsafe_buffer_scope(
-                    Statement::new(
                         completion
-                            .success_statement(Some(self.copy_expression()))
+                            .success_statement(Some(failed(&self.outcome, self.copy_expression())))
                             .indented("    "),
                     ),
                     "",
@@ -1580,17 +1260,95 @@ impl EncodedDirectCompletion {
     fn copy_expression(&self) -> Expression {
         self.buffer.copy_expression(&self.copy)
     }
+
+    fn buffer(delivery: ErrorDelivery) -> Result<ArgumentBuffer> {
+        let local = delivery.error_local();
+        Ok(ArgumentBuffer::from_parts(
+            local.suffixed("bytes")?,
+            local.suffixed("buffer")?,
+            local.suffixed("writer")?,
+        ))
+    }
+
+    /// Returns the value to encode and how the failing upcall binds that value.
+    fn error_value(
+        ty: &TypeRef,
+        delivery: ErrorDelivery,
+        context: &RenderContext<Native>,
+    ) -> Result<(Expression, Catching)> {
+        let declared = match ty {
+            TypeRef::String | TypeRef::Record(_) | TypeRef::Enum(_) => {
+                SwiftType::type_ref(ty, context)?
+            }
+            _ => return Err(SwiftHost::unsupported("encoded error type")),
+        };
+        match (delivery, ty) {
+            (ErrorDelivery::Throws, TypeRef::String) => Ok((
+                Expression::nil_coalescing(
+                    Expression::optional_chain_member(
+                        Expression::new("(error as? FfiError)"),
+                        "message",
+                    ),
+                    Expression::call(
+                        "String",
+                        [Expression::labeled("describing", "error")]
+                            .into_iter()
+                            .collect::<ArgumentList>(),
+                    ),
+                ),
+                Catching::Throws { typed_error: None },
+            )),
+            (ErrorDelivery::Throws, _) => Ok((
+                Expression::new("error"),
+                Catching::Throws {
+                    typed_error: Some(declared),
+                },
+            )),
+            (ErrorDelivery::Result, _) => {
+                let value = GeneratedLocal::ClosureError.identifier()?;
+                let written = match ty {
+                    TypeRef::String => Expression::member(&value, "message"),
+                    _ => Expression::identifier(value.clone()),
+                };
+                Ok((
+                    written,
+                    Catching::Result {
+                        error_ty: declared,
+                        success: GeneratedLocal::ClosureSuccess.identifier()?,
+                        value,
+                    },
+                ))
+            }
+        }
+    }
+}
+
+impl DirectReturn {
+    fn new(value: DirectValue) -> Self {
+        Self { value }
+    }
+
+    fn c_value(&self, value: Expression) -> Expression {
+        self.value.c_value(value)
+    }
+
+    fn default_storage_value(&self) -> Expression {
+        self.value.default_storage_value()
+    }
 }
 
 impl EncodedReturn {
     fn new(
-        codec: &<IntoRust as Direction>::Codec,
+        encoded: &Encoded<Native>,
+        delivery: ErrorDelivery,
         bridge: &CBridgeContract,
         context: &RenderContext<Native>,
     ) -> Result<Self> {
-        let result = GeneratedLocal::ReturnBuffer.identifier()?;
-        let buffer = Self::buffer()?;
-        let write = codec
+        let local = delivery.result_local();
+        let result = local.identifier()?;
+        let buffer = Self::buffer(local)?;
+        let write = encoded
+            .write()
             .render_with(&mut Writer::new(
                 buffer.writer().clone(),
                 Expression::identifier(result.clone()),
@@ -1605,36 +1363,22 @@ impl EncodedReturn {
             result,
             buffer: buffer.with_statements(write),
             copy: Identifier::parse(bridge.support().buffer_from_bytes()?.name())?,
-            proxy: EncodedProxyReturn::new(codec, bridge, context)?,
         })
     }
 
-    fn scalar_option(primitive: Primitive, bridge: &CBridgeContract) -> Result<Self> {
-        let result = GeneratedLocal::ReturnBuffer.identifier()?;
-        let buffer = Self::buffer()?;
-        let write = vec![ScalarOption::new(primitive).write_statement(
-            buffer.writer().clone(),
-            Expression::identifier(result.clone()),
-        )?];
-        Ok(Self {
-            result,
-            buffer: buffer.with_statements(write),
-            copy: Identifier::parse(bridge.support().buffer_from_bytes()?.name())?,
-            proxy: EncodedProxyReturn::scalar_option(primitive, bridge)?,
-        })
-    }
-
-    fn proxy_statement(&self, call: Expression) -> Statement {
-        self.proxy.statement(call)
-    }
-
-    fn statement(&self, call: Expression) -> Statement {
+    fn returning_statement(
+        &self,
+        call: Expression,
+        wrap: impl FnOnce(Expression) -> Expression,
+    ) -> Statement {
         Statement::new(
             [
                 Statement::let_value(&self.result, call).to_string(),
                 self.buffer.bytes_statement().to_string(),
                 self.buffer.returning_scope(
-                    Statement::new(Statement::expression(self.copy_expression()).indented("    ")),
+                    Statement::new(
+                        Statement::expression(wrap(self.copy_expression())).indented("    "),
+                    ),
                     "",
                     false,
                 ),
@@ -1643,34 +1387,17 @@ impl EncodedReturn {
         )
     }
 
-    fn success_statement(&self, call: Expression, success_out: &Identifier) -> Statement {
-        let store = Statement::assign(
-            Expression::optional_chain_member(success_out, "pointee"),
-            self.copy_expression(),
-        );
-        Statement::new(
-            [
-                Statement::let_value(&self.result, call).to_string(),
-                self.buffer.bytes_statement().to_string(),
-                self.buffer
-                    .unsafe_buffer_scope(Statement::new(store.indented("    ")), ""),
-                Statement::returns(Return::empty_error()).to_string(),
-            ]
-            .join("\n"),
-        )
-    }
-
-    fn completion_statement(&self, call: Expression, completion: &AsyncCompletion) -> Statement {
+    fn consume_statement(
+        &self,
+        call: Expression,
+        consume: impl FnOnce(Expression) -> Statement,
+    ) -> Statement {
         Statement::new(
             [
                 Statement::let_value(&self.result, call).to_string(),
                 self.buffer.bytes_statement().to_string(),
                 self.buffer.unsafe_buffer_scope(
-                    Statement::new(
-                        completion
-                            .success_statement(Some(self.copy_expression()))
-                            .indented("    "),
-                    ),
+                    Statement::new(consume(self.copy_expression()).indented("    ")),
                     "",
                 ),
             ]
@@ -1682,11 +1409,11 @@ impl EncodedReturn {
         self.buffer.copy_expression(&self.copy)
     }
 
-    fn buffer() -> Result<ArgumentBuffer> {
+    fn buffer(local: GeneratedLocal) -> Result<ArgumentBuffer> {
         Ok(ArgumentBuffer::from_parts(
-            GeneratedLocal::ReturnBuffer.suffixed("bytes")?,
-            GeneratedLocal::ReturnBuffer.suffixed("buffer")?,
-            GeneratedLocal::ReturnBuffer.suffixed("writer")?,
+            local.suffixed("bytes")?,
+            local.suffixed("buffer")?,
+            local.suffixed("writer")?,
         ))
     }
 }
@@ -1703,18 +1430,12 @@ impl DirectVectorReturn {
         })
     }
 
-    fn statement(&self, call: Expression) -> Statement {
-        self.copied.statement(call)
-    }
-
-    fn success_statement(
+    fn returning_statement(
         &self,
         call: Expression,
-        success_out: &Identifier,
-        empty_error: Expression,
+        wrap: impl FnOnce(Expression) -> Expression,
     ) -> Statement {
-        self.copied
-            .success_statement(call, success_out, empty_error)
+        self.copied.returning_statement(call, wrap)
     }
 
     fn consume_statement<F>(&self, call: Expression, consume: F) -> Statement
@@ -1723,441 +1444,294 @@ impl DirectVectorReturn {
     {
         self.copied.consume_statement(call, consume)
     }
-
-    fn proxy_statement(&self, call: Expression) -> Result<Statement> {
-        self.returned.body(call, "", &self.free).map(Statement::new)
-    }
 }
 
-impl EncodedProxyReturn {
-    fn new(
-        codec: &<IntoRust as Direction>::Codec,
-        bridge: &CBridgeContract,
-        context: &RenderContext<Native>,
-    ) -> Result<Self> {
-        let buffer = OwnedBuffer::new(GeneratedLocal::ReturnBuffer.suffixed("encoded")?);
-        let reader = GeneratedLocal::WireReader.identifier()?;
-        let decode = codec
-            .read_plan()
-            .render_with(&mut Reader::new(reader.clone(), context))
-            .map(ReadExpression::into_expression)?;
-        Ok(Self {
-            decode: buffer.decode(&reader, &decode)?,
-            buffer,
-            free: Identifier::parse(bridge.support().buffer_free()?.name())?,
-        })
+impl ParameterPlan<'_, '_> {
+    fn crossing(&self, crossing: &Crossing<Native>) -> Result<Parameter> {
+        match crossing {
+            Crossing::Direct(ty) => self.direct(ty),
+            Crossing::Encoded(encoded) => self.encoded(encoded),
+            Crossing::Handle {
+                target,
+                carrier,
+                presence,
+            } => match self.source {
+                ParameterSource::Slot(_) => self.handle(target, *carrier, *presence),
+                ParameterSource::Indexed(_) => {
+                    Err(SwiftHost::unsupported("handle closure parameter"))
+                }
+            },
+            Crossing::ScalarOption { primitive, .. } => self.scalar_option(*primitive),
+            Crossing::DirectVec { element, .. } => self.direct_vector(element),
+            Crossing::Closure(_) => Err(SwiftHost::unsupported("closure parameter")),
+            Crossing::Custom { id, representation } => {
+                let parameter = self.crossing(representation)?;
+                Ok(Parameter {
+                    ty: SwiftType::type_ref(&TypeRef::Custom(*id), self.context)?,
+                    ..parameter
+                })
+            }
+        }
     }
 
-    fn scalar_option(primitive: Primitive, bridge: &CBridgeContract) -> Result<Self> {
-        let buffer = OwnedBuffer::new(GeneratedLocal::ReturnBuffer.suffixed("encoded")?);
-        let reader = GeneratedLocal::WireReader.identifier()?;
-        let decode = ScalarOption::new(primitive).read(reader.clone())?;
-        Ok(Self {
-            decode: buffer.decode(&reader, &decode)?,
-            buffer,
-            free: Identifier::parse(bridge.support().buffer_free()?.name())?,
-        })
-    }
-
-    fn statement(&self, call: Expression) -> Statement {
-        Statement::new(
-            [
-                Statement::let_value(self.buffer.binding(), call).to_string(),
-                Statement::defer(self.buffer.free_call(&self.free)).to_string(),
-                Statement::returns(&self.decode).to_string(),
-            ]
-            .join("\n"),
-        )
-    }
-}
-
-impl<'plan> ParamPlanRender<'plan, Native, OutOfRust> for ParameterPlan<'_, '_> {
-    type Output = Result<Parameter>;
-
-    fn direct(&mut self, ty: &'plan DirectValueType, _: ()) -> Self::Output {
-        let binding = self.value_binding()?;
+    fn direct(&self, ty: &DirectValueType) -> Result<Parameter> {
+        let binding = self.source.value()?;
         let direct = DirectValue::new(ty, self.bridge, self.context)?;
         Ok(Parameter {
-            owned_class: None,
+            owns_class: false,
             name: self.name.clone(),
             ty: direct.api_type().clone(),
-            bindings: vec![binding.clone()],
+            bindings: vec![ParameterBinding::new(
+                binding.clone(),
+                direct.storage_type().clone(),
+            )],
             setup: Vec::new(),
             argument: direct.swift_value(Expression::identifier(binding)),
-            proxy_arguments: vec![direct.c_value(Expression::identifier(self.name.clone()))],
-            proxy_scopes: Vec::new(),
             requires_wire_runtime: false,
         })
     }
 
-    fn encoded(
-        &mut self,
-        ty: &'plan TypeRef,
-        codec: &'plan <OutOfRust as Direction>::Codec,
-        shape: <Native as Surface>::BufferShape,
-        _: (),
-    ) -> Self::Output {
-        if shape != native::BufferShape::Slice {
+    fn encoded(&self, encoded: &Encoded<Native>) -> Result<Parameter> {
+        if encoded.shape() != native::BufferShape::Span {
             return Err(SwiftHost::unsupported("encoded callback parameter shape"));
         }
-        let ParameterGroup::ByteSlice(slice) = self.group else {
-            return Err(Error::BrokenBridgeContract {
-                bridge: SwiftHost::TARGET,
-                invariant: "encoded callback parameter does not use a byte-slice C group",
-            });
-        };
-        let pointer = Identifier::escape(self.slot.parameter(slice.pointer()).name())?;
-        let length = Identifier::escape(self.slot.parameter(slice.length()).name())?;
-        let reader = self.source_name.generated("reader")?;
-        let decode = codec
-            .render_with(&mut Reader::new(reader.clone(), self.context))
+        let span = self.source.span()?;
+        let mut reader = Reader::new(
+            self.source.local(&self.source_name, "reader")?,
+            self.context,
+        );
+        let open = reader.over_span(&span);
+        let decode = encoded
+            .read()
+            .render_with(&mut reader)
             .map(ReadExpression::into_expression)?;
-        let proxy =
-            EncodedProxyArgument::new(&self.source_name, self.name.clone(), codec, self.context)?;
         Ok(Parameter {
-            owned_class: None,
+            owns_class: false,
             name: self.name.clone(),
-            ty: SwiftType::type_ref(ty, self.context)?,
-            bindings: vec![pointer.clone(), length.clone()],
-            setup: vec![Statement::var_value(
-                &reader,
-                "WireReader",
-                Expression::call(
-                    "WireReader",
-                    [
-                        Expression::labeled("ptr", Expression::forced(&pointer)),
-                        Expression::labeled(
-                            "len",
-                            Expression::call(
-                                TypeName::int(),
-                                [Expression::identifier(length)]
-                                    .into_iter()
-                                    .collect::<ArgumentList>(),
-                            ),
-                        ),
-                    ]
-                    .into_iter()
-                    .collect::<ArgumentList>(),
-                ),
-            )],
+            ty: SwiftType::type_ref(encoded.ty(), self.context)?,
+            bindings: vec![ParameterBinding::span(span)],
+            setup: vec![open],
             argument: decode,
-            proxy_arguments: proxy.arguments(),
-            proxy_scopes: vec![ProxyArgumentScope::Encoded(proxy)],
             requires_wire_runtime: true,
         })
     }
 
     fn handle(
-        &mut self,
-        target: &'plan HandleTarget,
-        _: <Native as Surface>::HandleCarrier,
+        &self,
+        target: &HandleTarget,
+        carrier: native::HandleCarrier,
         presence: HandlePresence,
-        _: (),
-    ) -> Self::Output {
-        let binding = self.value_binding()?;
-        let value = Expression::identifier(binding.clone());
-        let proxy = Expression::identifier(self.name.clone());
-        let (ty, argument, proxy_argument) = match target {
+    ) -> Result<Parameter> {
+        let binding =
+            ParameterBinding::new(self.source.value()?, SwiftType::handle_carrier(carrier)?);
+        let value = Expression::identifier(binding.name.clone());
+        let (ty, argument) = match target {
             HandleTarget::Class(class) => {
                 let handle = ClassHandle::new(*class, presence, self.context)?;
-                let declaration =
-                    self.context
-                        .class(*class)
-                        .ok_or(Error::BrokenBridgeContract {
-                            bridge: SwiftHost::TARGET,
-                            invariant: "missing class declaration for ownership transfer",
-                        })?;
-                let local = self.source_name.generated("owned_handle")?;
                 let wrapped = self.source_name.generated("value")?;
                 return Ok(Parameter {
-                    owned_class: Some(OwnedClassArgument {
-                        parameter: self.name.clone(),
-                        local: local.clone(),
-                        release: Identifier::parse(declaration.release().name().as_str())?,
-                        presence,
-                    }),
+                    owns_class: true,
                     name: self.name.clone(),
                     ty: handle.api_type(),
                     bindings: vec![binding],
                     setup: vec![Statement::let_value(&wrapped, handle.wrap(value))],
                     argument: Expression::identifier(wrapped),
-                    proxy_arguments: vec![Expression::identifier(local)],
-                    proxy_scopes: Vec::new(),
                     requires_wire_runtime: false,
                 });
             }
             HandleTarget::Callback(callback) => {
                 let handle = CallbackHandle::from_rust_handle(*callback, presence, self.context)?;
-                (handle.api_type(), handle.wrap(value), handle.create(proxy))
+                (handle.api_type(), handle.wrap(value))
             }
             _ => return Err(SwiftHost::unsupported("unknown handle callback parameter")),
         };
         Ok(Parameter {
-            owned_class: None,
+            owns_class: false,
             name: self.name.clone(),
             ty,
-            bindings: vec![binding.clone()],
+            bindings: vec![binding],
             setup: Vec::new(),
             argument,
-            proxy_arguments: vec![proxy_argument],
-            proxy_scopes: Vec::new(),
             requires_wire_runtime: false,
         })
     }
 
-    fn scalar_option(&mut self, primitive: Primitive) -> Self::Output {
-        let ParameterGroup::ByteSlice(slice) = self.group else {
-            return Err(Error::BrokenBridgeContract {
-                bridge: SwiftHost::TARGET,
-                invariant: "optional scalar callback parameter does not use a byte-slice C group",
-            });
-        };
-        let pointer = Identifier::escape(self.slot.parameter(slice.pointer()).name())?;
-        let length = Identifier::escape(self.slot.parameter(slice.length()).name())?;
-        let reader = self.source_name.generated("reader")?;
-        let proxy =
-            EncodedProxyArgument::scalar_option(&self.source_name, self.name.clone(), primitive)?;
+    fn scalar_option(&self, primitive: Primitive) -> Result<Parameter> {
+        let binding = self.source.value()?;
+        let option = DirectValue::scalar_option(primitive)?;
         Ok(Parameter {
-            owned_class: None,
+            owns_class: false,
             name: self.name.clone(),
-            ty: ScalarOption::new(primitive).ty()?,
-            bindings: vec![pointer.clone(), length.clone()],
-            setup: vec![Statement::var_value(
-                &reader,
-                "WireReader",
-                Expression::call(
-                    "WireReader",
-                    [
-                        Expression::labeled("ptr", Expression::forced(&pointer)),
-                        Expression::labeled(
-                            "len",
-                            Expression::call(
-                                TypeName::int(),
-                                [Expression::identifier(length)]
-                                    .into_iter()
-                                    .collect::<ArgumentList>(),
-                            ),
-                        ),
-                    ]
-                    .into_iter()
-                    .collect::<ArgumentList>(),
-                ),
+            ty: option.api_type().clone(),
+            bindings: vec![ParameterBinding::new(
+                binding.clone(),
+                option.storage_type().clone(),
             )],
-            argument: ScalarOption::new(primitive).read(reader)?,
-            proxy_arguments: proxy.arguments(),
-            proxy_scopes: vec![ProxyArgumentScope::Encoded(proxy)],
-            requires_wire_runtime: true,
+            setup: Vec::new(),
+            argument: option.swift_value(Expression::identifier(binding)),
+            requires_wire_runtime: false,
         })
     }
 
-    fn direct_vector(&mut self, element: &'plan DirectVectorElementType, _: ()) -> Self::Output {
-        let ParameterGroup::DirectVector(group) = self.group else {
-            return Err(Error::BrokenBridgeContract {
-                bridge: SwiftHost::TARGET,
-                invariant: "direct-vector callback parameter does not use a direct-vector C group",
-            });
-        };
+    fn direct_vector(&self, element: &DirectVectorElementType) -> Result<Parameter> {
         let vector = DirectVector::from_element(element, self.bridge, self.context)?;
-        let pointer = Identifier::escape(self.slot.parameter(group.pointer()).name())?;
-        let length = Identifier::escape(self.slot.parameter(group.length()).name())?;
-        let received = vector.received(&self.source_name, pointer.clone(), length.clone())?;
-        let proxy = vector.borrowed(&self.source_name, self.name.clone(), Receive::ByValue)?;
+        let span = self.source.span()?;
+        let received = vector.received_with(
+            span.clone(),
+            self.source.local(&self.source_name, "count")?,
+            self.source.local(&self.source_name, "value")?,
+            self.source.local(&self.source_name, "raw")?,
+        )?;
         Ok(Parameter {
-            owned_class: None,
+            owns_class: false,
             name: self.name.clone(),
             ty: vector.ty().clone(),
-            bindings: vec![pointer, length],
+            bindings: vec![ParameterBinding::span(span)],
             setup: received.setup(),
             argument: received.value(),
-            proxy_arguments: proxy.arguments(),
-            proxy_scopes: vec![ProxyArgumentScope::DirectVector(proxy)],
             requires_wire_runtime: false,
         })
     }
 }
 
-impl<'plan> ParamPlanRender<'plan, Native, OutOfRust> for ProxyParameterSupport<'_, '_> {
-    type Output = Result<()>;
-
-    fn direct(&mut self, _: &'plan DirectValueType, _: ()) -> Self::Output {
-        Ok(())
-    }
-
-    fn encoded(
-        &mut self,
-        _: &'plan TypeRef,
-        _: &'plan <OutOfRust as Direction>::Codec,
-        shape: <Native as Surface>::BufferShape,
-        _: (),
-    ) -> Self::Output {
-        match shape {
-            native::BufferShape::Slice => Ok(()),
-            _ => Err(SwiftHost::unsupported(
-                "callback proxy encoded parameter shape",
-            )),
+impl ParameterSource<'_> {
+    fn value(&self) -> Result<Identifier> {
+        match self {
+            Self::Slot(slot) => Identifier::escape(slot.name()),
+            Self::Indexed(index) => Identifier::parse(format!("arg{index}")),
         }
     }
 
-    fn handle(
-        &mut self,
-        target: &'plan HandleTarget,
-        _: <Native as Surface>::HandleCarrier,
-        _: HandlePresence,
-        _: (),
-    ) -> Self::Output {
-        match target {
-            HandleTarget::Class(_) => Ok(()),
-            HandleTarget::Callback(callback) => {
-                CallbackHandle::validate_proxy(*callback, self.context)
-            }
-            _ => Err(SwiftHost::unsupported("callback proxy handle parameter")),
+    fn span(&self) -> Result<Identifier> {
+        match self {
+            Self::Slot(slot) => Identifier::escape(slot.name()),
+            Self::Indexed(index) => Identifier::parse(format!("arg{index}_span")),
         }
     }
 
-    fn scalar_option(&mut self, _: Primitive) -> Self::Output {
-        Ok(())
-    }
-
-    fn direct_vector(&mut self, _: &'plan DirectVectorElementType, _: ()) -> Self::Output {
-        Ok(())
+    fn local(&self, source_name: &Name, suffix: &str) -> Result<Identifier> {
+        match self {
+            Self::Slot(_) => source_name.generated(suffix),
+            Self::Indexed(index) => Identifier::parse(format!("arg{index}_{suffix}")),
+        }
     }
 }
 
-impl ParameterPlan<'_, '_> {
-    fn value_binding(&self) -> Result<Identifier> {
-        match self.group {
-            ParameterGroup::Value(index) => Identifier::escape(self.slot.parameter(*index).name()),
-            _ => Err(Error::BrokenBridgeContract {
-                bridge: SwiftHost::TARGET,
-                invariant: "direct callback parameter does not use a value C group",
-            }),
-        }
+impl ParameterBinding {
+    fn new(name: Identifier, ty: TypeName) -> Self {
+        Self { name, ty }
+    }
+
+    fn span(name: Identifier) -> Self {
+        Self::new(name, TypeName::new("FfiSpan"))
+    }
+
+    fn name(&self) -> &Identifier {
+        &self.name
     }
 }
 
 impl ReturnPlan<'_, '_> {
-    fn success_out(&self, slot: ReturnValueSlot) -> Result<Option<Identifier>> {
-        match (self.fallible, self.asynchronous, slot) {
-            (false, _, ReturnValueSlot::ReturnSlot) => Ok(None),
-            (false, _, ReturnValueSlot::OutPointer) => {
-                Err(SwiftHost::unsupported("callback out pointer return"))
+    fn returns(&self, returns: Option<&Crossing<Native>>) -> Result<Return> {
+        returns.map_or_else(
+            || {
+                Ok(Return {
+                    ty: None,
+                    conversion: ReturnConversion::Void,
+                    result: GeneratedLocal::ReturnBuffer.identifier()?,
+                    fallible: self.fallible.clone(),
+                })
+            },
+            |crossing| self.crossing(crossing),
+        )
+    }
+
+    fn crossing(&self, crossing: &Crossing<Native>) -> Result<Return> {
+        match crossing {
+            Crossing::Direct(ty) => self.direct(ty),
+            Crossing::Encoded(encoded) => self.encoded(encoded),
+            Crossing::Handle {
+                target,
+                carrier,
+                presence,
+            } => self.handle(target, *carrier, *presence),
+            Crossing::ScalarOption { primitive, .. } => self.scalar_option(*primitive),
+            Crossing::DirectVec { element, .. } => self.direct_vector(element),
+            Crossing::Closure(_) => Err(SwiftHost::unsupported("closure return")),
+            Crossing::Custom { id, representation } => {
+                let returned = self.crossing(representation)?;
+                Ok(Return {
+                    ty: Some(SwiftType::type_ref(&TypeRef::Custom(*id), self.context)?),
+                    ..returned
+                })
             }
-            (true, true, ReturnValueSlot::OutPointer) => Ok(None),
-            (true, false, ReturnValueSlot::OutPointer) => self.success_out_parameter().map(Some),
-            (true, _, ReturnValueSlot::ReturnSlot) => Err(SwiftHost::unsupported(
-                "fallible callback return slot success",
-            )),
-            _ => Err(SwiftHost::unsupported("unknown callback return slot")),
         }
     }
 
-    fn success_out_parameter(&self) -> Result<Identifier> {
-        match self.slot.return_parameter_groups() {
-            [ParameterGroup::SuccessOut(index)] => {
-                Identifier::escape(self.slot.parameter(*index).name())
-            }
-            _ => Err(Error::BrokenBridgeContract {
-                bridge: SwiftHost::TARGET,
-                invariant: "fallible callback success does not use one success out parameter",
-            }),
-        }
-    }
-}
-
-impl<'plan> ReturnPlanRender<'plan, Native, IntoRust> for ReturnPlan<'_, '_> {
-    type Output = Result<Return>;
-
-    fn void(&mut self) -> Self::Output {
-        Ok(Return {
-            ty: None,
-            conversion: ReturnConversion::Void,
-            result: GeneratedLocal::ReturnBuffer.identifier()?,
-            success_out: None,
-        })
-    }
-
-    fn direct(&mut self, slot: ReturnValueSlot, ty: &'plan DirectValueType) -> Self::Output {
-        let success_out = self.success_out(slot)?;
+    fn direct(&self, ty: &DirectValueType) -> Result<Return> {
         let direct = DirectValue::new(ty, self.bridge, self.context)?;
         let api_type = direct.api_type().clone();
         let result = GeneratedLocal::ReturnBuffer.identifier()?;
-        let conversion = ReturnConversion::Direct(DirectReturn::new(
-            direct,
-            &result,
-            self.bridge,
-            self.fallible && self.asynchronous,
-        )?);
+        let conversion = ReturnConversion::Direct(DirectReturn::new(direct));
         Ok(Return {
             ty: Some(api_type),
             conversion,
             result,
-            success_out,
+            fallible: self.fallible.clone(),
         })
     }
 
-    fn encoded(
-        &mut self,
-        slot: ReturnValueSlot,
-        ty: &'plan TypeRef,
-        codec: &'plan <IntoRust as Direction>::Codec,
-        shape: <Native as Surface>::BufferShape,
-    ) -> Self::Output {
-        let success_out = self.success_out(slot)?;
-        if shape != native::BufferShape::Buffer {
+    fn encoded(&self, encoded: &Encoded<Native>) -> Result<Return> {
+        if encoded.shape() != native::BufferShape::Buffer {
             return Err(SwiftHost::unsupported("encoded callback return shape"));
         }
         Ok(Return {
-            ty: Some(SwiftType::type_ref(ty, self.context)?),
+            ty: Some(SwiftType::type_ref(encoded.ty(), self.context)?),
             conversion: ReturnConversion::Encoded(EncodedReturn::new(
-                codec,
+                encoded,
+                self.delivery,
                 self.bridge,
                 self.context,
             )?),
             result: GeneratedLocal::ReturnBuffer.identifier()?,
-            success_out,
+            fallible: self.fallible.clone(),
         })
     }
 
     fn handle(
-        &mut self,
-        slot: ReturnValueSlot,
-        target: &'plan HandleTarget,
-        _: <Native as Surface>::HandleCarrier,
+        &self,
+        target: &HandleTarget,
+        carrier: native::HandleCarrier,
         presence: HandlePresence,
-    ) -> Self::Output {
+    ) -> Result<Return> {
         match target {
-            HandleTarget::Callback(callback) => {
-                let success_out = self.success_out(slot)?;
+            HandleTarget::Callback(callback)
+                if carrier == native::HandleCarrier::CallbackHandle =>
+            {
                 let handle = CallbackHandle::new(*callback, presence, self.context)?;
                 Ok(Return {
                     ty: Some(handle.api_type()),
                     conversion: ReturnConversion::CallbackHandle(handle),
                     result: GeneratedLocal::ReturnBuffer.identifier()?,
-                    success_out,
+                    fallible: self.fallible.clone(),
                 })
             }
             _ => Err(SwiftHost::unsupported("unknown callback handle return")),
         }
     }
 
-    fn scalar_option(&mut self, primitive: Primitive) -> Self::Output {
+    fn scalar_option(&self, primitive: Primitive) -> Result<Return> {
+        let option = DirectValue::scalar_option(primitive)?;
+        let result = GeneratedLocal::ReturnBuffer.identifier()?;
         Ok(Return {
-            ty: Some(ScalarOption::new(primitive).ty()?),
-            conversion: ReturnConversion::Encoded(EncodedReturn::scalar_option(
-                primitive,
-                self.bridge,
-            )?),
-            result: GeneratedLocal::ReturnBuffer.identifier()?,
-            success_out: None,
+            ty: Some(option.api_type().clone()),
+            conversion: ReturnConversion::Direct(DirectReturn::new(option)),
+            result,
+            fallible: self.fallible.clone(),
         })
     }
 
-    fn direct_vector(&mut self, element: &'plan DirectVectorElementType) -> Self::Output {
-        if self.fallible {
-            return Err(SwiftHost::unsupported(
-                "fallible direct vector callback return",
-            ));
-        }
+    fn direct_vector(&self, element: &DirectVectorElementType) -> Result<Return> {
         let vector = DirectVector::from_element(element, self.bridge, self.context)?;
         Ok(Return {
             ty: Some(vector.ty().clone()),
@@ -2166,63 +1740,73 @@ impl<'plan> ReturnPlanRender<'plan, Native, IntoRust> for ReturnPlan<'_, '_> {
                 &vector,
                 self.bridge,
             )?),
-            success_out: None,
+            fallible: self.fallible.clone(),
         })
-    }
-
-    fn closure(&mut self, _: &'plan ClosureReturn<Native, IntoRust>) -> Self::Output {
-        Err(SwiftHost::unsupported("closure callback return"))
     }
 }
 
-impl<'plan> ReturnPlanRender<'plan, Native, IntoRust> for ProxyReturnSupport<'_, '_> {
-    type Output = Result<()>;
-
-    fn void(&mut self) -> Self::Output {
-        Ok(())
-    }
-
-    fn direct(&mut self, _: ReturnValueSlot, _: &'plan DirectValueType) -> Self::Output {
-        Ok(())
-    }
-
-    fn encoded(
-        &mut self,
-        slot: ReturnValueSlot,
-        _: &'plan TypeRef,
-        _: &'plan <IntoRust as Direction>::Codec,
-        shape: <Native as Surface>::BufferShape,
-    ) -> Self::Output {
-        match (slot, shape) {
-            (ReturnValueSlot::ReturnSlot, native::BufferShape::Buffer) => Ok(()),
-            _ => Err(SwiftHost::unsupported("callback proxy encoded return")),
-        }
-    }
-
-    fn handle(
-        &mut self,
-        _: ReturnValueSlot,
-        target: &'plan HandleTarget,
-        _: <Native as Surface>::HandleCarrier,
-        _: HandlePresence,
-    ) -> Self::Output {
-        match target {
-            HandleTarget::Callback(callback) => {
-                CallbackHandle::validate_proxy(*callback, self.context)
+impl ProxySupport<'_, '_> {
+    fn parameter(&self, crossing: &Crossing<Native>) -> Result<()> {
+        match crossing {
+            Crossing::Direct(_) | Crossing::ScalarOption { .. } | Crossing::DirectVec { .. } => {
+                Ok(())
             }
-            _ => Err(SwiftHost::unsupported("callback proxy handle return")),
+            Crossing::Encoded(encoded) => match encoded.shape() {
+                native::BufferShape::Span => Ok(()),
+                _ => Err(SwiftHost::unsupported(
+                    "callback proxy encoded parameter shape",
+                )),
+            },
+            Crossing::Handle { target, .. } => match target {
+                HandleTarget::Class(_) => Ok(()),
+                HandleTarget::Callback(callback) => {
+                    CallbackHandle::validate_proxy(*callback, self.context)
+                }
+                _ => Err(SwiftHost::unsupported("callback proxy handle parameter")),
+            },
+            Crossing::Closure(_) => Err(SwiftHost::unsupported("callback proxy closure parameter")),
+            Crossing::Custom { representation, .. } => self.parameter(representation),
         }
     }
 
-    fn scalar_option(&mut self, _: Primitive) -> Self::Output {
-        Ok(())
+    fn returns(&self, returns: Option<&Crossing<Native>>) -> Result<()> {
+        returns.map_or(Ok(()), |crossing| self.returned(crossing))
     }
 
-    fn direct_vector(&mut self, _: &'plan DirectVectorElementType) -> Self::Output {
-        Ok(())
+    fn returned(&self, crossing: &Crossing<Native>) -> Result<()> {
+        match crossing {
+            Crossing::Direct(_) | Crossing::ScalarOption { .. } | Crossing::DirectVec { .. } => {
+                Ok(())
+            }
+            Crossing::Encoded(encoded) => match encoded.shape() {
+                native::BufferShape::Buffer => Ok(()),
+                _ => Err(SwiftHost::unsupported("callback proxy encoded return")),
+            },
+            Crossing::Handle { target, .. } => match target {
+                HandleTarget::Callback(callback) => {
+                    CallbackHandle::validate_proxy(*callback, self.context)
+                }
+                _ => Err(SwiftHost::unsupported("callback proxy handle return")),
+            },
+            Crossing::Closure(_) => Err(SwiftHost::unsupported("callback proxy closure return")),
+            Crossing::Custom { representation, .. } => self.returned(representation),
+        }
     }
+}
 
-    fn closure(&mut self, _: &'plan ClosureReturn<Native, IntoRust>) -> Self::Output {
-        Err(SwiftHost::unsupported("callback proxy closure return"))
+fn succeeded(fallible: &TypeName, value: Option<Expression>) -> Expression {
+    match value {
+        Some(value) => Expression::call(
+            Expression::member(fallible, "succeeded"),
+            [value].into_iter().collect::<ArgumentList>(),
+        ),
+        None => Expression::member(fallible, "succeeded"),
     }
+}
+
+fn failed(fallible: &TypeName, error: Expression) -> Expression {
+    Expression::call(
+        Expression::member(fallible, "failed"),
+        [error].into_iter().collect::<ArgumentList>(),
+    )
 }

@@ -1,13 +1,13 @@
 mod asynchronous;
+mod completion;
 
 use askama::Template as AskamaTemplate;
 use asynchronous::{AsyncCall, BoundArguments};
 use boltffi_binding::{
-    ClassId, ClosureReturn, DataVariantPayload, DirectValueType, DirectVectorElementType,
-    Direction, EnumDecl, ErrorChannel, ExecutionDecl, ExportedCallable, ExportedMethodDecl,
-    FunctionDecl, HandlePresence, HandleTarget, InitializerDecl, IntoRust, Native, NativeSymbol,
-    OutOfRust, ParamDecl, ParamPlanRender, Primitive as BindingPrimitive, ReadPlan, Receive,
-    ReturnPlanRender, ReturnValueSlot, TypeRef, native,
+    ClassId, Crossing, DataVariantPayload, DirectValueType, DirectVectorElementType, Encoded,
+    EnumDecl, FunctionDecl, HandlePresence, HandleTarget, InitializerDecl, MethodDecl, Native,
+    NativeSymbol, Param, Primitive as BindingPrimitive, ReadPlan, Receive, Signature, TypeRef,
+    WritePlan, native,
 };
 
 use crate::{
@@ -20,7 +20,7 @@ use crate::{
         name_style::Name,
         primitive::Primitive,
         render::{
-            ClosureHandle, DirectVector, Enumeration,
+            ClosureHandle, DirectVector, Enumeration, ScalarOption,
             callback::CallbackHandle,
             class::{ClassHandle, OwnedCallTemplate, OwnedClassArgument},
             native::Method,
@@ -64,7 +64,6 @@ enum CallExecution {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Receiver {
-    ty: TypeIdentifier,
     native: NativeArgument,
     mutation: Option<ReceiverMutation>,
     support: ReceiverSupport,
@@ -89,7 +88,7 @@ pub struct AssociatedCallContext<'scope, 'bindings> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ValueReceiver {
     DirectRecord(TypeIdentifier),
-    DirectEnum(TypeIdentifier),
+    DirectEnum,
     Encoded {
         ty: TypeIdentifier,
         codec: boltffi_binding::WritePlan,
@@ -98,8 +97,30 @@ pub enum ValueReceiver {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum ReceiverMutation {
-    Direct(Identifier),
-    Encoded,
+    Direct {
+        ty: TypeIdentifier,
+        buffer: Identifier,
+    },
+    Encoded {
+        ty: TypeIdentifier,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub enum ParameterReceive {
+    Declared,
+    Owned,
+}
+
+pub struct PreparedCall {
+    parameters: Vec<BoundParameter>,
+    receiver: Option<Receiver>,
+    declared_return: CallReturn,
+    native: Method,
+    native_call: Expression,
+    bindings: Vec<Statement>,
+    error: ErrorConversion,
+    runtime: RuntimeRequirement,
 }
 
 pub struct BoundParameter {
@@ -141,7 +162,7 @@ enum ReturnConversion {
     ClassHandle(ClassHandle),
     CallbackHandle(CallbackHandle),
     Encoded(ReadPlan),
-    ScalarOption(Primitive),
+    ScalarOption(ScalarOption),
     DirectVector(DirectVector),
 }
 
@@ -178,7 +199,6 @@ pub struct CallScope<'scope, 'bindings> {
 #[derive(Clone)]
 pub enum ErrorConversion {
     None,
-    Status,
     Encoded { ty: TypeRef, codec: ReadPlan },
 }
 
@@ -204,7 +224,7 @@ impl Call {
     pub fn from_constant_accessor(
         name: Identifier,
         symbol: &NativeSymbol,
-        callable: &ExportedCallable<Native>,
+        callable: &Signature<Native>,
         bridge: &JniBridgeContract,
         native_owner: &TypeIdentifier,
         version: JavaVersion,
@@ -276,7 +296,7 @@ impl Call {
     }
 
     pub fn from_method(
-        declaration: &ExportedMethodDecl<Native, NativeSymbol>,
+        declaration: &MethodDecl<Native, NativeSymbol>,
         receiver: Option<Receiver>,
         bridge: &JniBridgeContract,
         native_owner: &TypeIdentifier,
@@ -421,7 +441,7 @@ impl Call {
         receiver_support: ReceiverSupport,
         scope: CallScope<'_, '_>,
     ) -> Result<Self> {
-        if declaration.callable().execution().uses_async_execution()
+        if declaration.callable().is_async()
             && matches!(scope.return_context, ReturnContext::ClassInitializer(_))
         {
             return Err(JavaHost::unsupported("asynchronous initializer"));
@@ -441,108 +461,62 @@ impl Call {
     fn build(
         name: Identifier,
         symbol: &NativeSymbol,
-        callable: &ExportedCallable<Native>,
+        callable: &Signature<Native>,
         doc: Option<Javadoc>,
         receiver: Option<Receiver>,
         scope: CallScope<'_, '_>,
     ) -> Result<Self> {
-        let parameters = callable
-            .params()
-            .iter()
-            .map(|parameter| {
-                BoundParameter::from_declaration(
-                    parameter,
-                    scope.bridge,
-                    scope.version,
-                    scope.context,
-                    scope.package,
-                )
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let declared_return = callable
-            .returns()
-            .plan()
-            .render_with(&mut CallReturnRender {
-                version: scope.version,
-                context: scope.context,
-                package: scope.package,
-                return_context: scope.return_context,
-            })?;
         let native = Method::from_symbol(symbol, scope.bridge, scope.version)?;
-        let receiver_arguments = receiver
-            .iter()
-            .flat_map(|receiver| receiver.native.expressions.iter().cloned());
-        let parameter_arguments = parameters
-            .iter()
-            .flat_map(|parameter| parameter.native.expressions.iter().cloned());
-        let owned = parameters
-            .iter()
-            .filter_map(|parameter| parameter.native.owned_class.as_ref())
-            .collect::<Vec<_>>();
-        let arguments = receiver_arguments
-            .chain(parameter_arguments)
-            .collect::<Vec<_>>();
-        let (bindings, arguments) = if owned.is_empty() {
-            (Vec::new(), arguments)
-        } else {
-            native.bind_arguments(arguments, scope.version)?
-        };
-        let native_call = native.call(scope.native_owner, arguments)?;
-        let error = ErrorConversion::from_channel(callable.error().channel())?;
-        let runtime = receiver
-            .iter()
-            .map(|receiver| receiver.native.runtime)
-            .chain(parameters.iter().map(|parameter| parameter.native.runtime))
-            .fold(declared_return.runtime(), RuntimeRequirement::merge)
-            .merge(error.runtime());
-        if let ExecutionDecl::Asynchronous(protocol) = callable.execution() {
+        let prepared = PreparedCall::new(
+            callable,
+            native,
+            receiver,
+            None,
+            ParameterReceive::Declared,
+            scope,
+        )?;
+        if let Some(protocol) = callable.execution() {
             let asynchronous = AsyncCall::new(
                 protocol,
-                native,
-                native_call,
-                &declared_return,
-                &error,
-                BoundArguments::new(receiver.as_ref(), &parameters, bindings),
+                prepared.native.clone(),
+                prepared.native_call.clone(),
+                &prepared.declared_return,
+                &prepared.error,
+                BoundArguments::new(
+                    prepared.receiver.as_ref(),
+                    &prepared.parameters,
+                    prepared.bindings.clone(),
+                ),
                 scope,
             )?;
             let signature = CallSignature::new(
                 name,
-                parameters
-                    .into_iter()
-                    .map(|parameter| parameter.signature)
-                    .collect(),
-                declared_return.ty.future(scope.version),
+                prepared.parameter_signatures(),
+                prepared.declared_return.ty.future(scope.version),
             )?;
             return Ok(Self {
                 overloads: DefaultOverload::from_parameters(signature.parameters()),
                 signature,
                 doc,
                 execution: CallExecution::Asynchronous(asynchronous),
-                runtime,
+                runtime: prepared.runtime,
             });
         }
-        if !matches!(callable.execution(), ExecutionDecl::Synchronous(_)) {
-            return Err(JavaHost::unsupported("function execution"));
-        }
-        let (returns, native_returns, success) = match receiver
+        let native_call = prepared.native_call.clone();
+        let (returns, native_returns, success) = match prepared
+            .receiver
             .as_ref()
             .and_then(|receiver| receiver.mutation.as_ref())
         {
-            Some(ReceiverMutation::Direct(buffer)) => {
-                declared_return.ty.require_void()?;
-                let ty = receiver
-                    .as_ref()
-                    .map(|receiver| receiver.ty.clone())
-                    .ok_or(JavaHost::broken_bridge_contract(
-                        "direct receiver mutation has no receiver",
-                    ))?;
+            Some(ReceiverMutation::Direct { ty, buffer }) => {
+                prepared.declared_return.ty.require_void()?;
                 (
                     ReturnType::Value(ValueType::Record(ty.clone())),
                     ReturnType::Void,
                     vec![
                         Statement::expression(native_call),
                         Statement::return_value(Expression::static_call(
-                            TypeName::named(ty),
+                            TypeName::named(ty.clone()),
                             Identifier::known("fromDirectBuffer"),
                             [Expression::identifier(buffer.clone())]
                                 .into_iter()
@@ -551,24 +525,18 @@ impl Call {
                     ],
                 )
             }
-            Some(ReceiverMutation::Encoded) => {
-                declared_return.ty.require_void()?;
-                let ty = receiver
-                    .as_ref()
-                    .map(|receiver| receiver.ty.clone())
-                    .ok_or(JavaHost::broken_bridge_contract(
-                        "encoded receiver mutation has no receiver",
-                    ))?;
+            Some(ReceiverMutation::Encoded { ty }) => {
+                prepared.declared_return.ty.require_void()?;
                 (
                     ReturnType::Value(ValueType::Record(ty.clone())),
                     ReturnType::Value(ValueType::Record(ty.clone())),
-                    CallReturn::encoded_record_statements(TypeName::named(ty), native_call),
+                    CallReturn::encoded_record_statements(TypeName::named(ty.clone()), native_call),
                 )
             }
             None => (
-                declared_return.ty.clone(),
-                declared_return.native.clone(),
-                declared_return.statements(
+                prepared.declared_return.ty.clone(),
+                prepared.declared_return.native.clone(),
+                prepared.declared_return.statements(
                     native_call,
                     scope.version,
                     scope.context,
@@ -576,39 +544,158 @@ impl Call {
                 )?,
             ),
         };
-        native.validate_return(&native_returns)?;
-        let success = error.wrap(
+        prepared.native.validate_return(&native_returns)?;
+        let success = prepared.error.clone().wrap(
             success,
             scope.version,
             scope.context,
             scope.package,
             scope.return_context,
         )?;
+        let (acquire, protected) = prepared.guard(success, scope.native_owner)?;
+        let body = acquire.into_iter().chain(protected).collect();
+        let signature = CallSignature::new(name, prepared.parameter_signatures(), returns)?;
+        Ok(Self {
+            overloads: DefaultOverload::from_parameters(signature.parameters()),
+            signature,
+            doc,
+            execution: CallExecution::Synchronous {
+                native: prepared.native,
+                body,
+            },
+            runtime: prepared.runtime,
+        })
+    }
+}
+
+impl PreparedCall {
+    pub fn new(
+        callable: &Signature<Native>,
+        native: Method,
+        receiver: Option<Receiver>,
+        trailing: Option<Expression>,
+        receive: ParameterReceive,
+        scope: CallScope<'_, '_>,
+    ) -> Result<Self> {
+        let parameters = callable
+            .params()
+            .iter()
+            .map(|parameter| {
+                BoundParameter::from_declaration(
+                    parameter,
+                    receive.resolve(parameter.receive()),
+                    scope.bridge,
+                    scope.version,
+                    scope.context,
+                    scope.package,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let declared_return = CallReturnRender {
+            version: scope.version,
+            context: scope.context,
+            package: scope.package,
+            return_context: scope.return_context,
+        }
+        .returns(callable.returns())?;
+        let arguments = receiver
+            .iter()
+            .flat_map(|receiver| receiver.native.expressions.iter().cloned())
+            .chain(
+                parameters
+                    .iter()
+                    .flat_map(|parameter| parameter.native.expressions.iter().cloned()),
+            )
+            .chain(trailing)
+            .collect::<Vec<_>>();
+        let (bindings, arguments) = if parameters
+            .iter()
+            .any(|parameter| parameter.native.owned_class.is_some())
+        {
+            native.bind_arguments(arguments, scope.version)?
+        } else {
+            (Vec::new(), arguments)
+        };
+        let native_call = native.call(scope.native_owner, arguments)?;
+        let error = ErrorConversion::from_error(callable.error());
+        let runtime = receiver
+            .iter()
+            .map(|receiver| receiver.native.runtime)
+            .chain(parameters.iter().map(|parameter| parameter.native.runtime))
+            .fold(declared_return.runtime(), RuntimeRequirement::merge)
+            .merge(error.runtime());
+        Ok(Self {
+            parameters,
+            receiver,
+            declared_return,
+            native,
+            native_call,
+            bindings,
+            error,
+            runtime,
+        })
+    }
+
+    pub fn call(&self) -> &Expression {
+        &self.native_call
+    }
+
+    pub fn returned(&self) -> &CallReturn {
+        &self.declared_return
+    }
+
+    pub fn parameter_signatures(&self) -> Vec<Parameter<ValueType>> {
+        self.parameters
+            .iter()
+            .map(|parameter| parameter.signature.clone())
+            .collect()
+    }
+
+    pub fn requires_wire_runtime(&self) -> bool {
+        self.runtime.requires_wire()
+    }
+
+    pub fn requires_direct_vector_runtime(&self) -> bool {
+        self.runtime.requires_direct_vector()
+    }
+
+    pub fn guard(
+        &self,
+        success: Vec<Statement>,
+        native_owner: &TypeIdentifier,
+    ) -> Result<(Vec<Statement>, Vec<Statement>)> {
+        let owned = self
+            .parameters
+            .iter()
+            .filter_map(|parameter| parameter.native.owned_class.as_ref())
+            .collect::<Vec<_>>();
         let success = if owned.is_empty() {
             success
         } else {
             vec![Statement::from_template(&OwnedCallTemplate {
-                native_owner: scope.native_owner,
+                native_owner,
                 owned,
-                bindings: &bindings,
+                bindings: &self.bindings,
                 body: &success,
             })?]
         };
-        let protected = receiver
+        let protected = self
+            .receiver
             .iter()
             .flat_map(|receiver| receiver.native.prepare.iter().cloned())
             .chain(
-                parameters
+                self.parameters
                     .iter()
                     .flat_map(|parameter| parameter.native.prepare.iter().cloned()),
             )
             .chain(success)
             .collect::<Vec<_>>();
-        let cleanup = parameters
+        let cleanup = self
+            .parameters
             .iter()
             .flat_map(|parameter| parameter.native.cleanup.iter().cloned())
             .chain(
-                receiver
+                self.receiver
                     .iter()
                     .flat_map(|receiver| receiver.native.cleanup.iter().cloned()),
             )
@@ -617,31 +704,26 @@ impl Call {
             true => protected,
             false => vec![Statement::try_finally(protected, cleanup)],
         };
-        let body = receiver
+        let acquire = self
+            .receiver
             .iter()
             .flat_map(|receiver| receiver.native.acquire.iter().cloned())
             .chain(
-                parameters
+                self.parameters
                     .iter()
                     .flat_map(|parameter| parameter.native.acquire.iter().cloned()),
             )
-            .chain(protected)
             .collect();
-        let signature = CallSignature::new(
-            name,
-            parameters
-                .into_iter()
-                .map(|parameter| parameter.signature)
-                .collect(),
-            returns,
-        )?;
-        Ok(Self {
-            overloads: DefaultOverload::from_parameters(signature.parameters()),
-            signature,
-            doc,
-            execution: CallExecution::Synchronous { native, body },
-            runtime,
-        })
+        Ok((acquire, protected))
+    }
+}
+
+impl ParameterReceive {
+    fn resolve(self, declared: Receive) -> Receive {
+        match self {
+            Self::Declared => declared,
+            Self::Owned => Receive::ByValue,
+        }
     }
 }
 
@@ -673,7 +755,7 @@ impl ReturnContext {
 impl ValueCalls {
     pub fn from_declarations(
         initializers: &[InitializerDecl<Native>],
-        methods: &[ExportedMethodDecl<Native, NativeSymbol>],
+        methods: &[MethodDecl<Native, NativeSymbol>],
         receiver: ValueReceiver,
         scope: AssociatedCallContext<'_, '_>,
     ) -> Result<Self> {
@@ -806,7 +888,7 @@ impl ValueReceiver {
     ) -> Result<Receiver> {
         match self {
             Self::DirectRecord(ty) => Receiver::direct(ty.clone(), receive),
-            Self::DirectEnum(ty) => Receiver::enumeration(ty.clone(), receive),
+            Self::DirectEnum => Receiver::enumeration(receive),
             Self::Encoded { ty, codec } => {
                 Receiver::encoded(ty.clone(), receive, codec, version, context)
             }
@@ -815,7 +897,7 @@ impl ValueReceiver {
 }
 
 impl<'scope, 'bindings> CallScope<'scope, 'bindings> {
-    fn api(
+    pub fn api(
         bridge: &'scope JniBridgeContract,
         native_owner: &'scope TypeIdentifier,
         version: JavaVersion,
@@ -870,7 +952,8 @@ impl<'scope, 'bindings> CallScope<'scope, 'bindings> {
 
 impl BoundParameter {
     fn from_declaration(
-        parameter: &ParamDecl<Native, IntoRust>,
+        parameter: &Param<Native>,
+        receive: Receive,
         bridge: &JniBridgeContract,
         version: JavaVersion,
         context: &RenderContext<Native>,
@@ -878,23 +961,17 @@ impl BoundParameter {
     ) -> Result<Self> {
         let source = Name::new(parameter.name());
         let name = source.parameter(version)?;
-        let native = match parameter.payload().as_value() {
-            Some(plan) => plan.render_with(&mut NativeArgumentRender {
+        let native = match parameter.crossing().as_closure() {
+            None => NativeArgumentRender {
                 source,
                 name: name.clone(),
                 version,
                 context,
-            })?,
-            None => ClosureHandle::new(
-                parameter
-                    .payload()
-                    .as_closure()
-                    .ok_or_else(FunctionShape::unexpected_shape)?,
-                bridge,
-                version,
-            )?
-            .native_argument(Expression::identifier(name.clone()))
-            .map(NativeArgument::direct)?,
+            }
+            .crossing(parameter.crossing(), receive)?,
+            Some(closure) => ClosureHandle::new(closure, bridge, version)?
+                .native_argument(Expression::identifier(name.clone()))
+                .map(NativeArgument::direct)?,
         };
         Ok(Self {
             signature: Parameter::from_declaration(parameter, version, context, package)?,
@@ -950,10 +1027,28 @@ impl RuntimeRequirement {
     }
 }
 
-impl<'plan> ParamPlanRender<'plan, Native, IntoRust> for NativeArgumentRender<'_> {
-    type Output = Result<NativeArgument>;
+impl NativeArgumentRender<'_> {
+    fn crossing(
+        &mut self,
+        crossing: &Crossing<Native>,
+        receive: Receive,
+    ) -> Result<NativeArgument> {
+        match crossing {
+            Crossing::Direct(ty) => self.direct(ty),
+            Crossing::Encoded(encoded) => self.encoded(encoded.write(), receive),
+            Crossing::Handle {
+                target,
+                carrier,
+                presence,
+            } => self.handle(target, *carrier, *presence, receive),
+            Crossing::ScalarOption { primitive, .. } => self.scalar_option(*primitive),
+            Crossing::DirectVec { element, .. } => self.direct_vector(element),
+            Crossing::Closure(_) => Err(FunctionShape::unexpected_shape()),
+            Crossing::Custom { representation, .. } => self.crossing(representation, receive),
+        }
+    }
 
-    fn direct(&mut self, ty: &'plan DirectValueType, _receive: Receive) -> Self::Output {
+    fn direct(&mut self, ty: &DirectValueType) -> Result<NativeArgument> {
         let value = Expression::identifier(self.name.clone());
         match ty {
             DirectValueType::Primitive(_) => Ok(NativeArgument::direct(value)),
@@ -967,17 +1062,10 @@ impl<'plan> ParamPlanRender<'plan, Native, IntoRust> for NativeArgumentRender<'_
                     )
                 })
             }
-            _ => Err(JavaHost::unsupported("unknown direct function parameter")),
         }
     }
 
-    fn encoded(
-        &mut self,
-        _ty: &'plan TypeRef,
-        codec: &'plan <IntoRust as Direction>::Codec,
-        _shape: native::BufferShape,
-        receive: Receive,
-    ) -> Self::Output {
+    fn encoded(&mut self, codec: &WritePlan, receive: Receive) -> Result<NativeArgument> {
         if receive == Receive::ByMutRef {
             return Err(JavaHost::unsupported("mutable encoded parameter"));
         }
@@ -994,11 +1082,11 @@ impl<'plan> ParamPlanRender<'plan, Native, IntoRust> for NativeArgumentRender<'_
 
     fn handle(
         &mut self,
-        target: &'plan HandleTarget,
+        target: &HandleTarget,
         carrier: native::HandleCarrier,
         presence: HandlePresence,
         receive: Receive,
-    ) -> Self::Output {
+    ) -> Result<NativeArgument> {
         match target {
             HandleTarget::Class(class) if receive == Receive::ByValue => {
                 let declaration = self.context.class(*class).ok_or_else(|| {
@@ -1040,53 +1128,14 @@ impl<'plan> ParamPlanRender<'plan, Native, IntoRust> for NativeArgumentRender<'_
         }
     }
 
-    fn scalar_option(&mut self, primitive: BindingPrimitive) -> Self::Output {
-        let primitive = Primitive::try_from(primitive)?;
-        let value = Expression::identifier(self.name.clone());
-        let writer = self.source.generated("writer", self.version)?;
-        let payload = self.source.generated("value", self.version)?;
-        WireBuffer::new(&self.source, self.version)
-            .and_then(|buffer| {
-                buffer.write_statements(
-                    Expression::integer(1).add(
-                        value
-                            .clone()
-                            .call(Identifier::known("isPresent"), ArgumentList::default())
-                            .conditional(
-                                Expression::integer(primitive.wire_size()),
-                                Expression::integer(0),
-                            ),
-                    ),
-                    vec![Statement::expression(
-                        Expression::identifier(writer.clone()).call(
-                            Identifier::known("writeOptional"),
-                            [
-                                value,
-                                Expression::lambda_statement(
-                                    [payload.clone()],
-                                    Statement::expression(Expression::identifier(writer).call(
-                                        Identifier::parse_for(
-                                            format!("write{}", primitive.wire_method_suffix()),
-                                            self.version,
-                                        )?,
-                                        [Expression::identifier(payload)].into_iter().collect(),
-                                    )),
-                                ),
-                            ]
-                            .into_iter()
-                            .collect(),
-                        ),
-                    )],
-                )
-            })
-            .map(NativeArgument::encoded)
+    fn scalar_option(&mut self, primitive: BindingPrimitive) -> Result<NativeArgument> {
+        Ok(NativeArgument::direct(
+            ScalarOption::new(Primitive::try_from(primitive)?, self.version)
+                .argument(self.name.clone()),
+        ))
     }
 
-    fn direct_vector(
-        &mut self,
-        element: &'plan DirectVectorElementType,
-        _: Receive,
-    ) -> Self::Output {
+    fn direct_vector(&mut self, element: &DirectVectorElementType) -> Result<NativeArgument> {
         let vector = DirectVector::from_element(element, self.version, self.context)?;
         Ok(NativeArgument {
             owned_class: None,
@@ -1099,18 +1148,29 @@ impl<'plan> ParamPlanRender<'plan, Native, IntoRust> for NativeArgumentRender<'_
     }
 }
 
-impl<'plan> ReturnPlanRender<'plan, Native, OutOfRust> for CallReturnRender<'_> {
-    type Output = Result<CallReturn>;
-
-    fn void(&mut self) -> Self::Output {
-        Ok(CallReturn {
-            ty: ReturnType::Void,
-            native: ReturnType::Void,
-            conversion: ReturnConversion::Void,
-        })
+impl CallReturnRender<'_> {
+    fn returns(&mut self, returns: Option<&Crossing<Native>>) -> Result<CallReturn> {
+        match returns {
+            None => Ok(CallReturn {
+                ty: ReturnType::Void,
+                native: ReturnType::Void,
+                conversion: ReturnConversion::Void,
+            }),
+            Some(Crossing::Direct(ty)) => self.direct(ty),
+            Some(Crossing::Encoded(encoded)) => self.encoded(encoded.ty(), encoded.read()),
+            Some(Crossing::Handle {
+                target,
+                carrier,
+                presence,
+            }) => self.handle(target, *carrier, *presence),
+            Some(Crossing::ScalarOption { primitive, .. }) => self.scalar_option(*primitive),
+            Some(Crossing::DirectVec { element, .. }) => self.direct_vector(element),
+            Some(Crossing::Closure(_)) => Err(JavaHost::unsupported("closure function return")),
+            Some(Crossing::Custom { representation, .. }) => self.returns(Some(representation)),
+        }
     }
 
-    fn direct(&mut self, _slot: ReturnValueSlot, ty: &'plan DirectValueType) -> Self::Output {
+    fn direct(&mut self, ty: &DirectValueType) -> Result<CallReturn> {
         match ty {
             DirectValueType::Primitive(primitive) => Ok(CallReturn {
                 ty: ReturnType::Value(ValueType::Primitive(Primitive::try_from(*primitive)?)),
@@ -1135,17 +1195,10 @@ impl<'plan> ReturnPlanRender<'plan, Native, OutOfRust> for CallReturnRender<'_> 
                     conversion: ReturnConversion::DirectEnum(self.generated_type(ty)),
                 })
             }
-            _ => Err(JavaHost::unsupported("unknown direct function return")),
         }
     }
 
-    fn encoded(
-        &mut self,
-        _slot: ReturnValueSlot,
-        ty: &'plan TypeRef,
-        codec: &'plan <OutOfRust as Direction>::Codec,
-        _shape: native::BufferShape,
-    ) -> Self::Output {
+    fn encoded(&mut self, ty: &TypeRef, codec: &ReadPlan) -> Result<CallReturn> {
         Ok(CallReturn {
             ty: ReturnType::Value(ValueType::Reference(self.type_ref(ty)?)),
             native: ReturnType::Value(ValueType::Reference(JavaType::type_ref(
@@ -1159,11 +1212,10 @@ impl<'plan> ReturnPlanRender<'plan, Native, OutOfRust> for CallReturnRender<'_> 
 
     fn handle(
         &mut self,
-        _slot: ReturnValueSlot,
-        target: &'plan HandleTarget,
+        target: &HandleTarget,
         carrier: native::HandleCarrier,
         presence: HandlePresence,
-    ) -> Self::Output {
+    ) -> Result<CallReturn> {
         match target {
             HandleTarget::Class(class) => {
                 let handle = ClassHandle::new(
@@ -1219,22 +1271,16 @@ impl<'plan> ReturnPlanRender<'plan, Native, OutOfRust> for CallReturnRender<'_> 
         }
     }
 
-    fn scalar_option(&mut self, primitive: BindingPrimitive) -> Self::Output {
-        let primitive = Primitive::try_from(primitive)?;
+    fn scalar_option(&mut self, primitive: BindingPrimitive) -> Result<CallReturn> {
+        let option = ScalarOption::new(Primitive::try_from(primitive)?, self.version);
         Ok(CallReturn {
-            ty: ReturnType::Value(ValueType::Reference(JavaType::optional_primitive(
-                primitive,
-                self.version,
-            ))),
-            native: ReturnType::Value(ValueType::Reference(JavaType::optional_primitive(
-                primitive,
-                self.version,
-            ))),
-            conversion: ReturnConversion::ScalarOption(primitive),
+            ty: ReturnType::Value(ValueType::Reference(option.ty())),
+            native: ReturnType::Value(ValueType::Reference(option.carrier())),
+            conversion: ReturnConversion::ScalarOption(option),
         })
     }
 
-    fn direct_vector(&mut self, element: &'plan DirectVectorElementType) -> Self::Output {
+    fn direct_vector(&mut self, element: &DirectVectorElementType) -> Result<CallReturn> {
         let vector = DirectVector::from_element(element, self.version, self.context)?;
         Ok(CallReturn {
             ty: ReturnType::Value(ValueType::Reference(vector.ty().clone())),
@@ -1243,12 +1289,6 @@ impl<'plan> ReturnPlanRender<'plan, Native, OutOfRust> for CallReturnRender<'_> 
         })
     }
 
-    fn closure(&mut self, _closure: &'plan ClosureReturn<Native, OutOfRust>) -> Self::Output {
-        Err(JavaHost::unsupported("closure function return"))
-    }
-}
-
-impl CallReturnRender<'_> {
     fn generated_type(&self, name: TypeIdentifier) -> TypeName {
         match self.package {
             Some(package) => package.type_name(name),
@@ -1267,20 +1307,23 @@ impl CallReturnRender<'_> {
 impl CallReturn {
     fn runtime(&self) -> RuntimeRequirement {
         match self.conversion {
-            ReturnConversion::Encoded(_) | ReturnConversion::ScalarOption(_) => {
-                RuntimeRequirement::Wire
-            }
+            ReturnConversion::Encoded(_) => RuntimeRequirement::Wire,
             ReturnConversion::DirectVector(_) => RuntimeRequirement::DirectVector,
             ReturnConversion::Void
             | ReturnConversion::Direct
             | ReturnConversion::DirectRecord(_)
             | ReturnConversion::DirectEnum(_)
             | ReturnConversion::ClassHandle(_)
-            | ReturnConversion::CallbackHandle(_) => RuntimeRequirement::None,
+            | ReturnConversion::CallbackHandle(_)
+            | ReturnConversion::ScalarOption(_) => RuntimeRequirement::None,
         }
     }
 
-    fn statements(
+    pub fn ty(&self) -> &ReturnType {
+        &self.ty
+    }
+
+    pub fn statements(
         &self,
         call: Expression,
         version: JavaVersion,
@@ -1323,36 +1366,11 @@ impl CallReturn {
                     Statement::return_value(decoded),
                 ])
             }
-            ReturnConversion::ScalarOption(primitive) => {
+            ReturnConversion::ScalarOption(option) => {
                 let result = Identifier::known("__boltffi_result");
-                let reader = Identifier::known("__boltffi_reader");
-                let reader_value = Expression::identifier(reader.clone());
-                let decoded = reader_value.clone().call(
-                    Identifier::known("readOptional"),
-                    [Expression::lambda(
-                        [],
-                        reader_value.call(
-                            Identifier::parse_for(
-                                format!("read{}", primitive.wire_method_suffix()),
-                                version,
-                            )?,
-                            ArgumentList::default(),
-                        ),
-                    )]
-                    .into_iter()
-                    .collect(),
-                );
                 Ok(vec![
-                    Statement::value(Self::byte_array(), result.clone(), call),
-                    Statement::value(
-                        TypeName::named(TypeIdentifier::known("WireReader", version)),
-                        reader,
-                        Expression::construct(
-                            TypeName::named(TypeIdentifier::known("WireReader", version)),
-                            [Expression::identifier(result)].into_iter().collect(),
-                        ),
-                    ),
-                    Statement::return_value(decoded),
+                    Statement::value(option.carrier(), result.clone(), call),
+                    Statement::return_value(option.value(result)),
                 ])
             }
             ReturnConversion::DirectVector(vector) => {
@@ -1384,20 +1402,15 @@ impl ErrorConversion {
     fn runtime(&self) -> RuntimeRequirement {
         match self {
             Self::Encoded { .. } => RuntimeRequirement::Wire,
-            Self::None | Self::Status => RuntimeRequirement::None,
+            Self::None => RuntimeRequirement::None,
         }
     }
 
-    fn from_channel(channel: ErrorChannel<'_, Native, OutOfRust>) -> Result<Self> {
-        match channel {
-            ErrorChannel::None => Ok(Self::None),
-            ErrorChannel::Status => Ok(Self::Status),
-            ErrorChannel::Encoded { ty, codec, .. } => Ok(Self::Encoded {
-                ty: ty.clone(),
-                codec: codec.clone(),
-            }),
-            _ => Err(JavaHost::unsupported("unknown function error channel")),
-        }
+    fn from_error(error: Option<&Encoded<Native>>) -> Self {
+        error.map_or(Self::None, |encoded| Self::Encoded {
+            ty: encoded.ty().clone(),
+            codec: encoded.read().clone(),
+        })
     }
 
     fn wrap(
@@ -1409,7 +1422,7 @@ impl ErrorConversion {
         return_context: ReturnContext,
     ) -> Result<Vec<Statement>> {
         match (self, return_context.initializer_failure()) {
-            (Self::None | Self::Status, _) => Ok(success),
+            (Self::None, _) => Ok(success),
             (Self::Encoded { .. }, Some(message)) => Ok(vec![Statement::try_catch(
                 success,
                 TypeName::named(TypeIdentifier::known(
@@ -1469,7 +1482,6 @@ impl ErrorConversion {
                                 )
                             }
                             EnumDecl::Data(_) => decoded,
-                            _ => return Err(JavaHost::unsupported("unknown Java enum error type")),
                         },
                         _ => return Err(JavaHost::unsupported("Java throwable error type")),
                     };
@@ -1501,15 +1513,20 @@ impl ErrorConversion {
 }
 
 impl Receiver {
-    pub fn class(
-        ty: TypeIdentifier,
-        carrier: native::HandleCarrier,
-        receive: Receive,
-    ) -> Result<Self> {
+    pub fn callback_handle() -> Self {
+        Self {
+            native: NativeArgument::direct(
+                Expression::this().call(Identifier::known("rawHandle"), Default::default()),
+            ),
+            mutation: None,
+            support: ReceiverSupport::Handle(native::HandleCarrier::CallbackHandle),
+        }
+    }
+
+    pub fn class(carrier: native::HandleCarrier, receive: Receive) -> Result<Self> {
         Primitive::from_handle_carrier(carrier)?;
         match receive {
             Receive::ByRef | Receive::ByMutRef => Ok(Self {
-                ty,
                 native: NativeArgument::direct(
                     Expression::this().call(Identifier::known("rawHandle"), Default::default()),
                 ),
@@ -1527,7 +1544,6 @@ impl Receiver {
             Receive::ByMutRef => {
                 let buffer = Identifier::known("__boltffi_receiver");
                 Ok(Self {
-                    ty,
                     native: NativeArgument {
                         owned_class: None,
                         expressions: vec![Expression::identifier(buffer.clone())],
@@ -1543,17 +1559,15 @@ impl Receiver {
                         cleanup: Vec::new(),
                         runtime: RuntimeRequirement::None,
                     },
-                    mutation: Some(ReceiverMutation::Direct(buffer)),
+                    mutation: Some(ReceiverMutation::Direct { ty, buffer }),
                     support: ReceiverSupport::Direct,
                 })
             }
             Receive::ByRef | Receive::ByValue => Ok(Self {
-                ty,
                 native: NativeArgument::direct(value),
                 mutation: None,
                 support: ReceiverSupport::Direct,
             }),
-            _ => Err(JavaHost::unsupported("record method receiver")),
         }
     }
 
@@ -1568,17 +1582,16 @@ impl Receiver {
             .and_then(|buffer| buffer.write(codec, Expression::this(), context))
             .map(NativeArgument::encoded)
             .map(|native| Self {
-                ty,
                 native,
-                mutation: (receive == Receive::ByMutRef).then_some(ReceiverMutation::Encoded),
+                mutation: (receive == Receive::ByMutRef)
+                    .then_some(ReceiverMutation::Encoded { ty }),
                 support: ReceiverSupport::Encoded,
             })
     }
 
-    pub fn enumeration(ty: TypeIdentifier, receive: Receive) -> Result<Self> {
+    pub fn enumeration(receive: Receive) -> Result<Self> {
         match receive {
             Receive::ByRef | Receive::ByValue => Ok(Self {
-                ty,
                 native: NativeArgument::direct(
                     Expression::this().call(Identifier::known("nativeValue"), Default::default()),
                 ),

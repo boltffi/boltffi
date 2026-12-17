@@ -234,7 +234,8 @@ mod tests {
             PackageInfo::new("demo_api", None),
         )
         .expect("source should scan");
-        lower::<Native>(&scanned).expect("source should lower to native Binding IR")
+        lower::<Native>(&boltffi_testing::compiled(scanned))
+            .expect("source should lower to native Binding IR")
     }
 
     fn target(host: DartHost) -> Target<DartHost, CBridge> {
@@ -742,6 +743,48 @@ mod tests {
     }
 
     #[test]
+    fn dart_target_completes_async_fallible_callbacks_with_outcomes() {
+        let bindings = bindings(
+            r#"
+            #[error]
+            pub enum LoadError {
+                Missing,
+            }
+
+            #[export]
+            #[allow(async_fn_in_trait)]
+            pub trait Loader {
+                async fn load(&self, key: i32) -> Result<i32, LoadError>;
+            }
+
+            #[export]
+            pub fn make_loader() -> Box<dyn Loader> {
+                loop {}
+            }
+            "#,
+        );
+        let output = target(DartHost::new().package("demo"))
+            .render(&bindings)
+            .expect("async fallible callbacks should render");
+        let source = file(&output, "demo/lib/demo.dart");
+
+        assert!(source.contains("_$$BoltFFIStatus, _$$FfiFallible_int32_t)"));
+        assert!(source.contains("_l$fallible.success = _l$payload;"));
+        assert!(source.contains(
+            "_l$complete(complete_context, $$ffi.Struct.create<_$$BoltFFIStatus>()..code = 0, _l$fallible);"
+        ));
+        assert!(source.contains(
+            "_l$complete(complete_context, $$ffi.Struct.create<_$$BoltFFIStatus>()..code = 0, _l$failed);"
+        ));
+        assert!(!source.contains("..code = 1, "));
+        assert!(source.contains("if (_p$value2.outcome == 0) {"));
+        assert!(source.contains("_l$completer.complete(_p$value2.success);"));
+        assert!(
+            source.contains("_$$BoltBufReader.fromSpan(_p$value2.error.ptr, _p$value2.error.len)")
+        );
+    }
+
+    #[test]
     fn dart_target_renders_callbacks_from_the_typed_c_protocol() {
         let bindings = bindings(
             r#"
@@ -848,7 +891,6 @@ mod tests {
             source.contains("abstract interface class HttpClient"),
             "Dart type name still UpperCamel-of-parts"
         );
-        // Prefixed from `boltffi_register_callback_<path>`, not the trait leaf.
         assert!(
             source.contains("BoltFFIDartShim_8demo_api10HTTPClient_register"),
             "shim symbols must include the full callback identity"
@@ -997,7 +1039,7 @@ mod tests {
         ));
         assert!(source.contains("int Function(int) tryMakeAdder(int $base)"));
         assert!(source.contains("int Function(int) makeChecker()"));
-        assert!(source.contains("_$$BoltReturnedClosureRegistration"));
+        assert!(source.contains("_$$BoltFFIClosure"));
         assert!(source.contains("_$$BoltReturnedClosureOwner"));
         assert!(source.contains("returnedClosureOwner.invoke.cast<$$ffi.NativeFunction"));
         assert!(source.contains("returnedClosureOwner.context"));
@@ -1273,6 +1315,12 @@ mod tests {
             source.contains("$$async.StreamSubscription<int> ticks(void Function(int) callback)")
         );
         assert!(source.contains("$$ffi.NativeCallable.listener(streamCallback)"));
+        assert!(source.contains("$$ffi.UintPtr Function($$ffi.Uint64, _$$BoltFFISpan)"));
+        assert!(source.contains(
+            "final _l$output = $$ffi.Struct.create<_$$BoltFFISpan>()..ptr = _l$storage.ptr..len = batchSize;"
+        ));
+        assert!(source.contains("_pop_batch(handle, _l$output);"));
+        assert!(source.contains("_pop_batch(handle, batchSize);"));
         assert!(source.contains("unsubscribeFn(handle);"));
         assert!(source.contains("release();"));
         assert!(output.diagnostics().is_empty());

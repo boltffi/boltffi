@@ -34,8 +34,8 @@
 //! same source would have produced a [`RecordDecl::Encoded`] instead,
 //! carrying a [`ReadPlan`] and a [`WritePlan`] for moving the bytes.
 //!
-//! `distance` becomes a [`FunctionDecl`]. Inside it, a [`CallableDecl`]
-//! holds the receiver mode, two [`ParamDecl`]s that lower as direct
+//! `distance` becomes a [`FunctionDecl`]. Inside it, a [`Signature`]
+//! holds the receiver mode, two [`Param`]s that lower as direct
 //! `Point` values, and a primitive `f64` return. The native symbol
 //! foreign code calls (`demo_distance` on native, the same identifier
 //! at the wasm export on wasm32) lives on the surrounding
@@ -61,16 +61,14 @@
 //!
 //! Validation runs before the value reaches a consumer. Inside a match
 //! arm, every id is unique inside its family, every native symbol is
-//! callable, and the schema version is one this code understands. No
+//! callable. No
 //! fallible accessor exists; a held [`Bindings`] is consistent, or
 //! construction would have failed.
 //!
 //! [`Decl`] is the front door. [`RecordDecl`], [`EnumDecl`],
-//! [`CallableDecl`], and [`CodecNode`] are where most of the real shape
+//! [`Signature`], and [`CodecNode`] are where most of the real shape
 //! lives. [`Surface`], [`Native`], and [`Wasm32`] gate the target
 //! divergence.
-
-#![allow(dead_code)]
 
 mod callable;
 mod closure;
@@ -78,7 +76,6 @@ mod codec;
 mod contract;
 mod custom;
 mod decl;
-mod direction;
 mod error;
 mod error_payloads;
 mod ids;
@@ -86,7 +83,6 @@ mod imports;
 mod layout;
 mod metadata;
 mod name;
-mod op;
 mod primitive;
 mod reachable;
 mod reference;
@@ -95,19 +91,18 @@ mod source_record;
 mod surface;
 mod symbol;
 mod types;
+mod value;
+mod walk;
 
 pub use boltffi_ast::{BuiltinType, MapKind};
 pub use callable::{
-    CallableDecl, ClosureForm, ClosureParameter, ClosureRegistration, ClosureReturn, ErrorChannel,
-    ErrorDecl, ErrorPlacement, ExecutionDecl, ExportedCallable, ImportedCallable, IncomingParam,
-    OutgoingParam, ParamDecl, ParamDirection, ParamPlan, ParamPlanRender, Receive, ReturnDecl,
-    ReturnPlan, ReturnPlanRender, ReturnValueSlot,
+    Body, Closure, ClosureForm, ClosureRegistration, Crossing, Encoded, Param, Receive, Signature,
 };
 pub use closure::ClosureSignature;
 pub use codec::{
     CodecNode, CodecPlan, CodecRead, CodecSize, CodecWrite, OwnedWireEncoding, ReadPlan, WritePlan,
 };
-pub use contract::{BindingMetadataSurface, Bindings, ContractVersion, PackageInfo};
+pub use contract::{BindingMetadataSurface, Bindings, PackageInfo};
 pub use custom::{
     CustomConverterExpression, CustomConverterPath, CustomConverterPathRoot, CustomTypeConverter,
     CustomTypeConverters,
@@ -117,12 +112,11 @@ pub use decl::{
     CallbackLocalMethodDecl, CallbackLocalProtocol, ClassDecl, ClassThreadSafety, ConstantDecl,
     ConstantOwner, ConstantValueDecl, CustomTypeDecl, DataEnumDecl, DataVariantDecl,
     DataVariantPayload, Decl, DeclarationRef, DeclarationRole, DirectFieldDecl, DirectRecordDecl,
-    EncodedFieldDecl, EncodedRecordDecl, EnumDecl, ExportedMethodDecl, FieldKey, FunctionDecl,
-    ImportedMethodDecl, InitializerDecl, MethodDecl, RecordDecl, StreamDecl, StreamItemPlan,
-    StreamItemPlanRender, StreamMode, StreamProtocol, VariantTag,
+    EncodedFieldDecl, EncodedRecordDecl, EnumDecl, FieldKey, FunctionDecl, InitializerDecl,
+    MethodDecl, RecordDecl, StreamDecl, StreamItemPlan, StreamItemPlanRender, StreamMode,
+    StreamProtocol, VariantTag,
 };
 pub(crate) use decl::{ClassDeclParts, InvalidClassDecl, StreamDeclParts};
-pub use direction::{CallableScope, Direction, ForeignBody, IntoRust, OutOfRust, RustBody};
 pub use error::{BindingError, BindingErrorKind};
 pub use ids::{
     CallbackId, ClassId, ConstantId, CustomTypeId, DeclarationId, EnumId, FunctionId,
@@ -134,21 +128,16 @@ pub use metadata::{
     DeclMeta, DefaultValue, DeprecationInfo, DocComment, ElementMeta, FloatValue, IntegerValue,
 };
 pub use name::{CanonicalName, NamePart};
-pub use op::{
-    BinderId, ByteCount, ElementCount, IntrinsicOp, Op, OpNode, OpRender, Scalar, ScalarTy, Truth,
-    ValueRef, ValueRoot,
-};
 pub use primitive::{IntegerRepr, Primitive};
 pub use reachable::reachable_from;
 pub use reference::DeclarationShape;
 pub use source_fragment::{
-    SELF_ID, SLOT_ID_PREFIX, SourceFragment, SourceFragmentError, TypeNode, aggregate_invocation,
-    aggregate_records,
+    MethodsTarget, SELF_ID, SLOT_ID_PREFIX, SourceFragment, SourceFragmentError, TypeNode,
+    aggregate_records, aggregate_signature,
 };
 pub use source_record::{
-    RawSourceRecord, RecordStore, SOURCE_RECORD_MAGIC, SOURCE_SECTION_MACH_O_NAME,
-    SOURCE_SECTION_OBJECT_NAME, SourceRecordError, SourceRecordSectionBytes,
-    is_source_record_section,
+    RawSourceRecord, SOURCE_RECORD_MAGIC, SOURCE_SECTION_MACH_O_NAME, SOURCE_SECTION_OBJECT_NAME,
+    SourceRecordError, SourceRecordSectionBytes, is_source_record_section,
 };
 pub use surface::{
     AsyncProtocolIntrospect, BufferShapeRules, CallbackProtocolIntrospect,
@@ -161,3 +150,5 @@ pub use types::{
     DirectFieldType, DirectValueType, DirectVectorElementType, DirectVectorPrimitive,
     HandlePresence, HandleTarget, ReturnTypeRef, TypeRef, TypeRefRender,
 };
+pub use value::{BinderId, ValueRef, ValueRoot};
+pub use walk::{Leaf, Walk};

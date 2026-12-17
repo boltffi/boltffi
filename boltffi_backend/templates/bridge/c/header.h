@@ -59,6 +59,40 @@ typedef struct {
     uintptr_t len;
 } FfiSpan;
 
+static inline FfiSpan boltffi_span(const uint8_t *ptr, uintptr_t len) {
+    FfiSpan span;
+    span.ptr = ptr;
+    span.len = len;
+    return span;
+}
+
+typedef struct {
+    uint8_t *ptr;
+    uintptr_t len;
+} FfiSpanMut;
+
+static inline FfiSpanMut boltffi_span_mut(uint8_t *ptr, uintptr_t len) {
+    FfiSpanMut span;
+    span.ptr = ptr;
+    span.len = len;
+    return span;
+}
+
+typedef struct {
+    FfiSpan input;
+    FfiBuf_u8 output;
+} FfiWriteback;
+
+static inline FfiWriteback boltffi_writeback(const uint8_t *ptr, uintptr_t len) {
+    FfiWriteback writeback;
+    writeback.input = boltffi_span(ptr, len);
+    writeback.output.ptr = NULL;
+    writeback.output.len = 0;
+    writeback.output.cap = 0;
+    writeback.output.align = 0;
+    return writeback;
+}
+
 typedef const void *RustFutureHandle;
 typedef int8_t StreamPollResult;
 typedef int32_t WaitResult;
@@ -124,6 +158,9 @@ typedef struct {
 {% for function in support_functions %}
 {{ function.declaration }};
 {%- endfor %}
+{%- for option in options %}
+typedef struct { bool is_some; {{ option.value }} value; } {{ option.name }};
+{%- endfor %}
 
 {%- for record in direct_records %}
 typedef struct {
@@ -143,6 +180,13 @@ typedef {{ c_enum.repr }} {{ c_enum.name }};
 #define {{ variant.name }} (({{ variant.ty }}){{ variant.value }})
 {%- endfor %}
 
+{%- endfor %}
+{%- for carrier in carriers %}
+typedef struct {
+{%- for field in carrier.fields %}
+    {{ field }};
+{%- endfor %}
+} {{ carrier.name }};
 {%- endfor %}
 {%- for vtable in callback_vtables %}
 typedef struct {

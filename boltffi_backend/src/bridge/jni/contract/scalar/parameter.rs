@@ -1,13 +1,3 @@
-//! Scalar parameters for JNI native methods.
-//!
-//! Primitive values can cross JNI directly, but the bridge still needs an
-//! explicit contract. JNI primitive aliases and C bridge types do not always
-//! share the same spelling, and the generated C call may need a cast.
-//!
-//! This module stores the Java parameter name, JNI primitive type, C type, and
-//! call expression for one scalar parameter. Templates print those facts; they
-//! do not decide scalar conversion locally.
-
 use crate::{
     bridge::{
         c::{self, Expression, Identifier, TypeFragment},
@@ -47,12 +37,12 @@ impl ScalarParameter {
         }
     }
 
-    /// Creates a scalar JNI parameter from one scalar C ABI parameter.
-    pub fn from_c_parameter(parameter: &c::Parameter) -> Result<Self> {
+    /// Creates a scalar JNI parameter named `name` for a scalar C ABI type.
+    pub fn new(name: &str, ty: &c::Type) -> Result<Self> {
         Ok(Self {
-            name: Identifier::escape(parameter.name())?,
-            c_type: parameter.ty().clone(),
-            jni_type: JniType::from_c_type(parameter.ty())?,
+            name: Identifier::escape(name)?,
+            c_type: ty.clone(),
+            jni_type: JniType::from_c_type(ty)?,
         })
     }
 

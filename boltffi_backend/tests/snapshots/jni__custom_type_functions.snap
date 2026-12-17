@@ -1,0 +1,22 @@
+---
+source: boltffi_backend/tests/jni.rs
+expression: snapshot
+---
+@@ -2,3 +2,3 @@
+ <c abi support declarations>
+-int32_t boltffi_function_4demo3add(int32_t left, int32_t right);
++int64_t boltffi_function_4demo14keep_timestamp(int64_t value);
+ 
+@@ -6,3 +6,3 @@
+ <jni source includes>
+-JNIEXPORT jint JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14demo3add(JNIEnv *env, jclass cls, jint left, jint right) {
++JNIEXPORT jlong JNICALL Java_com_boltffi_demo_Native_boltffi_1function_14demo14keep_1timestamp(JNIEnv *env, jclass cls, jlong value) {
+     (void)cls;
+@@ -10,5 +10,5 @@
+     (void)env;
+-    int32_t __boltffi_result = boltffi_function_4demo3add(left, right);
++    int64_t __boltffi_result = boltffi_function_4demo14keep_timestamp(value);
+ 
+-    return (jint)__boltffi_result;
++    return (jlong)__boltffi_result;
+ }

@@ -1,4 +1,4 @@
-use boltffi_binding::{DefaultValue, IncomingParam, IntoRust, Native, ParamDecl};
+use boltffi_binding::{DefaultValue, Native, Param};
 
 use crate::core::{RenderContext, Result};
 
@@ -24,25 +24,25 @@ pub struct Overload {
 
 impl Parameter {
     pub fn default_for(
-        parameter: &ParamDecl<Native, IntoRust>,
+        parameter: &Param<Native>,
         namespace: Option<&Namespace>,
         context: &RenderContext<Native>,
     ) -> Result<Option<DefaultExpression>> {
         let Some(value) = parameter.meta().default() else {
             return Ok(None);
         };
-        match parameter.payload() {
-            IncomingParam::Value(plan) => {
-                let Some(ty) = plan.value_type() else {
-                    return unsupported("default value for this parameter type");
-                };
-                DefaultExpression::render(&ty, value, namespace, context).map(Some)
-            }
-            IncomingParam::Closure(_) if matches!(value, DefaultValue::Null) => {
-                Ok(Some(DefaultExpression::Constant(Expression::new("null"))))
-            }
-            IncomingParam::Closure(_) => unsupported("non-null closure default"),
+        if parameter.crossing().as_closure().is_some() {
+            return match value {
+                DefaultValue::Null => {
+                    Ok(Some(DefaultExpression::Constant(Expression::new("null"))))
+                }
+                _ => unsupported("non-null closure default"),
+            };
         }
+        let Some(ty) = parameter.crossing().value_type() else {
+            return unsupported("default value for this parameter type");
+        };
+        DefaultExpression::render(&ty, value, namespace, context).map(Some)
     }
 
     pub fn declarations(parameters: &[Self]) -> Vec<String> {

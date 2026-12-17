@@ -1,0 +1,37 @@
+---
+source: boltffi_backend/tests/swift.rs
+expression: snapshot
+---
+@@ -16,4 +16,30 @@
+ 
+-public func add(left: Int32, right: Int32) -> Int32 {
+-    return boltffi_function_4demo3add(left, right)
++public final class GPSSimulator {
++    private var __boltffiHandle: UInt64 = 0
++
++    @usableFromInline var handle: UInt64 {
++        get { withUnsafeMutablePointer(to: &__boltffiHandle) { UInt64(boltffi_atomic_u64_load($0)) } }
++        set { __boltffiHandle = UInt64(newValue) }
++    }
++
++    @usableFromInline init(handle: UInt64) {
++        self.handle = handle
++    }
++
++    @usableFromInline func __boltffiTakeHandle() -> UInt64 {
++        withUnsafeMutablePointer(to: &__boltffiHandle) { UInt64(boltffi_atomic_u64_exchange($0, 0)) }
++    }
++
++    deinit {
++        let handle = __boltffiTakeHandle()
++        if handle != 0 { boltffi_release_class_4demo12GPSSimulator(handle) }
++    }
++
++    public init(enabled: Bool) {
++        self.handle = boltffi_init_class_4demo12GPSSimulator3new(enabled)
++    }
++
++    public func enabled() -> Bool {
++        return boltffi_method_class_4demo12GPSSimulator7enabled(self.handle)
++    }
+ }

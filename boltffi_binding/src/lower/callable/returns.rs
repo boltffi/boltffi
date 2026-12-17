@@ -1,207 +1,170 @@
-use boltffi_ast::{ReturnDef, TypeExpr};
+use boltffi_ast::{ReturnDef, SourceContract, TypeExpr};
 
-use crate::{
-    DirectValueType, Direction, ElementMeta, ErrorDecl, HandleTarget, ParamDirection, Primitive,
-    ReturnDecl, ReturnPlan, ValueRef,
-};
+use crate::{Body, Crossing, DirectValueType, Encoded, HandleTarget, Primitive, ValueRef};
 
 use super::super::{
     LowerError, codecs, enums,
     error::{SourcePosition, UnsupportedType},
     ids::DeclarationIds,
     index::Index,
-    records,
     surface::SurfaceLower,
     symbol::SymbolAllocator,
     types,
 };
-
 use super::{
-    CallableOwner, CallbackHandleSource, ClassHandleSource, ClosureSource, ValueSpecialization,
-    params::LowerClosure, substitute_self_type,
+    CallableOwner, CallbackHandleSource, ClassHandleSource, ClosureSource, Flow,
+    ValueSpecialization, substitute_self_type,
 };
 
-/// The return and error pair produced by [`lower`] for one source
-/// [`ReturnDef`].
-pub type Lowered<S, D> = (ReturnDecl<S, D>, ErrorDecl<S, D>);
+pub type Lowered<S> = (Option<Crossing<S>>, Option<Encoded<S>>);
 
-/// Lowers a source [`ReturnDef`] into the pair the enclosing
-/// [`CallableDecl`](crate::CallableDecl) records: a
-/// [`ReturnDecl<S, D>`] for the success value and an
-/// [`ErrorDecl<S, D>`] for the failure channel.
-///
-/// `D` is the enclosing scope's `K::ReturnDirection`. A `Result<T, E>`
-/// return spills the success value into the out-pointer slot through
-/// [`ReturnPlan::into_out`] and routes the error status through the
-/// return slot. A `Result<(), E>` return produces a void success
-/// channel paired with an encoded error channel.
-///
-/// Closure returns dispatch through [`LowerClosure`] (the trait
-/// also covers the return position because the closure crossing shape
-/// is the same in either slot), so the direction `D` decides
-/// structurally whether the invoke contract is foreign- or
-/// Rust-implemented.
-pub fn lower<S: SurfaceLower, D: Direction + LowerClosure<S>>(
+pub fn lower<S: SurfaceLower>(
     index: &Index,
     ids: &DeclarationIds,
     allocator: &mut SymbolAllocator,
     owner: CallableOwner,
-    root_encoding: codecs::RootEncoding,
+    body: Body,
     return_def: &ReturnDef,
-) -> Result<Lowered<S, D>, LowerError>
-where
-    D::Opposite: ParamDirection<S>,
-{
-    lower_return::<S, D>(index, ids, allocator, owner, root_encoding, return_def)
+) -> Result<Lowered<S>, LowerError> {
+    lower_def::<S>(index, ids, allocator, owner, body, return_def)
         .map_err(|error| error.at(SourcePosition::Return))
 }
 
-fn lower_return<S: SurfaceLower, D: Direction + LowerClosure<S>>(
+fn lower_def<S: SurfaceLower>(
     index: &Index,
     ids: &DeclarationIds,
     allocator: &mut SymbolAllocator,
     owner: CallableOwner,
-    root_encoding: codecs::RootEncoding,
+    body: Body,
     return_def: &ReturnDef,
-) -> Result<Lowered<S, D>, LowerError>
-where
-    D::Opposite: ParamDirection<S>,
-{
+) -> Result<Lowered<S>, LowerError> {
     match return_def {
-        ReturnDef::Void => Ok((
-            ReturnDecl::new(ElementMeta::new(None, None, None), ReturnPlan::Void),
-            ErrorDecl::none(),
+        ReturnDef::Void => Ok((None, None)),
+        ReturnDef::Value(TypeExpr::Result { ok, err }) => {
+            let ok = substitute_self_type(owner, ok)?;
+            let err = substitute_self_type(owner, err)?;
+            let success = lower_plain_return::<S>(index, ids, allocator, body, &ok)?;
+            let error = lower_error::<S>(index, ids, &err)?;
+            Ok((success, Some(error)))
+        }
+        ReturnDef::Value(TypeExpr::Unit) => Err(LowerError::unsupported_type(
+            UnsupportedType::UnitInValuePosition,
         )),
         ReturnDef::Value(type_expr) => {
-            if let TypeExpr::Result { ok, err } = type_expr {
-                let ok_type_expr = substitute_self_type(owner, ok)?;
-                let err_type_expr = substitute_self_type(owner, err)?;
-                let success =
-                    lower_return_plan::<S, D>(index, ids, allocator, root_encoding, &ok_type_expr)?
-                        .into_out();
-                let error = lower_error::<S, D>(index, ids, &err_type_expr)?;
-                return Ok((
-                    ReturnDecl::new(ElementMeta::new(None, None, None), success),
-                    error,
-                ));
-            }
-            if matches!(type_expr, TypeExpr::Unit) {
-                return Err(LowerError::unsupported_type(
-                    UnsupportedType::UnitInValuePosition,
-                ));
-            }
             let type_expr = substitute_self_type(owner, type_expr)?;
-            let plan =
-                lower_plain_return::<S, D>(index, ids, allocator, root_encoding, &type_expr)?;
-            Ok((
-                ReturnDecl::new(ElementMeta::new(None, None, None), plan),
-                ErrorDecl::none(),
-            ))
+            let success = lower_plain_return::<S>(index, ids, allocator, body, &type_expr)?;
+            Ok((success, None))
         }
     }
 }
 
-fn lower_plain_return<S: SurfaceLower, D: Direction + LowerClosure<S>>(
+/// Lowers how a value of `type_expr` crosses out of Rust as a return.
+pub fn lower_return<S: SurfaceLower>(
+    source: &SourceContract,
+    type_expr: &TypeExpr,
+) -> Result<Option<Crossing<S>>, LowerError> {
+    super::against(source, &[], |index, ids| {
+        lower_plain_return::<S>(
+            index,
+            ids,
+            &mut SymbolAllocator::new(),
+            Body::Rust,
+            type_expr,
+        )
+    })
+}
+
+fn lower_plain_return<S: SurfaceLower>(
     index: &Index,
     ids: &DeclarationIds,
     allocator: &mut SymbolAllocator,
-    root_encoding: codecs::RootEncoding,
+    body: Body,
     type_expr: &TypeExpr,
-) -> Result<ReturnPlan<S, D>, LowerError>
-where
-    D::Opposite: ParamDirection<S>,
-{
-    match specialize_return::<S, D>(index, ids, type_expr)? {
-        Some(plan) => Ok(plan),
-        None => lower_return_plan::<S, D>(index, ids, allocator, root_encoding, type_expr),
-    }
-}
-
-fn specialize_return<S: SurfaceLower, D: Direction>(
-    index: &Index,
-    ids: &DeclarationIds,
-    type_expr: &TypeExpr,
-) -> Result<Option<ReturnPlan<S, D>>, LowerError>
-where
-    D::Opposite: ParamDirection<S>,
-{
-    let specialization = ValueSpecialization::from_return::<S, D>(index, ids, type_expr)?;
-    Ok(match specialization {
-        Some(ValueSpecialization::ScalarOption(primitive, enum_target)) => {
-            Some(ReturnPlan::ScalarOptionViaReturnSlot {
+) -> Result<Option<Crossing<S>>, LowerError> {
+    match ValueSpecialization::from_return::<S>(index, ids, type_expr, body)? {
+        Some(ValueSpecialization::ScalarOption(primitive, enumeration)) => {
+            Ok(Some(Crossing::ScalarOption {
                 primitive,
-                enum_target,
-            })
+                enumeration,
+            }))
         }
-        Some(ValueSpecialization::DirectVector(element)) => {
-            Some(ReturnPlan::DirectVecViaReturnSlot { element })
-        }
-        None => None,
-    })
+        Some(ValueSpecialization::DirectVector(element)) => Ok(Some(Crossing::DirectVec {
+            element,
+            shape: S::encoded_return_shape(),
+        })),
+        None => lower_return_plan::<S>(index, ids, allocator, body, type_expr),
+    }
 }
 
-fn lower_error<S: SurfaceLower, D: Direction>(
+fn lower_error<S: SurfaceLower>(
     index: &Index,
     ids: &DeclarationIds,
     type_expr: &TypeExpr,
-) -> Result<ErrorDecl<S, D>, LowerError>
-where
-    D::Opposite: ParamDirection<S>,
-{
-    let ty = types::lower(ids, type_expr)?;
-    let codec_node = codecs::node(index, ids, type_expr, ValueRef::self_value())?;
-    Ok(ErrorDecl::EncodedViaReturnSlot {
-        ty,
-        codec: D::make_codec(ValueRef::self_value(), codec_node),
-        shape: S::encoded_return_shape(),
-    })
+) -> Result<Encoded<S>, LowerError> {
+    Ok(Encoded::new(
+        types::lower(ids, type_expr)?,
+        codecs::rooted(codecs::node(index, ids, type_expr)?, ValueRef::self_value()),
+        S::encoded_return_shape(),
+    ))
 }
 
-fn lower_return_plan<S: SurfaceLower, D: Direction + LowerClosure<S>>(
+fn lower_return_plan<S: SurfaceLower>(
     index: &Index,
     ids: &DeclarationIds,
     allocator: &mut SymbolAllocator,
-    root_encoding: codecs::RootEncoding,
+    body: Body,
     type_expr: &TypeExpr,
-) -> Result<ReturnPlan<S, D>, LowerError>
-where
-    D::Opposite: ParamDirection<S>,
-{
+) -> Result<Option<Crossing<S>>, LowerError> {
+    if let TypeExpr::Custom { id, .. } = type_expr {
+        let custom = index
+            .custom(id)
+            .ok_or_else(|| LowerError::unknown_custom(id))?;
+        if let Some(
+            representation @ (Crossing::Direct(DirectValueType::Primitive(_))
+            | Crossing::Custom { .. }),
+        ) = lower_plain_return::<S>(index, ids, allocator, body, &custom.repr)?
+        {
+            return Ok(Some(Crossing::Custom {
+                id: ids.custom(id)?,
+                representation: Box::new(representation),
+            }));
+        }
+    }
     if let Some(handle) = ClassHandleSource::from_type_expr(type_expr) {
-        return Ok(ReturnPlan::HandleViaReturnSlot {
+        return Ok(Some(Crossing::Handle {
             target: HandleTarget::Class(ids.class(handle.id)?),
             carrier: S::class_handle_carrier(),
             presence: handle.presence,
-        });
+        }));
     }
     if let Some(handle) = CallbackHandleSource::from_type_expr(type_expr) {
-        return Ok(ReturnPlan::HandleViaReturnSlot {
+        return Ok(Some(Crossing::Handle {
             target: HandleTarget::Callback(ids.callback(handle.id)?),
             carrier: S::callback_handle_carrier(),
             presence: handle.presence,
-        });
+        }));
     }
     if let Some(closure) = ClosureSource::from_type_expr(type_expr) {
-        let closure_return = D::lower_closure_return(index, ids, allocator, closure)?;
-        return Ok(ReturnPlan::ClosureViaOutPointer(closure_return));
+        return Ok(Some(Crossing::Closure(Box::new(super::closure::<S>(
+            index,
+            ids,
+            allocator,
+            closure,
+            Flow::of_returns(body),
+        )?))));
     }
+    let memory_record = index.is_memory_record(type_expr)?;
     match type_expr {
-        TypeExpr::Unit => Ok(ReturnPlan::Void),
-        TypeExpr::Primitive(primitive) => Ok(ReturnPlan::DirectViaReturnSlot {
-            ty: DirectValueType::primitive(Primitive::from(*primitive)),
-        }),
-        TypeExpr::Record { id, .. } if index.record(id).is_some_and(records::is_direct) => {
-            let ty = DirectValueType::record(ids.record(id)?);
-            Ok(match S::direct_record_return_slot() {
-                crate::ReturnValueSlot::ReturnSlot => ReturnPlan::DirectViaReturnSlot { ty },
-                crate::ReturnValueSlot::OutPointer => ReturnPlan::DirectViaOutPointer { ty },
-            })
-        }
-        TypeExpr::Enum { id, .. } if index.enumeration(id).is_some_and(enums::is_c_style) => {
-            Ok(ReturnPlan::DirectViaReturnSlot {
-                ty: DirectValueType::enumeration(ids.enumeration(id)?),
-            })
-        }
+        TypeExpr::Unit => Ok(None),
+        TypeExpr::Primitive(primitive) => Ok(Some(Crossing::Direct(DirectValueType::primitive(
+            Primitive::from(*primitive),
+        )))),
+        TypeExpr::Record { id, .. } if memory_record => Ok(Some(Crossing::Direct(
+            DirectValueType::record(ids.record(id)?),
+        ))),
+        TypeExpr::Enum { id, .. } if index.enumeration(id).is_some_and(enums::is_c_style) => Ok(
+            Some(Crossing::Direct(DirectValueType::enumeration(ids.enumeration(id)?))),
+        ),
         TypeExpr::String
         | TypeExpr::Str
         | TypeExpr::InternedString { .. }
@@ -214,16 +177,14 @@ where
         | TypeExpr::Tuple(_)
         | TypeExpr::Result { .. }
         | TypeExpr::Map { .. }
-        | TypeExpr::Custom { .. } => {
-            let ty = types::lower(ids, type_expr)?;
-            let codec_node =
-                root_encoding.node::<S>(index, ids, type_expr, ValueRef::self_value())?;
-            Ok(ReturnPlan::EncodedViaReturnSlot {
-                ty,
-                codec: D::make_codec(ValueRef::self_value(), codec_node),
-                shape: S::encoded_return_shape(),
-            })
-        }
+        | TypeExpr::Custom { .. } => Ok(Some(Crossing::Encoded(Encoded::new(
+            types::lower(ids, type_expr)?,
+            codecs::rooted(
+                codecs::RootEncoding::returned(body).node::<S>(index, ids, type_expr)?,
+                ValueRef::self_value(),
+            ),
+            S::encoded_return_shape(),
+        )))),
         TypeExpr::SelfType
         | TypeExpr::Parameter(_)
         | TypeExpr::Class { .. }

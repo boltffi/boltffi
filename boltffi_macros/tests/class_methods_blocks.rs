@@ -14,6 +14,8 @@ fn check(configuration: &str, arguments: &[&str]) -> Output {
         .arg("--manifest-path")
         .arg(&fixture)
         .env("CARGO_TARGET_DIR", &target)
+        .env("CARGO_BUILD_BUILD_DIR", &target)
+        .env("RUSTC_WRAPPER", "")
         .output()
         .expect("fixture cargo check starts");
     std::fs::remove_dir_all(&target).expect("remove fixture target directory");
@@ -42,8 +44,10 @@ fn a_methods_block_without_an_exported_struct_names_the_missing_class() {
         "a methods block compiled without its class\nstderr\n{stderr}"
     );
     assert!(
-        stderr.contains("`Orphan` is not an exported class")
-            && stderr.contains("declare the class with `#[export]` on the struct or enum `Orphan`"),
+        stderr.contains("`undeclared::Orphan` is not an exported class")
+            && stderr.contains(
+                "declare the class with `#[export]` on the struct or enum `undeclared::Orphan`"
+            ),
         "undeclared class fixture failed for another reason\nstderr\n{stderr}"
     );
     assert!(
@@ -62,7 +66,8 @@ fn a_methods_block_on_a_data_type_names_the_data_marker() {
         "a class methods block compiled on a data type\nstderr\n{stderr}"
     );
     assert!(
-        stderr.contains("`Step` is not one; use `#[data(impl)]` on a `#[data]` type"),
+        stderr.contains("`Step` is not an exported class")
+            && stderr.contains("a `#[data]` type takes its methods in a `#[data(impl)]` block"),
         "methods on data fixture failed for another reason\nstderr\n{stderr}"
     );
 }
@@ -77,7 +82,9 @@ fn a_data_methods_block_on_a_class_names_the_export_marker() {
         "a data methods block compiled on a class\nstderr\n{stderr}"
     );
     assert!(
-        stderr.contains("`Counter` is an exported class; use `#[export] impl`"),
+        stderr
+            .contains("`#[data(impl)]` adds methods to a `#[data]` type, and `Counter` is not one")
+            && stderr.contains("use `#[export] impl` on the `impl` block of an exported class"),
         "data impl on class fixture failed for another reason\nstderr\n{stderr}"
     );
 }
@@ -186,8 +193,8 @@ fn a_methods_block_on_a_custom_type_says_custom_types_take_none() {
         "a class methods block compiled on a custom type\nstderr\n{stderr}"
     );
     assert!(
-        stderr.contains("`Email` is a custom type, and a custom type takes no methods blocks")
-            && !stderr.contains("use `#[data(impl)]`"),
+        stderr.contains("`custom_methods::Email` is not an exported class")
+            && stderr.contains("a custom type takes no methods block"),
         "custom methods fixture failed for another reason\nstderr\n{stderr}"
     );
 }

@@ -437,6 +437,7 @@ enabled = true
 
     #[test]
     fn header_from_source_directory_supports_kmp_only_config() {
+        let _demo_build = crate::demo_build::hold();
         let _environment = crate::process_environment::hold();
         let output_directory = unique_temp_dir("boltffi-kmp-header-generate-test");
         let config = parse_config(
@@ -477,6 +478,7 @@ enabled = true
 
     #[test]
     fn kotlin_multiplatform_generate_writes_kmp_sources() {
+        let _demo_build = crate::demo_build::hold();
         let output_directory = unique_temp_dir("boltffi-kmp-generate-test");
         let stale_common_path = output_directory.join("src/commonMain/kotlin/com/old/Stale.kt");
         let staged_native_path =
@@ -578,6 +580,7 @@ Email = { type = "java.net.URI", conversion = "url_string" }
 
     #[test]
     fn kotlin_multiplatform_generate_fails_unsupported_surface_by_default() {
+        let _demo_build = crate::demo_build::hold();
         let output_directory = unique_temp_dir("boltffi-kmp-strict-generate-test");
         let config = parse_config(
             r#"

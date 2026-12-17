@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use boltffi_binding::{Bindings, Decl, DeclarationId, DeclarationRef, Surface};
+use boltffi_binding::{Bindings, Decl, DeclarationId, DeclarationRef, Surface, Walk};
 
 use crate::core::{Error, Result};
 
@@ -146,16 +146,16 @@ impl BindingCapabilityAnalysis {
                 interned_declarations.insert(declaration.id());
             }
 
-            let mut dependencies = BTreeSet::new();
-            declaration_ref.append_referenced_declarations(&mut dependencies);
-            for dependency in dependencies {
-                if declaration_ids.contains(&dependency) {
+            declaration_ref
+                .referenced_declarations()
+                .into_iter()
+                .filter(|dependency| declaration_ids.contains(dependency))
+                .for_each(|dependency| {
                     dependents
                         .entry(dependency)
                         .or_default()
-                        .push(declaration.id());
-                }
-            }
+                        .push(declaration.id())
+                });
         }
 
         let mut pending = interned_declarations
@@ -512,7 +512,7 @@ mod tests {
             PackageInfo::new("demo", None),
         )
         .expect("source scans");
-        let bindings = lower::<Native>(&source).expect("source lowers");
+        let bindings = lower::<Native>(&boltffi_testing::compiled(source)).expect("source lowers");
         let declaration = bindings.decls().first().expect("one declaration").id();
 
         let requirements =
@@ -564,7 +564,7 @@ mod tests {
             PackageInfo::new("demo", None),
         )
         .expect("source scans");
-        let bindings = lower::<Native>(&source).expect("source lowers");
+        let bindings = lower::<Native>(&boltffi_testing::compiled(source)).expect("source lowers");
         let function = bindings
             .decls()
             .iter()

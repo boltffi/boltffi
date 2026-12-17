@@ -5,7 +5,7 @@ use crate::{
         c::{ArgumentList, Expression, Identifier, Literal, TypeFragment},
         python_cext::PythonCExtBridgeContract,
     },
-    core::{Error, RenderContext, Result},
+    core::{RenderContext, Result},
     target::python::cpython::render::{enumeration, primitive, record},
 };
 
@@ -29,10 +29,6 @@ impl NativeSlot {
             DirectValueType::Primitive(primitive) => Self::from_primitive(*primitive),
             DirectValueType::Record(record) => Self::from_record_id(*record, bridge, context),
             DirectValueType::Enum(enumeration) => Self::from_enum_id(*enumeration, bridge, context),
-            _ => Err(Error::UnsupportedTarget {
-                target: "python",
-                shape: "direct value",
-            }),
         }
     }
 
@@ -49,6 +45,18 @@ impl NativeSlot {
                 Primitive::F64 => Expression::literal(Literal::f64_zero()),
                 _ => Expression::literal(Literal::integer_zero()),
             },
+            primitive: Some(runtime),
+        })
+    }
+
+    pub fn from_option(primitive: Primitive) -> Result<Self> {
+        let runtime = primitive::Runtime::option(primitive);
+        Ok(Self {
+            stem: format!("optional_{}", runtime.wire_stem()?),
+            c_type: runtime.c_type()?,
+            parser: runtime.parser()?,
+            boxer: runtime.boxer()?,
+            default_value: Expression::literal(Literal::compound_zero()),
             primitive: Some(runtime),
         })
     }

@@ -1,7 +1,7 @@
 use askama::Template;
 use boltffi_binding::{
     CanonicalName, ConstantOwner, DirectRecordDecl, DirectValueType, EncodedRecordDecl, FieldKey,
-    Native, RecordDecl,
+    Native, Primitive, RecordDecl,
 };
 
 use crate::{
@@ -36,6 +36,7 @@ pub(in crate::target::csharp) struct Record {
     namespace: Namespace,
     name: Identifier,
     direct: bool,
+    explicit_size: Option<u64>,
     codec_payload: bool,
     error_payload: bool,
     error_message_field: Option<Identifier>,
@@ -52,6 +53,7 @@ struct Field {
     parameter_documentation: Documentation,
     name: Identifier,
     ty: TypeFragment,
+    offset: Option<u64>,
     marshal_i1: bool,
     default: Option<Expression>,
     read: Expression,
@@ -68,10 +70,6 @@ impl Record {
         match declaration {
             RecordDecl::Direct(record) => Self::from_direct(record, namespace, bridge, context),
             RecordDecl::Encoded(record) => Self::from_encoded(record, namespace, bridge, context),
-            _ => Err(Error::UnexpectedBindingShape {
-                layer: "csharp record",
-                shape: "unknown record declaration",
-            }),
         }
     }
 
@@ -95,6 +93,11 @@ impl Record {
             });
         }
         let padding = crate::core::direct_padding::DirectPadding::of(declaration)?;
+        let explicit_layout = declaration
+            .fields()
+            .iter()
+            .any(|field| field.ty().primitive() == Primitive::Bool)
+            .then(|| declaration.layout());
         let fields = declaration
             .fields()
             .iter()
@@ -117,7 +120,8 @@ impl Record {
                     ),
                     name: field_name(field.key())?,
                     ty: primitive_type(primitive),
-                    marshal_i1: matches!(primitive, boltffi_binding::Primitive::Bool),
+                    offset: explicit_layout.map(|layout| layout.fields()[index].offset().get()),
+                    marshal_i1: primitive == Primitive::Bool,
                     default: field
                         .meta()
                         .default()
@@ -197,6 +201,7 @@ impl Record {
             namespace,
             name,
             direct: true,
+            explicit_size: explicit_layout.map(|layout| layout.size().get()),
             codec_payload: true,
             trailing_padding: padding.trailing(),
             error_payload: declaration.is_error_payload(),
@@ -245,6 +250,7 @@ impl Record {
                     ),
                     name: field_name(field.key())?,
                     ty: type_name::type_ref(field.ty(), context)?,
+                    offset: None,
                     marshal_i1: false,
                     default: field
                         .meta()
@@ -316,6 +322,7 @@ impl Record {
             namespace,
             name,
             direct: false,
+            explicit_size: None,
             trailing_padding: 0,
             codec_payload: true,
             error_payload: declaration.is_error_payload(),
@@ -422,9 +429,5 @@ fn field_name(key: &FieldKey) -> Result<Identifier> {
     match key {
         FieldKey::Named(name) => Name::new(name).pascal(),
         FieldKey::Position(position) => Identifier::parse(format!("Field{position}")),
-        _ => Err(Error::UnexpectedBindingShape {
-            layer: "csharp record",
-            shape: "unknown field key",
-        }),
     }
 }

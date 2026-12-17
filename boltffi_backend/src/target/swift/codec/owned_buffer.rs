@@ -28,13 +28,6 @@ impl OwnedBuffer {
         ))
     }
 
-    pub fn is_present(&self) -> Expression {
-        Expression::or(
-            Expression::not_equal(self.pointer(), Expression::nil()),
-            Expression::not_equal(self.length(), "0"),
-        )
-    }
-
     pub fn free_call(&self, free: &Identifier) -> Expression {
         Expression::call(
             free,

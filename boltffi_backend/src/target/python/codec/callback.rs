@@ -12,13 +12,15 @@ pub struct BorrowedPayload {
 }
 
 impl BorrowedPayload {
-    pub fn read(plan: &ReadPlan, pointer: Identifier, length: Identifier) -> Result<Self> {
+    /// Decodes the bytes `span`, an `FfiSpan`, lends.
+    pub fn read(plan: &ReadPlan, span: Identifier) -> Result<Self> {
+        let span = Expression::identifier(span);
         Ok(Self {
             expression: Expression::call(
                 AdapterKey::read(plan).c_decoder()?,
                 ArgumentList::from_iter([
-                    Expression::identifier(pointer),
-                    Expression::identifier(length),
+                    Expression::member(span.clone(), "ptr"),
+                    Expression::member(span, "len"),
                 ]),
             ),
         })

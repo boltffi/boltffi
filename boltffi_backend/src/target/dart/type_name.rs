@@ -20,7 +20,6 @@ pub fn direct_value(ty: &DirectValueType, context: &RenderContext<Native>) -> Re
         DirectValueType::Primitive(primitive) => primitive_type(*primitive),
         DirectValueType::Record(id) => record(*id, context),
         DirectValueType::Enum(id) => enumeration(*id, context),
-        _ => super::unsupported("unknown direct value type"),
     }
 }
 
@@ -34,7 +33,6 @@ pub fn direct_vector(
             Some(primitive.primitive()),
         ),
         DirectVectorElementType::Record(id) => sequence_type(record(*id, context)?, None),
-        _ => super::unsupported("unknown direct vector element"),
     }
 }
 
@@ -52,12 +50,10 @@ pub fn handle(
                 shape: "stream handle as a public value",
             });
         }
-        _ => return super::unsupported("unknown handle target"),
     };
     Ok(match presence {
         HandlePresence::Required => ty,
         HandlePresence::Nullable => TypeFragment::new(format!("{ty}?")),
-        _ => return super::unsupported("unknown handle presence"),
     })
 }
 
@@ -75,7 +71,6 @@ pub fn primitive_type(primitive: Primitive) -> Result<TypeFragment> {
         | Primitive::ISize
         | Primitive::USize => "int",
         Primitive::F32 | Primitive::F64 => "double",
-        _ => return super::unsupported("unknown primitive type"),
     }))
 }
 
@@ -302,6 +297,5 @@ fn sequence_type(element: TypeFragment, primitive: Option<Primitive>) -> Result<
         Some(Primitive::F32) => "$$typed_data.Float32List".to_owned(),
         Some(Primitive::F64) => "$$typed_data.Float64List".to_owned(),
         None => format!("List<{element}>"),
-        Some(_) => return super::unsupported("unknown primitive sequence type"),
     }))
 }

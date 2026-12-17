@@ -5,7 +5,7 @@ use std::{
 
 use crate::core::{LanguageSyntax, Result, syntax::sealed};
 
-use super::{Function, Identifier, Parameter, Type};
+use super::{Function, Identifier, Slot, Type};
 
 /// C syntax fragment family.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -171,6 +171,29 @@ impl Expression {
     pub(crate) fn cast(ty: TypeFragment, expression: Self) -> Self {
         Self(format!("({ty}){expression}"))
     }
+
+    pub(crate) fn span(pointer: Self, length: Self) -> Self {
+        Self(format!("boltffi_span({pointer}, {length})"))
+    }
+
+    pub(crate) fn span_mut(pointer: Self, length: Self) -> Self {
+        Self(format!("boltffi_span_mut({pointer}, {length})"))
+    }
+
+    pub(crate) fn member(expression: Self, field: &str) -> Self {
+        Self(format!("{expression}.{field}"))
+    }
+
+    pub(crate) fn closure(
+        carrier: &TypeFragment,
+        call: Self,
+        context: Self,
+        release: Self,
+    ) -> Self {
+        Self(format!(
+            "({carrier}){{ .call = {call}, .context = {context}, .release = {release} }}"
+        ))
+    }
 }
 
 impl fmt::Display for Statement {
@@ -219,6 +242,10 @@ impl Literal {
 
     pub(crate) fn null_pointer() -> Self {
         Self("NULL".to_owned())
+    }
+
+    pub(crate) fn status_success() -> Self {
+        Self("{.code = 0}".to_owned())
     }
 
     pub(crate) fn status_failure() -> Self {
@@ -290,6 +317,11 @@ impl TypeFragment {
             Type::Buffer => "FfiBuf_u8".to_owned(),
             Type::String => "FfiString".to_owned(),
             Type::Span => "FfiSpan".to_owned(),
+            Type::SpanMut => "FfiSpanMut".to_owned(),
+            Type::Writeback => "FfiWriteback".to_owned(),
+            Type::Option(value) => format!("FfiOption_{}", Self::anonymous(value)?),
+            Type::Fallible(success) => format!("FfiFallible_{}", Self::anonymous(success)?),
+            Type::Closure { name, .. } => format!("FfiClosure_{name}"),
             Type::FutureHandle => "RustFutureHandle".to_owned(),
             Type::StreamPollResult => "StreamPollResult".to_owned(),
             Type::WaitResult => "WaitResult".to_owned(),
@@ -372,18 +404,18 @@ impl Statement {
             TypeFragment::function_pointer_declaration(
                 name.as_str(),
                 function.returns(),
-                function.params().iter().map(Parameter::ty)
+                function.slots().iter().map(Slot::ty)
             )?
         )))
     }
 
     fn named_params(function: &Function) -> Result<String> {
-        match function.params().is_empty() {
+        let slots = function.slots();
+        match slots.is_empty() {
             true => Ok("void".to_owned()),
-            false => function
-                .params()
+            false => slots
                 .iter()
-                .map(|parameter| TypeFragment::declaration(parameter.ty(), parameter.name()))
+                .map(|slot| TypeFragment::declaration(slot.ty(), slot.name()))
                 .collect::<Result<Vec<_>>>()
                 .map(|params| {
                     params

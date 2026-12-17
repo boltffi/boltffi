@@ -1,24 +1,24 @@
 use askama::Template;
 use boltffi_binding::{
-    CallbackDecl, CanonicalName, DirectValueType, DirectVectorElementType, EnumDecl, ErrorChannel,
-    ErrorPlacement, ExecutionDecl, HandlePresence, HandleTarget, ImportedMethodDecl, IntoRust,
-    Native, OutgoingParam, ParamPlan, Primitive, ReturnPlan, TypeRef, VTableSlot, native,
+    CallbackDecl, CanonicalName, Crossing, DirectValueType, DirectVectorElementType, EnumDecl,
+    HandlePresence, HandleTarget, MethodDecl, Native, Primitive, TypeRef, VTableSlot, native,
 };
 
 use crate::{
-    bridge::c::{CBridgeContract, CallbackSlot, ParameterGroup, Type as CBridgeType},
+    bridge::c::{self as c, CBridgeContract, CallbackSlot, ParameterKind, Type as CBridgeType},
     core::{AuxChunk, Emitted, Error, HelperId, RenderContext, Result},
 };
 
 use super::super::{
-    codec::{ReadExpression, Reader, Writer, primitive_read_method, primitive_write_method},
+    codec::{ReadExpression, Reader, Writer, primitive_write_method},
     name_style::{Name, Namespace},
     syntax::{Expression, Identifier, Statement, TypeFragment},
     type_name,
 };
 use super::{
     CallbackRuntimeTemplate, CopyBufferTemplate, FreeBufferTemplate, OwnedArgument,
-    OwnedCallTemplate, WireTemplate, direct_type, direct_vector_element_type, primitive_type,
+    OwnedCallTemplate, WireTemplate, direct_type, direct_vector_element_type, lent_elements_reader,
+    primitive_type,
 };
 
 #[derive(Template)]
@@ -182,25 +182,21 @@ impl Callback {
 
 impl CallbackMethod {
     fn from_declaration(
-        declaration: &ImportedMethodDecl<Native, VTableSlot>,
+        declaration: &MethodDecl<Native, VTableSlot>,
         slot: &CallbackSlot,
         bridge_name: &Identifier,
         bridge: &CBridgeContract,
         context: &RenderContext<Native>,
     ) -> Result<Self> {
         let name = Name::new(declaration.name()).pascal()?;
-        let asynchronous = matches!(
-            declaration.callable().execution(),
-            ExecutionDecl::Asynchronous(_)
-        );
+        let asynchronous = declaration.callable().is_async();
         let lowered = LoweredParameters::from_declaration(declaration, slot, bridge, context)?;
-        let public_return_type =
-            public_return_type(declaration.callable().returns().plan(), context)?;
+        let public_return_type = public_return_type(declaration.callable().returns(), context)?;
         let native_return_type = c_type(slot.returns(), bridge, context)?;
         let return_marshal_i1 = slot.returns() == &CBridgeType::Bool;
         let completion_delegate = completion_delegate(&name, slot, bridge, context)?;
         let native_parameters = slot
-            .parameters()
+            .slots()
             .iter()
             .map(|parameter| {
                 native_parameter(
@@ -213,18 +209,15 @@ impl CallbackMethod {
             })
             .collect::<Result<Vec<_>>>()?
             .join(", ");
-        let error = declaration.callable().error().channel();
+        let error = declaration.callable().error();
         let entry_body = match (asynchronous, &error) {
-            (false, ErrorChannel::None) => {
-                render_entry_body(declaration, &name, &lowered, slot, context)?
-            }
-            (false, ErrorChannel::Encoded { .. }) => {
-                render_fallible_entry_body(declaration, &name, &lowered, slot, context)?
+            (false, None) => render_entry_body(declaration, &name, &lowered, slot, context)?,
+            (false, Some(_)) => {
+                render_fallible_entry_body(declaration, &name, &lowered, slot, bridge, context)?
             }
             (true, _) => {
                 render_async_entry_body(declaration, &name, &lowered, slot, bridge, context)?
             }
-            _ => unsupported_body(slot)?,
         };
         let entry_body = if lowered.received_classes.is_empty() {
             entry_body
@@ -238,10 +231,8 @@ impl CallbackMethod {
             )
         };
         let proxy_body = match (asynchronous, &error) {
-            (false, ErrorChannel::None) => {
-                render_proxy_body(declaration, &name, bridge_name, &lowered, context)?
-            }
-            (false, ErrorChannel::Encoded { .. }) => render_fallible_proxy_body(
+            (false, None) => render_proxy_body(declaration, &name, bridge_name, &lowered, context)?,
+            (false, Some(_)) => render_fallible_proxy_body(
                 declaration,
                 &name,
                 bridge_name,
@@ -252,15 +243,12 @@ impl CallbackMethod {
             (true, _) => {
                 render_async_proxy_body(declaration, &name, bridge_name, &lowered, slot, context)?
             }
-            _ => Statement::new(
-                "            throw new global::System.NotSupportedException(\"This callback method shape has not migrated\");",
-            ),
         };
         Ok(Self {
             name,
             slot_name: Identifier::escape(slot.name().as_str())?,
             public_return_type,
-            returns_void: matches!(declaration.callable().returns().plan(), ReturnPlan::Void),
+            returns_void: declaration.callable().returns().is_none(),
             parameters: lowered.public,
             asynchronous,
             native_return_type,
@@ -286,7 +274,7 @@ impl CallbackMethod {
 
 impl LoweredParameters {
     fn from_declaration(
-        declaration: &ImportedMethodDecl<Native, VTableSlot>,
+        declaration: &MethodDecl<Native, VTableSlot>,
         slot: &CallbackSlot,
         _bridge: &CBridgeContract,
         context: &RenderContext<Native>,
@@ -302,28 +290,14 @@ impl LoweredParameters {
             proxy_cleanup: Vec::new(),
             wire: false,
         };
-        if declaration.callable().params().len() != slot.source_parameter_groups().len() {
-            return Err(Error::BrokenBridgeContract {
-                bridge: "c",
-                invariant: "callback source parameter count does not match the C bridge",
-            });
-        }
-        for (parameter, group) in declaration
-            .callable()
-            .params()
-            .iter()
-            .zip(slot.source_parameter_groups())
-        {
-            let OutgoingParam::Value(plan) = parameter.payload() else {
+        for (parameter, c_parameter) in declaration.callable().params().iter().zip(slot.params()) {
+            if parameter.crossing().as_closure().is_some() {
                 return super::unsupported("callback closure parameter");
-            };
+            }
             let name = Name::new(parameter.name()).camel()?;
-            match plan {
-                ParamPlan::Direct { ty, .. } => {
-                    let ParameterGroup::Value(index) = group else {
-                        return broken_callback("direct callback parameter group");
-                    };
-                    let native_name = Identifier::escape(slot.parameter(*index).name())?;
+            match parameter.crossing().resolved() {
+                Crossing::Direct(ty) => {
+                    let native_name = Identifier::escape(c_parameter.name())?;
                     lowered.public.push(CallbackParameter {
                         name: name.clone(),
                         ty: direct_type(ty, context)?,
@@ -331,13 +305,10 @@ impl LoweredParameters {
                     lowered.entry_arguments.push(native_name.to_string());
                     lowered.proxy_arguments.push(name.to_string());
                 }
-                ParamPlan::Encoded { ty, codec, .. } => {
-                    let ParameterGroup::ByteSlice(slice) = group else {
-                        return broken_callback("encoded callback parameter group");
-                    };
+                Crossing::Encoded(encoded) => {
+                    let (ty, codec) = (encoded.ty(), encoded.read());
                     lowered.wire = true;
-                    let pointer = Identifier::escape(slot.parameter(slice.pointer()).name())?;
-                    let length = Identifier::escape(slot.parameter(slice.length()).name())?;
+                    let span = Identifier::escape(c_parameter.name())?;
                     let reader = Identifier::parse(format!("boltffi{name}Reader"))?;
                     let decode = codec
                         .render_with(&mut Reader::new(reader.clone(), context))
@@ -347,7 +318,7 @@ impl LoweredParameters {
                         ty: type_name::type_ref(ty, context)?,
                     });
                     lowered.entry_setup.push(format!(
-                        "WireReader {reader} = new WireReader({pointer}, {length});"
+                        "WireReader {reader} = new WireReader({span}.ptr, {span}.len);"
                     ));
                     lowered.entry_arguments.push(decode.to_string());
                     let writer = Identifier::parse(format!("boltffi{name}Writer"))?;
@@ -374,74 +345,35 @@ impl LoweredParameters {
                     lowered.proxy_setup.push(format!(
                         "if ({bytes}.Length != 0)\n{{\n    {pin} = global::System.Runtime.InteropServices.GCHandle.Alloc({bytes}, global::System.Runtime.InteropServices.GCHandleType.Pinned);\n    {ptr} = {pin}.AddrOfPinnedObject();\n}}"
                     ));
-                    lowered
-                        .proxy_arguments
-                        .extend([ptr.to_string(), format!("(nuint){bytes}.Length")]);
+                    lowered.proxy_arguments.push(format!(
+                        "new FfiSpan {{ ptr = {ptr}, len = (nuint){bytes}.Length }}"
+                    ));
                     lowered
                         .proxy_cleanup
                         .push(format!("if ({pin}.IsAllocated) {pin}.Free();"));
                 }
-                ParamPlan::ScalarOption { primitive } => {
-                    let ParameterGroup::ByteSlice(slice) = group else {
-                        return broken_callback("scalar-option callback parameter group");
-                    };
-                    lowered.wire = true;
-                    let pointer = Identifier::escape(slot.parameter(slice.pointer()).name())?;
-                    let length = Identifier::escape(slot.parameter(slice.length()).name())?;
-                    let reader = Identifier::parse(format!("boltffi{name}Reader"))?;
+                Crossing::ScalarOption { primitive, .. } => {
                     lowered.public.push(CallbackParameter {
                         name: name.clone(),
                         ty: TypeFragment::new(format!("{}?", primitive_type(*primitive))),
                     });
-                    lowered.entry_setup.push(format!(
-                        "WireReader {reader} = new WireReader({pointer}, {length});"
-                    ));
-                    lowered.entry_arguments.push(format!(
-                        "{reader}.ReadU8() == 0 ? default({}?) : {reader}.{}()",
-                        primitive_type(*primitive),
-                        primitive_read_method(*primitive)
-                    ));
-                    let writer = Identifier::parse(format!("boltffi{name}Writer"))?;
-                    let bytes = Identifier::parse(format!("boltffi{name}Bytes"))?;
-                    let pin = Identifier::parse(format!("boltffi{name}Pin"))?;
-                    let ptr = Identifier::parse(format!("boltffi{name}Ptr"))?;
-                    lowered.proxy_setup.push(format!(
-                        "WireWriter {writer} = new WireWriter();\nif ({name}.HasValue)\n{{\n    {writer}.WriteU8(1);\n    {writer}.{}({name}.Value);\n}}\nelse\n{{\n    {writer}.WriteU8(0);\n}}\nbyte[] {bytes} = {writer}.ToArray();\nglobal::System.Runtime.InteropServices.GCHandle {pin} = global::System.Runtime.InteropServices.GCHandle.Alloc({bytes}, global::System.Runtime.InteropServices.GCHandleType.Pinned);\nnint {ptr} = {pin}.AddrOfPinnedObject();",
-                        primitive_write_method(*primitive)
-                    ));
                     lowered
-                        .proxy_arguments
-                        .extend([ptr.to_string(), format!("(nuint){bytes}.Length")]);
-                    lowered.proxy_cleanup.push(format!("{pin}.Free();"));
+                        .entry_arguments
+                        .push(Identifier::escape(c_parameter.name())?.to_string());
+                    lowered.proxy_arguments.push(name.to_string());
                 }
-                ParamPlan::DirectVec { element, .. } => {
-                    let ParameterGroup::DirectVector(vector) = group else {
-                        return broken_callback("direct-vector callback parameter group");
-                    };
+                Crossing::DirectVec { element, .. } => {
                     lowered.wire = true;
-                    let pointer = Identifier::escape(slot.parameter(vector.pointer()).name())?;
-                    let length = Identifier::escape(slot.parameter(vector.length()).name())?;
+                    let span = Identifier::escape(c_parameter.name())?;
                     let element_type = direct_vector_element_type(element, None, context)?;
                     let reader = Identifier::parse(format!("boltffi{name}Reader"))?;
                     lowered.public.push(CallbackParameter {
                         name: name.clone(),
                         ty: TypeFragment::new(format!("{element_type}[]")),
                     });
-                    let byte_length = match element {
-                        DirectVectorElementType::Primitive(primitive)
-                            if primitive.primitive() == Primitive::Bool =>
-                        {
-                            length.to_string()
-                        }
-                        DirectVectorElementType::Primitive(_) => format!(
-                            "checked({length} * (nuint)global::System.Runtime.CompilerServices.Unsafe.SizeOf<{element_type}>())"
-                        ),
-                        DirectVectorElementType::Record(_) => length.to_string(),
-                        _ => return super::unsupported("callback direct-vector element type"),
-                    };
-                    lowered.entry_setup.push(format!(
-                        "WireReader {reader} = new WireReader({pointer}, {byte_length});"
-                    ));
+                    lowered
+                        .entry_setup
+                        .push(lent_elements_reader(&reader, &span, &element_type));
                     lowered.entry_arguments.push(match element {
                         DirectVectorElementType::Primitive(primitive)
                             if primitive.primitive() == Primitive::Bool =>
@@ -452,7 +384,7 @@ impl LoweredParameters {
                     });
                     let pin = Identifier::parse(format!("boltffi{name}Pin"))?;
                     let ptr = Identifier::parse(format!("boltffi{name}Ptr"))?;
-                    let (pinned_value, length) = match element {
+                    let pinned_value = match element {
                         DirectVectorElementType::Primitive(primitive)
                             if primitive.primitive() == Primitive::Bool =>
                         {
@@ -460,34 +392,24 @@ impl LoweredParameters {
                             lowered.proxy_setup.push(format!(
                                 "byte[] {bytes} = new byte[{name}.Length];\nfor (int boltffiIndex = 0; boltffiIndex < {name}.Length; boltffiIndex++) {bytes}[boltffiIndex] = {name}[boltffiIndex] ? (byte)1 : (byte)0;"
                             ));
-                            (bytes.to_string(), format!("(nuint){name}.Length"))
+                            bytes.to_string()
                         }
-                        DirectVectorElementType::Primitive(_) => {
-                            (name.to_string(), format!("(nuint){name}.Length"))
-                        }
-                        DirectVectorElementType::Record(_) => (
-                            name.to_string(),
-                            format!(
-                                "checked((nuint){name}.Length * (nuint)global::System.Runtime.CompilerServices.Unsafe.SizeOf<{element_type}>())"
-                            ),
-                        ),
-                        _ => return super::unsupported("callback direct-vector element type"),
+                        _ => name.to_string(),
                     };
                     lowered.proxy_setup.push(format!(
                         "global::System.Runtime.InteropServices.GCHandle {pin} = default;\nnint {ptr} = 0;\nif ({name}.Length != 0)\n{{\n    {pin} = global::System.Runtime.InteropServices.GCHandle.Alloc({pinned_value}, global::System.Runtime.InteropServices.GCHandleType.Pinned);\n    {ptr} = {pin}.AddrOfPinnedObject();\n}}"
                     ));
-                    lowered.proxy_arguments.extend([ptr.to_string(), length]);
+                    lowered.proxy_arguments.push(format!(
+                        "new FfiSpan {{ ptr = {ptr}, len = (nuint){name}.Length }}"
+                    ));
                     lowered
                         .proxy_cleanup
                         .push(format!("if ({pin}.IsAllocated) {pin}.Free();"));
                 }
-                ParamPlan::Handle {
+                Crossing::Handle {
                     target, presence, ..
                 } => {
-                    let ParameterGroup::Value(index) = group else {
-                        return broken_callback("handle callback parameter group");
-                    };
-                    let native_name = Identifier::escape(slot.parameter(*index).name())?;
+                    let native_name = Identifier::escape(c_parameter.name())?;
                     let (ty, entry, proxy) = match target {
                         HandleTarget::Class(class) => {
                             let ty = type_name::class(*class, context)?;
@@ -519,7 +441,6 @@ impl LoweredParameters {
                                     HandlePresence::Nullable => format!(
                                         "{native_name}.IsNull ? null : {ty}Bridge.Wrap({native_name})"
                                     ),
-                                    _ => return super::unsupported("callback handle presence"),
                                 },
                                 format!("{ty}Bridge.Create({name})"),
                             )
@@ -531,7 +452,6 @@ impl LoweredParameters {
                         ty: match presence {
                             HandlePresence::Required => ty,
                             HandlePresence::Nullable => TypeFragment::new(format!("{ty}?")),
-                            _ => return super::unsupported("callback handle presence"),
                         },
                     });
                     lowered.entry_arguments.push(entry);
@@ -561,7 +481,7 @@ impl LoweredParameters {
 }
 
 fn render_entry_body(
-    declaration: &ImportedMethodDecl<Native, VTableSlot>,
+    declaration: &MethodDecl<Native, VTableSlot>,
     method_name: &Identifier,
     parameters: &LoweredParameters,
     slot: &CallbackSlot,
@@ -580,10 +500,13 @@ fn render_entry_body(
         body.push("__boltffiClassesDelivered = true;".to_owned());
     }
     let call = format!("implementation.{method_name}({arguments})");
-    match declaration.callable().returns().plan() {
-        ReturnPlan::Void => body.push(format!("{call};")),
-        ReturnPlan::DirectViaReturnSlot { .. } => body.push(format!("return {call};")),
-        ReturnPlan::EncodedViaReturnSlot { codec, .. } => {
+    match declaration.callable().returns().map(Crossing::resolved) {
+        None => body.push(format!("{call};")),
+        Some(Crossing::Direct(_) | Crossing::ScalarOption { .. }) => {
+            body.push(format!("return {call};"))
+        }
+        Some(Crossing::Encoded(encoded)) => {
+            let codec = encoded.write();
             let writer = Identifier::parse("boltffiReturnWriter")?;
             let value = Identifier::parse("boltffiValue")?;
             let writes = codec
@@ -599,16 +522,7 @@ fn render_entry_body(
             body.extend(writes.into_iter().map(|statement| statement.to_string()));
             body.push(format!("return FfiBuf.FromBytes({writer}.ToArray());"));
         }
-        ReturnPlan::ScalarOptionViaReturnSlot { primitive, .. } => {
-            body.push(format!("var boltffiValue = {call};"));
-            body.push("WireWriter boltffiReturnWriter = new WireWriter();".to_owned());
-            body.push(format!(
-                "if (boltffiValue.HasValue)\n{{\n    boltffiReturnWriter.WriteU8(1);\n    boltffiReturnWriter.{}(boltffiValue.Value);\n}}\nelse\n{{\n    boltffiReturnWriter.WriteU8(0);\n}}",
-                primitive_write_method(*primitive)
-            ));
-            body.push("return FfiBuf.FromBytes(boltffiReturnWriter.ToArray());".to_owned());
-        }
-        ReturnPlan::DirectVecViaReturnSlot { element } => {
+        Some(Crossing::DirectVec { element, .. }) => {
             body.push(format!("var boltffiValue = {call};"));
             body.push(match element {
                 DirectVectorElementType::Primitive(primitive)
@@ -619,16 +533,15 @@ fn render_entry_body(
                 _ => "return FfiBuf.FromRawArray(boltffiValue);".to_owned(),
             });
         }
-        ReturnPlan::HandleViaReturnSlot {
+        Some(Crossing::Handle {
             target, presence, ..
-        } => {
+        }) => {
             let value = format!("var boltffiValue = {call};");
             body.push(value);
             body.push(match target {
                 HandleTarget::Class(_) => match presence {
                     HandlePresence::Required => "return boltffiValue.Handle;".to_owned(),
                     HandlePresence::Nullable => "return boltffiValue?.Handle ?? 0;".to_owned(),
-                    _ => return super::unsupported("callback handle return presence"),
                 },
                 HandleTarget::Callback(callback) => {
                     let ty = type_name::callback(*callback, context)?;
@@ -643,31 +556,25 @@ fn render_entry_body(
 }
 
 fn render_fallible_entry_body(
-    declaration: &ImportedMethodDecl<Native, VTableSlot>,
+    declaration: &MethodDecl<Native, VTableSlot>,
     method_name: &Identifier,
     parameters: &LoweredParameters,
     slot: &CallbackSlot,
+    bridge: &CBridgeContract,
     context: &RenderContext<Native>,
 ) -> Result<Statement> {
-    let ErrorChannel::Encoded {
-        placement: ErrorPlacement::ReturnSlot,
-        ty: error_type,
-        codec: error_codec,
-        shape: native::BufferShape::Buffer,
-    } = declaration.callable().error().channel()
+    let Some(error) = declaration
+        .callable()
+        .error()
+        .filter(|error| error.shape() == native::BufferShape::Buffer)
     else {
         return super::unsupported("callback encoded error channel");
     };
-    if slot.returns() != &CBridgeType::Buffer {
-        return broken_callback("fallible callback error return slot");
-    }
-    let success_out = match slot.return_parameter_groups() {
-        [] if matches!(declaration.callable().returns().plan(), ReturnPlan::Void) => None,
-        [ParameterGroup::SuccessOut(index)] => {
-            Some(Identifier::escape(slot.parameter(*index).name())?)
-        }
-        _ => return broken_callback("fallible callback success out parameter"),
+    let error_type = error.ty();
+    let CBridgeType::Fallible(_) = slot.returns() else {
+        return broken_callback("fallible callback does not return an outcome");
     };
+    let fallible = c_type(slot.returns(), bridge, context)?;
     let arguments = parameters.entry_arguments.join(", ");
     let call = format!("implementation.{method_name}({arguments})");
     let mut success = vec![
@@ -677,20 +584,19 @@ fn render_fallible_entry_body(
     if !parameters.received_classes.is_empty() {
         success.push("__boltffiClassesDelivered = true;".to_owned());
     }
-    match declaration.callable().returns().plan() {
-        ReturnPlan::Void => success.push(format!("{call};")),
-        ReturnPlan::DirectViaOutPointer { .. } => success.push(format!(
-            "{} = {call};",
-            success_out.as_ref().ok_or(Error::BrokenBridgeContract {
-                bridge: "c",
-                invariant: "fallible direct callback success out is missing",
-            })?
-        )),
-        ReturnPlan::EncodedViaOutPointer { codec, .. } => {
-            let out = success_out.as_ref().ok_or(Error::BrokenBridgeContract {
-                bridge: "c",
-                invariant: "fallible encoded callback success out is missing",
-            })?;
+    match declaration.callable().returns().map(Crossing::resolved) {
+        None => {
+            success.push(format!("{call};"));
+            success.push("return default;".to_owned());
+        }
+        Some(Crossing::Direct(DirectValueType::Primitive(Primitive::Bool))) => success.push(
+            format!("return new {fallible} {{ success = (byte)({call} ? 1 : 0) }};"),
+        ),
+        Some(Crossing::Direct(_)) => {
+            success.push(format!("return new {fallible} {{ success = {call} }};"))
+        }
+        Some(Crossing::Encoded(encoded)) => {
+            let codec = encoded.write();
             let writer = Identifier::parse("boltffiSuccessWriter")?;
             let value = Identifier::parse("boltffiValue")?;
             let writes = codec
@@ -704,40 +610,31 @@ fn render_fallible_entry_body(
             success.push(format!("var {value} = {call};"));
             success.push(format!("WireWriter {writer} = new WireWriter();"));
             success.extend(writes.into_iter().map(|statement| statement.to_string()));
-            success.push(format!("{out} = FfiBuf.FromBytes({writer}.ToArray());"));
+            success.push(format!(
+                "return new {fallible} {{ success = FfiBuf.FromBytes({writer}.ToArray()) }};"
+            ));
         }
         _ => return super::unsupported("fallible callback success return shape"),
     }
-    success.push("return default;".to_owned());
 
-    let error = Identifier::parse("boltffiError")?;
-    let writer = Identifier::parse("boltffiErrorWriter")?;
-    let (exception_type, error_value) = callback_error_exception(error_type, &error, context)?;
-    let writes = error_codec
-        .render_with(&mut Writer::new(writer.clone(), error_value, context))
-        .into_iter()
-        .collect::<Result<Vec<_>>>()?;
-    let mut failure = vec![format!("WireWriter {writer} = new WireWriter();")];
-    failure.extend(writes.into_iter().map(|statement| statement.to_string()));
-    failure.push(format!("return FfiBuf.FromBytes({writer}.ToArray());"));
+    let (exception_type, error, failure) =
+        super::caught_error(error_type, error.write(), context, |bytes| {
+            format!("return new {fallible} {{ outcome = 1, error = {bytes} }};")
+        })?;
 
-    let mut body = Vec::new();
-    if let Some(out) = success_out {
-        body.push(format!("{out} = default;"));
-    }
-    body.push(format!(
+    let mut body = vec![format!(
         "try\n{{\n{}\n}}\ncatch ({exception_type} {error})\n{{\n{}\n}}",
         indent_lines(&success, 4),
         indent_lines(&failure, 4),
-    ));
+    )];
     if !matches!(error_type, TypeRef::String) {
-        body.push("catch (global::System.Exception boltffiUnexpectedError)\n{\n    return FfiBuf.FromUnexpectedCallbackError(boltffiUnexpectedError);\n}".to_owned());
+        body.push(format!("catch (global::System.Exception boltffiUnexpectedError)\n{{\n    return new {fallible} {{ outcome = 1, error = FfiBuf.FromUnexpectedCallbackError(boltffiUnexpectedError) }};\n}}"));
     }
     Ok(Statement::new(indent_lines(&body, 12)))
 }
 
 fn render_proxy_body(
-    declaration: &ImportedMethodDecl<Native, VTableSlot>,
+    declaration: &MethodDecl<Native, VTableSlot>,
     method_name: &Identifier,
     bridge_name: &Identifier,
     parameters: &LoweredParameters,
@@ -764,36 +661,30 @@ fn render_proxy_body(
                     arguments: &parameters.proxy_owned,
                     invocation: &Expression::new(call),
                     asynchronous: false,
-                    returns_value: !matches!(
-                        declaration.callable().returns().plan(),
-                        ReturnPlan::Void
-                    ),
+                    returns_value: declaration.callable().returns().is_some(),
                 }
                 .render()?,
             ),
             "__boltffiCallResult".to_owned(),
         )
     };
-    let call_body = match declaration.callable().returns().plan() {
-        ReturnPlan::Void if !parameters.proxy_owned.is_empty() => String::new(),
-        ReturnPlan::Void => format!("{call};"),
-        ReturnPlan::DirectViaReturnSlot { .. } => format!("return {call};"),
-        ReturnPlan::EncodedViaReturnSlot { codec, .. } => {
+    let call_body = match declaration.callable().returns().map(Crossing::resolved) {
+        None if !parameters.proxy_owned.is_empty() => String::new(),
+        None => format!("{call};"),
+        Some(Crossing::Direct(_) | Crossing::ScalarOption { .. }) => {
+            format!("return {call};")
+        }
+        Some(Crossing::Encoded(encoded)) => {
             let reader = Identifier::parse("boltffiReturnReader")?;
-            let decode = codec
-                .read_plan()
+            let decode = encoded
+                .read()
                 .render_with(&mut Reader::new(reader.clone(), context))
                 .map(ReadExpression::into_expression)?;
             format!(
                 "FfiBuf boltffiBuffer = {call};\ntry\n{{\n    WireReader {reader} = new WireReader(boltffiBuffer);\n    return {decode};\n}}\nfinally\n{{\n    NativeMethods.FreeBuf(boltffiBuffer);\n}}"
             )
         }
-        ReturnPlan::ScalarOptionViaReturnSlot { primitive, .. } => format!(
-            "FfiBuf boltffiBuffer = {call};\ntry\n{{\n    WireReader boltffiReturnReader = new WireReader(boltffiBuffer);\n    return boltffiReturnReader.ReadU8() == 0 ? default({}?) : boltffiReturnReader.{}();\n}}\nfinally\n{{\n    NativeMethods.FreeBuf(boltffiBuffer);\n}}",
-            primitive_type(*primitive),
-            primitive_read_method(*primitive)
-        ),
-        ReturnPlan::DirectVecViaReturnSlot { element } => {
+        Some(Crossing::DirectVec { element, .. }) => {
             let element_type = direct_vector_element_type(element, None, context)?;
             let decode = match element {
                 DirectVectorElementType::Primitive(primitive)
@@ -807,9 +698,9 @@ fn render_proxy_body(
                 "FfiBuf boltffiBuffer = {call};\ntry\n{{\n    WireReader boltffiReturnReader = new WireReader(boltffiBuffer);\n    return {decode};\n}}\nfinally\n{{\n    NativeMethods.FreeBuf(boltffiBuffer);\n}}"
             )
         }
-        ReturnPlan::HandleViaReturnSlot {
+        Some(Crossing::Handle {
             target, presence, ..
-        } => {
+        }) => {
             let ty = match target {
                 HandleTarget::Class(class) => type_name::class(*class, context)?,
                 HandleTarget::Callback(callback) => type_name::callback(*callback, context)?,
@@ -822,7 +713,6 @@ fn render_proxy_body(
                     HandlePresence::Nullable => {
                         format!("return boltffiHandle == 0 ? null : new {ty}(boltffiHandle);")
                     }
-                    _ => return super::unsupported("callback handle return presence"),
                 },
                 HandleTarget::Callback(_) => match presence {
                     HandlePresence::Required => {
@@ -831,7 +721,6 @@ fn render_proxy_body(
                     HandlePresence::Nullable => format!(
                         "return boltffiHandle.IsNull ? null : {ty}Bridge.Wrap(boltffiHandle);"
                     ),
-                    _ => return super::unsupported("callback handle return presence"),
                 },
                 _ => unreachable!(),
             };
@@ -856,28 +745,23 @@ fn render_proxy_body(
 }
 
 fn render_fallible_proxy_body(
-    declaration: &ImportedMethodDecl<Native, VTableSlot>,
+    declaration: &MethodDecl<Native, VTableSlot>,
     method_name: &Identifier,
     bridge_name: &Identifier,
     parameters: &LoweredParameters,
     slot: &CallbackSlot,
     context: &RenderContext<Native>,
 ) -> Result<Statement> {
-    let ErrorChannel::Encoded {
-        placement: ErrorPlacement::ReturnSlot,
-        ty: error_type,
-        codec: error_codec,
-        shape: native::BufferShape::Buffer,
-    } = declaration.callable().error().channel()
+    let Some(error) = declaration
+        .callable()
+        .error()
+        .filter(|error| error.shape() == native::BufferShape::Buffer)
     else {
         return super::unsupported("callback encoded error channel");
     };
-    let success_out = match slot.return_parameter_groups() {
-        [] if matches!(declaration.callable().returns().plan(), ReturnPlan::Void) => None,
-        [ParameterGroup::SuccessOut(index)] => {
-            Some(Identifier::escape(slot.parameter(*index).name())?)
-        }
-        _ => return broken_callback("fallible callback success out parameter"),
+    let error_type = error.ty();
+    let CBridgeType::Fallible(success) = slot.returns() else {
+        return broken_callback("fallible callback does not return an outcome");
     };
     let slot_name = Name::new(declaration.name()).snake();
     let mut before = vec![
@@ -888,48 +772,18 @@ fn render_fallible_proxy_body(
         ),
     ];
     before.extend(parameters.proxy_setup.iter().cloned());
-    let mut arguments = vec![None; slot.parameters().len()];
-    arguments[0] = Some("this.handle.handle".to_owned());
-    let mut source_arguments = parameters.proxy_arguments.iter();
-    for group in slot.source_parameter_groups() {
-        for index in callback_group_indices(group)? {
-            arguments[index] = Some(
-                source_arguments
-                    .next()
-                    .ok_or(Error::BrokenBridgeContract {
-                        bridge: "c",
-                        invariant: "callback proxy source argument is missing",
-                    })?
-                    .clone(),
-            );
-        }
-    }
-    if source_arguments.next().is_some() {
-        return broken_callback("callback proxy source argument count");
-    }
-    if let Some(out) = &success_out {
-        let [ParameterGroup::SuccessOut(index)] = slot.return_parameter_groups() else {
-            return broken_callback("fallible callback success out parameter");
-        };
-        arguments[index.position()] = Some(format!("out var {out}"));
-    }
-    let arguments =
-        arguments
-            .into_iter()
-            .collect::<Option<Vec<_>>>()
-            .ok_or(Error::BrokenBridgeContract {
-                bridge: "c",
-                invariant: "callback proxy native argument is missing",
-            })?;
+    let arguments = std::iter::once("this.handle.handle".to_owned())
+        .chain(parameters.proxy_arguments.iter().cloned())
+        .collect::<Vec<_>>();
     let call = format!("invoke({})", arguments.join(", "));
     let error_reader = Identifier::parse("boltffiErrorReader")?;
-    let decode_error = error_codec
-        .read_plan()
+    let decode_error = error
+        .read()
         .render_with(&mut Reader::new(error_reader.clone(), context))
         .map(ReadExpression::into_expression)?;
     let throw = callback_error_throw(error_type, decode_error, context)?;
     let mut call_body = if parameters.proxy_owned.is_empty() {
-        vec![format!("FfiBuf boltffiErrorBuffer = {call};")]
+        vec![format!("var boltffiFallible = {call};")]
     } else {
         vec![
             OwnedCallTemplate {
@@ -939,33 +793,29 @@ fn render_fallible_proxy_body(
                 returns_value: true,
             }
             .render()?,
-            "FfiBuf boltffiErrorBuffer = __boltffiCallResult;".to_owned(),
+            "var boltffiFallible = __boltffiCallResult;".to_owned(),
         ]
     };
-    call_body.push(format!(
-        "if (boltffiErrorBuffer.ptr != 0)\n{{\n    try\n    {{\n        WireReader {error_reader} = new WireReader(boltffiErrorBuffer);\n        throw {throw};\n    }}\n    finally\n    {{\n        NativeMethods.FreeBuf(boltffiErrorBuffer);\n    }}\n}}"
+    call_body.push(super::outcome_check(
+        "boltffiFallible",
+        &error_reader,
+        &throw,
+        "callback",
     ));
-    match declaration.callable().returns().plan() {
-        ReturnPlan::Void => {}
-        ReturnPlan::DirectViaOutPointer { .. } => call_body.push(format!(
-            "return {};",
-            success_out.ok_or(Error::BrokenBridgeContract {
-                bridge: "c",
-                invariant: "fallible direct callback success out is missing",
-            })?
-        )),
-        ReturnPlan::EncodedViaOutPointer { codec, .. } => {
-            let out = success_out.ok_or(Error::BrokenBridgeContract {
-                bridge: "c",
-                invariant: "fallible encoded callback success out is missing",
-            })?;
+    match declaration.callable().returns().map(Crossing::resolved) {
+        None => {}
+        Some(Crossing::Direct(_)) if success.as_ref() == &CBridgeType::Bool => {
+            call_body.push("return boltffiFallible.success != 0;".to_owned())
+        }
+        Some(Crossing::Direct(_)) => call_body.push("return boltffiFallible.success;".to_owned()),
+        Some(Crossing::Encoded(encoded)) => {
             let reader = Identifier::parse("boltffiSuccessReader")?;
-            let decode = codec
-                .read_plan()
+            let decode = encoded
+                .read()
                 .render_with(&mut Reader::new(reader.clone(), context))
                 .map(ReadExpression::into_expression)?;
             call_body.push(format!(
-                "try\n{{\n    WireReader {reader} = new WireReader({out});\n    return {decode};\n}}\nfinally\n{{\n    NativeMethods.FreeBuf({out});\n}}"
+                "try\n{{\n    WireReader {reader} = new WireReader(boltffiFallible.success);\n    return {decode};\n}}\nfinally\n{{\n    NativeMethods.FreeBuf(boltffiFallible.success);\n}}"
             ));
         }
         _ => return super::unsupported("fallible callback proxy success shape"),
@@ -981,41 +831,6 @@ fn render_fallible_proxy_body(
         ));
     }
     Ok(Statement::new(indent_lines(&before, 12)))
-}
-
-fn callback_error_exception(
-    ty: &TypeRef,
-    error: &Identifier,
-    context: &RenderContext<Native>,
-) -> Result<(TypeFragment, Expression)> {
-    match ty {
-        TypeRef::String => Ok((
-            TypeFragment::new("global::System.Exception"),
-            Expression::new(format!("{error}.Message")),
-        )),
-        TypeRef::Record(_) | TypeRef::Enum(_) => {
-            let ty = type_name::type_ref(ty, context)?;
-            Ok((
-                TypeFragment::new(format!("{ty}Exception")),
-                Expression::new(format!("{error}.Error")),
-            ))
-        }
-        _ => super::unsupported("callback encoded error type"),
-    }
-}
-
-fn callback_group_indices(group: &ParameterGroup) -> Result<Vec<usize>> {
-    match group {
-        ParameterGroup::Value(index) => Ok(vec![index.position()]),
-        ParameterGroup::ByteSlice(slice) => {
-            Ok(vec![slice.pointer().position(), slice.length().position()])
-        }
-        ParameterGroup::DirectVector(vector) => Ok(vec![
-            vector.pointer().position(),
-            vector.length().position(),
-        ]),
-        _ => broken_callback("callback source parameter group"),
-    }
 }
 
 fn callback_error_throw(
@@ -1034,22 +849,16 @@ fn callback_error_throw(
 }
 
 fn public_return_type(
-    plan: &ReturnPlan<Native, IntoRust>,
+    plan: Option<&Crossing<Native>>,
     context: &RenderContext<Native>,
 ) -> Result<TypeFragment> {
-    match plan {
-        ReturnPlan::Void => Ok(TypeFragment::void()),
-        ReturnPlan::DirectViaReturnSlot { ty } | ReturnPlan::DirectViaOutPointer { ty } => {
-            direct_type(ty, context)
-        }
-        ReturnPlan::EncodedViaReturnSlot { ty, .. }
-        | ReturnPlan::EncodedViaOutPointer { ty, .. } => type_name::type_ref(ty, context),
-        ReturnPlan::HandleViaReturnSlot {
+    match plan.map(Crossing::resolved) {
+        None => Ok(TypeFragment::void()),
+        Some(Crossing::Direct(ty)) => direct_type(ty, context),
+        Some(Crossing::Encoded(encoded)) => type_name::type_ref(encoded.ty(), context),
+        Some(Crossing::Handle {
             target, presence, ..
-        }
-        | ReturnPlan::HandleViaOutPointer {
-            target, presence, ..
-        } => {
+        }) => {
             let ty = match target {
                 HandleTarget::Class(class) => type_name::class(*class, context)?,
                 HandleTarget::Callback(callback) => type_name::callback(*callback, context)?,
@@ -1058,14 +867,13 @@ fn public_return_type(
             Ok(match presence {
                 HandlePresence::Required => ty,
                 HandlePresence::Nullable => TypeFragment::new(format!("{ty}?")),
-                _ => return super::unsupported("callback handle presence"),
             })
         }
-        ReturnPlan::ScalarOptionViaReturnSlot { primitive, .. } => Ok(TypeFragment::new(format!(
+        Some(Crossing::ScalarOption { primitive, .. }) => Ok(TypeFragment::new(format!(
             "{}?",
             primitive_type(*primitive)
         ))),
-        ReturnPlan::DirectVecViaReturnSlot { element } => Ok(TypeFragment::new(format!(
+        Some(Crossing::DirectVec { element, .. }) => Ok(TypeFragment::new(format!(
             "{}[]",
             direct_vector_element_type(element, None, context)?
         ))),
@@ -1073,7 +881,7 @@ fn public_return_type(
     }
 }
 
-fn c_type(
+pub(in crate::target::csharp) fn c_type(
     ty: &CBridgeType,
     bridge: &CBridgeContract,
     context: &RenderContext<Native>,
@@ -1095,6 +903,19 @@ fn c_type(
         CBridgeType::PointerWidth => TypeFragment::new("nuint"),
         CBridgeType::Status => TypeFragment::new("FfiStatus"),
         CBridgeType::Buffer => TypeFragment::new("FfiBuf"),
+        CBridgeType::Span => TypeFragment::new("FfiSpan"),
+        CBridgeType::Option(value) => match value.as_ref() {
+            CBridgeType::Bool => TypeFragment::new("FfiOptionBool"),
+            _ => TypeFragment::new(format!("FfiOption<{}>", c_type(value, bridge, context)?)),
+        },
+        CBridgeType::Fallible(success) => match success.as_ref() {
+            CBridgeType::Void => TypeFragment::new("FfiFallibleVoid"),
+            CBridgeType::Bool => TypeFragment::new("FfiFallible<byte>"),
+            _ => TypeFragment::new(format!(
+                "FfiFallible<{}>",
+                c_type(success, bridge, context)?
+            )),
+        },
         CBridgeType::FutureHandle | CBridgeType::ConstPointer(_) | CBridgeType::MutPointer(_) => {
             TypeFragment::new("nint")
         }
@@ -1159,11 +980,13 @@ fn completion_delegate(
     bridge: &CBridgeContract,
     context: &RenderContext<Native>,
 ) -> Result<Option<String>> {
-    let Some(CBridgeType::FunctionPointer { returns, params }) =
-        slot.parameters().iter().find_map(|parameter| {
-            matches!(parameter.ty(), CBridgeType::FunctionPointer { .. }).then(|| parameter.ty())
-        })
+    let Some(completion) = slot
+        .completion()
+        .and_then(|completion| completion.slots().into_iter().next())
     else {
+        return Ok(None);
+    };
+    let CBridgeType::FunctionPointer { returns, params } = completion.ty() else {
         return Ok(None);
     };
     let params = params
@@ -1194,60 +1017,80 @@ fn bool_parameter_attribute(ty: &CBridgeType) -> &'static str {
 }
 
 fn render_async_entry_body(
-    declaration: &ImportedMethodDecl<Native, VTableSlot>,
+    declaration: &MethodDecl<Native, VTableSlot>,
     method_name: &Identifier,
     parameters: &LoweredParameters,
     slot: &CallbackSlot,
     bridge: &CBridgeContract,
     context: &RenderContext<Native>,
 ) -> Result<Statement> {
-    let Some(ParameterGroup::CallbackCompletion(completion)) = slot.parameter_groups().last()
+    let Some(completion) = slot.completion() else {
+        return broken_callback("async callback completion group");
+    };
+    let ParameterKind::CallbackCompletion {
+        payload: payload_type,
+    } = completion.kind()
     else {
         return broken_callback("async callback completion group");
     };
-    let callback = Identifier::escape(slot.parameter(completion.callback()).name())?;
-    let completion_context = Identifier::escape(slot.parameter(completion.context()).name())?;
-    let CBridgeType::FunctionPointer { params, .. } = slot.parameter(completion.callback()).ty()
-    else {
-        return broken_callback("async callback completion function pointer");
+    let completion_slots = completion.slots();
+    let [callback, completion_context] = completion_slots.as_slice() else {
+        return broken_callback("async callback completion group");
     };
-    if params.len() < 2 || params[1] != CBridgeType::Status {
-        return broken_callback("async callback completion signature");
-    }
-    let payload = (params.len() == 3).then_some("boltffiPayload");
-    if params.len() > 3 {
-        return broken_callback("async callback completion payload count");
-    }
-    let payload_is_buffer = payload.is_some() && params[2] == CBridgeType::Buffer;
+    let callback = Identifier::escape(callback.name())?;
+    let completion_context = Identifier::escape(completion_context.name())?;
+    let payload = payload_type.as_ref().map(|_| "boltffiPayload");
+    let fallible = match payload_type {
+        Some(outcome @ CBridgeType::Fallible(success)) => {
+            Some((c_type(outcome, bridge, context)?, success.as_ref()))
+        }
+        _ => None,
+    };
+    let payload_is_buffer = fallible.is_none() && payload_type == &Some(CBridgeType::Buffer);
+    let complete = |value: &str| match &fallible {
+        Some((outcome, CBridgeType::Bool)) => {
+            format!("boltffiComplete(0, new {outcome} {{ success = (byte)({value} ? 1 : 0) }});")
+        }
+        Some((outcome, _)) => format!("boltffiComplete(0, new {outcome} {{ success = {value} }});"),
+        None => format!("boltffiComplete(0, {value});"),
+    };
+    let fail = |status: &str, error: &str| match &fallible {
+        Some((outcome, _)) => {
+            format!("boltffiComplete(0, new {outcome} {{ outcome = 1, error = {error} }});")
+        }
+        None => format!("boltffiComplete({status}, {error});"),
+    };
     let arguments = parameters.entry_arguments.join(", ");
     let call = format!("await implementation.{method_name}({arguments}).ConfigureAwait(false)");
-    let mut success = vec![
-        "if (!Handles.TryGetValue(handle, out var implementation))\n{\n    boltffiComplete(100, default);\n    return;\n}"
-            .to_owned(),
-    ];
+    let invalid_handle = match &fallible {
+        Some(_) => fail(
+            "100",
+            "FfiBuf.FromUnexpectedCallbackError(new global::System.InvalidOperationException(\"invalid callback handle\"))",
+        ),
+        None => "boltffiComplete(100, default);".to_owned(),
+    };
+    let mut success = vec![format!(
+        "if (!Handles.TryGetValue(handle, out var implementation))\n{{\n    {invalid_handle}\n    return;\n}}"
+    )];
     success.extend(parameters.entry_setup.iter().cloned());
-    match declaration.callable().returns().plan() {
-        ReturnPlan::Void => {
+    match declaration.callable().returns().map(Crossing::resolved) {
+        None => {
             success.push(format!("{call};"));
             success.push("boltffiComplete(0, default);".to_owned());
         }
-        ReturnPlan::DirectViaReturnSlot { ty } | ReturnPlan::DirectViaOutPointer { ty }
-            if payload_is_buffer =>
-        {
+        Some(Crossing::Direct(ty)) if payload_is_buffer => {
             let write = direct_wire_write(ty, "boltffiSuccessWriter", "boltffiValue", context)?;
             success.push(format!("var boltffiValue = {call};"));
             success.push("WireWriter boltffiSuccessWriter = new WireWriter();".to_owned());
             success.push(write);
-            success.push(
-                "boltffiComplete(0, FfiBuf.FromBytes(boltffiSuccessWriter.ToArray()));".to_owned(),
-            );
+            success.push(complete("FfiBuf.FromBytes(boltffiSuccessWriter.ToArray())"));
         }
-        ReturnPlan::DirectViaReturnSlot { .. } | ReturnPlan::DirectViaOutPointer { .. } => {
+        Some(Crossing::Direct(_) | Crossing::ScalarOption { .. }) => {
             success.push(format!("var boltffiValue = {call};"));
-            success.push("boltffiComplete(0, boltffiValue);".to_owned());
+            success.push(complete("boltffiValue"));
         }
-        ReturnPlan::EncodedViaReturnSlot { codec, .. }
-        | ReturnPlan::EncodedViaOutPointer { codec, .. } => {
+        Some(Crossing::Encoded(encoded)) => {
+            let codec = encoded.write();
             let writes = codec
                 .render_with(&mut Writer::new(
                     Identifier::parse("boltffiSuccessWriter")?,
@@ -1259,40 +1102,26 @@ fn render_async_entry_body(
             success.push(format!("var boltffiValue = {call};"));
             success.push("WireWriter boltffiSuccessWriter = new WireWriter();".to_owned());
             success.extend(writes.into_iter().map(|statement| statement.to_string()));
-            success.push(
-                "boltffiComplete(0, FfiBuf.FromBytes(boltffiSuccessWriter.ToArray()));".to_owned(),
-            );
+            success.push(complete("FfiBuf.FromBytes(boltffiSuccessWriter.ToArray())"));
         }
-        ReturnPlan::ScalarOptionViaReturnSlot { primitive, .. } => {
-            success.push(format!("var boltffiValue = {call};"));
-            success.push("WireWriter boltffiSuccessWriter = new WireWriter();".to_owned());
-            success.push(format!(
-                "if (boltffiValue.HasValue)\n{{\n    boltffiSuccessWriter.WriteU8(1);\n    boltffiSuccessWriter.{}(boltffiValue.Value);\n}}\nelse\n{{\n    boltffiSuccessWriter.WriteU8(0);\n}}",
-                primitive_write_method(*primitive)
-            ));
-            success.push(
-                "boltffiComplete(0, FfiBuf.FromBytes(boltffiSuccessWriter.ToArray()));".to_owned(),
-            );
-        }
-        ReturnPlan::DirectVecViaReturnSlot { element } => {
+        Some(Crossing::DirectVec { element, .. }) => {
             success.push(format!("var boltffiValue = {call};"));
             success.push(match element {
                 DirectVectorElementType::Primitive(primitive)
                     if primitive.primitive() == Primitive::Bool =>
                 {
-                    "boltffiComplete(0, FfiBuf.FromRawBoolArray(boltffiValue));".to_owned()
+                    complete("FfiBuf.FromRawBoolArray(boltffiValue)")
                 }
-                _ => "boltffiComplete(0, FfiBuf.FromRawArray(boltffiValue));".to_owned(),
+                _ => complete("FfiBuf.FromRawArray(boltffiValue)"),
             });
         }
-        ReturnPlan::HandleViaReturnSlot { target, .. }
-        | ReturnPlan::HandleViaOutPointer { target, .. } => {
+        Some(Crossing::Handle { target, .. }) => {
             success.push(format!("var boltffiValue = {call};"));
             success.push(match target {
-                HandleTarget::Class(_) => "boltffiComplete(0, boltffiValue.Handle);".to_owned(),
+                HandleTarget::Class(_) => complete("boltffiValue.Handle"),
                 HandleTarget::Callback(callback) => {
                     let ty = type_name::callback(*callback, context)?;
-                    format!("boltffiComplete(0, {ty}Bridge.Create(boltffiValue));")
+                    complete(&format!("{ty}Bridge.Create(boltffiValue)"))
                 }
                 _ => return super::unsupported("async stream callback return"),
             });
@@ -1302,54 +1131,48 @@ fn render_async_entry_body(
 
     let mut catches = Vec::new();
     let mut catches_all_exceptions = false;
-    let mut unexpected_failure = "catch\n{\n    boltffiComplete(100, default);\n}";
-    if let ErrorChannel::Encoded {
-        placement: ErrorPlacement::ReturnSlot,
-        ty,
-        codec,
-        shape: native::BufferShape::Buffer,
-    } = declaration.callable().error().channel()
+    let mut unexpected_failure = "catch\n{\n    boltffiComplete(100, default);\n}".to_owned();
+    if let Some(error) = declaration
+        .callable()
+        .error()
+        .filter(|error| error.shape() == native::BufferShape::Buffer)
     {
+        let ty = error.ty();
         catches_all_exceptions = matches!(ty, TypeRef::String);
-        unexpected_failure = "catch (global::System.Exception boltffiUnexpectedError)\n{\n    boltffiComplete(100, FfiBuf.FromUnexpectedCallbackError(boltffiUnexpectedError));\n}";
-        let error = Identifier::parse("boltffiError")?;
-        let writer = Identifier::parse("boltffiErrorWriter")?;
-        let (exception, value) = callback_error_exception(ty, &error, context)?;
-        let writes = codec
-            .render_with(&mut Writer::new(writer.clone(), value, context))
-            .into_iter()
-            .collect::<Result<Vec<_>>>()?;
-        let mut body = vec![format!("WireWriter {writer} = new WireWriter();")];
-        body.extend(writes.into_iter().map(|statement| statement.to_string()));
-        body.push(format!(
-            "boltffiComplete(1, FfiBuf.FromBytes({writer}.ToArray()));"
-        ));
+        unexpected_failure = format!(
+            "catch (global::System.Exception boltffiUnexpectedError)\n{{\n    {}\n}}",
+            fail(
+                "100",
+                "FfiBuf.FromUnexpectedCallbackError(boltffiUnexpectedError)"
+            )
+        );
+        let (exception, error, body) =
+            super::caught_error(ty, error.write(), context, |bytes| fail("1", &bytes))?;
         catches.push(format!(
             "catch ({exception} {error})\n{{\n{}\n}}",
             indent_lines(&body, 4)
         ));
     }
     if !catches_all_exceptions {
-        catches.push(unexpected_failure.to_owned());
+        catches.push(unexpected_failure);
     }
     let complete_values = |status: &str, value: &str| {
-        params
-            .iter()
-            .enumerate()
-            .map(|(index, _)| match index {
-                0 => completion_context.to_string(),
-                1 => format!("new FfiStatus {{ code = {status} }}"),
-                _ => value.to_owned(),
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
+        [
+            completion_context.to_string(),
+            format!("new FfiStatus {{ code = {status} }}"),
+        ]
+        .into_iter()
+        .chain(payload_type.as_ref().map(|_| value.to_owned()))
+        .collect::<Vec<_>>()
+        .join(", ")
     };
     let local_payload = payload.unwrap_or("_");
     let body = vec![
         format!(
             "void boltffiComplete(int boltffiStatus, {} {local_payload}) => {callback}({});",
-            payload
-                .map(|_| c_type(&params[2], bridge, context))
+            payload_type
+                .as_ref()
+                .map(|ty| c_type(ty, bridge, context))
                 .transpose()?
                 .unwrap_or_else(|| TypeFragment::new("object?")),
             complete_values("boltffiStatus", local_payload),
@@ -1364,31 +1187,32 @@ fn render_async_entry_body(
 }
 
 fn render_async_proxy_body(
-    declaration: &ImportedMethodDecl<Native, VTableSlot>,
+    declaration: &MethodDecl<Native, VTableSlot>,
     method_name: &Identifier,
     bridge_name: &Identifier,
     parameters: &LoweredParameters,
     slot: &CallbackSlot,
     context: &RenderContext<Native>,
 ) -> Result<Statement> {
-    let Some(ParameterGroup::CallbackCompletion(completion_group)) = slot.parameter_groups().last()
+    let Some(ParameterKind::CallbackCompletion { payload }) =
+        slot.completion().map(c::Parameter::kind)
     else {
         return broken_callback("async callback completion group");
     };
-    let CBridgeType::FunctionPointer { params, .. } =
-        slot.parameter(completion_group.callback()).ty()
-    else {
-        return broken_callback("async callback completion function pointer");
+    let has_payload = payload.is_some();
+    let (fallible, value_type) = match payload {
+        Some(CBridgeType::Fallible(success)) => (true, Some(success.as_ref())),
+        payload => (false, payload.as_ref()),
     };
-    if !(2..=3).contains(&params.len()) || params[1] != CBridgeType::Status {
-        return broken_callback("async callback completion signature");
-    }
-    let has_payload = params.len() == 3;
-    let payload_is_buffer = has_payload && params[2] == CBridgeType::Buffer;
-    let returns_void = matches!(declaration.callable().returns().plan(), ReturnPlan::Void);
+    let value = match fallible {
+        true => "boltffiPayload.success",
+        false => "boltffiPayload",
+    };
+    let value_is_buffer = value_type == Some(&CBridgeType::Buffer);
+    let returns_void = declaration.callable().returns().is_none();
     let task_type = match returns_void {
         true => TypeFragment::new("bool"),
-        false => public_return_type(declaration.callable().returns().plan(), context)?,
+        false => public_return_type(declaration.callable().returns(), context)?,
     };
     let slot_name = Name::new(declaration.name()).snake();
     let mut body = vec![
@@ -1411,49 +1235,30 @@ fn render_async_proxy_body(
         false => "(boltffiContext, boltffiStatus)",
     };
     let mut success = Vec::new();
-    match declaration.callable().returns().plan() {
-        ReturnPlan::Void => success.push("boltffiCompletionSource.TrySetResult(true);".to_owned()),
-        ReturnPlan::DirectViaReturnSlot { ty } | ReturnPlan::DirectViaOutPointer { ty }
-            if payload_is_buffer =>
-        {
-            success.push(
-                "WireReader boltffiSuccessReader = new WireReader(boltffiPayload);".to_owned(),
-            );
+    match declaration.callable().returns().map(Crossing::resolved) {
+        None => success.push("boltffiCompletionSource.TrySetResult(true);".to_owned()),
+        Some(Crossing::Direct(_)) if fallible && value_type == Some(&CBridgeType::Bool) => {
             success.push(format!(
-                "boltffiCompletionSource.TrySetResult({});",
-                direct_wire_read(ty, "boltffiSuccessReader", context)?
+                "boltffiCompletionSource.TrySetResult({value} != 0);"
             ));
         }
-        ReturnPlan::DirectViaReturnSlot { .. } | ReturnPlan::DirectViaOutPointer { .. } => {
-            success.push("boltffiCompletionSource.TrySetResult(boltffiPayload);".to_owned());
+        Some(Crossing::Direct(_) | Crossing::ScalarOption { .. }) => {
+            success.push(format!("boltffiCompletionSource.TrySetResult({value});"));
         }
-        ReturnPlan::EncodedViaReturnSlot { codec, .. }
-        | ReturnPlan::EncodedViaOutPointer { codec, .. } => {
+        Some(Crossing::Encoded(encoded)) => {
             let reader = Identifier::parse("boltffiSuccessReader")?;
-            let decode = codec
-                .read_plan()
+            let decode = encoded
+                .read()
                 .render_with(&mut Reader::new(reader.clone(), context))
                 .map(ReadExpression::into_expression)?;
-            success.push(format!(
-                "WireReader {reader} = new WireReader(boltffiPayload);"
-            ));
+            success.push(format!("WireReader {reader} = new WireReader({value});"));
             success.push(format!("boltffiCompletionSource.TrySetResult({decode});"));
         }
-        ReturnPlan::ScalarOptionViaReturnSlot { primitive, .. } => {
-            success.push(
-                "WireReader boltffiSuccessReader = new WireReader(boltffiPayload);".to_owned(),
-            );
-            success.push(format!(
-                "boltffiCompletionSource.TrySetResult(boltffiSuccessReader.ReadU8() == 0 ? default({}?) : boltffiSuccessReader.{}());",
-                primitive_type(*primitive),
-                primitive_read_method(*primitive)
-            ));
-        }
-        ReturnPlan::DirectVecViaReturnSlot { element } => {
+        Some(Crossing::DirectVec { element, .. }) => {
             let element_type = direct_vector_element_type(element, None, context)?;
-            success.push(
-                "WireReader boltffiSuccessReader = new WireReader(boltffiPayload);".to_owned(),
-            );
+            success.push(format!(
+                "WireReader boltffiSuccessReader = new WireReader({value});"
+            ));
             success.push(format!(
                 "boltffiCompletionSource.TrySetResult({});",
                 match element {
@@ -1466,110 +1271,90 @@ fn render_async_proxy_body(
                 }
             ));
         }
-        ReturnPlan::HandleViaReturnSlot {
+        Some(Crossing::Handle {
             target, presence, ..
-        }
-        | ReturnPlan::HandleViaOutPointer {
-            target, presence, ..
-        } => {
-            let value = match target {
+        }) => {
+            let handle = match target {
                 HandleTarget::Class(class) => {
                     let ty = type_name::class(*class, context)?;
                     match presence {
-                        HandlePresence::Required => format!("new {ty}(boltffiPayload)"),
+                        HandlePresence::Required => format!("new {ty}({value})"),
                         HandlePresence::Nullable => {
-                            format!("boltffiPayload == 0 ? null : new {ty}(boltffiPayload)")
+                            format!("{value} == 0 ? null : new {ty}({value})")
                         }
-                        _ => return super::unsupported("async callback handle presence"),
                     }
                 }
                 HandleTarget::Callback(callback) => {
                     let ty = type_name::callback(*callback, context)?;
                     match presence {
-                        HandlePresence::Required => {
-                            format!("{ty}Bridge.Wrap(boltffiPayload)")
+                        HandlePresence::Required => format!("{ty}Bridge.Wrap({value})"),
+                        HandlePresence::Nullable => {
+                            format!("{value}.IsNull ? null : {ty}Bridge.Wrap({value})")
                         }
-                        HandlePresence::Nullable => format!(
-                            "boltffiPayload.IsNull ? null : {ty}Bridge.Wrap(boltffiPayload)"
-                        ),
-                        _ => return super::unsupported("async callback handle presence"),
                     }
                 }
                 _ => return super::unsupported("async stream callback return"),
             };
-            success.push(format!("boltffiCompletionSource.TrySetResult({value});"));
+            success.push(format!("boltffiCompletionSource.TrySetResult({handle});"));
         }
         _ => return super::unsupported("async callback proxy return shape"),
     }
 
-    let mut status = vec![format!(
-        "if (boltffiStatus.code == 0)\n{{\n{}\n}}",
-        indent_lines(&success, 4)
-    )];
-    if let ErrorChannel::Encoded {
-        placement: ErrorPlacement::ReturnSlot,
-        ty,
-        codec,
-        shape: native::BufferShape::Buffer,
-    } = declaration.callable().error().channel()
-    {
-        let reader = Identifier::parse("boltffiErrorReader")?;
-        let decode = codec
-            .read_plan()
-            .render_with(&mut Reader::new(reader.clone(), context))
-            .map(ReadExpression::into_expression)?;
-        let exception = callback_error_throw(ty, decode, context)?;
-        status.push(format!(
-            "else if (boltffiStatus.code == 1)\n{{\n    WireReader {reader} = new WireReader(boltffiPayload);\n    boltffiCompletionSource.TrySetException({exception});\n}}"
-        ));
-    }
-    status.push(
+    let settled = match declaration.callable().error() {
+        None if !fallible => success,
+        Some(error) if fallible && error.shape() == native::BufferShape::Buffer => {
+            let ty = error.ty();
+            let reader = Identifier::parse("boltffiErrorReader")?;
+            let decode = error
+                .read()
+                .render_with(&mut Reader::new(reader.clone(), context))
+                .map(ReadExpression::into_expression)?;
+            let exception = callback_error_throw(ty, decode, context)?;
+            vec![format!(
+                "if (boltffiPayload.outcome == 0)\n{{\n{}\n}}\nelse\n{{\n    try\n    {{\n        if (boltffiPayload.outcome != 1)\n        {{\n            throw new global::System.InvalidOperationException(\"BoltFFI rejected the callback arguments\");\n        }}\n        WireReader {reader} = new WireReader(boltffiPayload.error);\n        boltffiCompletionSource.TrySetException({exception});\n    }}\n    finally\n    {{\n        NativeMethods.FreeBuf(boltffiPayload.error);\n    }}\n}}",
+                indent_lines(&success, 4)
+            )]
+        }
+        _ => {
+            return broken_callback(
+                "async callback completion payload does not match the error channel",
+            );
+        }
+    };
+    let status = [
+        format!(
+            "if (boltffiStatus.code == 0)\n{{\n{}\n}}",
+            indent_lines(&settled, 4)
+        ),
         "else\n{\n    boltffiCompletionSource.TrySetException(new global::System.InvalidOperationException($\"callback failed with status code {boltffiStatus.code}\"));\n}"
             .to_owned(),
-    );
-    body.push(format!(
-        "{bridge_name}.{method_name}Completion boltffiCompletion = {completion_parameters} =>\n{{\n    try\n    {{\n{}\n    }}\n    catch (global::System.Exception boltffiException)\n    {{\n        boltffiCompletionSource.TrySetException(boltffiException);\n    }}\n    finally\n    {{\n{}        if (boltffiCompletionHandle.IsAllocated) boltffiCompletionHandle.Free();\n    }}\n}};",
-        indent_lines(&status, 8),
-        if payload_is_buffer {
+    ];
+    let release_value = match (value_is_buffer, fallible) {
+        (false, _) => "",
+        (true, false) => {
             "        if (boltffiPayload.ptr != 0) NativeMethods.FreeBuf(boltffiPayload);\n"
-        } else {
-            ""
-        },
+        }
+        (true, true) => {
+            "        if (boltffiStatus.code == 0 && boltffiPayload.outcome == 0) NativeMethods.FreeBuf(boltffiPayload.success);\n"
+        }
+    };
+    body.push(format!(
+        "{bridge_name}.{method_name}Completion boltffiCompletion = {completion_parameters} =>\n{{\n    try\n    {{\n{}\n    }}\n    catch (global::System.Exception boltffiException)\n    {{\n        boltffiCompletionSource.TrySetException(boltffiException);\n    }}\n    finally\n    {{\n{release_value}        if (boltffiCompletionHandle.IsAllocated) boltffiCompletionHandle.Free();\n    }}\n}};",
+        indent_lines(&status, 8),
     ));
     body.push(
         "boltffiCompletionHandle = global::System.Runtime.InteropServices.GCHandle.Alloc(boltffiCompletion);"
             .to_owned(),
     );
 
-    let mut arguments = vec![None; slot.parameters().len()];
-    arguments[0] = Some("this.handle.handle".to_owned());
-    let mut source_arguments = parameters.proxy_arguments.iter();
-    for group in slot.source_parameter_groups() {
-        for index in callback_group_indices(group)? {
-            arguments[index] = Some(
-                source_arguments
-                    .next()
-                    .ok_or(Error::BrokenBridgeContract {
-                        bridge: "c",
-                        invariant: "async callback proxy source argument is missing",
-                    })?
-                    .clone(),
-            );
-        }
-    }
-    arguments[completion_group.callback().position()] = Some("boltffiCompletion".to_owned());
-    arguments[completion_group.context().position()] = Some(
-        "global::System.Runtime.InteropServices.GCHandle.ToIntPtr(boltffiCompletionHandle)"
-            .to_owned(),
-    );
-    let arguments =
-        arguments
-            .into_iter()
-            .collect::<Option<Vec<_>>>()
-            .ok_or(Error::BrokenBridgeContract {
-                bridge: "c",
-                invariant: "async callback proxy native argument is missing",
-            })?;
+    let arguments = std::iter::once("this.handle.handle".to_owned())
+        .chain(parameters.proxy_arguments.iter().cloned())
+        .chain([
+            "boltffiCompletion".to_owned(),
+            "global::System.Runtime.InteropServices.GCHandle.ToIntPtr(boltffiCompletionHandle)"
+                .to_owned(),
+        ])
+        .collect::<Vec<_>>();
     let invoke = format!("invoke({});", arguments.join(", "));
     let call = if parameters.proxy_cleanup.is_empty() {
         invoke
@@ -1611,53 +1396,7 @@ fn direct_wire_write(
                 primitive_type(primitive)
             ))
         }
-        _ => super::unsupported("direct callback wire write"),
     }
-}
-
-fn direct_wire_read(
-    ty: &DirectValueType,
-    reader: &str,
-    context: &RenderContext<Native>,
-) -> Result<String> {
-    match ty {
-        DirectValueType::Primitive(primitive) => {
-            Ok(format!("{reader}.{}()", primitive_read_method(*primitive)))
-        }
-        DirectValueType::Record(_) => Ok(format!("{}.Decode({reader})", direct_type(ty, context)?)),
-        DirectValueType::Enum(id) => {
-            let Some(EnumDecl::CStyle(enumeration)) = context.enumeration(*id) else {
-                return super::unsupported("direct callback enum wire read");
-            };
-            Ok(format!(
-                "({}){reader}.{}()",
-                direct_type(ty, context)?,
-                primitive_read_method(enumeration.repr().primitive())
-            ))
-        }
-        _ => super::unsupported("direct callback wire read"),
-    }
-}
-
-fn unsupported_body(slot: &CallbackSlot) -> Result<Statement> {
-    let mut body = slot
-        .parameters()
-        .iter()
-        .filter(|parameter| {
-            matches!(
-                parameter.ty(),
-                CBridgeType::MutPointer(inner) if inner.as_ref() != &CBridgeType::Void
-            )
-        })
-        .map(|parameter| {
-            Identifier::escape(parameter.name()).map(|name| format!("{name} = default;"))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    body.push(match slot.returns() {
-        CBridgeType::Void => "return;".to_owned(),
-        _ => "return default;".to_owned(),
-    });
-    Ok(Statement::new(indent_lines(&body, 12)))
 }
 
 fn broken_callback<T>(invariant: &'static str) -> Result<T> {

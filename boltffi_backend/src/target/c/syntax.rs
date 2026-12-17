@@ -66,7 +66,6 @@ mod tests {
 
     #[test]
     fn type_fragment_renders_pointer_types() {
-        // Pointer types render as `const <inner> *` through the bridge fragment.
         let fragment = TypeFragment::anonymous(&crate::bridge::c::Type::ConstPointer(Box::new(
             crate::bridge::c::Type::Uint8,
         )))

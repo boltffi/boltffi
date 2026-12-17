@@ -1,14 +1,3 @@
-//! Direct stream batch method contract.
-//!
-//! Most stream protocol methods can render as ordinary JNI native methods.
-//! Direct batches are different: the C bridge fills a native item buffer and the
-//! JNI bridge copies the used bytes into a Java byte array. That needs extra
-//! source fields and a dedicated method shape.
-//!
-//! This module records that direct-batch method from the C stream protocol. It
-//! keeps the buffer allocation, C call, and Java byte-array return tied together
-//! before templates render the stream helper.
-
 use boltffi_binding::SymbolId;
 
 use crate::{
@@ -19,7 +8,7 @@ use crate::{
     core::{Error, Result},
 };
 
-const JNI_BRIDGE: &str = "jni";
+use crate::bridge::jni::JNI_BRIDGE;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
@@ -29,7 +18,6 @@ pub struct DirectStreamBatchMethod {
     symbol: JniSymbolName,
     c_function: c::Function,
     subscription_type: TypeFragment,
-    item_type: TypeFragment,
     item_size: u64,
 }
 
@@ -44,21 +32,16 @@ impl DirectStreamBatchMethod {
                     bridge: JNI_BRIDGE,
                     invariant: "JNI direct stream batch has no source symbol",
                 })?;
-        let subscription =
-            batch
-                .function()
-                .params()
-                .first()
-                .ok_or(Error::BrokenBridgeContract {
-                    bridge: JNI_BRIDGE,
-                    invariant: "direct stream batch function is missing subscription parameter",
-                })?;
+        let slots = batch.function().slots();
+        let subscription = slots.first().ok_or(Error::BrokenBridgeContract {
+            bridge: JNI_BRIDGE,
+            invariant: "direct stream batch function is missing subscription parameter",
+        })?;
         Ok(Self {
             source_symbol,
             symbol: JniSymbolName::native_method(class, batch.function().name())?,
             c_function: batch.function().clone(),
             subscription_type: TypeFragment::anonymous(subscription.ty())?,
-            item_type: TypeFragment::anonymous(batch.item())?,
             item_size: batch.item_size().get(),
         })
     }
@@ -81,11 +64,6 @@ impl DirectStreamBatchMethod {
     /// Returns the C subscription handle type.
     pub fn subscription_type(&self) -> &TypeFragment {
         &self.subscription_type
-    }
-
-    /// Returns the C type stored in the native batch buffer.
-    pub fn item_type(&self) -> &TypeFragment {
-        &self.item_type
     }
 
     /// Returns the byte size of one direct stream item.

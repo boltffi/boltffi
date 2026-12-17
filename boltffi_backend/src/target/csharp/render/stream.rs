@@ -4,7 +4,7 @@ use boltffi_binding::{
 };
 
 use crate::{
-    bridge::c::CBridgeContract,
+    bridge::c::{CBridgeContract, Stream as CStream},
     core::{AuxChunk, Emitted, Error, HelperId, RenderContext, Result},
 };
 
@@ -39,10 +39,10 @@ struct StreamItem {
     ty: TypeFragment,
     read_batch: String,
     encoded: bool,
-    bool_item: bool,
 }
 
 struct StreamItemRenderer<'a> {
+    protocol: &'a CStream,
     context: &'a RenderContext<'a, Native>,
 }
 
@@ -70,7 +70,7 @@ impl Stream {
         };
         let mut item = declaration
             .item()
-            .render_with(&mut StreamItemRenderer { context })?;
+            .render_with(&mut StreamItemRenderer { protocol, context })?;
         item.read_batch = item.read_batch.replace(
             "NativeStreamPopBatch",
             &format!("Native{qualified}PopBatch"),
@@ -100,7 +100,6 @@ impl Stream {
             StreamMode::Batch => names.push(self.subscription.clone()),
             StreamMode::Callback => names.push(self.cancellable.clone()),
             StreamMode::Async => {}
-            _ => return super::super::unsupported("unknown stream mode"),
         }
         Ok(names)
     }
@@ -115,18 +114,17 @@ impl Stream {
                     self.qualified
                 ))),
                 text: self.native_source().into(),
-            });
+            })
+            .with_aux(AuxChunk::ForwardDecl(super::WireTemplate.render()?.into()));
         if self.item.encoded {
-            emitted = emitted
-                .with_aux(AuxChunk::ForwardDecl(super::WireTemplate.render()?.into()))
-                .with_aux(AuxChunk::Helper {
-                    id: HelperId::new(CanonicalName::single("csharp_free_buffer")),
-                    text: FreeBufferTemplate {
-                        entry_point: &self.free_buffer,
-                    }
-                    .render()?
-                    .into(),
-                });
+            emitted = emitted.with_aux(AuxChunk::Helper {
+                id: HelperId::new(CanonicalName::single("csharp_free_buffer")),
+                text: FreeBufferTemplate {
+                    entry_point: &self.free_buffer,
+                }
+                .render()?
+                .into(),
+            });
         }
         Ok(emitted)
     }
@@ -171,7 +169,6 @@ impl Stream {
                 self.runtime,
                 self.receiver_argument(),
             ),
-            _ => return super::super::unsupported("unknown stream mode"),
         };
         Ok(format!("{}{source}", self.documentation))
     }
@@ -239,7 +236,6 @@ impl Stream {
             )
             .replace("global::System.Action<)", &format!("global::System.Action<{item}> callback)"))
             .replace("global::System.Action<\n", &format!("global::System.Action<{item}> callback\n")),
-            _ => return super::super::unsupported("unknown stream mode"),
         };
         Ok(match self.mode {
             StreamMode::Async => format!("{async_runtime}\n    }}"),
@@ -291,14 +287,9 @@ impl Stream {
                 self.pop_batch,
             )
         } else {
-            let marshal = if self.item.bool_item {
-                "[global::System.Runtime.InteropServices.MarshalAs(global::System.Runtime.InteropServices.UnmanagedType.LPArray, ArraySubType = global::System.Runtime.InteropServices.UnmanagedType.U1)] "
-            } else {
-                ""
-            };
             format!(
-                "        [global::System.Runtime.InteropServices.DllImport(LibName, EntryPoint = \"{}\")]\n        internal static extern nuint {method}(ulong subscription, {marshal}[global::System.Runtime.InteropServices.Out] {}[] output, nuint outputCapacity);",
-                self.pop_batch, self.item.ty,
+                "        [global::System.Runtime.InteropServices.DllImport(LibName, EntryPoint = \"{}\")]\n        internal static extern nuint {method}(ulong subscription, FfiSpan output);",
+                self.pop_batch,
             )
         }
     }
@@ -308,15 +299,20 @@ impl<'plan> StreamItemPlanRender<'plan, Native> for StreamItemRenderer<'_> {
     type Output = Result<StreamItem>;
 
     fn direct(&mut self, ty: &'plan DirectValueType, _: ByteSize) -> Self::Output {
+        if self.protocol.direct_batch().is_none() {
+            return Err(Error::BrokenBridgeContract {
+                bridge: "c",
+                invariant: "C# direct stream item disagrees with the C bridge",
+            });
+        }
         let ty = direct_type(ty, self.context)?;
-        let method = "NativeStreamPopBatch";
+        let read_batch = format!(
+            "if (maxCount == 0) return global::System.Array.Empty<{ty}>();\n{ty}[] items = new {ty}[checked((int)maxCount)];\nnuint count;\nunsafe\n{{\n    fixed ({ty}* pointer = items)\n    {{\n        count = NativeMethods.NativeStreamPopBatch(subscription, new FfiSpan {{ ptr = (nint)pointer, len = maxCount }});\n    }}\n}}\nif (count > maxCount) throw new global::System.InvalidOperationException(\"stream batch exceeded capacity\");\nif (count != maxCount) global::System.Array.Resize(ref items, checked((int)count));\nreturn items;"
+        );
         Ok(StreamItem {
-            ty: ty.clone(),
-            read_batch: format!(
-                "if (maxCount == 0) return global::System.Array.Empty<{ty}>();\n{ty}[] items = new {ty}[checked((int)maxCount)];\nnuint count = NativeMethods.{method}(subscription, items, maxCount);\nif (count > maxCount) throw new global::System.InvalidOperationException(\"stream batch exceeded capacity\");\nif (count != maxCount) global::System.Array.Resize(ref items, checked((int)count));\nreturn items;"
-            ),
+            ty,
+            read_batch,
             encoded: false,
-            bool_item: matches!(ty.to_string().as_str(), "bool"),
         })
     }
 
@@ -340,7 +336,6 @@ impl<'plan> StreamItemPlanRender<'plan, Native> for StreamItemRenderer<'_> {
                 "FfiBuf buffer = NativeMethods.NativeStreamPopBatch(subscription, maxCount);\ntry\n{{\n    if (buffer.ptr == 0 || buffer.len == 0) return global::System.Array.Empty<{ty}>();\n    WireReader {reader} = new WireReader(buffer);\n    int count = checked((int){reader}.ReadU32());\n    {ty}[] items = new {ty}[count];\n    for (int index = 0; index < count; index++) items[index] = {decode};\n    return items;\n}}\nfinally\n{{\n    NativeMethods.FreeBuf(buffer);\n}}"
             ),
             encoded: true,
-            bool_item: false,
         })
     }
 }

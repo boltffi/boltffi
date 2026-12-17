@@ -2,7 +2,6 @@ use boltffi_ast::{
     AdditionalBound, BaseTrait, BuiltinType, ConstExpr, FnSig, GenericArgument, Literal, MapKind,
     ParameterPassing, Path, PathRoot, Primitive, ReturnDef, TraitBounds, TypeExpr,
 };
-use boltffi_binding::Receive;
 use proc_macro2::TokenStream;
 use quote::quote;
 use syn::{Ident, Type, parse_str, parse2};
@@ -16,9 +15,8 @@ pub struct TypeTokens {
 impl TypeTokens {
     pub fn new(type_expr: &TypeExpr) -> Result<Self, Error> {
         Ok(Self {
-            ty: parse2(Self::tokens(type_expr)?).map_err(|_| {
-                Error::SourceSyntaxMismatch("source type expression is not a Rust type")
-            })?,
+            ty: parse2(Self::tokens(type_expr)?)
+                .map_err(|_| Error::message("source type expression is not a Rust type"))?,
         })
     }
 
@@ -30,101 +28,13 @@ impl TypeTokens {
             ParameterPassing::RefMut => quote! { &mut #type_tokens },
         };
         Ok(Self {
-            ty: parse2(tokens).map_err(|_| {
-                Error::SourceSyntaxMismatch("source parameter type is not Rust syntax")
-            })?,
+            ty: parse2(tokens)
+                .map_err(|_| Error::message("source parameter type is not Rust syntax"))?,
         })
     }
 
     pub fn into_type(self) -> Type {
         self.ty
-    }
-}
-
-#[derive(Clone)]
-pub struct DecodeTarget {
-    owned: Type,
-    borrow: DecodeBorrow,
-    source: TypeExpr,
-}
-
-impl DecodeTarget {
-    pub fn new(
-        passing: ParameterPassing,
-        receive: Receive,
-        type_expr: &TypeExpr,
-    ) -> Result<Self, Error> {
-        match (passing, receive) {
-            (ParameterPassing::Value, Receive::ByValue) => {
-                let ty = TypeTokens::new(type_expr)?.into_type();
-                Ok(Self {
-                    owned: ty,
-                    borrow: DecodeBorrow::Owned,
-                    source: type_expr.clone(),
-                })
-            }
-            (ParameterPassing::Ref, Receive::ByRef) => Ok(Self::borrowed(type_expr, false)?),
-            (ParameterPassing::RefMut, Receive::ByMutRef) => Ok(Self::borrowed(type_expr, true)?),
-            _ => Err(Error::SourceSyntaxMismatch(
-                "source parameter passing does not match binding receive mode",
-            )),
-        }
-    }
-
-    pub fn received(receive: Receive, type_expr: &TypeExpr) -> Result<Self, Error> {
-        let passing = match receive {
-            Receive::ByValue => ParameterPassing::Value,
-            Receive::ByRef => ParameterPassing::Ref,
-            Receive::ByMutRef => ParameterPassing::RefMut,
-            _ => {
-                return Err(Error::UnsupportedExpansion(
-                    "unknown encoded parameter receive mode",
-                ));
-            }
-        };
-        Self::new(passing, receive, type_expr)
-    }
-
-    pub fn by_value(type_expr: &TypeExpr) -> Result<Self, Error> {
-        Self::new(ParameterPassing::Value, Receive::ByValue, type_expr)
-    }
-
-    pub fn owned(&self) -> &Type {
-        &self.owned
-    }
-
-    pub const fn borrow(&self) -> DecodeBorrow {
-        self.borrow
-    }
-
-    pub fn is_slice_source(&self) -> bool {
-        matches!(&self.source, TypeExpr::Slice(_))
-    }
-
-    pub fn incoming_encoded_type(&self) -> IncomingEncodedType {
-        IncomingEncodedType::new(&self.source)
-    }
-
-    fn borrowed(type_expr: &TypeExpr, mutable: bool) -> Result<Self, Error> {
-        let (owned, borrow) = match type_expr {
-            TypeExpr::Str => (
-                TypeTokens::new(&TypeExpr::String)?.into_type(),
-                DecodeBorrow::Str { mutable },
-            ),
-            TypeExpr::Slice(element) => (
-                TypeTokens::new(&TypeExpr::Vec(element.clone()))?.into_type(),
-                DecodeBorrow::Slice { mutable },
-            ),
-            _ => (
-                TypeTokens::new(type_expr)?.into_type(),
-                DecodeBorrow::Value { mutable },
-            ),
-        };
-        Ok(Self {
-            owned,
-            borrow,
-            source: type_expr.clone(),
-        })
     }
 }
 
@@ -184,7 +94,7 @@ impl MapKey {
     fn require_key_type(&self, type_expr: &TypeExpr) -> Result<(), Error> {
         match type_expr {
             TypeExpr::Primitive(Primitive::F32 | Primitive::F64) => {
-                Err(Error::Unsupported(FLOAT_MAP_KEY))
+                Err(Error::message(FLOAT_MAP_KEY))
             }
             TypeExpr::Custom { .. } => Err(Error::UnsupportedExpansion("custom encoded map key")),
             TypeExpr::Str | TypeExpr::Slice(_) => {
@@ -207,34 +117,16 @@ impl MapKey {
     }
 }
 
-#[derive(Clone, Copy)]
-pub enum DecodeBorrow {
-    Owned,
-    Value { mutable: bool },
-    Slice { mutable: bool },
-    Str { mutable: bool },
-}
-
-impl DecodeBorrow {
-    pub const fn mutable(self) -> bool {
-        match self {
-            Self::Owned => false,
-            Self::Value { mutable } | Self::Slice { mutable } | Self::Str { mutable } => mutable,
-        }
-    }
-}
-
 impl TypeTokens {
     fn tokens(type_expr: &TypeExpr) -> Result<TokenStream, Error> {
         Ok(match type_expr {
             TypeExpr::Primitive(primitive) => {
-                let primitive_type: Type = parse_str(primitive.rust_name()).map_err(|_| {
-                    Error::SourceSyntaxMismatch("primitive type is not Rust syntax")
-                })?;
+                let primitive_type: Type = parse_str(primitive.rust_name())
+                    .map_err(|_| Error::message("primitive type is not Rust syntax"))?;
                 quote! { #primitive_type }
             }
             TypeExpr::Unit => quote! { () },
-            TypeExpr::String => quote! { String },
+            TypeExpr::String => quote! { ::std::string::String },
             TypeExpr::Str => quote! { str },
             TypeExpr::Builtin(kind) => match kind {
                 BuiltinType::Duration => quote! { ::std::time::Duration },
@@ -260,7 +152,7 @@ impl TypeTokens {
             }
             TypeExpr::Boxed(inner) => {
                 let inner = Self::tokens(inner)?;
-                quote! { Box<#inner> }
+                quote! { ::std::boxed::Box<#inner> }
             }
             TypeExpr::Arc(inner) => {
                 let inner = Self::tokens(inner)?;
@@ -269,7 +161,7 @@ impl TypeTokens {
             TypeExpr::FnPtr(signature) => Self::fn_pointer_tokens(signature)?,
             TypeExpr::Vec(element) => {
                 let element = Self::tokens(element)?;
-                quote! { Vec<#element> }
+                quote! { ::std::vec::Vec<#element> }
             }
             TypeExpr::Slice(element) => {
                 let element = Self::tokens(element)?;
@@ -277,12 +169,12 @@ impl TypeTokens {
             }
             TypeExpr::Option(inner) => {
                 let inner = Self::tokens(inner)?;
-                quote! { Option<#inner> }
+                quote! { ::core::option::Option<#inner> }
             }
             TypeExpr::Result { ok, err } => {
                 let ok = Self::tokens(ok)?;
                 let err = Self::tokens(err)?;
-                quote! { Result<#ok, #err> }
+                quote! { ::core::result::Result<#ok, #err> }
             }
             TypeExpr::Tuple(elements) => Self::tuple_tokens(elements)?,
             TypeExpr::Map { kind, key, value } => {
@@ -295,9 +187,8 @@ impl TypeTokens {
             }
             TypeExpr::SelfType => quote! { Self },
             TypeExpr::Parameter(parameter) => {
-                let ident: Ident = parse_str(&parameter.name).map_err(|_| {
-                    Error::SourceSyntaxMismatch("type parameter is not an identifier")
-                })?;
+                let ident: Ident = parse_str(&parameter.name)
+                    .map_err(|_| Error::message("type parameter is not an identifier"))?;
                 quote! { #ident }
             }
         })
@@ -308,9 +199,8 @@ impl TypeTokens {
             BaseTrait::Named { path, .. } => Self::path_tokens(path)?,
             BaseTrait::Function(function_trait) => {
                 let name = function_trait.kind.as_ref();
-                let trait_ident: Ident = parse_str(name).map_err(|_| {
-                    Error::SourceSyntaxMismatch("closure trait name is not an identifier")
-                })?;
+                let trait_ident: Ident = parse_str(name)
+                    .map_err(|_| Error::message("closure trait name is not an identifier"))?;
                 let parameters = function_trait
                     .signature
                     .parameters
@@ -339,9 +229,13 @@ impl TypeTokens {
             AdditionalBound::AutoTrait(path) => Self::path_tokens(path),
             AdditionalBound::Lifetime(lifetime) => parse_str::<syn::Lifetime>(lifetime)
                 .map(|lifetime| quote! { #lifetime })
-                .map_err(|_| {
-                    Error::SourceSyntaxMismatch("trait lifetime bound is not Rust syntax")
-                }),
+                .map_err(|_| Error::message("trait lifetime bound is not Rust syntax")),
+            AdditionalBound::Captures(params) => params
+                .iter()
+                .map(|param| parse_str::<TokenStream>(param))
+                .collect::<Result<Vec<_>, _>>()
+                .map(|params| quote! { use<#(#params),*> })
+                .map_err(|_| Error::message("precise-capture bound is not Rust syntax")),
         }
     }
 
@@ -372,11 +266,11 @@ impl TypeTokens {
         })
     }
 
-    pub(crate) fn path_tokens(path: &Path) -> Result<TokenStream, Error> {
+    pub fn path_tokens(path: &Path) -> Result<TokenStream, Error> {
         let path = Self::path_string(path)?;
         parse_str::<Type>(&path)
             .map(|ty| quote!(#ty))
-            .map_err(|_| Error::SourceSyntaxMismatch("source path is not a Rust type path"))
+            .map_err(|_| Error::message("source path is not a Rust type path"))
     }
 
     fn path_string(path: &Path) -> Result<String, Error> {
@@ -420,6 +314,7 @@ impl TypeTokens {
                 name.as_str(),
                 Self::type_string(type_expr)?
             )),
+            GenericArgument::Verbatim(text) => Ok(text.clone()),
         }
     }
 

@@ -100,7 +100,6 @@ impl Constant {
                     doc,
                 })
             }
-            _ => Err(JavaHost::unsupported("unknown constant value")),
         }
     }
 

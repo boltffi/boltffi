@@ -129,7 +129,6 @@ impl EncodedField {
         match key {
             FieldKey::Named(name) => Name::new(name).parameter(),
             FieldKey::Position(position) => Identifier::parse(format!("field{position}")),
-            _ => Err(KotlinHost::unsupported("unknown encoded field key")),
         }
     }
 }

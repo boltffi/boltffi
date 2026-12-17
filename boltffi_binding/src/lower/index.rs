@@ -1,11 +1,14 @@
 use std::collections::{HashMap, HashSet};
 
 use boltffi_ast::{
-    ClassDef as SourceClass, ClassId as SourceClassId, CustomTypeDef as SourceCustom,
-    CustomTypeId as SourceCustomId, EnumDef as SourceEnum, EnumId as SourceEnumId,
-    FunctionDef as SourceFunction, RecordDef as SourceRecord, RecordId as SourceRecordId,
-    SourceContract, TraitDef as SourceTrait, TraitId as SourceTraitId,
+    ClassDef as SourceClass, ClassId as SourceClassId, CompiledRecord,
+    CustomTypeDef as SourceCustom, CustomTypeId as SourceCustomId, EnumDef as SourceEnum,
+    EnumId as SourceEnumId, FunctionDef as SourceFunction, RecordDef as SourceRecord,
+    RecordId as SourceRecordId, RecordMemory, SourceContract, TraitDef as SourceTrait,
+    TraitId as SourceTraitId, TypeExpr,
 };
+
+use super::{LowerError, records::RecordCrossing};
 
 /// Borrowed view over a [`SourceContract`] with lookup tables for the
 /// declarations the lowering pass dereferences while walking type
@@ -25,6 +28,7 @@ pub struct Index<'src> {
     customs: HashMap<&'src str, &'src SourceCustom>,
     lowered: Option<&'src HashSet<String>>,
     shallow: Option<&'src HashSet<String>>,
+    decided: HashMap<&'src str, RecordCrossing>,
 }
 
 impl<'src> Index<'src> {
@@ -58,7 +62,17 @@ impl<'src> Index<'src> {
                 .collect(),
             lowered: None,
             shallow: None,
+            decided: HashMap::new(),
         }
+    }
+
+    /// Takes rustc's decision on how each record in `decided` crosses.
+    pub fn deciding(mut self, decided: &'src [(SourceRecordId, RecordCrossing)]) -> Self {
+        self.decided = decided
+            .iter()
+            .map(|(id, crossing)| (id.as_str(), *crossing))
+            .collect();
+        self
     }
 
     /// Restricts lowering to `lowered`; every other declaration stays lookup-only. The
@@ -115,6 +129,37 @@ impl<'src> Index<'src> {
 
     pub fn streams(&self) -> &'src [boltffi_ast::StreamDef] {
         &self.source.streams
+    }
+
+    /// Whether `record` crosses as its own memory: the decision lowering was
+    /// given for it, or else the crossing rustc compiled for it.
+    pub fn crosses_as_memory(&self, record: &SourceRecord) -> Result<bool, LowerError> {
+        match (self.decided.get(record.id.as_str()), &record.compiled) {
+            (Some(RecordCrossing::Memory), _) | (None, Some(CompiledRecord::Memory(_))) => Ok(true),
+            (Some(RecordCrossing::Encoded), _) | (None, Some(CompiledRecord::Encoded)) => Ok(false),
+            (None, None) => Err(LowerError::uncompiled_record(&record.id)),
+        }
+    }
+
+    /// Whether `type_expr` names a record that crosses as its own memory.
+    pub fn is_memory_record(&self, type_expr: &TypeExpr) -> Result<bool, LowerError> {
+        match type_expr {
+            TypeExpr::Record { id, .. } => self
+                .record(id)
+                .map_or(Ok(false), |record| self.crosses_as_memory(record)),
+            _ => Ok(false),
+        }
+    }
+
+    /// The memory rustc compiled for `record`.
+    pub fn record_memory<'record>(
+        &self,
+        record: &'record SourceRecord,
+    ) -> Result<&'record RecordMemory, LowerError> {
+        match &record.compiled {
+            Some(CompiledRecord::Memory(memory)) => Ok(memory),
+            Some(CompiledRecord::Encoded) | None => Err(LowerError::uncompiled_record(&record.id)),
+        }
     }
 
     pub fn record(&self, id: &SourceRecordId) -> Option<&'src SourceRecord> {

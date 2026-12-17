@@ -1,4 +1,4 @@
-use boltffi_binding::{CallbackDecl, ExecutionDecl, Native, native};
+use boltffi_binding::{CallbackDecl, Native, native};
 
 use crate::{
     core::{Error, Result},
@@ -24,14 +24,14 @@ impl CallbackShape {
                 [
                     matches!(
                         callable.execution(),
-                        ExecutionDecl::Asynchronous(protocol)
+                        Some(protocol)
                             if !matches!(protocol, native::AsyncProtocol::CallbackCompletion)
                     )
                     .then_some(Self::AsyncProtocol),
                     callable
                         .params()
                         .iter()
-                        .any(|parameter| parameter.payload().as_value().is_none())
+                        .any(|parameter| parameter.crossing().as_closure().is_some())
                         .then_some(Self::ClosureParameter),
                 ]
                 .into_iter()

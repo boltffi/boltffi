@@ -6,36 +6,17 @@ pub use signature::Signature;
 
 use boltffi_binding::{
     CStyleEnumDecl, ClassDecl, ConstantDecl, ConstantValueDecl, DataEnumDecl, DeclarationId,
-    DeclarationRef, DirectRecordDecl, Direction, EncodedRecordDecl, EnumDecl, ErrorDecl,
-    ExportedCallable, ExportedMethodDecl, InitializerDecl, Native, NativeSymbol, RecordDecl,
-    SymbolId,
+    DeclarationRef, DirectRecordDecl, EncodedRecordDecl, EnumDecl, InitializerDecl, MethodDecl,
+    Native, NativeSymbol, RecordDecl, Signature as BindingSignature, SymbolId,
 };
 
-use crate::core::{Error, Result};
+use crate::core::Result;
 
-use self::receiver::ReceiverAbi;
+use self::receiver::ReceiverParameter;
 use super::{
-    C_BRIDGE_LAYER, Identifier, Parameter, ParameterGroup, ParameterIndex, Type, names::Names,
+    C_BRIDGE_LAYER, ClosureCall, Identifier, Parameter, ParameterKind, Slot, Type, names::Names,
+    slots,
 };
-
-/// Meaning of the C ABI return slot.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-#[non_exhaustive]
-pub enum ReturnChannel {
-    /// The return slot carries the callable success value.
-    Value,
-    /// The return slot carries an encoded error payload.
-    EncodedError,
-}
-
-impl ReturnChannel {
-    pub(crate) fn from_error<D: Direction>(error: &ErrorDecl<Native, D>) -> Self {
-        match error {
-            ErrorDecl::EncodedViaReturnSlot { .. } => Self::EncodedError,
-            _ => Self::Value,
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Origin {
@@ -53,9 +34,8 @@ pub struct Function {
     origin: Origin,
     name: Identifier,
     params: Vec<Parameter>,
-    parameter_groups: Vec<ParameterGroup>,
     returns: Type,
-    return_channel: ReturnChannel,
+    returned_closure: Option<ClosureCall>,
 }
 
 impl Function {
@@ -83,7 +63,7 @@ impl Function {
 
     /// Creates a C function declaration.
     pub fn new(name: impl Into<String>, params: Vec<Parameter>, returns: Type) -> Result<Self> {
-        Self::with_return_channel(name, params, returns, ReturnChannel::Value)
+        Self::build(name, Origin::Auxiliary, params, returns)
     }
 
     /// Creates a C function associated with a source native symbol.
@@ -93,17 +73,6 @@ impl Function {
         params: Vec<Parameter>,
         returns: Type,
     ) -> Result<Self> {
-        Self::exported_with_channel(declaration, symbol, params, returns, ReturnChannel::Value)
-    }
-
-    /// Creates a source-backed C function with an explicit return slot channel.
-    pub fn exported_with_channel(
-        declaration: DeclarationId,
-        symbol: &NativeSymbol,
-        params: Vec<Parameter>,
-        returns: Type,
-        return_channel: ReturnChannel,
-    ) -> Result<Self> {
         Self::build(
             symbol.name().as_str(),
             Origin::Declaration {
@@ -112,28 +81,13 @@ impl Function {
             },
             params,
             returns,
-            return_channel,
         )
-    }
-
-    /// Creates a C function declaration with an explicit return slot channel.
-    pub fn with_return_channel(
-        name: impl Into<String>,
-        params: Vec<Parameter>,
-        returns: Type,
-        return_channel: ReturnChannel,
-    ) -> Result<Self> {
-        Self::build(name, Origin::Auxiliary, params, returns, return_channel)
     }
 
     fn record_functions(record: &RecordDecl<Native>, names: &Names) -> Result<Vec<Self>> {
         match record {
             RecordDecl::Direct(record) => Self::direct_record_functions(record, names),
             RecordDecl::Encoded(record) => Self::encoded_record_functions(record, names),
-            _ => Err(Error::UnexpectedBindingShape {
-                layer: C_BRIDGE_LAYER,
-                shape: "unknown record declaration",
-            }),
         }
     }
 
@@ -141,10 +95,6 @@ impl Function {
         match enumeration {
             EnumDecl::CStyle(enumeration) => Self::c_style_enum_functions(enumeration, names),
             EnumDecl::Data(enumeration) => Self::data_enum_functions(enumeration, names),
-            _ => Err(Error::UnexpectedBindingShape {
-                layer: C_BRIDGE_LAYER,
-                shape: "unknown enum declaration",
-            }),
         }
     }
 
@@ -156,7 +106,7 @@ impl Function {
             DeclarationId::Record(record.id()),
             record.initializers(),
             record.methods(),
-            ReceiverAbi::direct("receiver", Type::DirectRecord(names.record(record.id())?))?,
+            ReceiverParameter::Record(Type::DirectRecord(names.record(record.id())?)),
             names,
         )
     }
@@ -169,7 +119,7 @@ impl Function {
             DeclarationId::Record(record.id()),
             record.initializers(),
             record.methods(),
-            ReceiverAbi::encoded("receiver")?,
+            ReceiverParameter::Encoded,
             names,
         )
     }
@@ -182,13 +132,10 @@ impl Function {
             DeclarationId::Enum(enumeration.id()),
             enumeration.initializers(),
             enumeration.methods(),
-            ReceiverAbi::direct(
-                "receiver",
-                Type::CStyleEnum {
-                    name: names.enumeration(enumeration.id())?,
-                    repr: Box::new(Type::primitive(enumeration.repr().primitive())?),
-                },
-            )?,
+            ReceiverParameter::Scalar(Type::CStyleEnum {
+                name: names.enumeration(enumeration.id())?,
+                repr: Box::new(Type::primitive(enumeration.repr().primitive())?),
+            }),
             names,
         )
     }
@@ -198,23 +145,23 @@ impl Function {
             DeclarationId::Enum(enumeration.id()),
             enumeration.initializers(),
             enumeration.methods(),
-            ReceiverAbi::encoded("receiver")?,
+            ReceiverParameter::Encoded,
             names,
         )
     }
 
     fn class_functions(class: &ClassDecl<Native>, names: &Names) -> Result<Vec<Self>> {
         let declaration = DeclarationId::Class(class.id());
-        let receiver = ReceiverAbi::plain([Parameter::new(
+        let receiver = ReceiverParameter::Handle(Parameter::new(
             "receiver",
-            Type::handle_carrier(class.handle())?,
-        )?]);
+            ParameterKind::Scalar(Type::handle_carrier(class.handle())?),
+        )?);
         let release = Self::exported(
             declaration,
             class.release(),
             vec![Parameter::new(
                 "handle",
-                Type::handle_carrier(class.handle())?,
+                ParameterKind::Scalar(Type::handle_carrier(class.handle())?),
             )?],
             Type::Void,
         )?;
@@ -238,18 +185,14 @@ impl Function {
                 Vec::new(),
                 names,
             ),
-            _ => Err(Error::UnexpectedBindingShape {
-                layer: C_BRIDGE_LAYER,
-                shape: "unknown constant value declaration",
-            }),
         }
     }
 
     fn associated_functions(
         declaration: DeclarationId,
         initializers: &[InitializerDecl<Native>],
-        methods: &[ExportedMethodDecl<Native, NativeSymbol>],
-        receiver: ReceiverAbi,
+        methods: &[MethodDecl<Native, NativeSymbol>],
+        receiver: ReceiverParameter,
         names: &Names,
     ) -> Result<Vec<Self>> {
         let initializers = initializers
@@ -273,6 +216,7 @@ impl Function {
                     .callable()
                     .receiver()
                     .map(|receive| receiver.parameters(receive))
+                    .transpose()?
                     .unwrap_or_default();
                 Self::from_callable(
                     declaration,
@@ -291,7 +235,7 @@ impl Function {
     fn from_callable(
         declaration: DeclarationId,
         symbol: &NativeSymbol,
-        callable: &ExportedCallable<Native>,
+        callable: &BindingSignature<Native>,
         receiver: impl IntoIterator<Item = Parameter>,
         names: &Names,
     ) -> Result<Vec<Self>> {
@@ -303,17 +247,21 @@ impl Function {
         origin: Origin,
         params: Vec<Parameter>,
         returns: Type,
-        return_channel: ReturnChannel,
     ) -> Result<Self> {
-        let parameter_groups = ParameterGroup::from_params(&params)?;
         Ok(Self {
             origin,
             name: Identifier::parse(name)?,
             params,
-            parameter_groups,
             returns,
-            return_channel,
+            returned_closure: None,
         })
+    }
+
+    fn returning(self, returned_closure: Option<ClosureCall>) -> Self {
+        Self {
+            returned_closure,
+            ..self
+        }
     }
 }
 
@@ -339,28 +287,23 @@ impl Function {
         self.name.as_str()
     }
 
-    /// Returns the parameters in C ABI order.
+    /// Returns the parameters, one per crossing, in declaration order.
     pub fn params(&self) -> &[Parameter] {
         &self.params
     }
 
-    /// Returns source-level parameter groups in declaration order.
-    pub fn parameter_groups(&self) -> &[ParameterGroup] {
-        &self.parameter_groups
+    /// Returns the C slots of the parameters, in C ABI order.
+    pub fn slots(&self) -> Vec<Slot> {
+        slots(&self.params)
     }
 
-    /// Returns the C ABI parameter at the given position.
-    pub fn parameter(&self, index: ParameterIndex) -> &Parameter {
-        &self.params[index.position()]
+    /// Returns the call shape of the closure this function returns.
+    pub fn returned_closure(&self) -> Option<&ClosureCall> {
+        self.returned_closure.as_ref()
     }
 
     /// Returns the C return type.
     pub fn returns(&self) -> &Type {
         &self.returns
-    }
-
-    /// Returns the semantic channel carried by the C return slot.
-    pub fn return_channel(&self) -> ReturnChannel {
-        self.return_channel
     }
 }

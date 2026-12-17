@@ -38,3 +38,8 @@ benchmarks/generated/**/bindings/
 benchmarks/adapters/uniffi/target/
 benchmarks/adapters/uniffi/dist/
 benchmarks/adapters/uniffi/UniffiPackage/
+examples/platforms/c/build
+examples/platforms/c/generated
+examples/platforms/dart/pkgs/demo/native/aarch64-apple-darwin
+examples/platforms/dart/pkgs/boltffi.h
+examples/platforms/dart/pkgs

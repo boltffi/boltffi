@@ -1,15 +1,3 @@
-//! Crate-wide build pass for the JNI bridge contract.
-//!
-//! JNI glue is one generated C file, but its pieces are connected. A native
-//! method can use a closure signature that is also used by a callback method. A
-//! callback can need an async completion helper. Stream protocol functions must
-//! not also appear as normal native methods.
-//!
-//! This module performs that whole-file pass once. It reads the lower C bridge
-//! contract, registers shared closure signatures, builds callback registrations,
-//! filters stream protocol functions out of the native method list, and records
-//! the support symbols the final source file needs.
-
 use std::collections::BTreeSet;
 
 use boltffi_binding::{CallbackId, DeclarationId};
@@ -24,7 +12,7 @@ use crate::{
 
 use super::{
     CallbackCompletionInvoker, CallbackHandleLifecycle, CallbackRegistration, ClosureRegistration,
-    JniBridgeContract, NativeMethod, StreamProtocolMethods, SuccessOutWriter, index::SourceIndex,
+    JniBridgeContract, NativeMethod, OptionArray, StreamProtocolMethods,
 };
 
 impl JniBridgeContract {
@@ -59,7 +47,6 @@ impl JniBridgeContract {
             .then(|| CallbackHandleLifecycle::new(&class))
             .transpose()?;
         let callback_completions = CallbackCompletionInvoker::from_callbacks(&class, &callbacks)?;
-        let success_out_writers = SuccessOutWriter::from_c_bridge(&class, c_bridge)?;
         let methods = c_bridge
             .functions()
             .iter()
@@ -83,7 +70,11 @@ impl JniBridgeContract {
                 )
             })
             .collect::<Result<Vec<_>>>()?;
-        let source_index = SourceIndex::new(&callbacks, &methods, &streams)?;
+        let options = c_bridge
+            .options()
+            .map(OptionArray::from_c_type)
+            .filter_map(Result::transpose)
+            .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             capabilities: c_bridge
                 .capabilities()
@@ -97,13 +88,11 @@ impl JniBridgeContract {
             callback_handle_lifecycle,
             callbacks,
             callback_completions,
-            success_out_writers,
             methods,
             streams,
-            source_index,
+            options,
             closures,
             class,
-            source_path,
         })
     }
 
@@ -132,9 +121,9 @@ impl JniBridgeContract {
         callback
             .methods()
             .iter()
-            .flat_map(|method| method.parameters().iter())
-            .filter_map(|parameter| match parameter.ty() {
-                c::Type::CallbackHandle(callback) => Some(*callback),
+            .flat_map(|method| method.params().iter())
+            .filter_map(|parameter| match parameter.kind() {
+                c::ParameterKind::Callback(c::Type::CallbackHandle(callback)) => Some(*callback),
                 _ => None,
             })
     }

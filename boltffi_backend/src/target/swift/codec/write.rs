@@ -1,6 +1,6 @@
 use boltffi_binding::{
-    BinderId, BuiltinType, CallbackId, ClassId, CodecWrite, CustomTypeId, ElementCount, EnumDecl,
-    EnumId, MapKind, Native, Op, Primitive, RecordId, ValueRef,
+    BinderId, BuiltinType, CallbackId, ClassId, CodecWrite, CustomTypeId, EnumDecl, EnumId,
+    MapKind, Native, Primitive, RecordId, ValueRef,
 };
 
 use crate::{
@@ -97,9 +97,6 @@ impl<'context, 'bindings> Writer<'context, 'bindings> {
             Some(EnumDecl::CStyle(enumeration)) => Ok(enumeration.repr().primitive()),
             Some(EnumDecl::Data(_)) => Err(SwiftHost::unsupported(
                 "data enum where C-style enum was expected",
-            )),
-            Some(_) => Err(SwiftHost::unsupported(
-                "unknown enum where C-style enum was expected",
             )),
             None => Err(Error::BrokenBridgeContract {
                 bridge: SwiftHost::TARGET,
@@ -220,7 +217,6 @@ impl CodecWrite for Writer<'_, '_> {
     fn sequence(
         &mut self,
         value: &ValueRef,
-        _: &Op<ElementCount>,
         binder: BinderId,
         element: Vec<Self::Stmt>,
     ) -> Vec<Self::Stmt> {

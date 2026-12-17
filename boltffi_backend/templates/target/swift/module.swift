@@ -12,7 +12,68 @@ public struct FfiError: Error {
         self.message = message
     }
 }
-{% if closure_box %}
+{% if !options.is_empty() %}
+protocol BoltFFIOption {
+    associatedtype Value
+    init()
+    var is_some: Bool { get set }
+    var value: Value { get set }
+}
+
+extension BoltFFIOption {
+    init(_ optional: Value?) {
+        self.init()
+        if let optional = optional {
+            is_some = true
+            value = optional
+        }
+    }
+}
+
+extension Optional {
+    init<Carried: BoltFFIOption>(fromC carried: Carried) where Carried.Value == Wrapped {
+        self = carried.is_some ? carried.value : nil
+    }
+}
+{% for option in options %}
+extension {{ option }}: BoltFFIOption {}
+{%- endfor %}
+{% endif %}{% if !fallibles.is_empty() %}
+protocol BoltFFIFallible {
+    init()
+    var outcome: UInt8 { get set }
+    var error: FfiBuf_u8 { get set }
+}
+
+extension BoltFFIFallible {
+    static var succeeded: Self {
+        Self()
+    }
+
+    static func failed(_ error: FfiBuf_u8) -> Self {
+        var fallible = Self()
+        fallible.outcome = 1
+        fallible.error = error
+        return fallible
+    }
+}
+
+protocol BoltFFIFallibleValue: BoltFFIFallible {
+    associatedtype Success
+    var success: Success { get set }
+}
+
+extension BoltFFIFallibleValue {
+    static func succeeded(_ success: Success) -> Self {
+        var fallible = Self()
+        fallible.success = success
+        return fallible
+    }
+}
+{% for fallible in fallibles %}
+extension {{ fallible.name }}: {% if fallible.carries_value %}BoltFFIFallibleValue{% else %}BoltFFIFallible{% endif %} {}
+{%- endfor %}
+{% endif %}{% if closure_box %}
 private final class BoltFFIClosureBox<Invoke> {
     let invoke: Invoke
 

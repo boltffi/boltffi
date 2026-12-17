@@ -1,14 +1,3 @@
-//! Registration contract for one JVM-implemented callback trait.
-//!
-//! A callback trait implemented on the JVM side needs more than method
-//! wrappers. The generated C file must cache the callback class and method ids,
-//! expose clone and free functions to the C bridge, and build one vtable with a
-//! slot for every callback method.
-//!
-//! This module collects those pieces for one callback trait. It is built from
-//! the C callback contract and then rendered as a single registration block in
-//! the JNI source file.
-
 use boltffi_binding::CallbackId;
 
 use crate::{
@@ -65,7 +54,7 @@ impl CallbackRegistration {
             methods: callback
                 .methods()
                 .iter()
-                .map(|slot| CallbackMethod::from_slot(stem, slot, callbacks, closures))
+                .map(|slot| CallbackMethod::from_slot(stem, slot, callbacks))
                 .collect::<Result<Vec<_>>>()?,
             handle_methods: render_handle_methods
                 .then(|| CallbackHandleMethod::from_callback(class, callback, callbacks, closures))

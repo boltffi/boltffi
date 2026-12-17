@@ -1,12 +1,10 @@
 use std::collections::BTreeSet;
 
-use boltffi_ast::{BuiltinType, MapKind};
-use serde::{Deserialize, Serialize};
-
 use crate::{
-    BinderId, CallbackId, ClassId, CustomTypeId, DeclarationId, ElementCount, EnumId, FieldKey, Op,
-    Primitive, RecordId, ValueRef,
+    BinderId, CallbackId, ClassId, CustomTypeId, DeclarationId, EnumId, FieldKey, Primitive,
+    RecordId, ValueRef,
 };
+use boltffi_ast::{BuiltinType, MapKind};
 
 /// Instructions for reconstructing one value from its boundary bytes.
 ///
@@ -19,7 +17,7 @@ use crate::{
 ///
 /// A `Vec<String>` is described by a [`CodecNode::Sequence`] whose element
 /// is [`CodecNode::String`].
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct ReadPlan {
     root: CodecNode,
 }
@@ -49,33 +47,6 @@ impl ReadPlan {
     {
         CodecWalker::read(&self.root, renderer)
     }
-
-    /// Returns whether this read plan includes a result container.
-    pub fn uses_result(&self) -> bool {
-        self.root.uses_result()
-    }
-
-    /// Returns whether this read plan includes the given builtin value.
-    pub fn uses_builtin(&self, kind: BuiltinType) -> bool {
-        self.root.uses_builtin(kind)
-    }
-
-    /// Appends every family-tagged declaration referenced by this read plan.
-    pub fn append_referenced_declarations(&self, references: &mut BTreeSet<DeclarationId>) {
-        self.root.append_referenced_declarations(references);
-    }
-
-    /// Returns whether this read plan references a declaration.
-    pub fn references_declaration(&self, declaration: DeclarationId) -> bool {
-        let mut references = BTreeSet::new();
-        self.append_referenced_declarations(&mut references);
-        references.contains(&declaration)
-    }
-
-    /// Returns whether this read plan includes a tagged interned string.
-    pub fn uses_interned_string(&self) -> bool {
-        self.root.contains_interned_string()
-    }
 }
 
 /// Instructions for emitting one value as boundary bytes.
@@ -83,7 +54,7 @@ impl ReadPlan {
 /// Mirror of [`ReadPlan`] for the encode direction. The value reference
 /// names which already-bound value the plan consumes, so generated code
 /// does not have to invent a path expression by string convention.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct WritePlan {
     value: ValueRef,
     root: CodecNode,
@@ -124,33 +95,6 @@ impl WritePlan {
     {
         CodecWalker::size(&self.root, &self.value, renderer)
     }
-
-    /// Returns whether this write plan includes a result container.
-    pub fn uses_result(&self) -> bool {
-        self.root.uses_result()
-    }
-
-    /// Returns whether this write plan includes the given builtin value.
-    pub fn uses_builtin(&self, kind: BuiltinType) -> bool {
-        self.root.uses_builtin(kind)
-    }
-
-    /// Appends every family-tagged declaration referenced by this write plan.
-    pub fn append_referenced_declarations(&self, references: &mut BTreeSet<DeclarationId>) {
-        self.root.append_referenced_declarations(references);
-    }
-
-    /// Returns whether this write plan references a declaration.
-    pub fn references_declaration(&self, declaration: DeclarationId) -> bool {
-        let mut references = BTreeSet::new();
-        self.append_referenced_declarations(&mut references);
-        references.contains(&declaration)
-    }
-
-    /// Returns whether this write plan includes a tagged interned string.
-    pub fn uses_interned_string(&self) -> bool {
-        self.root.contains_interned_string()
-    }
 }
 
 /// Bidirectional codec selected for one encoded value.
@@ -158,14 +102,13 @@ impl WritePlan {
 /// Encoded records and data enums always need both directions. Keeping the
 /// pair together prevents construction sites from passing unrelated read and
 /// write plans for the same declaration.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct CodecPlan {
     read: ReadPlan,
     write: WritePlan,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-#[non_exhaustive]
 #[doc(hidden)]
 #[allow(missing_docs)]
 pub enum OwnedWireEncoding {
@@ -190,34 +133,6 @@ impl CodecPlan {
     pub fn write(&self) -> &WritePlan {
         &self.write
     }
-
-    /// Returns whether either direction includes a result container.
-    pub fn uses_result(&self) -> bool {
-        self.read.uses_result() || self.write.uses_result()
-    }
-
-    /// Returns whether either direction includes the given builtin value.
-    pub fn uses_builtin(&self, kind: BuiltinType) -> bool {
-        self.read.uses_builtin(kind) || self.write.uses_builtin(kind)
-    }
-
-    /// Appends every family-tagged declaration referenced by either codec direction.
-    pub fn append_referenced_declarations(&self, references: &mut BTreeSet<DeclarationId>) {
-        self.read.append_referenced_declarations(references);
-        self.write.append_referenced_declarations(references);
-    }
-
-    /// Returns whether either direction references a declaration.
-    pub fn references_declaration(&self, declaration: DeclarationId) -> bool {
-        let mut references = BTreeSet::new();
-        self.append_referenced_declarations(&mut references);
-        references.contains(&declaration)
-    }
-
-    /// Returns whether either direction includes a tagged interned string.
-    pub fn uses_interned_string(&self) -> bool {
-        self.read.uses_interned_string() || self.write.uses_interned_string()
-    }
 }
 
 /// One node in a codec tree.
@@ -234,8 +149,7 @@ impl CodecPlan {
 /// `Optional(Box<Sequence(Box<String>)>)` describes
 /// `Option<Vec<String>>`. The same shape is what reading and writing
 /// agree on; only the direction differs at render time.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[non_exhaustive]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum CodecNode {
     /// Primitive scalar value.
     Primitive(Primitive),
@@ -287,8 +201,6 @@ pub enum CodecNode {
     Optional(Box<CodecNode>),
     /// Repeated values prefixed by an element count.
     Sequence {
-        /// Expression that yields the number of elements.
-        len: Op<ElementCount>,
         /// Codec used for each element.
         element: Box<CodecNode>,
     },
@@ -321,7 +233,6 @@ impl CodecNode {
             Self::Utf8String => OwnedWireEncoding::Utf8String,
             Self::Bytes => OwnedWireEncoding::Bytes,
             Self::RawBytes => OwnedWireEncoding::RawBytes,
-            Self::Custom { representation, .. } => representation.owned_wire_encoding(),
             _ => OwnedWireEncoding::Generic,
         }
     }
@@ -367,13 +278,6 @@ impl CodecNode {
             | Self::RawBytes
             | Self::Builtin(_) => {}
         }
-    }
-
-    /// Returns whether this codec tree references a declaration.
-    pub fn references_declaration(&self, declaration: DeclarationId) -> bool {
-        let mut references = BTreeSet::new();
-        self.append_referenced_declarations(&mut references);
-        references.contains(&declaration)
     }
 
     /// Returns whether this codec tree contains an [`InternedString`](Self::InternedString) node.
@@ -493,7 +397,7 @@ pub trait CodecRead {
     fn optional(&mut self, inner: Self::Expr) -> Self::Expr;
 
     /// Reads a sequence.
-    fn sequence(&mut self, len: &Op<ElementCount>, element: Self::Expr) -> Self::Expr;
+    fn sequence(&mut self, element: Self::Expr) -> Self::Expr;
 
     /// Reads a tuple.
     fn tuple(&mut self, elements: Vec<Self::Expr>) -> Self::Expr;
@@ -575,7 +479,7 @@ impl CodecRead for InternedStringDetector {
         inner
     }
 
-    fn sequence(&mut self, _: &Op<ElementCount>, element: Self::Expr) -> Self::Expr {
+    fn sequence(&mut self, element: Self::Expr) -> Self::Expr {
         element
     }
 
@@ -666,7 +570,6 @@ pub trait CodecWrite {
     fn sequence(
         &mut self,
         value: &ValueRef,
-        len: &Op<ElementCount>,
         binder: BinderId,
         element: Vec<Self::Stmt>,
     ) -> Vec<Self::Stmt>;
@@ -757,13 +660,7 @@ pub trait CodecSize {
     fn optional(&mut self, value: &ValueRef, binder: BinderId, inner: Self::Expr) -> Self::Expr;
 
     /// Returns the encoded size of a sequence.
-    fn sequence(
-        &mut self,
-        value: &ValueRef,
-        len: &Op<ElementCount>,
-        binder: BinderId,
-        element: Self::Expr,
-    ) -> Self::Expr;
+    fn sequence(&mut self, value: &ValueRef, binder: BinderId, element: Self::Expr) -> Self::Expr;
 
     /// Returns the encoded size of a tuple.
     fn tuple(&mut self, value: &ValueRef, elements: Vec<Self::Expr>) -> Self::Expr;
@@ -818,9 +715,9 @@ impl CodecWalker {
                 let inner = Self::read(inner, renderer);
                 renderer.optional(inner)
             }
-            CodecNode::Sequence { len, element } => {
+            CodecNode::Sequence { element } => {
                 let element = Self::read(element, renderer);
-                renderer.sequence(len, element)
+                renderer.sequence(element)
             }
             CodecNode::Tuple(elements) => {
                 let elements = elements
@@ -894,11 +791,11 @@ impl CodecWalker {
                     Self::write_node(inner, &ValueRef::binder(binder), renderer, next_binder);
                 renderer.optional(value, binder, inner)
             }
-            CodecNode::Sequence { len, element } => {
+            CodecNode::Sequence { element } => {
                 let binder = Self::next_binder(next_binder);
                 let element =
                     Self::write_node(element, &ValueRef::binder(binder), renderer, next_binder);
-                renderer.sequence(value, len, binder, element)
+                renderer.sequence(value, binder, element)
             }
             CodecNode::Tuple(elements) => {
                 let elements = elements
@@ -986,11 +883,11 @@ impl CodecWalker {
                     Self::size_node(inner, &ValueRef::binder(binder), renderer, next_binder);
                 renderer.optional(value, binder, inner)
             }
-            CodecNode::Sequence { len, element } => {
+            CodecNode::Sequence { element } => {
                 let binder = Self::next_binder(next_binder);
                 let element =
                     Self::size_node(element, &ValueRef::binder(binder), renderer, next_binder);
-                renderer.sequence(value, len, binder, element)
+                renderer.sequence(value, binder, element)
             }
             CodecNode::Tuple(elements) => {
                 let elements = elements
@@ -1038,8 +935,8 @@ mod tests {
 
     use super::{CodecNode, CodecRead, CodecSize, CodecWrite, ReadPlan, WritePlan};
     use crate::{
-        BinderId, CallbackId, ClassId, CustomTypeId, DeclarationId, ElementCount, EnumId, FieldKey,
-        Op, Primitive, RecordId, ValueRef, ValueRoot,
+        BinderId, CallbackId, ClassId, CustomTypeId, DeclarationId, EnumId, FieldKey, Primitive,
+        RecordId, ValueRef, ValueRoot,
     };
 
     struct TextRead;
@@ -1099,7 +996,7 @@ mod tests {
             format!("optional({inner})")
         }
 
-        fn sequence(&mut self, _len: &Op<ElementCount>, element: Self::Expr) -> Self::Expr {
+        fn sequence(&mut self, element: Self::Expr) -> Self::Expr {
             format!("sequence({element})")
         }
 
@@ -1222,7 +1119,6 @@ mod tests {
         fn sequence(
             &mut self,
             value: &ValueRef,
-            _len: &Op<ElementCount>,
             binder: BinderId,
             element: Vec<Self::Stmt>,
         ) -> Vec<Self::Stmt> {
@@ -1358,7 +1254,6 @@ mod tests {
         fn sequence(
             &mut self,
             value: &ValueRef,
-            _len: &Op<ElementCount>,
             binder: BinderId,
             element: Self::Expr,
         ) -> Self::Expr {
@@ -1412,7 +1307,6 @@ mod tests {
     #[test]
     fn read_plan_renders_children_before_containers() {
         let plan = ReadPlan::new(CodecNode::Optional(Box::new(CodecNode::Sequence {
-            len: Op::sequence_len(ValueRef::self_value()),
             element: Box::new(CodecNode::Primitive(Primitive::U32)),
         })));
         let mut renderer = TextRead;
@@ -1428,12 +1322,10 @@ mod tests {
         let plan = WritePlan::new(
             ValueRef::self_value(),
             CodecNode::Sequence {
-                len: Op::sequence_len(ValueRef::self_value()),
                 element: Box::new(CodecNode::Map {
                     kind: MapKind::Hash,
                     key: Box::new(CodecNode::String),
                     value: Box::new(CodecNode::Sequence {
-                        len: Op::sequence_len(ValueRef::self_value()),
                         element: Box::new(CodecNode::Primitive(Primitive::U32)),
                     }),
                 }),
@@ -1469,12 +1361,10 @@ mod tests {
         let plan = WritePlan::new(
             ValueRef::self_value(),
             CodecNode::Sequence {
-                len: Op::sequence_len(ValueRef::self_value()),
                 element: Box::new(CodecNode::Map {
                     kind: MapKind::Hash,
                     key: Box::new(CodecNode::String),
                     value: Box::new(CodecNode::Sequence {
-                        len: Op::sequence_len(ValueRef::self_value()),
                         element: Box::new(CodecNode::Primitive(Primitive::U32)),
                     }),
                 }),
@@ -1510,7 +1400,6 @@ mod tests {
         let read = ReadPlan::new(CodecNode::Custom {
             id: CustomTypeId::from_raw(7),
             representation: Box::new(CodecNode::Sequence {
-                len: Op::sequence_len(ValueRef::self_value()),
                 element: Box::new(CodecNode::String),
             }),
         });
@@ -1519,7 +1408,6 @@ mod tests {
             CodecNode::Custom {
                 id: CustomTypeId::from_raw(7),
                 representation: Box::new(CodecNode::Sequence {
-                    len: Op::sequence_len(ValueRef::self_value()),
                     element: Box::new(CodecNode::String),
                 }),
             },
@@ -1628,7 +1516,6 @@ mod tests {
         }
 
         let sequence = |element| CodecNode::Sequence {
-            len: Op::sequence_len(ValueRef::self_value()),
             element: Box::new(element),
         };
 
@@ -1718,7 +1605,7 @@ mod tests {
     fn value_name(value: &ValueRef) -> String {
         let root = match value.root() {
             ValueRoot::SelfValue => "self".to_owned(),
-            ValueRoot::Named(name) | ValueRoot::Local(name) => name.as_path_string(),
+            ValueRoot::Named(name) => name.as_path_string(),
             ValueRoot::Binder(id) => format!("b{}", id.raw()),
         };
         value.path().iter().fold(root, |name, field| match field {

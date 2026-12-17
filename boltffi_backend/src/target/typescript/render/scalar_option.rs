@@ -35,7 +35,6 @@ impl ScalarOption {
             Primitive::I64 | Primitive::U64 | Primitive::F32 => {
                 return Self::unsupported("lossy Wasm scalar option");
             }
-            _ => return Self::unsupported("unknown Wasm scalar option"),
         };
         Ok(Self { kind })
     }

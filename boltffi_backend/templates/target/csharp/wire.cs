@@ -26,6 +26,20 @@
         }
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct FfiSpan
+    {
+        internal nint ptr;
+        internal nuint len;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct FfiWriteback
+    {
+        internal FfiSpan input;
+        internal FfiBuf output;
+    }
+
     internal sealed class WireReader
     {
         private readonly nint pointer;
@@ -130,17 +144,18 @@
             return value;
         }
 
-        internal T[] ReadRawArray<T>() where T : unmanaged
+        internal unsafe T[] ReadRawArray<T>() where T : unmanaged
         {
             int byteCount = length - position;
             if (byteCount == 0) return global::System.Array.Empty<T>();
             int elementSize = global::System.Runtime.CompilerServices.Unsafe.SizeOf<T>();
             if (byteCount % elementSize != 0)
                 throw new global::System.InvalidOperationException("corrupt direct vector: partial element");
-            byte[] bytes = new byte[byteCount];
-            Marshal.Copy(pointer + position, bytes, 0, byteCount);
+            T[] values = new T[byteCount / elementSize];
+            new global::System.ReadOnlySpan<byte>((void*)(pointer + position), byteCount)
+                .CopyTo(MemoryMarshal.AsBytes(global::System.MemoryExtensions.AsSpan(values)));
             position += byteCount;
-            return global::System.Runtime.InteropServices.MemoryMarshal.Cast<byte, T>(bytes).ToArray();
+            return values;
         }
 
         internal bool[] ReadRawBoolArray()

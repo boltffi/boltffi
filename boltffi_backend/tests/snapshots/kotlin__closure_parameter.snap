@@ -1,0 +1,41 @@
+---
+source: boltffi_backend/tests/kotlin.rs
+expression: snapshot
+---
+@@ -6,7 +6,33 @@
+ private object Native {
+-    @JvmStatic external fun boltffi_function_4demo3add(left: Int, right: Int): Int
++    @JvmStatic external fun boltffi_function_4demo7install(callback: Long): Unit
++}
++
++fun interface ClosureU32ToU32 {
++    fun invoke(arg0: UInt): UInt
++}
++
++private object ClosureU32ToU32Callbacks {
++    private val map = java.util.concurrent.ConcurrentHashMap<Long, ClosureU32ToU32>()
++    private val counter = java.util.concurrent.atomic.AtomicLong(1L)
++
++    fun insert(value: ClosureU32ToU32): Long {
++        val handle = counter.getAndAdd(2L)
++        map[handle] = value
++        return handle
++    }
++
++    @JvmStatic
++    fun free(handle: Long) {
++        map.remove(handle)
++    }
++
++    @JvmStatic
++    fun call(handle: Long, arg0: Int): Int {
++        val impl = map[handle] ?: error("ClosureU32ToU32Callbacks: invalid handle $handle")
++        return impl.invoke(arg0.toUInt()).toInt()
++    }
+ }
+ 
+-fun add(left: Int, right: Int): Int {
+-    return Native.boltffi_function_4demo3add(left, right)
++fun install(callback: ClosureU32ToU32) {
++    Native.boltffi_function_4demo7install(ClosureU32ToU32Callbacks.insert(callback))
+ }

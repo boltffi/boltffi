@@ -1,0 +1,129 @@
+---
+source: boltffi_backend/tests/swift.rs
+expression: snapshot
+---
+@@ -16,10 +16,10 @@
+ 
+-public protocol Listener: AnyObject {
+-    func onValue(value: UInt32) -> UInt32
++public protocol Producer: AnyObject {
++    func values() -> [Int32]
+ }
+ 
+-private final class ListenerWrapper {
+-    let impl: Listener
++private final class ProducerWrapper {
++    let impl: Producer
+ 
+-    init(_ impl: Listener) {
++    init(_ impl: Producer) {
+         self.impl = impl
+@@ -27,8 +27,40 @@
+ }
++private protocol ProducerBridgeable: Producer {
++    func _boltffiRetainedCallbackHandle() -> BoltFFICallbackHandle
++}
++
++private final class ProducerProxy: Producer, ProducerBridgeable {
++    private let handle: BoltFFICallbackHandle
++
++    init(_ handle: BoltFFICallbackHandle) {
++        self.handle = handle
++    }
++
++    deinit {
++        ProducerBridge.release(handle)
++    }
++
++    func _boltffiRetainedCallbackHandle() -> BoltFFICallbackHandle {
++        ProducerBridge.clone(handle)
++    }
++
++    func values() -> [Int32] {
++        guard let vtable = self.handle.vtable?.assumingMemoryBound(to: ___ProducerVTable.self),
++              let invoke = vtable.pointee.values else {
++            fatalError("missing callback vtable entry")
++        }
++        let boltffiResult = invoke(self.handle.handle)
++        defer { boltffi_free_buf(boltffiResult) }
++        guard boltffiResult.len > 0, let boltffiResultPtr = boltffiResult.ptr else { return [] }
++        let boltffiResultCount = Int(boltffiResult.len) / MemoryLayout<Int32>.stride
++        let boltffiResultRaw = UnsafeRawPointer(boltffiResultPtr).assumingMemoryBound(to: Int32.self)
++        return Array(UnsafeBufferPointer(start: boltffiResultRaw, count: boltffiResultCount))
++    }
++}
+ 
+-private var boltffiListenerVtable: ___ListenerVTable = {
+-    ___ListenerVTable(
++private var boltffiProducerVtable: ___ProducerVTable = {
++    ___ProducerVTable(
+         free: { handle in
+             guard handle != 0 else { return }
+-            Unmanaged<ListenerWrapper>.fromOpaque(UnsafeRawPointer(bitPattern: UInt(handle))!).release()
++            Unmanaged<ProducerWrapper>.fromOpaque(UnsafeRawPointer(bitPattern: UInt(handle))!).release()
+         },
+@@ -36,3 +68,3 @@
+             guard handle != 0 else { return 0 }
+-            let wrapper = Unmanaged<ListenerWrapper>.fromOpaque(UnsafeRawPointer(bitPattern: UInt(handle))!)
++            let wrapper = Unmanaged<ProducerWrapper>.fromOpaque(UnsafeRawPointer(bitPattern: UInt(handle))!)
+             _ = wrapper.retain()
+@@ -40,6 +72,9 @@
+         },
+-        on_value: { handle, value in
++        values: { handle in
+             guard handle != 0 else { fatalError("invalid callback handle") }
+-            let wrapper = Unmanaged<ListenerWrapper>.fromOpaque(UnsafeRawPointer(bitPattern: UInt(handle))!).takeUnretainedValue()
+-            return wrapper.impl.onValue(value: value)
++            let wrapper = Unmanaged<ProducerWrapper>.fromOpaque(UnsafeRawPointer(bitPattern: UInt(handle))!).takeUnretainedValue()
++            let boltffiResult = wrapper.impl.values()
++            return boltffiResult.withUnsafeBufferPointer { boltffiResultBuffer in
++                return boltffi_buf_from_bytes(UnsafeRawPointer(boltffiResultBuffer.baseAddress)?.assumingMemoryBound(to: UInt8.self), UInt(boltffiResultBuffer.count * MemoryLayout<Int32>.stride))
++            }
+         }
+@@ -48,17 +83,39 @@
+ 
+-private enum ListenerBridge {
++private enum ProducerBridge {
+     private static let register: Void = {
+-        boltffi_register_callback_4demo8Listener(&boltffiListenerVtable)
++        boltffi_register_callback_4demo8Producer(&boltffiProducerVtable)
+     }()
++    static func release(_ handle: BoltFFICallbackHandle) {
++        guard handle.handle != 0,
++              let vtable = handle.vtable?.assumingMemoryBound(to: ___ProducerVTable.self),
++              let free = vtable.pointee.free else { return }
++        free(handle.handle)
++    }
+ 
+-    static func create(_ impl: Listener) -> BoltFFICallbackHandle {
++    static func clone(_ handle: BoltFFICallbackHandle) -> BoltFFICallbackHandle {
++        guard handle.handle != 0,
++              let vtable = handle.vtable?.assumingMemoryBound(to: ___ProducerVTable.self),
++              let clone = vtable.pointee.clone else {
++            return BoltFFICallbackHandle(handle: 0, vtable: nil)
++        }
++        return BoltFFICallbackHandle(handle: clone(handle.handle), vtable: handle.vtable)
++    }
++
++    static func create(_ impl: Producer) -> BoltFFICallbackHandle {
+         _ = register
+-        let wrapper = ListenerWrapper(impl)
++        if let bridgeable = impl as? ProducerBridgeable {
++            return bridgeable._boltffiRetainedCallbackHandle()
++        }
++        let wrapper = ProducerWrapper(impl)
+         let handle = UInt64(UInt(bitPattern: Unmanaged.passRetained(wrapper).toOpaque()))
+-        return boltffi_create_callback_4demo8Listener(handle)
++        return boltffi_create_callback_4demo8Producer(handle)
+     }
++    static func wrap(_ handle: BoltFFICallbackHandle) -> any Producer {
++        _ = register
++        return ProducerProxy(handle)
++    }
+ }
+ 
+-public func install(listener: Listener) {
+-    boltffi_function_4demo7install(ListenerBridge.create(listener))
++public func makeProducer() -> Producer {
++    return ProducerBridge.wrap(boltffi_function_4demo13make_producer())
+ }

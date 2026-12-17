@@ -73,7 +73,6 @@ impl<'bindings> Representation<'bindings> {
                 [field] => Field::Encoded(field),
                 _ => return Self::unsupported_record(context),
             },
-            _ => return Self::unsupported_record(context),
         };
         Ok(Record {
             name: declaration.name(),

@@ -1,7 +1,7 @@
 use askama::Template;
 use boltffi_binding::{
     ConstantOwner, DirectFieldDecl, DirectRecordDecl, EncodedFieldDecl, EncodedRecordDecl,
-    ExportedMethodDecl, FieldKey, Native, NativeSymbol, RecordDecl, TypeRef,
+    FieldKey, MethodDecl, Native, NativeSymbol, RecordDecl, TypeRef,
 };
 
 use crate::{
@@ -84,7 +84,6 @@ impl Record {
         match declaration {
             RecordDecl::Direct(record) => Self::from_direct(record, bridge, context),
             RecordDecl::Encoded(record) => Self::from_encoded(record, bridge, context),
-            _ => Err(SwiftHost::unsupported("unknown record declaration")),
         }
     }
 
@@ -393,7 +392,7 @@ impl Record {
     }
 
     fn methods(
-        methods: &[ExportedMethodDecl<Native, NativeSymbol>],
+        methods: &[MethodDecl<Native, NativeSymbol>],
         receiver: Option<Receiver>,
         bridge: &CBridgeContract,
         context: &RenderContext<Native>,
@@ -558,7 +557,6 @@ impl Field {
         match key {
             FieldKey::Named(name) => Name::new(name).field(),
             FieldKey::Position(position) => Identifier::parse(format!("field{position}")),
-            _ => Err(SwiftHost::unsupported("unknown record field key")),
         }
     }
 }

@@ -1,14 +1,11 @@
-use std::{collections::BTreeSet, marker::PhantomData};
-
-use serde::{Deserialize, Serialize};
+use std::marker::PhantomData;
 
 use crate::{
-    BufferShapeRules, BuiltinType, ByteSize, CallableScope, CallbackId, CallbackProtocolIntrospect,
-    CanonicalName, ClassId, CodecPlan, ConstantId, CustomTypeConverters, CustomTypeId, DeclMeta,
-    DeclarationId, DefaultValue, DirectFieldType, DirectValueType, ElementMeta, EnumId,
-    ExportedCallable, FunctionId, ImportedCallable, InitializerId, IntegerRepr, IntegerValue,
-    MethodId, NamePart, NativeSymbol, ReadPlan, Receive, RecordId, RecordLayout, ReturnTypeRef,
-    RustBody, StreamId, Surface, TypeRef, WritePlan,
+    BufferShapeRules, ByteSize, CallbackId, CallbackProtocolIntrospect, CanonicalName, ClassId,
+    CodecPlan, ConstantId, CustomTypeConverters, CustomTypeId, DeclMeta, DeclarationId,
+    DefaultValue, DirectFieldType, DirectValueType, ElementMeta, EnumId, FunctionId, InitializerId,
+    IntegerRepr, IntegerValue, MethodId, NamePart, NativeSymbol, ReadPlan, Receive, RecordId,
+    RecordLayout, ReturnTypeRef, Signature, StreamId, Surface, TypeRef, WritePlan,
 };
 
 /// One classified declaration in a binding contract.
@@ -20,12 +17,7 @@ use crate::{
 ///
 /// Generic over `S: Surface` because every variant transitively contains
 /// at least one callable declaration, and callable shapes diverge by target.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[serde(bound(
-    serialize = "S::BufferShape: Serialize, S::HandleCarrier: Serialize, S::AsyncProtocol: Serialize, S::CallbackProtocol: Serialize",
-    deserialize = "S::BufferShape: serde::de::DeserializeOwned, S::HandleCarrier: serde::de::DeserializeOwned, S::AsyncProtocol: serde::de::DeserializeOwned, S::CallbackProtocol: serde::de::DeserializeOwned"
-))]
-#[non_exhaustive]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum Decl<S: Surface> {
     /// Record declaration.
     Record(Box<RecordDecl<S>>),
@@ -71,8 +63,7 @@ pub enum DeclarationRef<'a, S: Surface> {
 }
 
 /// The role a declaration plays in the lowered contract.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum DeclarationRole {
     /// A declaration exported as part of the user-facing API.
     #[default]
@@ -90,18 +81,10 @@ impl DeclarationRole {
         }
     }
 
-    const fn is_value(&self) -> bool {
-        matches!(self, Self::Value)
-    }
-
     /// Returns whether the declaration is carried as an encoded error payload.
     pub const fn is_error_payload(&self) -> bool {
         matches!(self, Self::ErrorPayload)
     }
-}
-
-fn is_false(value: &bool) -> bool {
-    !*value
 }
 
 impl<'a, S: Surface> From<&'a Decl<S>> for DeclarationRef<'a, S> {
@@ -120,6 +103,70 @@ impl<'a, S: Surface> From<&'a Decl<S>> for DeclarationRef<'a, S> {
 }
 
 impl<'a, S: Surface> DeclarationRef<'a, S> {
+    /// Iterates over every Rust-implemented callable this declaration
+    /// owns.
+    ///
+    /// Records, enums, and classes yield their initializers and
+    /// methods. A function yields its single callable. A constant
+    /// yields the accessor's callable when it has one. Callback
+    /// declarations yield Rust-side local protocol methods when the
+    /// callback can be implemented in Rust.
+    pub fn exported_callables(self) -> Box<dyn Iterator<Item = &'a Signature<S>> + 'a> {
+        match self {
+            Self::Record(record) => Box::new(
+                record
+                    .initializers()
+                    .iter()
+                    .map(|initializer| initializer.callable())
+                    .chain(record.methods().iter().map(|method| method.callable())),
+            ),
+            Self::Enum(enumeration) => Box::new(
+                enumeration
+                    .initializers()
+                    .iter()
+                    .map(|initializer| initializer.callable())
+                    .chain(enumeration.methods().iter().map(|method| method.callable())),
+            ),
+            Self::Function(function) => Box::new(std::iter::once(function.callable())),
+            Self::Class(class) => Box::new(
+                class
+                    .initializers()
+                    .iter()
+                    .map(|initializer| initializer.callable())
+                    .chain(class.methods().iter().map(|method| method.callable())),
+            ),
+            Self::Constant(constant) => match constant.value() {
+                ConstantValueDecl::Inline { .. } => Box::new(std::iter::empty()),
+                ConstantValueDecl::Accessor { callable, .. } => {
+                    Box::new(std::iter::once(callable.as_ref()))
+                }
+            },
+            Self::Callback(callback) => match callback.local_protocol() {
+                Some(protocol) => {
+                    Box::new(protocol.methods().iter().map(|method| method.callable()))
+                }
+                None => Box::new(std::iter::empty()),
+            },
+            Self::Stream(_) | Self::CustomType(_) => Box::new(std::iter::empty()),
+        }
+    }
+    /// Iterates over every foreign-implemented callable this
+    /// declaration owns.
+    ///
+    /// Callback declarations yield one entry per method the protocol
+    /// exposes. Every other declaration kind yields nothing.
+    pub fn imported_callables(self) -> Box<dyn Iterator<Item = &'a Signature<S>> + 'a> {
+        match self {
+            Self::Callback(callback) => callback.protocol().method_callables(),
+            _ => Box::new(std::iter::empty()),
+        }
+    }
+    /// Returns whether any callable this declaration owns completes asynchronously.
+    pub fn uses_async_execution(self) -> bool {
+        self.exported_callables()
+            .chain(self.imported_callables())
+            .any(Signature::is_async)
+    }
     /// Returns the typed identity of this declaration.
     pub const fn id(self) -> DeclarationId {
         match self {
@@ -197,238 +244,26 @@ impl<'a, S: Surface> DeclarationRef<'a, S> {
             _ => None,
         }
     }
-
-    /// Returns whether any encoded value in this declaration uses a result codec.
-    pub fn uses_result_codec(self) -> bool {
-        match self {
-            Self::Record(record) => record.uses_result_codec(),
-            Self::Enum(enumeration) => enumeration.uses_result_codec(),
-            Self::Function(function) => function.uses_result_codec(),
-            Self::Class(class) => class.uses_result_codec(),
-            Self::Callback(callback) => callback.uses_result_codec(),
-            Self::Stream(stream) => stream.uses_result_codec(),
-            Self::Constant(constant) => constant.uses_result_codec(),
-            Self::CustomType(_) => false,
-        }
-    }
-
-    /// Returns whether any encoded value in this declaration uses the given builtin codec.
-    pub fn uses_builtin_codec(self, kind: BuiltinType) -> bool {
-        match self {
-            Self::Record(record) => record.uses_builtin_codec(kind),
-            Self::Enum(enumeration) => enumeration.uses_builtin_codec(kind),
-            Self::Function(function) => function.uses_builtin_codec(kind),
-            Self::Class(class) => class.uses_builtin_codec(kind),
-            Self::Callback(callback) => callback.uses_builtin_codec(kind),
-            Self::Stream(stream) => stream.uses_builtin_codec(kind),
-            Self::Constant(constant) => constant.uses_builtin_codec(kind),
-            Self::CustomType(_) => false,
-        }
-    }
-
-    /// Returns whether any type in this declaration is or contains an
-    /// [`InternedString`](crate::TypeRef::InternedString).
-    ///
-    /// Used by the capability gate: hosts that do not advertise the
-    /// `InternedString` capability will receive a clear error at generation
-    /// time instead of silently misparsing tagged bytes as plain strings.
-    pub fn contains_interned_string(self) -> bool {
-        match self {
-            Self::Record(record) => record.contains_interned_string(),
-            Self::Enum(enumeration) => enumeration.contains_interned_string(),
-            Self::Function(function) => function.contains_interned_string(),
-            Self::Class(class) => class.contains_interned_string(),
-            Self::Callback(callback) => callback.contains_interned_string(),
-            Self::Stream(stream) => stream.contains_interned_string(),
-            Self::Constant(constant) => constant.contains_interned_string(),
-            Self::CustomType(custom) => custom.contains_interned_string(),
-        }
-    }
-
-    /// Appends every family-tagged declaration referenced by this declaration.
-    ///
-    /// This follows codec and type-plan edges rather than only inspecting the
-    /// declaration's immediate fields, so capability gates can propagate a
-    /// requirement from an encoded record or data enum to its callers.
-    pub fn append_referenced_declarations(self, references: &mut BTreeSet<DeclarationId>) {
-        match self {
-            Self::Record(record) => {
-                record.initializers().iter().for_each(|initializer| {
-                    initializer
-                        .callable()
-                        .append_referenced_declarations(references)
-                });
-                record.methods().iter().for_each(|method| {
-                    method.callable().append_referenced_declarations(references)
-                });
-                if let RecordDecl::Encoded(record) = record {
-                    record
-                        .fields()
-                        .iter()
-                        .for_each(|field| field.ty().append_referenced_declarations(references));
-                }
-            }
-            Self::Enum(enumeration) => {
-                enumeration.initializers().iter().for_each(|initializer| {
-                    initializer
-                        .callable()
-                        .append_referenced_declarations(references)
-                });
-                enumeration.methods().iter().for_each(|method| {
-                    method.callable().append_referenced_declarations(references)
-                });
-                if let EnumDecl::Data(enumeration) = enumeration {
-                    enumeration
-                        .variants()
-                        .iter()
-                        .for_each(|variant| match variant.payload() {
-                            DataVariantPayload::Unit => {}
-                            DataVariantPayload::Tuple(fields)
-                            | DataVariantPayload::Struct(fields) => {
-                                fields.iter().for_each(|field| {
-                                    field.ty().append_referenced_declarations(references)
-                                })
-                            }
-                        });
-                }
-            }
-            Self::Function(function) => function
-                .callable()
-                .append_referenced_declarations(references),
-            Self::Class(class) => {
-                class.initializers().iter().for_each(|initializer| {
-                    initializer
-                        .callable()
-                        .append_referenced_declarations(references)
-                });
-                class.methods().iter().for_each(|method| {
-                    method.callable().append_referenced_declarations(references)
-                });
-            }
-            Self::Callback(callback) => {
-                callback
-                    .protocol()
-                    .method_callables()
-                    .for_each(|callable| callable.append_referenced_declarations(references));
-                if let Some(protocol) = callback.local_protocol() {
-                    protocol.methods().iter().for_each(|method| {
-                        method.callable().append_referenced_declarations(references)
-                    });
-                }
-            }
-            Self::Stream(stream) => stream.append_referenced_declarations(references),
-            Self::Constant(constant) => match constant.value() {
-                ConstantValueDecl::Inline { ty, .. } => {
-                    ty.append_referenced_declarations(references)
-                }
-                ConstantValueDecl::Accessor { callable, .. } => {
-                    callable.append_referenced_declarations(references);
-                }
-            },
-            Self::CustomType(custom) => custom
-                .representation()
-                .append_referenced_declarations(references),
-        }
-    }
-
-    /// Returns whether a value crossing in this declaration references another declaration.
-    pub fn references_declaration(self, declaration: DeclarationId) -> bool {
-        let mut references = BTreeSet::new();
-        self.append_referenced_declarations(&mut references);
-        references.contains(&declaration)
-    }
-
-    /// Returns whether any value crossing in this declaration uses a direct record vector.
-    pub fn uses_direct_record_vector(self) -> bool {
-        match self {
-            Self::Record(record) => record.uses_direct_record_vector(),
-            Self::Enum(enumeration) => enumeration.uses_direct_record_vector(),
-            Self::Function(function) => function.uses_direct_record_vector(),
-            Self::Class(class) => class.uses_direct_record_vector(),
-            Self::Callback(callback) => callback.uses_direct_record_vector(),
-            Self::Stream(stream) => stream.uses_direct_record_vector(),
-            Self::Constant(constant) => constant.uses_direct_record_vector(),
-            Self::CustomType(_) => false,
-        }
-    }
-
-    /// Returns whether any callable in this declaration uses an asynchronous execution protocol.
-    pub fn uses_async_execution(self) -> bool {
-        match self {
-            Self::Record(record) => record.uses_async_execution(),
-            Self::Enum(enumeration) => enumeration.uses_async_execution(),
-            Self::Function(function) => function.uses_async_execution(),
-            Self::Class(class) => class.uses_async_execution(),
-            Self::Callback(callback) => callback.uses_async_execution(),
-            Self::Stream(_) | Self::Constant(_) | Self::CustomType(_) => false,
-        }
-    }
 }
 
 impl<S: Surface> Decl<S> {
+    /// Iterates over every Rust-implemented callable this declaration owns.
+    pub fn exported_callables(&self) -> Box<dyn Iterator<Item = &Signature<S>> + '_> {
+        DeclarationRef::from(self).exported_callables()
+    }
+
+    /// Iterates over every foreign-implemented callable this declaration owns.
+    pub fn imported_callables(&self) -> Box<dyn Iterator<Item = &Signature<S>> + '_> {
+        DeclarationRef::from(self).imported_callables()
+    }
+
+    /// Returns whether any callable this declaration owns completes asynchronously.
+    pub fn uses_async_execution(&self) -> bool {
+        DeclarationRef::from(self).uses_async_execution()
+    }
     /// Returns the typed identity of this declaration.
     pub fn id(&self) -> DeclarationId {
         DeclarationRef::from(self).id()
-    }
-
-    /// Iterates over every Rust-implemented callable this declaration
-    /// owns.
-    ///
-    /// Records, enums, and classes yield their initializers and
-    /// methods. A function yields its single callable. A constant
-    /// yields the accessor's callable when it has one. Callback
-    /// declarations yield Rust-side local protocol methods when the
-    /// callback can be implemented in Rust.
-    pub fn exported_callables(&self) -> Box<dyn Iterator<Item = &ExportedCallable<S>> + '_> {
-        match self {
-            Self::Record(record) => Box::new(
-                record
-                    .initializers()
-                    .iter()
-                    .map(|initializer| initializer.callable())
-                    .chain(record.methods().iter().map(|method| method.callable())),
-            ),
-            Self::Enum(enumeration) => Box::new(
-                enumeration
-                    .initializers()
-                    .iter()
-                    .map(|initializer| initializer.callable())
-                    .chain(enumeration.methods().iter().map(|method| method.callable())),
-            ),
-            Self::Function(function) => Box::new(std::iter::once(function.callable())),
-            Self::Class(class) => Box::new(
-                class
-                    .initializers()
-                    .iter()
-                    .map(|initializer| initializer.callable())
-                    .chain(class.methods().iter().map(|method| method.callable())),
-            ),
-            Self::Constant(constant) => match constant.value() {
-                ConstantValueDecl::Inline { .. } => Box::new(std::iter::empty()),
-                ConstantValueDecl::Accessor { callable, .. } => {
-                    Box::new(std::iter::once(callable.as_ref()))
-                }
-            },
-            Self::Callback(callback) => match callback.local_protocol() {
-                Some(protocol) => {
-                    Box::new(protocol.methods().iter().map(|method| method.callable()))
-                }
-                None => Box::new(std::iter::empty()),
-            },
-            Self::Stream(_) | Self::CustomType(_) => Box::new(std::iter::empty()),
-        }
-    }
-
-    /// Iterates over every foreign-implemented callable this
-    /// declaration owns.
-    ///
-    /// Callback declarations yield one entry per method the protocol
-    /// exposes. Every other declaration kind yields nothing.
-    pub fn imported_callables(&self) -> Box<dyn Iterator<Item = &ImportedCallable<S>> + '_> {
-        match self {
-            Self::Callback(callback) => callback.protocol().method_callables(),
-            _ => Box::new(std::iter::empty()),
-        }
     }
 
     /// Iterates over every native symbol this declaration references.
@@ -440,10 +275,10 @@ impl<S: Surface> Decl<S> {
     pub fn native_symbols(&self) -> Box<dyn Iterator<Item = &NativeSymbol> + '_> {
         let nested = self
             .exported_callables()
-            .flat_map(ExportedCallable::native_symbols)
+            .flat_map(Signature::native_symbols)
             .chain(
                 self.imported_callables()
-                    .flat_map(ImportedCallable::native_symbols),
+                    .flat_map(Signature::native_symbols),
             );
         match self {
             Self::Record(record) => Box::new(
@@ -513,12 +348,7 @@ impl<S: Surface> Decl<S> {
 /// because both halves are primitives with predictable layout.
 /// `struct UserProfile { name: String, friends: Vec<UserProfile> }`
 /// classifies as `Encoded`.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[serde(bound(
-    serialize = "S::BufferShape: Serialize, S::HandleCarrier: Serialize, S::AsyncProtocol: Serialize",
-    deserialize = "S::BufferShape: serde::de::DeserializeOwned, S::HandleCarrier: serde::de::DeserializeOwned, S::AsyncProtocol: serde::de::DeserializeOwned"
-))]
-#[non_exhaustive]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum RecordDecl<S: Surface> {
     /// Crosses by raw memory.
     Direct(Box<DirectRecordDecl<S>>),
@@ -568,7 +398,7 @@ impl<S: Surface> RecordDecl<S> {
     }
 
     /// Returns the record methods.
-    pub fn methods(&self) -> &[ExportedMethodDecl<S, NativeSymbol>] {
+    pub fn methods(&self) -> &[MethodDecl<S, NativeSymbol>] {
         match self {
             Self::Direct(record) => record.methods(),
             Self::Encoded(record) => record.methods(),
@@ -608,41 +438,6 @@ impl<S: Surface> RecordDecl<S> {
             record.set_codec_payload(codec_payload);
         }
     }
-
-    fn uses_result_codec(&self) -> bool {
-        match self {
-            Self::Direct(record) => record.uses_result_codec(),
-            Self::Encoded(record) => record.uses_result_codec(),
-        }
-    }
-
-    fn uses_builtin_codec(&self, kind: BuiltinType) -> bool {
-        match self {
-            Self::Direct(record) => record.uses_builtin_codec(kind),
-            Self::Encoded(record) => record.uses_builtin_codec(kind),
-        }
-    }
-
-    fn contains_interned_string(&self) -> bool {
-        match self {
-            Self::Direct(record) => record.contains_interned_string(),
-            Self::Encoded(record) => record.contains_interned_string(),
-        }
-    }
-
-    fn uses_direct_record_vector(&self) -> bool {
-        match self {
-            Self::Direct(record) => record.uses_direct_record_vector(),
-            Self::Encoded(record) => record.uses_direct_record_vector(),
-        }
-    }
-
-    fn uses_async_execution(&self) -> bool {
-        match self {
-            Self::Direct(record) => record.uses_async_execution(),
-            Self::Encoded(record) => record.uses_async_execution(),
-        }
-    }
 }
 
 /// A record that crosses the boundary as raw memory.
@@ -650,22 +445,16 @@ impl<S: Surface> RecordDecl<S> {
 /// Carries the byte-level [`RecordLayout`] alongside its fields so
 /// foreign code reads each field at the agreed-upon offset rather than
 /// asking Rust to serialize on every call.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[serde(bound(
-    serialize = "S::BufferShape: Serialize, S::HandleCarrier: Serialize, S::AsyncProtocol: Serialize",
-    deserialize = "S::BufferShape: serde::de::DeserializeOwned, S::HandleCarrier: serde::de::DeserializeOwned, S::AsyncProtocol: serde::de::DeserializeOwned"
-))]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct DirectRecordDecl<S: Surface> {
     id: RecordId,
     name: CanonicalName,
-    #[serde(default, skip_serializing_if = "DeclarationRole::is_value")]
     role: DeclarationRole,
-    #[serde(default, skip_serializing_if = "is_false")]
     codec_payload: bool,
     meta: DeclMeta,
     fields: Vec<DirectFieldDecl>,
     initializers: Vec<InitializerDecl<S>>,
-    methods: Vec<ExportedMethodDecl<S, NativeSymbol>>,
+    methods: Vec<MethodDecl<S, NativeSymbol>>,
     layout: RecordLayout,
 }
 
@@ -676,7 +465,7 @@ impl<S: Surface> DirectRecordDecl<S> {
         meta: DeclMeta,
         fields: Vec<DirectFieldDecl>,
         initializers: Vec<InitializerDecl<S>>,
-        methods: Vec<ExportedMethodDecl<S, NativeSymbol>>,
+        methods: Vec<MethodDecl<S, NativeSymbol>>,
         layout: RecordLayout,
     ) -> Self {
         Self {
@@ -733,57 +522,13 @@ impl<S: Surface> DirectRecordDecl<S> {
     }
 
     /// Returns the methods.
-    pub fn methods(&self) -> &[ExportedMethodDecl<S, NativeSymbol>] {
+    pub fn methods(&self) -> &[MethodDecl<S, NativeSymbol>] {
         &self.methods
     }
 
     /// Returns the byte-level layout.
     pub fn layout(&self) -> &RecordLayout {
         &self.layout
-    }
-
-    fn uses_result_codec(&self) -> bool {
-        self.initializers
-            .iter()
-            .any(InitializerDecl::uses_result_codec)
-            || self.methods.iter().any(MethodDecl::uses_result_codec)
-    }
-
-    fn uses_builtin_codec(&self, kind: BuiltinType) -> bool {
-        self.initializers
-            .iter()
-            .any(|initializer| initializer.uses_builtin_codec(kind))
-            || self
-                .methods
-                .iter()
-                .any(|method| method.uses_builtin_codec(kind))
-    }
-
-    fn contains_interned_string(&self) -> bool {
-        self.initializers
-            .iter()
-            .any(InitializerDecl::contains_interned_string)
-            || self
-                .methods
-                .iter()
-                .any(MethodDecl::contains_interned_string)
-    }
-
-    fn uses_direct_record_vector(&self) -> bool {
-        self.initializers
-            .iter()
-            .any(InitializerDecl::uses_direct_record_vector)
-            || self
-                .methods
-                .iter()
-                .any(MethodDecl::uses_direct_record_vector)
-    }
-
-    fn uses_async_execution(&self) -> bool {
-        self.initializers
-            .iter()
-            .any(InitializerDecl::uses_async_execution)
-            || self.methods.iter().any(MethodDecl::uses_async_execution)
     }
 
     fn set_error_payload(&mut self, error_payload: bool) {
@@ -800,20 +545,15 @@ impl<S: Surface> DirectRecordDecl<S> {
 /// Each field carries its own per-field codec, and the record itself
 /// carries a [`CodecPlan`] for moving the whole value in either
 /// direction.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[serde(bound(
-    serialize = "S::BufferShape: Serialize, S::HandleCarrier: Serialize, S::AsyncProtocol: Serialize",
-    deserialize = "S::BufferShape: serde::de::DeserializeOwned, S::HandleCarrier: serde::de::DeserializeOwned, S::AsyncProtocol: serde::de::DeserializeOwned"
-))]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct EncodedRecordDecl<S: Surface> {
     id: RecordId,
     name: CanonicalName,
-    #[serde(default, skip_serializing_if = "DeclarationRole::is_value")]
     role: DeclarationRole,
     meta: DeclMeta,
     fields: Vec<EncodedFieldDecl>,
     initializers: Vec<InitializerDecl<S>>,
-    methods: Vec<ExportedMethodDecl<S, NativeSymbol>>,
+    methods: Vec<MethodDecl<S, NativeSymbol>>,
     codec: CodecPlan,
 }
 
@@ -824,7 +564,7 @@ impl<S: Surface> EncodedRecordDecl<S> {
         meta: DeclMeta,
         fields: Vec<EncodedFieldDecl>,
         initializers: Vec<InitializerDecl<S>>,
-        methods: Vec<ExportedMethodDecl<S, NativeSymbol>>,
+        methods: Vec<MethodDecl<S, NativeSymbol>>,
         codec: CodecPlan,
     ) -> Self {
         Self {
@@ -875,7 +615,7 @@ impl<S: Surface> EncodedRecordDecl<S> {
     }
 
     /// Returns the methods.
-    pub fn methods(&self) -> &[ExportedMethodDecl<S, NativeSymbol>] {
+    pub fn methods(&self) -> &[MethodDecl<S, NativeSymbol>] {
         &self.methods
     }
 
@@ -894,70 +634,13 @@ impl<S: Surface> EncodedRecordDecl<S> {
         &self.codec
     }
 
-    fn uses_result_codec(&self) -> bool {
-        self.fields.iter().any(EncodedFieldDecl::uses_result_codec)
-            || self
-                .initializers
-                .iter()
-                .any(InitializerDecl::uses_result_codec)
-            || self.methods.iter().any(MethodDecl::uses_result_codec)
-    }
-
-    fn uses_builtin_codec(&self, kind: BuiltinType) -> bool {
-        self.fields
-            .iter()
-            .any(|field| field.uses_builtin_codec(kind))
-            || self
-                .initializers
-                .iter()
-                .any(|initializer| initializer.uses_builtin_codec(kind))
-            || self
-                .methods
-                .iter()
-                .any(|method| method.uses_builtin_codec(kind))
-    }
-
-    fn contains_interned_string(&self) -> bool {
-        self.codec.uses_interned_string()
-            || self
-                .fields
-                .iter()
-                .any(EncodedFieldDecl::contains_interned_string)
-            || self
-                .initializers
-                .iter()
-                .any(InitializerDecl::contains_interned_string)
-            || self
-                .methods
-                .iter()
-                .any(MethodDecl::contains_interned_string)
-    }
-
-    fn uses_direct_record_vector(&self) -> bool {
-        self.initializers
-            .iter()
-            .any(InitializerDecl::uses_direct_record_vector)
-            || self
-                .methods
-                .iter()
-                .any(MethodDecl::uses_direct_record_vector)
-    }
-
-    fn uses_async_execution(&self) -> bool {
-        self.initializers
-            .iter()
-            .any(InitializerDecl::uses_async_execution)
-            || self.methods.iter().any(MethodDecl::uses_async_execution)
-    }
-
     fn set_error_payload(&mut self, error_payload: bool) {
         self.role = DeclarationRole::from_error_payload(error_payload);
     }
 }
 
 /// How a field is named inside a record or variant payload.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[non_exhaustive]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum FieldKey {
     /// Named field.
     Named(CanonicalName),
@@ -976,7 +659,7 @@ impl FieldKey {
 /// Field offsets live on the parent record's [`RecordLayout`] rather
 /// than on the field itself, so the layout can be validated as one
 /// coherent value before any consumer reads from it.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct DirectFieldDecl {
     key: FieldKey,
     ty: DirectFieldType,
@@ -1005,7 +688,7 @@ impl DirectFieldDecl {
 }
 
 /// One field of an encoded record or data enum payload.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct EncodedFieldDecl {
     key: FieldKey,
     ty: TypeRef,
@@ -1052,27 +735,10 @@ impl EncodedFieldDecl {
     pub fn meta(&self) -> &ElementMeta {
         &self.meta
     }
-
-    fn uses_result_codec(&self) -> bool {
-        self.codec.uses_result()
-    }
-
-    fn uses_builtin_codec(&self, kind: BuiltinType) -> bool {
-        self.codec.uses_builtin(kind)
-    }
-
-    fn contains_interned_string(&self) -> bool {
-        self.codec.uses_interned_string()
-    }
 }
 
 /// A user-defined enum after the classifier chose how it crosses.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[serde(bound(
-    serialize = "S::BufferShape: Serialize, S::HandleCarrier: Serialize, S::AsyncProtocol: Serialize",
-    deserialize = "S::BufferShape: serde::de::DeserializeOwned, S::HandleCarrier: serde::de::DeserializeOwned, S::AsyncProtocol: serde::de::DeserializeOwned"
-))]
-#[non_exhaustive]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum EnumDecl<S: Surface> {
     /// Fieldless enum represented by an integer discriminant.
     CStyle(CStyleEnumDecl<S>),
@@ -1114,7 +780,7 @@ impl<S: Surface> EnumDecl<S> {
     }
 
     /// Returns the enum methods.
-    pub fn methods(&self) -> &[ExportedMethodDecl<S, NativeSymbol>] {
+    pub fn methods(&self) -> &[MethodDecl<S, NativeSymbol>] {
         match self {
             Self::CStyle(enumeration) => enumeration.methods(),
             Self::Data(enumeration) => enumeration.methods(),
@@ -1140,59 +806,19 @@ impl<S: Surface> EnumDecl<S> {
             Self::Data(enumeration) => enumeration.set_error_payload(error_payload),
         }
     }
-
-    fn uses_result_codec(&self) -> bool {
-        match self {
-            Self::CStyle(enumeration) => enumeration.uses_result_codec(),
-            Self::Data(enumeration) => enumeration.uses_result_codec(),
-        }
-    }
-
-    fn uses_builtin_codec(&self, kind: BuiltinType) -> bool {
-        match self {
-            Self::CStyle(enumeration) => enumeration.uses_builtin_codec(kind),
-            Self::Data(enumeration) => enumeration.uses_builtin_codec(kind),
-        }
-    }
-
-    fn contains_interned_string(&self) -> bool {
-        match self {
-            Self::CStyle(enumeration) => enumeration.contains_interned_string(),
-            Self::Data(enumeration) => enumeration.contains_interned_string(),
-        }
-    }
-
-    fn uses_direct_record_vector(&self) -> bool {
-        match self {
-            Self::CStyle(enumeration) => enumeration.uses_direct_record_vector(),
-            Self::Data(enumeration) => enumeration.uses_direct_record_vector(),
-        }
-    }
-
-    fn uses_async_execution(&self) -> bool {
-        match self {
-            Self::CStyle(enumeration) => enumeration.uses_async_execution(),
-            Self::Data(enumeration) => enumeration.uses_async_execution(),
-        }
-    }
 }
 
 /// A fieldless enum whose variants are integer values.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[serde(bound(
-    serialize = "S::BufferShape: Serialize, S::HandleCarrier: Serialize, S::AsyncProtocol: Serialize",
-    deserialize = "S::BufferShape: serde::de::DeserializeOwned, S::HandleCarrier: serde::de::DeserializeOwned, S::AsyncProtocol: serde::de::DeserializeOwned"
-))]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct CStyleEnumDecl<S: Surface> {
     id: EnumId,
     name: CanonicalName,
-    #[serde(default, skip_serializing_if = "DeclarationRole::is_value")]
     role: DeclarationRole,
     meta: DeclMeta,
     repr: IntegerRepr,
     variants: Vec<CStyleVariantDecl>,
     initializers: Vec<InitializerDecl<S>>,
-    methods: Vec<ExportedMethodDecl<S, NativeSymbol>>,
+    methods: Vec<MethodDecl<S, NativeSymbol>>,
 }
 
 impl<S: Surface> CStyleEnumDecl<S> {
@@ -1203,7 +829,7 @@ impl<S: Surface> CStyleEnumDecl<S> {
         repr: IntegerRepr,
         variants: Vec<CStyleVariantDecl>,
         initializers: Vec<InitializerDecl<S>>,
-        methods: Vec<ExportedMethodDecl<S, NativeSymbol>>,
+        methods: Vec<MethodDecl<S, NativeSymbol>>,
     ) -> Self {
         Self {
             id,
@@ -1258,52 +884,8 @@ impl<S: Surface> CStyleEnumDecl<S> {
     }
 
     /// Returns the methods.
-    pub fn methods(&self) -> &[ExportedMethodDecl<S, NativeSymbol>] {
+    pub fn methods(&self) -> &[MethodDecl<S, NativeSymbol>] {
         &self.methods
-    }
-
-    fn uses_result_codec(&self) -> bool {
-        self.initializers
-            .iter()
-            .any(InitializerDecl::uses_result_codec)
-            || self.methods.iter().any(MethodDecl::uses_result_codec)
-    }
-
-    fn uses_builtin_codec(&self, kind: BuiltinType) -> bool {
-        self.initializers
-            .iter()
-            .any(|initializer| initializer.uses_builtin_codec(kind))
-            || self
-                .methods
-                .iter()
-                .any(|method| method.uses_builtin_codec(kind))
-    }
-
-    fn contains_interned_string(&self) -> bool {
-        self.initializers
-            .iter()
-            .any(InitializerDecl::contains_interned_string)
-            || self
-                .methods
-                .iter()
-                .any(MethodDecl::contains_interned_string)
-    }
-
-    fn uses_direct_record_vector(&self) -> bool {
-        self.initializers
-            .iter()
-            .any(InitializerDecl::uses_direct_record_vector)
-            || self
-                .methods
-                .iter()
-                .any(MethodDecl::uses_direct_record_vector)
-    }
-
-    fn uses_async_execution(&self) -> bool {
-        self.initializers
-            .iter()
-            .any(InitializerDecl::uses_async_execution)
-            || self.methods.iter().any(MethodDecl::uses_async_execution)
     }
 
     fn set_error_payload(&mut self, error_payload: bool) {
@@ -1312,7 +894,7 @@ impl<S: Surface> CStyleEnumDecl<S> {
 }
 
 /// One variant of a fieldless enum.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct CStyleVariantDecl {
     name: CanonicalName,
     discriminant: IntegerValue,
@@ -1345,20 +927,15 @@ impl CStyleVariantDecl {
 }
 
 /// An enum whose variants can carry data.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[serde(bound(
-    serialize = "S::BufferShape: Serialize, S::HandleCarrier: Serialize, S::AsyncProtocol: Serialize",
-    deserialize = "S::BufferShape: serde::de::DeserializeOwned, S::HandleCarrier: serde::de::DeserializeOwned, S::AsyncProtocol: serde::de::DeserializeOwned"
-))]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct DataEnumDecl<S: Surface> {
     id: EnumId,
     name: CanonicalName,
-    #[serde(default, skip_serializing_if = "DeclarationRole::is_value")]
     role: DeclarationRole,
     meta: DeclMeta,
     variants: Vec<DataVariantDecl>,
     initializers: Vec<InitializerDecl<S>>,
-    methods: Vec<ExportedMethodDecl<S, NativeSymbol>>,
+    methods: Vec<MethodDecl<S, NativeSymbol>>,
     codec: CodecPlan,
 }
 
@@ -1369,7 +946,7 @@ impl<S: Surface> DataEnumDecl<S> {
         meta: DeclMeta,
         variants: Vec<DataVariantDecl>,
         initializers: Vec<InitializerDecl<S>>,
-        methods: Vec<ExportedMethodDecl<S, NativeSymbol>>,
+        methods: Vec<MethodDecl<S, NativeSymbol>>,
         codec: CodecPlan,
     ) -> Self {
         Self {
@@ -1420,7 +997,7 @@ impl<S: Surface> DataEnumDecl<S> {
     }
 
     /// Returns the methods.
-    pub fn methods(&self) -> &[ExportedMethodDecl<S, NativeSymbol>] {
+    pub fn methods(&self) -> &[MethodDecl<S, NativeSymbol>] {
         &self.methods
     }
 
@@ -1439,77 +1016,16 @@ impl<S: Surface> DataEnumDecl<S> {
         &self.codec
     }
 
-    fn uses_result_codec(&self) -> bool {
-        self.variants.iter().any(DataVariantDecl::uses_result_codec)
-            || self
-                .initializers
-                .iter()
-                .any(InitializerDecl::uses_result_codec)
-            || self.methods.iter().any(MethodDecl::uses_result_codec)
-    }
-
-    fn uses_builtin_codec(&self, kind: BuiltinType) -> bool {
-        self.variants
-            .iter()
-            .any(|variant| variant.uses_builtin_codec(kind))
-            || self
-                .initializers
-                .iter()
-                .any(|initializer| initializer.uses_builtin_codec(kind))
-            || self
-                .methods
-                .iter()
-                .any(|method| method.uses_builtin_codec(kind))
-    }
-
-    fn contains_interned_string(&self) -> bool {
-        self.codec.uses_interned_string()
-            || self
-                .variants
-                .iter()
-                .any(DataVariantDecl::contains_interned_string)
-            || self
-                .initializers
-                .iter()
-                .any(InitializerDecl::contains_interned_string)
-            || self
-                .methods
-                .iter()
-                .any(MethodDecl::contains_interned_string)
-    }
-
-    fn uses_direct_record_vector(&self) -> bool {
-        self.initializers
-            .iter()
-            .any(InitializerDecl::uses_direct_record_vector)
-            || self
-                .methods
-                .iter()
-                .any(MethodDecl::uses_direct_record_vector)
-    }
-
-    fn uses_async_execution(&self) -> bool {
-        self.initializers
-            .iter()
-            .any(InitializerDecl::uses_async_execution)
-            || self.methods.iter().any(MethodDecl::uses_async_execution)
-    }
-
     fn set_error_payload(&mut self, error_payload: bool) {
         self.role = DeclarationRole::from_error_payload(error_payload);
     }
 }
 
 /// The integer tag assigned to one data enum variant.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-#[serde(transparent)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct VariantTag(u32);
 
 impl VariantTag {
-    pub(crate) fn new(tag: u32) -> Self {
-        Self(tag)
-    }
-
     pub(crate) fn from_index(index: usize) -> Option<Self> {
         u32::try_from(index).ok().map(Self)
     }
@@ -1521,7 +1037,7 @@ impl VariantTag {
 }
 
 /// One variant of a data enum.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct DataVariantDecl {
     name: CanonicalName,
     tag: VariantTag,
@@ -1563,23 +1079,10 @@ impl DataVariantDecl {
     pub fn meta(&self) -> &ElementMeta {
         &self.meta
     }
-
-    fn uses_result_codec(&self) -> bool {
-        self.payload.uses_result_codec()
-    }
-
-    fn uses_builtin_codec(&self, kind: BuiltinType) -> bool {
-        self.payload.uses_builtin_codec(kind)
-    }
-
-    fn contains_interned_string(&self) -> bool {
-        self.payload.contains_interned_string()
-    }
 }
 
 /// The data carried by one variant of a data enum.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[non_exhaustive]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum DataVariantPayload {
     /// Variant without payload.
     Unit,
@@ -1602,33 +1105,6 @@ impl DataVariantPayload {
             Self::Tuple(fields) | Self::Struct(fields) => fields,
         }
     }
-
-    fn uses_result_codec(&self) -> bool {
-        match self {
-            Self::Tuple(fields) | Self::Struct(fields) => {
-                fields.iter().any(EncodedFieldDecl::uses_result_codec)
-            }
-            Self::Unit => false,
-        }
-    }
-
-    fn uses_builtin_codec(&self, kind: BuiltinType) -> bool {
-        match self {
-            Self::Tuple(fields) | Self::Struct(fields) => {
-                fields.iter().any(|field| field.uses_builtin_codec(kind))
-            }
-            Self::Unit => false,
-        }
-    }
-
-    fn contains_interned_string(&self) -> bool {
-        match self {
-            Self::Tuple(fields) | Self::Struct(fields) => fields
-                .iter()
-                .any(EncodedFieldDecl::contains_interned_string),
-            Self::Unit => false,
-        }
-    }
 }
 
 /// A free function exported across the boundary.
@@ -1636,17 +1112,13 @@ impl DataVariantPayload {
 /// Carries the binding name, the native symbol foreign code links
 /// against, and the callable declaration that describes how the call
 /// actually crosses.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[serde(bound(
-    serialize = "S::BufferShape: Serialize, S::HandleCarrier: Serialize, S::AsyncProtocol: Serialize",
-    deserialize = "S::BufferShape: serde::de::DeserializeOwned, S::HandleCarrier: serde::de::DeserializeOwned, S::AsyncProtocol: serde::de::DeserializeOwned"
-))]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct FunctionDecl<S: Surface> {
     id: FunctionId,
     name: CanonicalName,
     meta: DeclMeta,
     symbol: NativeSymbol,
-    callable: ExportedCallable<S>,
+    callable: Signature<S>,
 }
 
 impl<S: Surface> FunctionDecl<S> {
@@ -1655,7 +1127,7 @@ impl<S: Surface> FunctionDecl<S> {
         name: CanonicalName,
         meta: DeclMeta,
         symbol: NativeSymbol,
-        callable: ExportedCallable<S>,
+        callable: Signature<S>,
     ) -> Self {
         Self {
             id,
@@ -1687,28 +1159,8 @@ impl<S: Surface> FunctionDecl<S> {
     }
 
     /// Returns the callable.
-    pub fn callable(&self) -> &ExportedCallable<S> {
+    pub fn callable(&self) -> &Signature<S> {
         &self.callable
-    }
-
-    fn uses_result_codec(&self) -> bool {
-        self.callable.uses_result_codec()
-    }
-
-    fn uses_builtin_codec(&self, kind: BuiltinType) -> bool {
-        self.callable.uses_builtin_codec(kind)
-    }
-
-    fn contains_interned_string(&self) -> bool {
-        self.callable.contains_interned_string()
-    }
-
-    fn uses_direct_record_vector(&self) -> bool {
-        self.callable.uses_direct_record_vector()
-    }
-
-    fn uses_async_execution(&self) -> bool {
-        self.callable.uses_async_execution()
     }
 }
 
@@ -1720,46 +1172,36 @@ impl<S: Surface> FunctionDecl<S> {
 /// is target-divergent (`U64`/`USize` on native, `U32` on wasm), and the
 /// release symbol is the native function the foreign side calls when
 /// its handle goes out of scope.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[serde(bound(
-    serialize = "S::BufferShape: Serialize, S::HandleCarrier: Serialize, S::AsyncProtocol: Serialize",
-    deserialize = "S::BufferShape: serde::de::DeserializeOwned, S::HandleCarrier: serde::de::DeserializeOwned, S::AsyncProtocol: serde::de::DeserializeOwned"
-))]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct ClassDecl<S: Surface> {
     id: ClassId,
     name: CanonicalName,
     meta: DeclMeta,
     handle: S::HandleCarrier,
     release: NativeSymbol,
-    #[serde(flatten)]
     callables: ClassCallables<S>,
 }
 
-pub(crate) struct ClassDeclParts<S: Surface> {
-    pub(crate) id: ClassId,
-    pub(crate) name: CanonicalName,
-    pub(crate) meta: DeclMeta,
-    pub(crate) thread_safety: ClassThreadSafety,
-    pub(crate) handle: S::HandleCarrier,
-    pub(crate) release: NativeSymbol,
-    pub(crate) initializers: Vec<InitializerDecl<S>>,
-    pub(crate) methods: Vec<ExportedMethodDecl<S, NativeSymbol>>,
+pub struct ClassDeclParts<S: Surface> {
+    pub id: ClassId,
+    pub name: CanonicalName,
+    pub meta: DeclMeta,
+    pub thread_safety: ClassThreadSafety,
+    pub handle: S::HandleCarrier,
+    pub release: NativeSymbol,
+    pub initializers: Vec<InitializerDecl<S>>,
+    pub methods: Vec<MethodDecl<S, NativeSymbol>>,
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[serde(bound(
-    serialize = "S::BufferShape: Serialize, S::HandleCarrier: Serialize, S::AsyncProtocol: Serialize",
-    deserialize = "S::BufferShape: serde::de::DeserializeOwned, S::HandleCarrier: serde::de::DeserializeOwned, S::AsyncProtocol: serde::de::DeserializeOwned"
-))]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct ClassCallables<S: Surface> {
-    #[serde(default)]
     thread_safety: ClassThreadSafety,
     initializers: Vec<InitializerDecl<S>>,
-    methods: Vec<ExportedMethodDecl<S, NativeSymbol>>,
+    methods: Vec<MethodDecl<S, NativeSymbol>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(crate) enum InvalidClassDecl {
+pub enum InvalidClassDecl {
     MutableReceiverRequiresUnsafeSingleThreaded,
 }
 
@@ -1767,7 +1209,7 @@ pub(crate) enum InvalidClassDecl {
 ///
 /// Exported class handles require `Send + Sync` unless the source contract
 /// explicitly declares single-threaded access.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum ClassThreadSafety {
     /// The exported class type must implement `Send + Sync`.
     #[default]
@@ -1787,7 +1229,7 @@ impl<S: Surface> ClassCallables<S> {
     fn new(
         thread_safety: ClassThreadSafety,
         initializers: Vec<InitializerDecl<S>>,
-        methods: Vec<ExportedMethodDecl<S, NativeSymbol>>,
+        methods: Vec<MethodDecl<S, NativeSymbol>>,
     ) -> Result<Self, InvalidClassDecl> {
         let callables = Self {
             thread_safety,
@@ -1800,13 +1242,15 @@ impl<S: Surface> ClassCallables<S> {
         }
     }
 
+    fn borrows_mutably(&self) -> bool {
+        self.methods
+            .iter()
+            .any(|method| method.callable().receiver() == Some(Receive::ByMutRef))
+    }
+
     fn invalid(&self) -> Option<InvalidClassDecl> {
-        (self.thread_safety.requires_send_sync()
-            && self
-                .methods
-                .iter()
-                .any(|method| method.callable().receiver() == Some(Receive::ByMutRef)))
-        .then_some(InvalidClassDecl::MutableReceiverRequiresUnsafeSingleThreaded)
+        (self.thread_safety.requires_send_sync() && self.borrows_mutably())
+            .then_some(InvalidClassDecl::MutableReceiverRequiresUnsafeSingleThreaded)
     }
 
     fn validate(&self) -> Result<(), crate::BindingError> {
@@ -1852,6 +1296,11 @@ impl<S: Surface> ClassDecl<S> {
         self.callables.thread_safety
     }
 
+    /// Returns whether a method takes `&mut self`.
+    pub fn borrows_mutably(&self) -> bool {
+        self.callables.borrows_mutably()
+    }
+
     pub(crate) fn validate(&self) -> Result<(), crate::BindingError> {
         self.callables.validate()
     }
@@ -1872,52 +1321,8 @@ impl<S: Surface> ClassDecl<S> {
     }
 
     /// Returns the methods.
-    pub fn methods(&self) -> &[ExportedMethodDecl<S, NativeSymbol>] {
+    pub fn methods(&self) -> &[MethodDecl<S, NativeSymbol>] {
         &self.callables.methods
-    }
-
-    fn uses_result_codec(&self) -> bool {
-        self.initializers()
-            .iter()
-            .any(InitializerDecl::uses_result_codec)
-            || self.methods().iter().any(MethodDecl::uses_result_codec)
-    }
-
-    fn uses_builtin_codec(&self, kind: BuiltinType) -> bool {
-        self.initializers()
-            .iter()
-            .any(|initializer| initializer.uses_builtin_codec(kind))
-            || self
-                .methods()
-                .iter()
-                .any(|method| method.uses_builtin_codec(kind))
-    }
-
-    fn contains_interned_string(&self) -> bool {
-        self.initializers()
-            .iter()
-            .any(InitializerDecl::contains_interned_string)
-            || self
-                .methods()
-                .iter()
-                .any(MethodDecl::contains_interned_string)
-    }
-
-    fn uses_direct_record_vector(&self) -> bool {
-        self.initializers()
-            .iter()
-            .any(InitializerDecl::uses_direct_record_vector)
-            || self
-                .methods()
-                .iter()
-                .any(MethodDecl::uses_direct_record_vector)
-    }
-
-    fn uses_async_execution(&self) -> bool {
-        self.initializers()
-            .iter()
-            .any(InitializerDecl::uses_async_execution)
-            || self.methods().iter().any(MethodDecl::uses_async_execution)
     }
 }
 
@@ -1937,11 +1342,7 @@ impl From<InvalidClassDecl> for crate::BindingError {
 /// vtable struct, wasm callbacks use individually imported functions.
 /// The IR captures the appropriate shape through `S::CallbackProtocol`
 /// so renderers never reconstruct dispatch names by convention.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[serde(bound(
-    serialize = "S::BufferShape: Serialize, S::HandleCarrier: Serialize, S::AsyncProtocol: Serialize, S::CallbackProtocol: Serialize",
-    deserialize = "S::BufferShape: serde::de::DeserializeOwned, S::HandleCarrier: serde::de::DeserializeOwned, S::AsyncProtocol: serde::de::DeserializeOwned, S::CallbackProtocol: serde::de::DeserializeOwned"
-))]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct CallbackDecl<S: Surface> {
     id: CallbackId,
     name: CanonicalName,
@@ -1999,59 +1400,10 @@ impl<S: Surface> CallbackDecl<S> {
     pub fn local_protocol(&self) -> Option<&CallbackLocalProtocol<S>> {
         self.local_protocol.as_ref()
     }
-
-    fn uses_result_codec(&self) -> bool {
-        self.protocol()
-            .method_callables()
-            .any(ImportedCallable::uses_result_codec)
-            || self
-                .local_protocol()
-                .is_some_and(CallbackLocalProtocol::uses_result_codec)
-    }
-
-    fn uses_builtin_codec(&self, kind: BuiltinType) -> bool {
-        self.protocol()
-            .method_callables()
-            .any(|callable| callable.uses_builtin_codec(kind))
-            || self
-                .local_protocol()
-                .is_some_and(|protocol| protocol.uses_builtin_codec(kind))
-    }
-
-    fn contains_interned_string(&self) -> bool {
-        self.protocol()
-            .method_callables()
-            .any(|callable| callable.contains_interned_string())
-            || self
-                .local_protocol()
-                .is_some_and(|protocol| protocol.contains_interned_string())
-    }
-
-    fn uses_direct_record_vector(&self) -> bool {
-        self.protocol()
-            .method_callables()
-            .any(ImportedCallable::uses_direct_record_vector)
-            || self
-                .local_protocol()
-                .is_some_and(CallbackLocalProtocol::uses_direct_record_vector)
-    }
-
-    fn uses_async_execution(&self) -> bool {
-        self.protocol()
-            .method_callables()
-            .any(ImportedCallable::uses_async_execution)
-            || self
-                .local_protocol()
-                .is_some_and(CallbackLocalProtocol::uses_async_execution)
-    }
 }
 
 /// Rust-side functions backing callback values implemented in Rust.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[serde(bound(
-    serialize = "S::BufferShape: Serialize, S::HandleCarrier: Serialize, S::AsyncProtocol: Serialize",
-    deserialize = "S::BufferShape: serde::de::DeserializeOwned, S::HandleCarrier: serde::de::DeserializeOwned, S::AsyncProtocol: serde::de::DeserializeOwned"
-))]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct CallbackLocalProtocol<S: Surface> {
     handle: CallbackLocalFunction,
     free: CallbackLocalFunction,
@@ -2093,50 +1445,16 @@ impl<S: Surface> CallbackLocalProtocol<S> {
     pub fn methods(&self) -> &[CallbackLocalMethodDecl<S>] {
         &self.methods
     }
-
-    fn uses_result_codec(&self) -> bool {
-        self.methods
-            .iter()
-            .any(CallbackLocalMethodDecl::uses_result_codec)
-    }
-
-    fn uses_builtin_codec(&self, kind: BuiltinType) -> bool {
-        self.methods
-            .iter()
-            .any(|method| method.uses_builtin_codec(kind))
-    }
-
-    fn contains_interned_string(&self) -> bool {
-        self.methods
-            .iter()
-            .any(CallbackLocalMethodDecl::contains_interned_string)
-    }
-
-    fn uses_direct_record_vector(&self) -> bool {
-        self.methods
-            .iter()
-            .any(CallbackLocalMethodDecl::uses_direct_record_vector)
-    }
-
-    fn uses_async_execution(&self) -> bool {
-        self.methods
-            .iter()
-            .any(CallbackLocalMethodDecl::uses_async_execution)
-    }
 }
 
 /// A crate-local entry point for a Rust-owned callback method.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[serde(bound(
-    serialize = "S::BufferShape: Serialize, S::HandleCarrier: Serialize, S::AsyncProtocol: Serialize",
-    deserialize = "S::BufferShape: serde::de::DeserializeOwned, S::HandleCarrier: serde::de::DeserializeOwned, S::AsyncProtocol: serde::de::DeserializeOwned"
-))]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct CallbackLocalMethodDecl<S: Surface> {
     id: MethodId,
     name: CanonicalName,
     meta: DeclMeta,
     target: CallbackLocalFunction,
-    callable: ExportedCallable<S>,
+    callable: Signature<S>,
 }
 
 impl<S: Surface> CallbackLocalMethodDecl<S> {
@@ -2145,7 +1463,7 @@ impl<S: Surface> CallbackLocalMethodDecl<S> {
         name: CanonicalName,
         meta: DeclMeta,
         target: CallbackLocalFunction,
-        callable: ExportedCallable<S>,
+        callable: Signature<S>,
     ) -> Self {
         Self {
             id,
@@ -2177,33 +1495,13 @@ impl<S: Surface> CallbackLocalMethodDecl<S> {
     }
 
     /// Returns the Rust-owned callback method callable.
-    pub fn callable(&self) -> &ExportedCallable<S> {
+    pub fn callable(&self) -> &Signature<S> {
         &self.callable
-    }
-
-    fn uses_result_codec(&self) -> bool {
-        self.callable.uses_result_codec()
-    }
-
-    fn uses_builtin_codec(&self, kind: BuiltinType) -> bool {
-        self.callable.uses_builtin_codec(kind)
-    }
-
-    fn contains_interned_string(&self) -> bool {
-        self.callable.contains_interned_string()
-    }
-
-    fn uses_direct_record_vector(&self) -> bool {
-        self.callable.uses_direct_record_vector()
-    }
-
-    fn uses_async_execution(&self) -> bool {
-        self.callable.uses_async_execution()
     }
 }
 
 /// A crate-local callback protocol function.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct CallbackLocalFunction {
     segments: Vec<NamePart>,
 }
@@ -2229,11 +1527,7 @@ impl CallbackLocalFunction {
 /// [`StreamProtocol`]: subscribe to open a session, drain buffered
 /// items in batches or wait for the next one, and unsubscribe when
 /// finished.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[serde(bound(
-    serialize = "S::BufferShape: Serialize, S::HandleCarrier: Serialize",
-    deserialize = "S::BufferShape: serde::de::DeserializeOwned, S::HandleCarrier: serde::de::DeserializeOwned"
-))]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct StreamDecl<S: Surface> {
     id: StreamId,
     name: CanonicalName,
@@ -2245,15 +1539,15 @@ pub struct StreamDecl<S: Surface> {
     protocol: StreamProtocol,
 }
 
-pub(crate) struct StreamDeclParts<S: Surface> {
-    pub(crate) id: StreamId,
-    pub(crate) name: CanonicalName,
-    pub(crate) meta: DeclMeta,
-    pub(crate) owner: Option<ClassId>,
-    pub(crate) mode: StreamMode,
-    pub(crate) handle: S::HandleCarrier,
-    pub(crate) item: StreamItemPlan<S>,
-    pub(crate) protocol: StreamProtocol,
+pub struct StreamDeclParts<S: Surface> {
+    pub id: StreamId,
+    pub name: CanonicalName,
+    pub meta: DeclMeta,
+    pub owner: Option<ClassId>,
+    pub mode: StreamMode,
+    pub handle: S::HandleCarrier,
+    pub item: StreamItemPlan<S>,
+    pub protocol: StreamProtocol,
 }
 
 impl<S: Surface> StreamDecl<S> {
@@ -2305,29 +1599,6 @@ impl<S: Surface> StreamDecl<S> {
         &self.item
     }
 
-    fn uses_result_codec(&self) -> bool {
-        self.item.uses_result_codec()
-    }
-
-    fn uses_builtin_codec(&self, kind: BuiltinType) -> bool {
-        self.item.uses_builtin_codec(kind)
-    }
-
-    fn append_referenced_declarations(&self, references: &mut BTreeSet<DeclarationId>) {
-        self.item.append_referenced_declarations(references);
-        if let Some(owner) = self.owner {
-            references.insert(DeclarationId::Class(owner));
-        }
-    }
-
-    fn contains_interned_string(&self) -> bool {
-        self.item.contains_interned_string()
-    }
-
-    fn uses_direct_record_vector(&self) -> bool {
-        self.item.uses_direct_record_vector()
-    }
-
     /// Returns the consumer-side protocol.
     pub fn protocol(&self) -> &StreamProtocol {
         &self.protocol
@@ -2335,8 +1606,7 @@ impl<S: Surface> StreamDecl<S> {
 }
 
 /// Source mode requested for a stream.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum StreamMode {
     /// Values are surfaced as an asynchronous sequence.
     #[default]
@@ -2348,12 +1618,7 @@ pub enum StreamMode {
 }
 
 /// How a yielded stream item crosses to the foreign consumer.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[serde(bound(
-    serialize = "S::BufferShape: Serialize",
-    deserialize = "S::BufferShape: serde::de::DeserializeOwned"
-))]
-#[non_exhaustive]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum StreamItemPlan<S: Surface> {
     /// Items are copied directly into the batch output buffer.
     Direct {
@@ -2395,59 +1660,10 @@ impl<S: Surface> StreamItemPlan<S> {
     pub(crate) fn validate(&self) -> Result<(), crate::BindingError> {
         match self.buffer_shape() {
             Some(shape) if !shape.is_valid_in_return() => Err(crate::BindingError::new(
-                crate::BindingErrorKind::SliceInReturnPosition,
+                crate::BindingErrorKind::BorrowedBufferInReturnPosition,
             )),
             _ => Ok(()),
         }
-    }
-
-    fn uses_result_codec(&self) -> bool {
-        match self {
-            Self::Encoded { read, .. } => read.uses_result(),
-            Self::Direct { .. } => false,
-        }
-    }
-
-    fn uses_builtin_codec(&self, kind: BuiltinType) -> bool {
-        match self {
-            Self::Encoded { read, .. } => read.uses_builtin(kind),
-            Self::Direct { .. } => false,
-        }
-    }
-
-    fn append_referenced_declarations(&self, references: &mut BTreeSet<DeclarationId>) {
-        match self {
-            Self::Direct { ty, .. } => match ty {
-                DirectValueType::Record(id) => {
-                    references.insert(DeclarationId::Record(*id));
-                }
-                DirectValueType::Enum(id) => {
-                    references.insert(DeclarationId::Enum(*id));
-                }
-                DirectValueType::Primitive(_) => {}
-            },
-            Self::Encoded { ty, read, .. } => {
-                ty.append_referenced_declarations(references);
-                read.append_referenced_declarations(references);
-            }
-        }
-    }
-
-    fn contains_interned_string(&self) -> bool {
-        match self {
-            Self::Encoded { read, .. } => read.uses_interned_string(),
-            Self::Direct { .. } => false,
-        }
-    }
-
-    fn uses_direct_record_vector(&self) -> bool {
-        matches!(
-            self,
-            Self::Direct {
-                ty: DirectValueType::Record(_),
-                ..
-            }
-        )
     }
 }
 
@@ -2478,7 +1694,7 @@ pub trait StreamItemPlanRender<'plan, S: Surface> {
 /// `pop_batch`, `wait`, and `poll`; close it with `unsubscribe`. The
 /// stream itself is dropped through `free`. The classifier picks every
 /// symbol at classification time so foreign code never invents names.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct StreamProtocol {
     subscribe: NativeSymbol,
     pop_batch: NativeSymbol,
@@ -2542,15 +1758,10 @@ impl StreamProtocol {
 pub type ConstantOwner = boltffi_ast::ConstantOwner<RecordId, EnumId, ClassId>;
 
 /// A named constant value the contract exposes.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[serde(bound(
-    serialize = "S::BufferShape: Serialize, S::HandleCarrier: Serialize, S::AsyncProtocol: Serialize",
-    deserialize = "S::BufferShape: serde::de::DeserializeOwned, S::HandleCarrier: serde::de::DeserializeOwned, S::AsyncProtocol: serde::de::DeserializeOwned"
-))]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct ConstantDecl<S: Surface> {
     id: ConstantId,
     name: CanonicalName,
-    #[serde(default)]
     owner: Option<ConstantOwner>,
     meta: DeclMeta,
     value: ConstantValueDecl<S>,
@@ -2616,31 +1827,10 @@ impl<S: Surface> ConstantDecl<S> {
             _ => None,
         }
     }
-
-    fn uses_result_codec(&self) -> bool {
-        self.value.uses_result_codec()
-    }
-
-    fn uses_builtin_codec(&self, kind: BuiltinType) -> bool {
-        self.value.uses_builtin_codec(kind)
-    }
-
-    fn contains_interned_string(&self) -> bool {
-        self.value.contains_interned_string()
-    }
-
-    fn uses_direct_record_vector(&self) -> bool {
-        self.value.uses_direct_record_vector()
-    }
 }
 
 /// How a constant's value is delivered to foreign code.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[serde(bound(
-    serialize = "S::BufferShape: Serialize, S::HandleCarrier: Serialize, S::AsyncProtocol: Serialize",
-    deserialize = "S::BufferShape: serde::de::DeserializeOwned, S::HandleCarrier: serde::de::DeserializeOwned, S::AsyncProtocol: serde::de::DeserializeOwned"
-))]
-#[non_exhaustive]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum ConstantValueDecl<S: Surface> {
     /// Emit the literal value directly in generated source.
     Inline {
@@ -2649,7 +1839,6 @@ pub enum ConstantValueDecl<S: Surface> {
         /// The literal value.
         value: DefaultValue,
         #[doc(hidden)]
-        #[serde(skip)]
         _surface: PhantomData<S>,
     },
     /// Read the value through a native accessor.
@@ -2657,7 +1846,7 @@ pub enum ConstantValueDecl<S: Surface> {
         /// Native symbol the accessor links against.
         symbol: NativeSymbol,
         /// Call shape of the accessor.
-        callable: Box<ExportedCallable<S>>,
+        callable: Box<Signature<S>>,
     },
 }
 
@@ -2678,36 +1867,8 @@ impl<S: Surface> ConstantValueDecl<S> {
     /// getter that returns the constant's declared type. Used for values
     /// that have no portable inline literal (byte strings, arrays,
     /// tuples, and unevaluated expressions).
-    pub fn accessor(symbol: NativeSymbol, callable: Box<ExportedCallable<S>>) -> Self {
+    pub fn accessor(symbol: NativeSymbol, callable: Box<Signature<S>>) -> Self {
         Self::Accessor { symbol, callable }
-    }
-
-    fn uses_result_codec(&self) -> bool {
-        match self {
-            Self::Accessor { callable, .. } => callable.uses_result_codec(),
-            Self::Inline { .. } => false,
-        }
-    }
-
-    fn uses_builtin_codec(&self, kind: BuiltinType) -> bool {
-        match self {
-            Self::Accessor { callable, .. } => callable.uses_builtin_codec(kind),
-            Self::Inline { ty, .. } => ty.uses_builtin(kind),
-        }
-    }
-
-    fn contains_interned_string(&self) -> bool {
-        match self {
-            Self::Accessor { callable, .. } => callable.contains_interned_string(),
-            Self::Inline { ty, .. } => ty.contains_interned_string(),
-        }
-    }
-
-    fn uses_direct_record_vector(&self) -> bool {
-        match self {
-            Self::Accessor { callable, .. } => callable.uses_direct_record_vector(),
-            Self::Inline { .. } => false,
-        }
     }
 }
 
@@ -2716,7 +1877,7 @@ impl<S: Surface> ConstantValueDecl<S> {
 /// The declaration records both the representation visible at the FFI boundary
 /// and the Rust conversion expressions generated wrappers must call at the
 /// boundary.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct CustomTypeDecl {
     id: CustomTypeId,
     name: CanonicalName,
@@ -2766,18 +1927,13 @@ impl CustomTypeDecl {
     pub fn converters(&self) -> &CustomTypeConverters {
         &self.converters
     }
-
-    fn contains_interned_string(&self) -> bool {
-        self.representation.contains_interned_string()
-    }
 }
 
 /// A method on a record, enum, class, or callback trait.
 ///
-/// Owned by its parent declaration. Generic over the surface `S`, the
-/// callable scope `K` (which side implements the body), and the
-/// dispatch-target type `T`. Use the [`ExportedMethodDecl`] alias when
-/// `K = RustBody` and [`ImportedMethodDecl`] when `K = ForeignBody`. `T`
+/// Owned by its parent declaration. Generic over the surface `S` and the
+/// dispatch-target type `T`; the callable's [`Body`](crate::Body) says
+/// which side implements it. `T`
 /// is [`NativeSymbol`] for methods on records, enums, and classes;
 /// callback trait methods use whichever target name the surface's
 /// callback protocol picks ([`VTableSlot`] on native, [`ImportSymbol`]
@@ -2785,32 +1941,22 @@ impl CustomTypeDecl {
 ///
 /// [`VTableSlot`]: crate::VTableSlot
 /// [`ImportSymbol`]: crate::ImportSymbol
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[serde(bound(
-    serialize = "T: Serialize, S::BufferShape: Serialize, S::HandleCarrier: Serialize, S::IncomingClosureRegistration: Serialize, S::OutgoingClosureRegistration: Serialize, S::AsyncProtocol: Serialize, K::ParamDirection: crate::ParamDirection<S>, K::ReturnDirection: crate::Direction, <K::ParamDirection as crate::ParamDirection<S>>::Payload: Serialize, <K::ReturnDirection as crate::Direction>::Codec: Serialize, <K::ReturnDirection as crate::Direction>::Receive: Serialize",
-    deserialize = "T: serde::de::DeserializeOwned, S::BufferShape: serde::de::DeserializeOwned, S::HandleCarrier: serde::de::DeserializeOwned, S::IncomingClosureRegistration: serde::de::DeserializeOwned, S::OutgoingClosureRegistration: serde::de::DeserializeOwned, S::AsyncProtocol: serde::de::DeserializeOwned, K::ParamDirection: crate::ParamDirection<S>, K::ReturnDirection: crate::Direction, <K::ParamDirection as crate::ParamDirection<S>>::Payload: serde::de::DeserializeOwned, <K::ReturnDirection as crate::Direction>::Codec: serde::de::DeserializeOwned, <K::ReturnDirection as crate::Direction>::Receive: serde::de::DeserializeOwned"
-))]
-pub struct MethodDecl<S: Surface, K: CallableScope, T>
-where
-    K::ParamDirection: crate::ParamDirection<S>,
-{
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct MethodDecl<S: Surface, T> {
     id: MethodId,
     name: CanonicalName,
     meta: DeclMeta,
     target: T,
-    callable: crate::CallableDecl<S, K>,
+    callable: Signature<S>,
 }
 
-impl<S: Surface, K: CallableScope, T> MethodDecl<S, K, T>
-where
-    K::ParamDirection: crate::ParamDirection<S>,
-{
+impl<S: Surface, T> MethodDecl<S, T> {
     pub(crate) fn new(
         id: MethodId,
         name: CanonicalName,
         meta: DeclMeta,
         target: T,
-        callable: crate::CallableDecl<S, K>,
+        callable: Signature<S>,
     ) -> Self {
         Self {
             id,
@@ -2842,41 +1988,10 @@ where
     }
 
     /// Returns the callable.
-    pub fn callable(&self) -> &crate::CallableDecl<S, K> {
+    pub fn callable(&self) -> &Signature<S> {
         &self.callable
     }
-
-    fn uses_result_codec(&self) -> bool {
-        self.callable.uses_result_codec()
-    }
-
-    fn uses_builtin_codec(&self, kind: BuiltinType) -> bool {
-        self.callable.uses_builtin_codec(kind)
-    }
-
-    fn contains_interned_string(&self) -> bool {
-        self.callable.contains_interned_string()
-    }
-
-    fn uses_direct_record_vector(&self) -> bool {
-        self.callable.uses_direct_record_vector()
-    }
-
-    fn uses_async_execution(&self) -> bool {
-        self.callable.uses_async_execution()
-    }
 }
-
-/// A method whose body is implemented in Rust. The contained
-/// callable flows params [`IntoRust`](crate::IntoRust) and returns
-/// [`OutOfRust`](crate::OutOfRust).
-pub type ExportedMethodDecl<S, T> = MethodDecl<S, RustBody, T>;
-
-/// A method whose body is implemented in foreign code. The contained
-/// callable flows params [`OutOfRust`](crate::OutOfRust) (Rust pushes
-/// args) and returns [`IntoRust`](crate::IntoRust) (foreign produces
-/// the return).
-pub type ImportedMethodDecl<S, T> = MethodDecl<S, crate::ForeignBody, T>;
 
 /// A callable selected to be exposed as a target language constructor.
 ///
@@ -2885,17 +2000,13 @@ pub type ImportedMethodDecl<S, T> = MethodDecl<S, crate::ForeignBody, T>;
 /// promotes them to initializers so target languages can spell them as
 /// `Point.init(x:y:)`, `Point(x = ..., y = ...)`, or whatever the host
 /// idiom is.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[serde(bound(
-    serialize = "S::BufferShape: Serialize, S::HandleCarrier: Serialize, S::AsyncProtocol: Serialize",
-    deserialize = "S::BufferShape: serde::de::DeserializeOwned, S::HandleCarrier: serde::de::DeserializeOwned, S::AsyncProtocol: serde::de::DeserializeOwned"
-))]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct InitializerDecl<S: Surface> {
     id: InitializerId,
     name: CanonicalName,
     meta: DeclMeta,
     symbol: NativeSymbol,
-    callable: ExportedCallable<S>,
+    callable: Signature<S>,
     returns: ReturnTypeRef,
 }
 
@@ -2905,7 +2016,7 @@ impl<S: Surface> InitializerDecl<S> {
         name: CanonicalName,
         meta: DeclMeta,
         symbol: NativeSymbol,
-        callable: ExportedCallable<S>,
+        callable: Signature<S>,
         returns: ReturnTypeRef,
     ) -> Self {
         Self {
@@ -2939,32 +2050,12 @@ impl<S: Surface> InitializerDecl<S> {
     }
 
     /// Returns the callable.
-    pub fn callable(&self) -> &ExportedCallable<S> {
+    pub fn callable(&self) -> &Signature<S> {
         &self.callable
     }
 
     /// Returns the constructed type.
     pub fn returns(&self) -> &ReturnTypeRef {
         &self.returns
-    }
-
-    fn uses_result_codec(&self) -> bool {
-        self.callable.uses_result_codec()
-    }
-
-    fn uses_builtin_codec(&self, kind: BuiltinType) -> bool {
-        self.callable.uses_builtin_codec(kind)
-    }
-
-    fn contains_interned_string(&self) -> bool {
-        self.callable.contains_interned_string()
-    }
-
-    fn uses_direct_record_vector(&self) -> bool {
-        self.callable.uses_direct_record_vector()
-    }
-
-    fn uses_async_execution(&self) -> bool {
-        self.callable.uses_async_execution()
     }
 }

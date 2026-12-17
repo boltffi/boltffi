@@ -1,13 +1,3 @@
-//! Closure parameters accepted by generated native methods.
-//!
-//! Java passes an inline closure to Rust as an opaque handle token. The C bridge
-//! expects the native call function, context pointer, and release function for
-//! the registered closure signature.
-//!
-//! This module records that expansion from one JNI parameter into the C bridge
-//! arguments. Native method rendering can pass the prepared argument list
-//! forward without knowing how closure handles are stored.
-
 use boltffi_binding::HandlePresence;
 
 use crate::{
@@ -18,15 +8,14 @@ use crate::{
     core::{Error, Result},
 };
 
-const JNI_BRIDGE: &str = "jni";
+use crate::bridge::jni::JNI_BRIDGE;
 
 /// JNI parameter carrying a foreign closure handle.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct ClosureParameter {
     name: Identifier,
-    call: Expression,
-    release: Expression,
+    closure: Expression,
 }
 
 impl ClosureParameter {
@@ -42,30 +31,26 @@ impl ClosureParameter {
 
     /// Returns the C bridge arguments for this closure parameter.
     pub fn c_arguments(&self) -> Vec<Expression> {
-        vec![
-            self.call.clone(),
-            Expression::cast(
-                TypeFragment::new("void *"),
-                Expression::identifier(self.name.clone()),
-            ),
-            self.release.clone(),
-        ]
+        vec![self.closure.clone()]
     }
 
-    /// Creates a JNI closure parameter from one C closure parameter group.
-    pub fn from_c_group(
-        group: &c::ClosureParameter,
+    /// Creates the JNI closure parameter `name` for a C closure of the given
+    /// presence and call shape.
+    pub fn new(
+        name: &str,
+        presence: HandlePresence,
+        call: &c::ClosureCall,
         registrations: &[ClosureRegistration],
     ) -> Result<Self> {
         let registration = registrations
             .iter()
-            .find(|registration| registration.signature() == group.signature())
+            .find(|registration| registration.signature() == call.signature())
             .ok_or(Error::BrokenBridgeContract {
                 bridge: JNI_BRIDGE,
                 invariant: "closure parameter has no JNI closure registration",
             })?;
-        let name = Identifier::escape(group.name())?;
-        let (call, release) = match group.presence() {
+        let name = Identifier::escape(name)?;
+        let (call_expression, release) = match presence {
             HandlePresence::Required => (
                 Expression::identifier(registration.call().clone()),
                 Expression::identifier(registration.release().clone()),
@@ -74,17 +59,19 @@ impl ClosureParameter {
                 Expression::new(format!("({name} == 0 ? NULL : {})", registration.call())),
                 Expression::new(format!("({name} == 0 ? NULL : {})", registration.release())),
             ),
-            _ => {
-                return Err(Error::UnsupportedTarget {
-                    target: JNI_BRIDGE,
-                    shape: "closure handle presence",
-                });
-            }
         };
+        let context = Expression::cast(
+            TypeFragment::new("void *"),
+            Expression::identifier(name.clone()),
+        );
         Ok(Self {
+            closure: Expression::closure(
+                &TypeFragment::anonymous(call.carrier())?,
+                call_expression,
+                context,
+                release,
+            ),
             name,
-            call,
-            release,
         })
     }
 }

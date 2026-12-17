@@ -1,4 +1,4 @@
-use boltffi_binding::{ExportedMethodDecl, InitializerDecl, Native, NativeSymbol};
+use boltffi_binding::{InitializerDecl, MethodDecl, Native, NativeSymbol};
 
 use crate::{
     core::Result,
@@ -66,7 +66,7 @@ impl AssociatedCallable {
     }
 
     pub fn from_class_method(
-        method: &ExportedMethodDecl<Native, NativeSymbol>,
+        method: &MethodDecl<Native, NativeSymbol>,
         symbols: &class_render::Symbols,
         package: &Package,
     ) -> Result<Self> {
@@ -135,7 +135,7 @@ impl AssociatedCallable {
     }
 
     pub fn from_value_method(
-        method: &ExportedMethodDecl<Native, NativeSymbol>,
+        method: &MethodDecl<Native, NativeSymbol>,
         native_name: Identifier,
         receiver: Option<Expression>,
         mutated_receiver_type: Option<TypeAnnotation>,

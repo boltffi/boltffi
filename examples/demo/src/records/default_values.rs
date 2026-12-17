@@ -23,7 +23,7 @@ custom_type!(
 #[derive(Clone, Debug, PartialEq)]
 pub struct RequestConfig {
     #[boltffi::default(1.5)]
-    pub timeout: Timeout,
+    pub timeout: chrono::TimeDelta,
 }
 
 #[demo_bench_macros::demo_case(

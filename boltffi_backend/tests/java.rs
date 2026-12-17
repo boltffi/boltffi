@@ -2,19 +2,21 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
+    thread,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use boltffi_ast::PackageInfo;
 use boltffi_backend::{
-    CoverageMode, DeclarationLabel, Error,
+    CoverageMode, DeclarationLabel, Error, GeneratedOutput,
     target::java::{JavaDesktopLoader, JavaHost, JavaVersion},
 };
-use boltffi_binding::{DeclarationRef, Native, lower};
+use boltffi_binding::DeclarationRef;
 
 mod java_toolchain;
+mod support;
 
 use java_toolchain::{JavaCompiler, JavaEightCompilation};
+use support::bindings;
 
 const PRIMITIVE_FUNCTIONS: &str = r#"
     #[export]
@@ -1334,268 +1336,7 @@ const ASYNC_RETURNED_CALLBACKS: &str = r#"
     pub fn make_returned_listener() -> Box<dyn ReturnedListener> { loop {} }
 "#;
 
-fn bindings(source: &str) -> boltffi_binding::Bindings<Native> {
-    let file = syn::parse_str(source).expect("valid Java source fixture");
-    let source = boltffi_test_source::scan_file(file, PackageInfo::new("demo", None))
-        .expect("Java fixture should scan");
-    lower::<Native>(&source).expect("Java fixture should lower")
-}
-
-fn host() -> JavaHost {
-    JavaHost::new("com.boltffi.demo", "Demo")
-        .expect("Java host")
-        .desktop_loader(JavaDesktopLoader::None)
-}
-
-fn render(source: &str, coverage: CoverageMode) -> boltffi_backend::GeneratedOutput {
-    render_with_host(source, coverage, host())
-}
-
-fn render_with_host(
-    source: &str,
-    coverage: CoverageMode,
-    host: JavaHost,
-) -> boltffi_backend::GeneratedOutput {
-    let bindings = bindings(source);
-    host.render_with_coverage(&bindings, coverage)
-        .expect("Java target should render")
-}
-
-fn validate_host(host: JavaHost) -> Result<boltffi_backend::GeneratedOutput, Error> {
-    host.render_with_coverage(&bindings(""), CoverageMode::Complete)
-}
-
-fn java_source<'output>(
-    output: &'output boltffi_backend::GeneratedOutput,
-    package: &str,
-    file: &str,
-) -> &'output str {
-    let path = PathBuf::from(package.replace('.', "/")).join(format!("{file}.java"));
-    output
-        .files()
-        .iter()
-        .find(|generated| generated.path().as_path() == path)
-        .unwrap_or_else(|| {
-            panic!(
-                "Java target should emit {path:?}; emitted {:?}",
-                output
-                    .files()
-                    .iter()
-                    .map(|file| file.path().as_path())
-                    .collect::<Vec<_>>()
-            )
-        })
-        .contents()
-}
-
-#[test]
-fn java_target_renders_primitive_function_stack() {
-    insta::assert_snapshot!(java_source(
-        &render(PRIMITIVE_FUNCTIONS, CoverageMode::Complete),
-        "com.boltffi.demo",
-        "Demo"
-    ));
-}
-
-#[test]
-fn java_target_carries_mutable_primitive_slices_as_direct_vectors() {
-    let output = render(MUTABLE_PARAMETERS, CoverageMode::Complete);
-    let module = java_source(&output, "com.boltffi.demo", "Demo");
-
-    assert!(module.contains("public static void increment(long[] values)"));
-    assert!(module.contains("static native void boltffi_function_4demo9increment(long[] values)"));
-    assert!(!module.contains("java.nio.ByteBuffer values"));
-    assert!(!module.contains("System.arraycopy"));
-    assert!(output.coverage().unsupported().is_empty());
-}
-
-#[test]
-fn java_target_renders_direct_record_stack() {
-    let output = render(DIRECT_RECORD_FUNCTIONS, CoverageMode::Complete);
-    insta::assert_snapshot!(
-        "java_direct_record_stack",
-        format!(
-            "===== Demo.java =====\n{}\n===== Point.java =====\n{}",
-            java_source(&output, "com.boltffi.demo", "Demo"),
-            java_source(&output, "com.boltffi.demo", "Point"),
-        )
-    );
-}
-
-#[test]
-fn java_target_renders_direct_record_associated_calls() {
-    let output = render(DIRECT_RECORD_CALLS, CoverageMode::Complete);
-    let counter = java_source(&output, "com.boltffi.demo", "Counter");
-    let module = java_source(&output, "com.boltffi.demo", "Demo");
-
-    assert!(counter.contains("public static Counter _new(int value)"));
-    assert!(counter.contains("public static Counter zero()"));
-    assert!(counter.contains("public int current()"));
-    assert!(counter.contains("public Counter increment(int amount)"));
-    assert!(counter.contains("return Counter.fromDirectBuffer(__boltffi_receiver);"));
-    assert!(counter.contains("public Counter added(Counter other)"));
-    assert!(counter.contains("other.toDirectBuffer()"));
-    assert!(module.contains("static native byte[]"));
-    assert!(module.contains("static native int"));
-    assert!(module.contains("static native void"));
-}
-
-#[test]
-fn java_target_renders_encoded_record_fields_through_codec_plans() {
-    let output = render(ENCODED_RECORD, CoverageMode::Complete);
-    let profile = java_source(&output, "com.boltffi.demo", "Profile");
-
-    assert!(profile.contains("public final class Profile"));
-    assert!(profile.contains("String name"));
-    assert!(profile.contains("int[] samples"));
-    assert!(profile.contains("java.util.Optional<Integer> marker"));
-    assert!(profile.contains("reader.readString()"));
-    assert!(profile.contains("reader.readIntArray()"));
-    assert!(profile.contains("reader.readOptional"));
-    assert!(profile.contains("writer.writeString"));
-    assert!(profile.contains("writer.writeIntArray"));
-    assert!(profile.contains("writer.writeOptional"));
-}
-
-#[test]
-fn java_target_emits_one_public_result_type_for_result_records() {
-    let output = render(RESULT_RECORD, CoverageMode::Complete);
-    let holder = java_source(&output, "com.boltffi.demo", "ResultHolder");
-    let result = java_source(&output, "com.boltffi.demo", "BoltFFIResult");
-    let module = java_source(&output, "com.boltffi.demo", "Demo");
-
-    assert!(holder.contains("BoltFFIResult<int[], java.util.Optional<String>> outcome"));
-    assert!(result.contains("public final class BoltFFIResult<Ok, Err>"));
-    assert!(result.contains("public static <Ok, Err> BoltFFIResult<Ok, Err> ok"));
-    assert!(result.contains("public boolean isOk()"));
-    assert!(result.contains("public String toString()"));
-    assert!(!module.contains("class BoltFfiResult"));
-    assert_eq!(
-        output
-            .files()
-            .iter()
-            .filter(|file| {
-                file.path().as_path() == Path::new("com/boltffi/demo/BoltFFIResult.java")
-            })
-            .count(),
-        1
-    );
-}
-
-#[test]
-fn java_target_renders_custom_types_through_their_shared_representations() {
-    let output = render(CUSTOM_TYPES, CoverageMode::Complete);
-    let event = java_source(&output, "com.boltffi.demo", "Event");
-    let module = java_source(&output, "com.boltffi.demo", "Demo");
-
-    assert!(event.contains("String email"));
-    assert!(event.contains("long timestamp"));
-    assert!(event.contains("java.util.List<String> attendees"));
-    assert!(event.contains("reader.readString()"));
-    assert!(event.contains("reader.readLong()"));
-    assert!(event.contains("reader.readStringSequence()"));
-    assert!(event.contains("writer.writeString(this.email)"));
-    assert!(event.contains("writer.writeLong(this.timestamp)"));
-    assert!(module.contains("public static String echoEmail(String email)"));
-    assert!(module.contains("public static long echoTimestamp(long timestamp)"));
-    assert!(module.contains("public static Event echoEvent(Event event)"));
-    assert!(module.contains(
-        "public static java.util.List<String> echoEmails(java.util.List<String> emails)"
-    ));
-    assert!(module.contains("public static long[] echoTimestamps(long[] timestamps)"));
-    assert!(module.contains(
-        "public static java.util.Optional<Long> maybeTimestamp(java.util.Optional<Long> timestamp)"
-    ));
-    assert!(module.contains("reader.readLongArray()"));
-    assert!(module.contains("writer.writeLongArray"));
-    assert!(output.coverage().unsupported().is_empty());
-}
-
-#[test]
-fn java_target_rejects_public_result_file_collisions() {
-    let bindings = bindings(RESULT_RECORD);
-    let error = JavaHost::new("com.boltffi.demo", "BoltFFIResult")
-        .expect("Java result collision host")
-        .desktop_loader(JavaDesktopLoader::None)
-        .render_with_coverage(&bindings, CoverageMode::Complete)
-        .expect_err("public result file should not replace the module file");
-
-    assert_eq!(
-        error,
-        Error::JavaNameCollision {
-            scope: "com.boltffi.demo".to_owned(),
-            name: "BoltFFIResult".to_owned(),
-        }
-    );
-}
-
-#[test]
-fn java_target_renders_trailing_record_default_constructors() {
-    let output = render(RECORD_DEFAULTS, CoverageMode::Complete);
-    let config = java_source(&output, "com.boltffi.demo", "ServiceConfig");
-
-    assert!(config.contains("public ServiceConfig(String name)"));
-    assert!(config.contains(
-        "this(name, 3, \"standard\", java.util.Optional.empty(), java.util.Optional.of(\"https://default\"));"
-    ));
-    assert!(config.contains("public ServiceConfig(String name, int retries)"));
-    assert!(config.contains("* Optional endpoint."));
-}
-
-#[test]
-fn java_target_renders_custom_type_defaults_through_representations() {
-    let output = render(CUSTOM_TYPE_DEFAULT, CoverageMode::Complete);
-    let config = java_source(&output, "com.boltffi.demo", "DeviationConfig");
-
-    assert!(config.contains("public DeviationConfig()"));
-    assert!(config.contains("this(new LengthFFI(1500.0));"));
-}
-
-#[test]
-fn java_target_renders_parameter_defaults_as_forwarding_overloads() {
-    let output = render(PARAMETER_DEFAULTS, CoverageMode::Complete);
-    let module = java_source(&output, "com.boltffi.demo", "Demo");
-    let counter = java_source(&output, "com.boltffi.demo", "DefaultCounter");
-    let amount = java_source(&output, "com.boltffi.demo", "DefaultAmount");
-    let named_amount = java_source(&output, "com.boltffi.demo", "NamedAmount");
-
-    assert_eq!(module.matches("public static String greet(").count(), 9);
-    assert!(module.contains("public static String greet(String name)"));
-    assert!(module.contains("return greet(name, \"world\", 3, -1L, true, 0.5f, Mode.SLOW, java.util.Optional.empty(), java.util.Optional.of((short) (7)));"));
-    assert!(module.contains("return defaultAmount(new DefaultAmount(5));"));
-    assert!(module.contains(
-        "return defaultOptionalEmail(java.util.Optional.of(\"mailto:ada@example.com\"));"
-    ));
-    assert!(module.contains("return applyOptionalClosure(value, (ClosureI32ToI32) (null));"));
-    assert!(
-        module.contains(
-            "public static java.util.concurrent.CompletableFuture<Integer> asyncDefault()"
-        )
-    );
-    assert!(module.contains("return asyncDefault(9);"));
-    assert!(counter.contains("public DefaultCounter() {\n        this(10);"));
-    assert!(counter.contains("public static DefaultCounter fromText()"));
-    assert!(counter.contains("return fromText(\"40\");"));
-    assert!(counter.contains("public static DefaultCounter withOffset(int offset)"));
-    assert!(counter.contains("return withOffset(20, offset);"));
-    assert!(!counter.contains("public static DefaultCounter withOffset()"));
-    assert!(counter.contains("return offset(1);"));
-    assert!(counter.contains("return sum(1, 2);"));
-    assert!(counter.contains("return sum(left, 2);"));
-    assert!(!counter.contains("return sum(1, right);"));
-    assert!(amount.contains("public DefaultAmount() {\n        this(3);"));
-    assert!(amount.contains("return withScaledValue(2);"));
-    assert!(named_amount.contains("return withValue(5);"));
-    assert!(
-        named_amount
-            .contains("public static java.util.concurrent.CompletableFuture<NamedAmount> load()")
-    );
-    assert!(named_amount.contains("return load(6);"));
-}
-
-#[test]
-fn defaulted_long_class_constructors_compile_without_native_handle_collisions() {
-    let source = r#"
+const LONG_CONSTRUCTOR_DEFAULTS: &str = r#"
         #[export]
         pub struct SignedCounter {
             value: i64,
@@ -1644,32 +1385,8 @@ fn defaulted_long_class_constructors_compile_without_native_handle_collisions() 
             }
         }
     "#;
-    [JavaVersion::JAVA_8, JavaVersion::JAVA_16]
-        .into_iter()
-        .for_each(|version| {
-            let output = render_with_host(
-                source,
-                CoverageMode::Complete,
-                JavaHost::for_version("com.boltffi.demo", "Demo", version)
-                    .expect("Java constructor defaults host"),
-            );
-            let signed = java_source(&output, "com.boltffi.demo", "SignedCounter");
-            let unsigned = java_source(&output, "com.boltffi.demo", "UnsignedCounter");
-            let stepped = java_source(&output, "com.boltffi.demo", "SteppedCounter");
-            assert!(signed.contains("public SignedCounter(long value)"));
-            assert!(signed.contains("public SignedCounter()"));
-            assert!(unsigned.contains("public UnsignedCounter(long value)"));
-            assert!(unsigned.contains("public UnsignedCounter()"));
-            assert!(stepped.contains("public SteppedCounter(long value, int step)"));
-            assert!(stepped.contains("public SteppedCounter(long value)"));
-            if let Some(compiler) = JavaCompiler::discover() {
-                compile_generated_java_with_release(
-                    &compiler,
-                    &output,
-                    "boltffi-java-long-constructor-defaults",
-                    &[(
-                        "com/boltffi/demo/LongConstructorCaller.java",
-                        r#"package com.boltffi.demo;
+
+const LONG_CONSTRUCTOR_CALLER: &str = r#"package com.boltffi.demo;
                         final class LongConstructorCaller {
                             static void call() {
                                 new SignedCounter();
@@ -1681,31 +1398,9 @@ fn defaulted_long_class_constructors_compile_without_native_handle_collisions() 
                                 new SteppedCounter(10L, 2);
                                 ExplicitCounter._new(10L);
                             }
-                        }"#,
-                    )],
-                    Some(version.release().into()),
-                );
-            }
-        });
-}
+                        }"#;
 
-#[test]
-fn generated_class_handles_preserve_single_ownership() {
-    let Some(compiler) = JavaCompiler::discover() else {
-        return;
-    };
-    let output = render_with_host(
-        CLASSES,
-        CoverageMode::Complete,
-        JavaHost::new("com.boltffi.demo", "Demo").expect("Java class handle host"),
-    );
-    compile_and_run_generated_java(
-        &compiler,
-        &output,
-        "boltffi-java-class-handle-ownership",
-        &[(
-            "com/boltffi/demo/ClassHandleProbe.java",
-            r#"package com.boltffi.demo;
+const CLASS_HANDLE_PROBE: &str = r#"package com.boltffi.demo;
             final class ClassHandleProbe {
                 public static void main(String[] arguments) {
                     Counter counter = Counter.__boltffiFromHandle(42L);
@@ -1744,30 +1439,9 @@ fn generated_class_handles_preserve_single_ownership() {
                     if (owners != 1) throw new AssertionError("handle had multiple owners");
                     concurrent.close();
                 }
-            }"#,
-        )],
-        "com.boltffi.demo.ClassHandleProbe",
-    );
-}
+            }"#;
 
-#[test]
-fn generated_parameter_defaults_compile_for_java_eight_and_sixteen_when_available() {
-    let Some(compiler) = JavaCompiler::discover() else {
-        return;
-    };
-    [JavaVersion::JAVA_8, JavaVersion::JAVA_16]
-        .into_iter()
-        .for_each(|version| {
-            let host = JavaHost::for_version("com.boltffi.demo", "Demo", version)
-                .expect("Java defaults host");
-            let output = render_with_host(PARAMETER_DEFAULTS, CoverageMode::Complete, host);
-            compile_generated_java_with_release(
-                &compiler,
-                &output,
-                "boltffi-java-parameter-defaults",
-                &[(
-                    "com/boltffi/demo/DefaultsCaller.java",
-                    r#"package com.boltffi.demo;
+const PARAMETER_DEFAULTS_CALLER: &str = r#"package com.boltffi.demo;
                     final class DefaultsCaller {
                         static void call() {
                             Demo.greet("ada");
@@ -1801,194 +1475,18 @@ fn generated_parameter_defaults_compile_for_java_eight_and_sixteen_when_availabl
                                 server.port();
                             }
                         }
-                    }"#,
-                )],
-                Some(version.release().into()),
-            );
-        });
-}
+                    }"#;
 
-#[test]
-fn generated_data_enum_defaults_compile_for_java_eight_and_seventeen_when_available() {
-    let Some(compiler) = JavaCompiler::discover() else {
-        return;
-    };
-    let source = ENUMS.replace(
-        "pub fn is_empty(&self) -> bool { matches!(self, Self::Empty) }",
-        r#"
-        pub fn is_empty(&self, #[boltffi::default(true)] expected: bool) -> bool {
-            matches!(self, Self::Empty) == expected
-        }
-        pub async fn async_is_empty(&self, #[boltffi::default(false)] expected: bool) -> bool {
-            matches!(self, Self::Empty) == expected
-        }
-        "#,
-    );
-    assert_ne!(source, ENUMS);
-    [JavaVersion::JAVA_8, JavaVersion::JAVA_17]
-        .into_iter()
-        .for_each(|version| {
-            let output = render_with_host(
-                &source,
-                CoverageMode::Complete,
-                JavaHost::for_version("com.boltffi.demo", "Demo", version)
-                    .expect("Java data enum defaults host"),
-            );
-            let shape = java_source(&output, "com.boltffi.demo", "Shape");
-            if version == JavaVersion::JAVA_17 {
-                assert!(shape.contains("public sealed interface Shape"));
-                assert!(shape.contains("default boolean isEmpty()"));
-            } else {
-                assert!(shape.contains("public abstract class Shape"));
-                assert!(shape.contains("public boolean isEmpty()"));
-            }
-            assert!(shape.contains("return isEmpty(true);"));
-            assert!(shape.contains("return asyncIsEmpty(false);"));
-            compile_generated_java_with_release(
-                &compiler,
-                &output,
-                "boltffi-java-data-enum-defaults",
-                &[(
-                    "com/boltffi/demo/DefaultsCaller.java",
-                    r#"package com.boltffi.demo;
+const DATA_ENUM_DEFAULTS_CALLER: &str = r#"package com.boltffi.demo;
                     final class DefaultsCaller {
                         static boolean call() {
                             Shape shape = Shape.empty();
                             return shape.isEmpty() && shape.isEmpty(false)
                                 && shape.asyncIsEmpty().join() && shape.asyncIsEmpty(true).join();
                         }
-                    }"#,
-                )],
-                Some(version.release().into()),
-            );
-        });
-}
+                    }"#;
 
-#[test]
-fn java_target_rejects_default_overloads_that_collide_with_existing_methods() {
-    let bindings = bindings(
-        r#"
-        #[export]
-        pub fn format_value(#[boltffi::default(1)] value: i32) -> i32 { value }
-        #[export]
-        pub fn formatValue() -> i32 { 2 }
-        "#,
-    );
-    assert!(matches!(
-        host().render_with_coverage(&bindings, CoverageMode::Complete),
-        Err(Error::JavaNameCollision { name, .. }) if name == "formatValue()"
-    ));
-}
-
-#[test]
-fn java_target_rejects_method_collisions_after_erasing_generic_parameters() {
-    let bindings = bindings(
-        r#"
-        #[export]
-        pub fn select_value(value: Option<String>) -> Option<String> { value }
-        #[export]
-        pub fn selectValue(value: Option<i32>) -> Option<i32> { value }
-        "#,
-    );
-    assert!(matches!(
-        host().render_with_coverage(&bindings, CoverageMode::Complete),
-        Err(Error::JavaNameCollision { name, .. }) if name == "selectValue(java.util.Optional)"
-    ));
-}
-
-#[test]
-fn java_target_rejects_default_overloads_that_replace_record_accessors() {
-    let bindings = bindings(
-        r#"
-        #[data]
-        pub struct Amount { pub value: i32 }
-        #[data(impl)]
-        impl Amount {
-            pub fn value(&self, #[boltffi::default(1)] scale: i32) -> i32 {
-                self.value * scale
-            }
-        }
-        "#,
-    );
-    assert!(matches!(
-        host().render_with_coverage(&bindings, CoverageMode::Complete),
-        Err(Error::JavaNameCollision { name, .. }) if name == "value()"
-    ));
-}
-
-#[test]
-fn java_target_rejects_default_overloads_that_replace_enum_methods() {
-    let bindings = bindings(
-        r#"
-        #[repr(u8)]
-        #[data]
-        pub enum Mode { Quiet = 1, Loud = 2 }
-        #[data(impl)]
-        impl Mode {
-            pub fn values(#[boltffi::default(Mode::Quiet)] mode: Self) -> Self { mode }
-        }
-        "#,
-    );
-    assert!(matches!(
-        host().render_with_coverage(&bindings, CoverageMode::Complete),
-        Err(Error::JavaNameCollision { name, .. }) if name == "values()"
-    ));
-}
-
-#[test]
-fn java_target_rejects_default_overloads_that_replace_enum_decoders() {
-    let bindings = bindings(
-        r#"
-        #[data]
-        pub enum Choice { Empty, Value(i32) }
-        #[data(impl)]
-        impl Choice {
-            pub fn from_byte_array(
-                bytes: Vec<u8>,
-                #[boltffi::default(false)] fallback: bool,
-            ) -> Self { Self::Empty }
-        }
-        "#,
-    );
-    assert!(matches!(
-        host().render_with_coverage(&bindings, CoverageMode::Complete),
-        Err(Error::JavaNameCollision { name, .. }) if name == "fromByteArray(byte[])"
-    ));
-}
-
-#[test]
-fn generated_direct_custom_defaults_compile_for_java_eight_and_sixteen_when_available() {
-    let Some(compiler) = JavaCompiler::discover() else {
-        return;
-    };
-    let source = PARAMETER_DEFAULTS.replace(
-        "#[data]\npub struct DefaultAmount",
-        "#[repr(C)]\n#[data]\npub struct DefaultAmount",
-    );
-    assert_ne!(source, PARAMETER_DEFAULTS);
-    [JavaVersion::JAVA_8, JavaVersion::JAVA_16]
-        .into_iter()
-        .for_each(|version| {
-            let output = render_with_host(
-                &source,
-                CoverageMode::Complete,
-                JavaHost::for_version("com.boltffi.demo", "Demo", version)
-                    .expect("Java direct defaults host"),
-            );
-            let module = java_source(&output, "com.boltffi.demo", "Demo");
-            assert!(module.contains("return defaultAmount(new DefaultAmount(5));"));
-            compile_generated_java_for_release(
-                &compiler,
-                &output,
-                "boltffi-java-direct-defaults",
-                version.release().into(),
-            );
-        });
-}
-
-#[test]
-fn generated_builtin_defaults_and_overloaded_nullable_closures_compile_when_available() {
-    let source = r#"
+const BUILTIN_DEFAULTS: &str = r#"
         #[export]
         pub fn default_uuid(
             #[boltffi::default("FEDCBA9876543210FFFFFFFFFFFFFFFF")] value: uuid::Uuid,
@@ -2009,23 +1507,385 @@ fn generated_builtin_defaults_and_overloaded_nullable_closures_compile_when_avai
         #[export]
         pub fn Apply(callback: Option<Box<dyn Fn(i64) -> i64>>) -> i64 { 0 }
     "#;
-    let output = render_with_host(
-        source,
-        CoverageMode::Complete,
-        JavaHost::new("com.boltffi.demo", "Demo").expect("Java builtins host"),
+
+const CLASS_CONSUMER: &str = r#"
+                package consumer;
+
+                import com.boltffi.demo.Counter;
+                import com.boltffi.demo.Demo;
+                import com.boltffi.demo.Factory;
+                import com.boltffi.demo.FallibleOnly;
+
+                public final class ClassConsumer {
+                    private ClassConsumer() {}
+
+                    public static int exercise() {
+                        try (
+                            Counter counter = new Counter(3);
+                            Factory factory = new Factory();
+                            FallibleOnly opened = new FallibleOnly("ready");
+                            Counter made = factory.make(4)
+                        ) {
+                            counter.set(factory.read(made));
+                            return counter.get()
+                                + Demo.describe(counter).length()
+                                + opened.name().length();
+                        }
+                    }
+                }
+            "#;
+
+const RESULT_CONSUMER: &str = r#"
+                package consumer;
+
+                import com.boltffi.demo.BoltFFIResult;
+                import com.boltffi.demo.ResultHolder;
+
+                public final class ResultConsumer {
+                    private ResultConsumer() {}
+
+                    public static ResultHolder create() {
+                        return new ResultHolder(
+                            BoltFFIResult.<int[], java.util.Optional<String>>ok(
+                                new int[] {1, 2, 3}
+                            )
+                        );
+                    }
+
+                    public static boolean inspect(
+                        BoltFFIResult<int[], java.util.Optional<String>> result
+                    ) {
+                        return result.isOk()
+                            && result.okValue().length == 3
+                            && result.errValue() == null;
+                    }
+                }
+            "#;
+
+fn versioned_host(version: JavaVersion) -> JavaHost {
+    JavaHost::for_version("com.boltffi.demo", "Demo", version).expect("Java host")
+}
+
+fn host() -> JavaHost {
+    versioned_host(JavaVersion::JAVA_8).desktop_loader(JavaDesktopLoader::None)
+}
+
+fn render(source: &str) -> GeneratedOutput {
+    render_with_host(source, host())
+}
+
+fn render_with_host(source: &str, host: JavaHost) -> GeneratedOutput {
+    host.render_with_coverage(&bindings(source), CoverageMode::Complete)
+        .expect("Java target should render")
+}
+
+fn validate_host(host: JavaHost) -> Result<GeneratedOutput, Error> {
+    host.render_with_coverage(&bindings(""), CoverageMode::Complete)
+}
+
+fn java_source<'output>(
+    output: &'output GeneratedOutput,
+    package: &str,
+    file: &str,
+) -> &'output str {
+    let path = PathBuf::from(package.replace('.', "/")).join(format!("{file}.java"));
+    output
+        .files()
+        .iter()
+        .find(|generated| generated.path().as_path() == path)
+        .unwrap_or_else(|| {
+            panic!(
+                "Java target should emit {path:?}; emitted {:?}",
+                output
+                    .files()
+                    .iter()
+                    .map(|file| file.path().as_path())
+                    .collect::<Vec<_>>()
+            )
+        })
+        .contents()
+}
+
+fn demo_source<'output>(output: &'output GeneratedOutput, file: &str) -> &'output str {
+    java_source(output, "com.boltffi.demo", file)
+}
+
+#[test]
+fn java_target_renders_primitive_function_stack() {
+    insta::assert_snapshot!(java_source(
+        &render(PRIMITIVE_FUNCTIONS),
+        "com.boltffi.demo",
+        "Demo"
+    ));
+}
+
+#[test]
+fn java_target_carries_mutable_primitive_slices_as_direct_vectors() {
+    let output = render(MUTABLE_PARAMETERS);
+    let module = demo_source(&output, "Demo");
+
+    assert!(module.contains("public static void increment(long[] values)"));
+    assert!(module.contains("static native void boltffi_function_4demo9increment(long[] values)"));
+    assert!(!module.contains("java.nio.ByteBuffer values"));
+    assert!(!module.contains("System.arraycopy"));
+    assert!(output.coverage().unsupported().is_empty());
+}
+
+#[test]
+fn java_target_renders_direct_record_stack() {
+    let output = render(DIRECT_RECORD_FUNCTIONS);
+    insta::assert_snapshot!(
+        "java_direct_record_stack",
+        format!(
+            "===== Demo.java =====\n{}\n===== Point.java =====\n{}",
+            demo_source(&output, "Demo"),
+            demo_source(&output, "Point"),
+        )
     );
-    let module = java_source(&output, "com.boltffi.demo", "Demo");
+}
+
+#[test]
+fn java_target_renders_direct_record_associated_calls() {
+    let output = render(DIRECT_RECORD_CALLS);
+    let counter = demo_source(&output, "Counter");
+    let module = demo_source(&output, "Demo");
+
+    assert!(counter.contains("public static Counter _new(int value)"));
+    assert!(counter.contains("public static Counter zero()"));
+    assert!(counter.contains("public int current()"));
+    assert!(counter.contains("public Counter increment(int amount)"));
+    assert!(counter.contains("return Counter.fromDirectBuffer(__boltffi_receiver);"));
+    assert!(counter.contains("public Counter added(Counter other)"));
+    assert!(counter.contains("other.toDirectBuffer()"));
+    assert!(module.contains("static native byte[]"));
+    assert!(module.contains("static native int"));
+    assert!(module.contains("static native void"));
+}
+
+#[test]
+fn java_target_renders_encoded_record_fields_through_codec_plans() {
+    let output = render(ENCODED_RECORD);
+    let profile = demo_source(&output, "Profile");
+
+    assert!(profile.contains("public final class Profile"));
+    assert!(profile.contains("String name"));
+    assert!(profile.contains("int[] samples"));
+    assert!(profile.contains("java.util.Optional<Integer> marker"));
+    assert!(profile.contains("reader.readString()"));
+    assert!(profile.contains("reader.readIntArray()"));
+    assert!(profile.contains("reader.readOptional"));
+    assert!(profile.contains("writer.writeString"));
+    assert!(profile.contains("writer.writeIntArray"));
+    assert!(profile.contains("writer.writeOptional"));
+}
+
+#[test]
+fn java_target_emits_one_public_result_type_for_result_records() {
+    let output = render(RESULT_RECORD);
+    let holder = demo_source(&output, "ResultHolder");
+    let result = demo_source(&output, "BoltFFIResult");
+    let module = demo_source(&output, "Demo");
+
+    assert!(holder.contains("BoltFFIResult<int[], java.util.Optional<String>> outcome"));
+    assert!(result.contains("public final class BoltFFIResult<Ok, Err>"));
+    assert!(result.contains("public static <Ok, Err> BoltFFIResult<Ok, Err> ok"));
+    assert!(result.contains("public boolean isOk()"));
+    assert!(result.contains("public String toString()"));
+    assert!(!module.contains("class BoltFfiResult"));
+    assert_eq!(
+        output
+            .files()
+            .iter()
+            .filter(|file| {
+                file.path().as_path() == Path::new("com/boltffi/demo/BoltFFIResult.java")
+            })
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn java_target_renders_custom_types_through_their_shared_representations() {
+    let output = render(CUSTOM_TYPES);
+    let event = demo_source(&output, "Event");
+    let module = demo_source(&output, "Demo");
+
+    assert!(event.contains("String email"));
+    assert!(event.contains("long timestamp"));
+    assert!(event.contains("java.util.List<String> attendees"));
+    assert!(event.contains("reader.readString()"));
+    assert!(event.contains("reader.readLong()"));
+    assert!(event.contains("reader.readStringSequence()"));
+    assert!(event.contains("writer.writeString(this.email)"));
+    assert!(event.contains("writer.writeLong(this.timestamp)"));
+    assert!(module.contains("public static String echoEmail(String email)"));
+    assert!(module.contains("public static long echoTimestamp(long timestamp)"));
+    assert!(module.contains("public static Event echoEvent(Event event)"));
     assert!(module.contains(
-        "return defaultUuid(new java.util.UUID(0xFEDCBA9876543210L, 0xFFFFFFFFFFFFFFFFL));"
+        "public static java.util.List<String> echoEmails(java.util.List<String> emails)"
     ));
-    assert!(module.contains("return defaultOptionalUuid(java.util.Optional.of(new java.util.UUID(0x0123456789ABCDEFL, 0x0123456789ABCDEFL)));"));
+    assert!(module.contains("public static long[] echoTimestamps(long[] timestamps)"));
     assert!(module.contains(
-        "return defaultUrl(java.net.URI.create(\"https://example.com/?name=ada&greeting=hello%20ada\"));"
+        "public static java.util.Optional<Long> maybeTimestamp(java.util.Optional<Long> timestamp)"
     ));
-    assert!(module.contains("return apply((ClosureI32ToI32) (null));"));
-    if let Some(compiler) = JavaCompiler::discover() {
-        compile_generated_java(&compiler, &output, "boltffi-java-builtin-defaults");
-    }
+    assert!(module.contains("reader.readLongArray()"));
+    assert!(module.contains("writer.writeLongArray"));
+    assert!(output.coverage().unsupported().is_empty());
+}
+
+#[test]
+fn java_target_rejects_public_result_file_collisions() {
+    let bindings = bindings(RESULT_RECORD);
+    let error = JavaHost::new("com.boltffi.demo", "BoltFFIResult")
+        .expect("Java result collision host")
+        .desktop_loader(JavaDesktopLoader::None)
+        .render_with_coverage(&bindings, CoverageMode::Complete)
+        .expect_err("public result file should not replace the module file");
+
+    assert_eq!(
+        error,
+        Error::JavaNameCollision {
+            scope: "com.boltffi.demo".to_owned(),
+            name: "BoltFFIResult".to_owned(),
+        }
+    );
+}
+
+#[test]
+fn java_target_renders_trailing_record_default_constructors() {
+    let output = render(RECORD_DEFAULTS);
+    let config = demo_source(&output, "ServiceConfig");
+
+    assert!(config.contains("public ServiceConfig(String name)"));
+    assert!(config.contains(
+        "this(name, 3, \"standard\", java.util.Optional.empty(), java.util.Optional.of(\"https://default\"));"
+    ));
+    assert!(config.contains("public ServiceConfig(String name, int retries)"));
+    assert!(config.contains("* Optional endpoint."));
+}
+
+#[test]
+fn java_target_renders_custom_type_defaults_through_representations() {
+    let output = render(CUSTOM_TYPE_DEFAULT);
+    let config = demo_source(&output, "DeviationConfig");
+
+    assert!(config.contains("public DeviationConfig()"));
+    assert!(config.contains("this(new LengthFFI(1500.0));"));
+}
+
+#[test]
+fn java_target_renders_parameter_defaults_as_forwarding_overloads() {
+    let output = render(PARAMETER_DEFAULTS);
+    let module = demo_source(&output, "Demo");
+    let counter = demo_source(&output, "DefaultCounter");
+    let amount = demo_source(&output, "DefaultAmount");
+    let named_amount = demo_source(&output, "NamedAmount");
+
+    assert_eq!(module.matches("public static String greet(").count(), 9);
+    assert!(module.contains("public static String greet(String name)"));
+    assert!(module.contains("return greet(name, \"world\", 3, -1L, true, 0.5f, Mode.SLOW, java.util.Optional.empty(), java.util.Optional.of((short) (7)));"));
+    assert!(module.contains("return defaultAmount(new DefaultAmount(5));"));
+    assert!(module.contains(
+        "return defaultOptionalEmail(java.util.Optional.of(\"mailto:ada@example.com\"));"
+    ));
+    assert!(module.contains("return applyOptionalClosure(value, (ClosureI32ToI32) (null));"));
+    assert!(
+        module.contains(
+            "public static java.util.concurrent.CompletableFuture<Integer> asyncDefault()"
+        )
+    );
+    assert!(module.contains("return asyncDefault(9);"));
+    assert!(counter.contains("public DefaultCounter() {\n        this(10);"));
+    assert!(counter.contains("public static DefaultCounter fromText()"));
+    assert!(counter.contains("return fromText(\"40\");"));
+    assert!(counter.contains("public static DefaultCounter withOffset(int offset)"));
+    assert!(counter.contains("return withOffset(20, offset);"));
+    assert!(!counter.contains("public static DefaultCounter withOffset()"));
+    assert!(counter.contains("return offset(1);"));
+    assert!(counter.contains("return sum(1, 2);"));
+    assert!(counter.contains("return sum(left, 2);"));
+    assert!(!counter.contains("return sum(1, right);"));
+    assert!(amount.contains("public DefaultAmount() {\n        this(3);"));
+    assert!(amount.contains("return withScaledValue(2);"));
+    assert!(named_amount.contains("return withValue(5);"));
+    assert!(
+        named_amount
+            .contains("public static java.util.concurrent.CompletableFuture<NamedAmount> load()")
+    );
+    assert!(named_amount.contains("return load(6);"));
+}
+
+#[test]
+fn java_target_rejects_overloads_that_collide_with_generated_or_existing_methods() {
+    [
+        (
+            r#"
+        #[export]
+        pub fn format_value(#[boltffi::default(1)] value: i32) -> i32 { value }
+        #[export]
+        pub fn formatValue() -> i32 { 2 }
+        "#,
+            "formatValue()",
+        ),
+        (
+            r#"
+        #[export]
+        pub fn select_value(value: Option<String>) -> Option<String> { value }
+        #[export]
+        pub fn selectValue(value: Option<i32>) -> Option<i32> { value }
+        "#,
+            "selectValue(java.util.Optional)",
+        ),
+        (
+            r#"
+        #[data]
+        pub struct Amount { pub value: i32 }
+        #[data(impl)]
+        impl Amount {
+            pub fn value(&self, #[boltffi::default(1)] scale: i32) -> i32 {
+                self.value * scale
+            }
+        }
+        "#,
+            "value()",
+        ),
+        (
+            r#"
+        #[repr(u8)]
+        #[data]
+        pub enum Mode { Quiet = 1, Loud = 2 }
+        #[data(impl)]
+        impl Mode {
+            pub fn values(#[boltffi::default(Mode::Quiet)] mode: Self) -> Self { mode }
+        }
+        "#,
+            "values()",
+        ),
+        (
+            r#"
+        #[data]
+        pub enum Choice { Empty, Value(i32) }
+        #[data(impl)]
+        impl Choice {
+            pub fn from_byte_array(
+                bytes: Vec<u8>,
+                #[boltffi::default(false)] fallback: bool,
+            ) -> Self { Self::Empty }
+        }
+        "#,
+            "fromByteArray(byte[])",
+        ),
+    ]
+    .into_iter()
+    .for_each(|(source, collision)| {
+        assert!(
+            matches!(
+                host().render_with_coverage(&bindings(source), CoverageMode::Complete),
+                Err(Error::JavaNameCollision { name, .. }) if name == collision
+            ),
+            "{collision} must be reported"
+        );
+    });
 }
 
 #[test]
@@ -2051,16 +1911,13 @@ fn java_target_rejects_invalid_uuid_defaults_before_emitting_bindings() {
 
 #[test]
 fn java_target_renders_enum_record_defaults_and_accepts_parameter_defaults() {
-    let java_eight = render(ENUM_RECORD_DEFAULTS, CoverageMode::Complete);
-    let java_eight_defaults = java_source(&java_eight, "com.boltffi.demo", "EnumDefaults");
+    let java_eight = render(ENUM_RECORD_DEFAULTS);
+    let java_eight_defaults = demo_source(&java_eight, "EnumDefaults");
     let java_seventeen = render_with_host(
         ENUM_RECORD_DEFAULTS,
-        CoverageMode::Complete,
-        JavaHost::for_version("com.boltffi.demo", "Demo", JavaVersion::JAVA_17)
-            .expect("Java 17 host")
-            .desktop_loader(JavaDesktopLoader::None),
+        versioned_host(JavaVersion::JAVA_17).desktop_loader(JavaDesktopLoader::None),
     );
-    let java_seventeen_defaults = java_source(&java_seventeen, "com.boltffi.demo", "EnumDefaults");
+    let java_seventeen_defaults = demo_source(&java_seventeen, "EnumDefaults");
 
     assert!(java_eight_defaults.contains("this(Mode.FAST, State.Idle.INSTANCE);"));
     assert!(java_eight_defaults.contains("public Mode selected(Mode mode)"));
@@ -2071,12 +1928,9 @@ fn java_target_renders_enum_record_defaults_and_accepts_parameter_defaults() {
 fn java_target_uses_class_semantics_for_primitive_array_fields() {
     let output = render_with_host(
         ENCODED_RECORD,
-        CoverageMode::Complete,
-        JavaHost::for_version("com.boltffi.demo", "Demo", JavaVersion::JAVA_17)
-            .expect("Java 17 host")
-            .desktop_loader(JavaDesktopLoader::None),
+        versioned_host(JavaVersion::JAVA_17).desktop_loader(JavaDesktopLoader::None),
     );
-    let profile = java_source(&output, "com.boltffi.demo", "Profile");
+    let profile = demo_source(&output, "Profile");
 
     assert!(profile.contains("public final class Profile"));
     assert!(!profile.contains("public record Profile"));
@@ -2086,11 +1940,11 @@ fn java_target_uses_class_semantics_for_primitive_array_fields() {
 
 #[test]
 fn java_target_renders_associated_constants_on_the_owner() {
-    let output = render(ASSOCIATED_CONSTANTS, CoverageMode::Complete);
-    let color = java_source(&output, "com.boltffi.demo", "Color");
-    let mode = java_source(&output, "com.boltffi.demo", "Mode");
-    let state = java_source(&output, "com.boltffi.demo", "State");
-    let palette = java_source(&output, "com.boltffi.demo", "Palette");
+    let output = render(ASSOCIATED_CONSTANTS);
+    let color = demo_source(&output, "Color");
+    let mode = demo_source(&output, "Mode");
+    let state = demo_source(&output, "State");
+    let palette = demo_source(&output, "Palette");
 
     assert!(color.contains("public static Color BLACK() {"));
     assert!(color.contains("return __boltffiReadConstant"));
@@ -2102,13 +1956,13 @@ fn java_target_renders_associated_constants_on_the_owner() {
     assert!(state.contains("public static final State INITIAL = new State.Idle();"));
     assert!(palette.contains("public static final byte MAX_COLORS = (byte) (16);"));
     assert!(!palette.contains("UNEXPORTED_ASSOCIATED"));
-    assert!(!java_source(&output, "com.boltffi.demo", "Demo").contains(" BLACK "));
+    assert!(!demo_source(&output, "Demo").contains(" BLACK "));
 }
 
 #[test]
 fn java_target_omits_redundant_enum_aliases_after_name_normalization() {
-    let output = render(ENUM_ALIAS_COLLISION, CoverageMode::Complete);
-    let mode = java_source(&output, "com.boltffi.demo", "Mode");
+    let output = render(ENUM_ALIAS_COLLISION);
+    let mode = demo_source(&output, "Mode");
 
     assert!(mode.contains("DEFAULT((byte) (1))"));
     assert!(!mode.contains("public static final Mode DEFAULT"));
@@ -2116,8 +1970,8 @@ fn java_target_omits_redundant_enum_aliases_after_name_normalization() {
 
 #[test]
 fn java_target_renders_top_level_constants_in_the_module() {
-    let output = render(TOP_LEVEL_CONSTANTS, CoverageMode::Complete);
-    let module = java_source(&output, "com.boltffi.demo", "Demo");
+    let output = render(TOP_LEVEL_CONSTANTS);
+    let module = demo_source(&output, "Demo");
 
     assert!(module.contains("public static final boolean ENABLED = true;"));
     assert!(module.contains("public static final int LIMIT = 1024;"));
@@ -2130,8 +1984,8 @@ fn java_target_renders_top_level_constants_in_the_module() {
 
 #[test]
 fn java_target_renders_data_enum_constants_for_the_selected_enum_form() {
-    let output = render(DATA_ENUM_CONSTANT, CoverageMode::Complete);
-    let module = java_source(&output, "com.boltffi.demo", "Demo");
+    let output = render(DATA_ENUM_CONSTANT);
+    let module = demo_source(&output, "Demo");
 
     assert!(module.contains("public static final State IDLE = State.Idle.INSTANCE;"));
 }
@@ -2140,12 +1994,9 @@ fn java_target_renders_data_enum_constants_for_the_selected_enum_form() {
 fn java_target_renders_accessor_constants_inside_sealed_interfaces() {
     let output = render_with_host(
         DATA_ENUM_ACCESSOR_CONSTANT,
-        CoverageMode::Complete,
-        JavaHost::for_version("com.boltffi.demo", "Demo", JavaVersion::JAVA_17)
-            .expect("Java 17 host")
-            .desktop_loader(JavaDesktopLoader::None),
+        versioned_host(JavaVersion::JAVA_17).desktop_loader(JavaDesktopLoader::None),
     );
-    let state = java_source(&output, "com.boltffi.demo", "State");
+    let state = demo_source(&output, "State");
 
     assert!(state.contains("public sealed interface State"));
     assert!(state.contains("public static State INITIAL_BUSY() {"));
@@ -2155,8 +2006,8 @@ fn java_target_renders_accessor_constants_inside_sealed_interfaces() {
 
 #[test]
 fn java_target_uses_error_record_messages_for_exceptions() {
-    let output = render(ERROR_RECORD, CoverageMode::Complete);
-    let error = java_source(&output, "com.boltffi.demo", "AppError");
+    let output = render(ERROR_RECORD);
+    let error = demo_source(&output, "AppError");
 
     assert!(error.contains("public final class AppError extends RuntimeException"));
     assert!(error.contains("super(message);"));
@@ -2165,10 +2016,10 @@ fn java_target_uses_error_record_messages_for_exceptions() {
 
 #[test]
 fn java_target_renders_c_style_and_data_enums_from_binding_ir() {
-    let output = render(ENUMS, CoverageMode::Complete);
-    let mode = java_source(&output, "com.boltffi.demo", "Mode");
-    let shape = java_source(&output, "com.boltffi.demo", "Shape");
-    let module = java_source(&output, "com.boltffi.demo", "Demo");
+    let output = render(ENUMS);
+    let mode = demo_source(&output, "Mode");
+    let shape = demo_source(&output, "Shape");
+    let module = demo_source(&output, "Demo");
 
     assert!(mode.contains("public enum Mode"));
     assert!(mode.contains("FAST((byte) (1))"));
@@ -2176,7 +2027,7 @@ fn java_target_renders_c_style_and_data_enums_from_binding_ir() {
     assert!(module.contains("writeByte"));
     assert!(module.contains("readByte()"));
     assert!(mode.contains("public boolean isFast()"));
-    let wide = java_source(&output, "com.boltffi.demo", "WideMode");
+    let wide = demo_source(&output, "WideMode");
     assert!(wide.contains("MAXIMUM(0xFFFFFFFFFFFFFFFFL)"));
     assert!(wide.contains("if (value == 0xFFFFFFFFFFFFFFFFL) return MAXIMUM;"));
     assert!(shape.contains("public abstract class Shape"));
@@ -2193,10 +2044,10 @@ fn java_target_renders_c_style_and_data_enums_from_binding_ir() {
 
 #[test]
 fn java_target_preserves_typed_enum_errors() {
-    let output = render(ERROR_ENUMS, CoverageMode::Complete);
-    let parse_error = java_source(&output, "com.boltffi.demo", "ParseError");
-    let api_error = java_source(&output, "com.boltffi.demo", "ApiError");
-    let module = java_source(&output, "com.boltffi.demo", "Demo");
+    let output = render(ERROR_ENUMS);
+    let parse_error = demo_source(&output, "ParseError");
+    let api_error = demo_source(&output, "ApiError");
+    let module = demo_source(&output, "Demo");
 
     assert!(parse_error.contains("public enum ParseError"));
     assert!(parse_error.contains("public static final class Exception extends RuntimeException"));
@@ -2208,13 +2059,8 @@ fn java_target_preserves_typed_enum_errors() {
 
 #[test]
 fn java_seventeen_uses_sealed_data_enums_when_value_semantics_are_safe() {
-    let output = render_with_host(
-        ENUMS,
-        CoverageMode::Complete,
-        JavaHost::for_version("com.boltffi.demo", "Demo", JavaVersion::JAVA_17)
-            .expect("Java 17 enum host"),
-    );
-    let shape = java_source(&output, "com.boltffi.demo", "Shape");
+    let output = render_with_host(ENUMS, versioned_host(JavaVersion::JAVA_17));
+    let shape = demo_source(&output, "Shape");
 
     assert!(shape.contains("public sealed interface Shape permits"));
     assert!(shape.contains("record Circle(double radius) implements Shape"));
@@ -2223,11 +2069,11 @@ fn java_seventeen_uses_sealed_data_enums_when_value_semantics_are_safe() {
 
 #[test]
 fn java_target_renders_class_ownership_and_handle_calls_from_binding_ir() {
-    let output = render(CLASSES, CoverageMode::Complete);
-    let counter = java_source(&output, "com.boltffi.demo", "Counter");
-    let fallible = java_source(&output, "com.boltffi.demo", "FallibleOnly");
-    let factory = java_source(&output, "com.boltffi.demo", "Factory");
-    let module = java_source(&output, "com.boltffi.demo", "Demo");
+    let output = render(CLASSES);
+    let counter = demo_source(&output, "Counter");
+    let fallible = demo_source(&output, "FallibleOnly");
+    let factory = demo_source(&output, "Factory");
+    let module = demo_source(&output, "Demo");
 
     assert!(counter.contains("public final class Counter implements AutoCloseable"));
     assert!(counter.contains("private final java.util.concurrent.atomic.AtomicLong handle;"));
@@ -2279,10 +2125,10 @@ fn java_target_renders_class_ownership_and_handle_calls_from_binding_ir() {
 
 #[test]
 fn java_target_renders_jvm_owned_callbacks_from_binding_ir() {
-    let output = render(CALLBACKS, CoverageMode::Complete);
-    let callback = java_source(&output, "com.boltffi.demo", "DataProvider");
-    let returned = java_source(&output, "com.boltffi.demo", "ValueCallback");
-    let module = java_source(&output, "com.boltffi.demo", "Demo");
+    let output = render(CALLBACKS);
+    let callback = demo_source(&output, "DataProvider");
+    let returned = demo_source(&output, "ValueCallback");
+    let module = demo_source(&output, "Demo");
 
     assert!(callback.contains("public interface DataProvider"));
     assert!(callback.contains("int getCount()"));
@@ -2384,54 +2230,35 @@ fn java_target_rejects_callback_methods_shadowing_handle_members() {
 
 #[test]
 fn java_target_renders_encoded_and_fallible_callbacks_through_codec_plans() {
-    let output = render(ENCODED_CALLBACKS, CoverageMode::Complete);
-    let formatter = java_source(&output, "com.boltffi.demo", "MessageFormatter");
-    let option = java_source(&output, "com.boltffi.demo", "OptionCallback");
-    let result = java_source(&output, "com.boltffi.demo", "ResultCallback");
-    let module = java_source(&output, "com.boltffi.demo", "Demo");
+    let output = render(ENCODED_CALLBACKS);
+    let formatter = demo_source(&output, "MessageFormatter");
+    let option = demo_source(&output, "OptionCallback");
+    let result = demo_source(&output, "ResultCallback");
+    let module = demo_source(&output, "Demo");
 
     assert!(formatter.contains("String format(String value)"));
     assert!(formatter.contains("WireReader __boltffi_value_reader"));
     assert!(formatter.contains("writer.writeString(__boltffi_result)"));
     assert!(option.contains("java.util.Optional<Integer> find(int key)"));
-    assert!(option.contains("writer.writeOptional"));
-    assert!(result.contains("byte[] compute(long handle, long return_out, int value)"));
-    assert!(result.contains("Native.boltffi_success_i32(return_out, __boltffi_result)"));
+    assert!(option.contains("? new int[] { __boltffi_result.get() } : null"));
+    assert!(result.contains("static int compute(long handle, int value)"));
+    assert!(result.contains("return implementation.compute(value);"));
     assert!(result.contains("catch (MathError.Exception __boltffi_error)"));
     assert!(result.contains("__boltffi_error.getError()"));
-    assert!(module.contains("static native void boltffi_success_i32(long returnOut, int value)"));
-}
-
-#[test]
-fn generated_callback_sources_compile_for_java_eight_when_available() {
-    let Some(compiler) = JavaCompiler::discover() else {
-        return;
-    };
-
-    let source = format!("{CALLBACKS}\n{ENCODED_CALLBACKS}");
-    compile_generated_java(
-        &compiler,
-        &render_with_host(
-            &source,
-            CoverageMode::Complete,
-            JavaHost::new("com.boltffi.demo", "Demo").expect("Java host"),
-        ),
-        "boltffi-java-callbacks",
+    assert!(
+        result.contains("throw new BoltFfiErrorBufferException(__boltffi_compute_wire.bytes());")
     );
+    assert!(!module.contains("boltffi_success_"));
 }
 
 #[test]
 fn java_target_renders_closures_from_shared_signatures_and_jni_registrations() {
-    let output = render(CLOSURES, CoverageMode::Complete);
-    let module = java_source(&output, "com.boltffi.demo", "Demo");
-    let scalar = java_source(&output, "com.boltffi.demo", "ClosureI32ToI32");
-    let record = java_source(&output, "com.boltffi.demo", "ClosureDemoPointToDemoPoint");
-    let text = java_source(&output, "com.boltffi.demo", "ClosureStringToString");
-    let fallible = java_source(
-        &output,
-        "com.boltffi.demo",
-        "ClosureI32ToResultI32ErrDemoMathError",
-    );
+    let output = render(CLOSURES);
+    let module = demo_source(&output, "Demo");
+    let scalar = demo_source(&output, "ClosureI32ToI32");
+    let record = demo_source(&output, "ClosureDemoPointToDemoPoint");
+    let text = demo_source(&output, "ClosureStringToString");
+    let fallible = demo_source(&output, "ClosureI32ToResultI32ErrDemoMathError");
 
     assert!(scalar.contains("public interface ClosureI32ToI32"));
     assert!(scalar.contains("int invoke(int arg0)"));
@@ -2443,32 +2270,18 @@ fn java_target_renders_closures_from_shared_signatures_and_jni_registrations() {
     );
     assert!(text.contains("WireReader __boltffi_arg0_reader"));
     assert!(text.contains("writer.writeString(__boltffi_result)"));
-    assert!(fallible.contains("Native.boltffi_success_i32(return_out, __boltffi_result)"));
+    assert!(fallible.contains("static int call(long handle, int arg0)"));
     assert!(fallible.contains("catch (MathError.Exception __boltffi_error)"));
-}
-
-#[test]
-fn generated_closure_sources_compile_for_java_eight_when_available() {
-    let Some(compiler) = JavaCompiler::discover() else {
-        return;
-    };
-
-    compile_generated_java(
-        &compiler,
-        &render_with_host(
-            CLOSURES,
-            CoverageMode::Complete,
-            JavaHost::new("com.boltffi.demo", "Demo").expect("Java host"),
-        ),
-        "boltffi-java-closures",
+    assert!(
+        fallible.contains("throw new BoltFfiErrorBufferException(__boltffi_closure_wire.bytes());")
     );
 }
 
 #[test]
 fn java_target_renders_streams_from_shared_protocols_and_item_plans() {
-    let output = render(STREAMS, CoverageMode::Complete);
-    let event_bus = java_source(&output, "com.boltffi.demo", "EventBus");
-    let module = java_source(&output, "com.boltffi.demo", "Demo");
+    let output = render(STREAMS);
+    let event_bus = demo_source(&output, "EventBus");
+    let module = demo_source(&output, "Demo");
 
     assert!(event_bus.contains(
         "public StreamSubscription<Integer> values(java.util.function.Consumer<Integer> callback)"
@@ -2502,123 +2315,10 @@ fn java_target_renders_streams_from_shared_protocols_and_item_plans() {
 }
 
 #[test]
-fn generated_stream_sources_compile_for_java_eight_when_available() {
-    let Some(compiler) = JavaCompiler::discover() else {
-        return;
-    };
-
-    compile_generated_java(
-        &compiler,
-        &render_with_host(
-            STREAMS,
-            CoverageMode::Complete,
-            JavaHost::new("com.boltffi.demo", "Demo").expect("Java host"),
-        ),
-        "boltffi-java-streams",
-    );
-}
-
-#[test]
-fn generated_stream_runtime_obeys_delivery_and_ownership_contracts() {
-    let Some(compiler) = JavaCompiler::discover() else {
-        return;
-    };
-
-    compile_and_run_generated_java(
-        &compiler,
-        &render_with_host(
-            STREAMS,
-            CoverageMode::Complete,
-            JavaHost::new("com.boltffi.demo", "Demo").expect("Java host"),
-        ),
-        "boltffi-java-stream-runtime",
-        &[
-            (
-                "com/boltffi/demo/StreamRuntimeProbe.java",
-                STREAM_RUNTIME_PROBE,
-            ),
-            ("com/boltffi/demo/StreamNativeCall.java", STREAM_NATIVE_CALL),
-        ],
-        "com.boltffi.demo.StreamRuntimeProbe",
-    );
-}
-
-#[test]
-fn java_nine_stream_publisher_is_lock_free_and_compiles_when_available() {
-    let Some(compiler) = JavaCompiler::discover() else {
-        return;
-    };
-    let output = render_with_host(
-        STREAMS,
-        CoverageMode::Complete,
-        JavaHost::for_version("com.boltffi.demo", "Demo", JavaVersion::JAVA_9)
-            .expect("Java 9 host"),
-    );
-    let module = java_source(&output, "com.boltffi.demo", "Demo");
-
-    assert!(module.contains("public java.util.concurrent.Flow.Publisher<T> toPublisher()"));
-    assert!(module.contains("java.util.concurrent.locks.LockSupport.park(this)"));
-    assert!(!module.contains("synchronized"));
-    compile_and_run_generated_java_for_release(
-        &compiler,
-        &output,
-        "boltffi-java-stream-flow",
-        &[
-            (
-                "com/boltffi/demo/StreamFlowRuntimeProbe.java",
-                STREAM_FLOW_RUNTIME_PROBE,
-            ),
-            ("com/boltffi/demo/StreamNativeCall.java", STREAM_NATIVE_CALL),
-        ],
-        9,
-        "com.boltffi.demo.StreamFlowRuntimeProbe",
-    );
-}
-
-#[test]
-fn generated_async_sources_compile_for_java_eight_when_available() {
-    let Some(compiler) = JavaCompiler::discover() else {
-        return;
-    };
-
-    compile_generated_java(
-        &compiler,
-        &render_with_host(
-            ASYNC_FUNCTIONS,
-            CoverageMode::Complete,
-            JavaHost::new("com.boltffi.demo", "Demo").expect("Java host"),
-        ),
-        "boltffi-java-async",
-    );
-}
-
-#[test]
-fn generated_async_runtime_obeys_completion_and_ownership_contracts() {
-    let Some(compiler) = JavaCompiler::discover() else {
-        return;
-    };
-
-    compile_and_run_generated_java(
-        &compiler,
-        &render_with_host(
-            ASYNC_FUNCTIONS,
-            CoverageMode::Complete,
-            JavaHost::new("com.boltffi.demo", "Demo").expect("Java host"),
-        ),
-        "boltffi-java-async-runtime",
-        &[(
-            "com/boltffi/demo/AsyncRuntimeProbe.java",
-            ASYNC_RUNTIME_PROBE,
-        )],
-        "com.boltffi.demo.AsyncRuntimeProbe",
-    );
-}
-
-#[test]
 fn java_target_renders_async_callbacks_from_completion_protocols() {
-    let output = render(ASYNC_CALLBACKS, CoverageMode::Complete);
-    let callback = java_source(&output, "com.boltffi.demo", "AsyncListener");
-    let module = java_source(&output, "com.boltffi.demo", "Demo");
+    let output = render(ASYNC_CALLBACKS);
+    let callback = demo_source(&output, "AsyncListener");
+    let module = demo_source(&output, "Demo");
 
     assert!(callback.contains("java.util.concurrent.CompletableFuture<Void> refresh()"));
     assert!(callback.contains("java.util.concurrent.CompletableFuture<Integer> value(int key)"));
@@ -2629,31 +2329,17 @@ fn java_target_renders_async_callbacks_from_completion_protocols() {
     assert!(callback.contains("BoltFfiCallbackFailure.unwrap"));
     assert!(callback.contains("instanceof AsyncCallbackError.Exception"));
     assert!(module.contains("boltffi_async_callback_complete_U32"));
-    assert!(module.contains("boltffi_async_callback_complete_Bytes_error"));
+    assert!(module.contains("boltffi_async_callback_complete_Fallible_Bytes"));
+    assert!(callback.contains(
+        "Native.boltffi_async_callback_complete_Fallible_Bytes_failure(callbackToken, callbackContext, new BoltFfiErrorBufferException("
+    ));
     assert!(output.coverage().unsupported().is_empty());
 }
 
 #[test]
-fn generated_async_callback_sources_compile_for_java_eight_when_available() {
-    let Some(compiler) = JavaCompiler::discover() else {
-        return;
-    };
-
-    compile_generated_java(
-        &compiler,
-        &render_with_host(
-            ASYNC_CALLBACKS,
-            CoverageMode::Complete,
-            JavaHost::new("com.boltffi.demo", "Demo").expect("Java host"),
-        ),
-        "boltffi-java-async-callbacks",
-    );
-}
-
-#[test]
 fn java_target_renders_async_rust_owned_callback_handles() {
-    let output = render(ASYNC_RETURNED_CALLBACKS, CoverageMode::Complete);
-    let callback = java_source(&output, "com.boltffi.demo", "ReturnedListener");
+    let output = render(ASYNC_RETURNED_CALLBACKS);
+    let callback = demo_source(&output, "ReturnedListener");
 
     assert!(callback.contains("final class ReturnedListenerHandle"));
     assert!(callback.contains("public java.util.concurrent.CompletableFuture<String> name()"));
@@ -2666,27 +2352,10 @@ fn java_target_renders_async_rust_owned_callback_handles() {
 }
 
 #[test]
-fn generated_async_rust_owned_callback_sources_compile_for_java_eight_when_available() {
-    let Some(compiler) = JavaCompiler::discover() else {
-        return;
-    };
-
-    compile_generated_java(
-        &compiler,
-        &render_with_host(
-            ASYNC_RETURNED_CALLBACKS,
-            CoverageMode::Complete,
-            JavaHost::new("com.boltffi.demo", "Demo").expect("Java host"),
-        ),
-        "boltffi-java-async-returned-callbacks",
-    );
-}
-
-#[test]
 fn java_target_renders_async_functions_and_methods_from_poll_handle_protocols() {
-    let output = render(ASYNC_FUNCTIONS, CoverageMode::Complete);
-    let module = java_source(&output, "com.boltffi.demo", "Demo");
-    let worker = java_source(&output, "com.boltffi.demo", "Worker");
+    let output = render(ASYNC_FUNCTIONS);
+    let module = demo_source(&output, "Demo");
+    let worker = demo_source(&output, "Worker");
 
     assert!(
         module.contains("public static java.util.concurrent.CompletableFuture<Void> refresh()")
@@ -2742,9 +2411,9 @@ fn java_target_rejects_class_lifecycle_signature_collisions() {
 
 #[test]
 fn java_target_renders_implicit_direct_record_calls_through_shared_jni_carriers() {
-    let output = render(IMPLICIT_DIRECT_RECORD_CALLS, CoverageMode::Complete);
-    let point = java_source(&output, "com.boltffi.demo", "Point");
-    let module = java_source(&output, "com.boltffi.demo", "Demo");
+    let output = render(IMPLICIT_DIRECT_RECORD_CALLS);
+    let point = demo_source(&output, "Point");
+    let module = demo_source(&output, "Demo");
 
     assert!(point.contains("public static Point _new(double x, double y)"));
     assert!(point.contains("public static Point origin()"));
@@ -2762,8 +2431,8 @@ fn java_target_renders_implicit_direct_record_calls_through_shared_jni_carriers(
 
 #[test]
 fn java_target_renders_maps_through_shared_codec() {
-    let output = render(MAP_FUNCTIONS, CoverageMode::Complete);
-    let module = java_source(&output, "com.boltffi.demo", "Demo");
+    let output = render(MAP_FUNCTIONS);
+    let module = demo_source(&output, "Demo");
 
     assert!(module.contains(
         "public static java.util.Map<String, Integer> echoScores(java.util.Map<String, Integer> scores)"
@@ -2806,7 +2475,7 @@ fn java_partial_target_reports_backend_coverage() {
         .render_with_coverage(&bindings, CoverageMode::Partial)
         .expect("partial Java target should retain supported bindings");
     let unsupported = output.coverage().unsupported();
-    let java = java_source(&output, "com.boltffi.demo", "Demo");
+    let java = demo_source(&output, "Demo");
 
     assert!(java.contains("public static int add(int left, int right)"));
     assert!(java.contains(&format!(
@@ -2867,8 +2536,8 @@ fn java_partial_target_retains_dependency_closed_direct_records() {
         .render_with_coverage(&bindings, CoverageMode::Partial)
         .expect("dependency-closed Java target");
     let coverage = output.coverage().unsupported();
-    let java = java_source(&output, "com.boltffi.demo", "Demo");
-    let point = java_source(&output, "com.boltffi.demo", "Point");
+    let java = demo_source(&output, "Demo");
+    let point = demo_source(&output, "Point");
 
     assert!(java.contains("public static int add(int left, int right)"));
     assert!(java.contains("public static Point keepPoint(Point point)"));
@@ -2942,7 +2611,7 @@ fn java_partial_target_prunes_direct_and_transitive_interned_strings_before_pref
     let output = host()
         .render_with_coverage(&bindings, CoverageMode::Partial)
         .expect("partial Java target prunes InternedString before preflight");
-    let java = java_source(&output, "com.boltffi.demo", "Demo");
+    let java = demo_source(&output, "Demo");
     let all_output = output
         .files()
         .iter()
@@ -3029,7 +2698,7 @@ fn java_partial_target_rejects_async_closure_returns_before_building_the_bridge(
         error,
         Error::UnsupportedBridge {
             bridge: "jni",
-            shape: "closure return out-pointer on a native method",
+            shape: "closure return on a native method",
         }
     );
 
@@ -3037,7 +2706,7 @@ fn java_partial_target_rejects_async_closure_returns_before_building_the_bridge(
         .render_with_coverage(&bindings, CoverageMode::Partial)
         .expect("partial Java target should remove the JNI rejection");
     let coverage = output.coverage().unsupported();
-    let java = java_source(&output, "com.boltffi.demo", "Demo");
+    let java = demo_source(&output, "Demo");
 
     assert!(java.contains("public static int add(int left, int right)"));
     assert!(
@@ -3065,9 +2734,8 @@ fn java_target_renders_encoded_byte_functions_in_complete_coverage() {
         #[export]
         pub fn echo_bytes(value: Vec<u8>) -> Vec<u8> { value }
         "#,
-        CoverageMode::Complete,
     );
-    let java = java_source(&output, "com.boltffi.demo", "Demo");
+    let java = demo_source(&output, "Demo");
 
     assert!(java.contains("public static byte[] echoBytes(byte[] value)"));
     assert!(java.contains("WireWriterPool.acquire((4 + value.length))"));
@@ -3082,9 +2750,8 @@ fn java_target_specializes_string_sequences_without_codec_callbacks() {
         #[export]
         pub fn echo_strings(value: Vec<String>) -> Vec<String> { value }
         "#,
-        CoverageMode::Complete,
     );
-    let java = java_source(&output, "com.boltffi.demo", "Demo");
+    let java = demo_source(&output, "Demo");
 
     assert!(java.contains("WireSizes.stringSequence(value)"));
     assert!(java.contains("writer.writeStringSequence(value)"));
@@ -3253,14 +2920,11 @@ fn java_target_enforces_jvm_method_parameter_slots() {
         .map(|(index, ty)| format!("value_{index}: {ty}"))
         .collect::<Vec<_>>()
         .join(", ");
-    let boundary = render(
-        &format!("#[export] pub fn boundary({boundary_parameters}) {{}}"),
-        CoverageMode::Complete,
-    );
+    let boundary = render(&format!(
+        "#[export] pub fn boundary({boundary_parameters}) {{}}"
+    ));
 
-    assert!(
-        java_source(&boundary, "com.boltffi.demo", "Demo").contains("public static void boundary(")
-    );
+    assert!(demo_source(&boundary, "Demo").contains("public static void boundary("));
 }
 
 #[test]
@@ -3271,7 +2935,6 @@ fn java_target_preserves_contextual_method_and_parameter_names() {
     "#;
     let output = render_with_host(
         source,
-        CoverageMode::Complete,
         JavaHost::new("com.module.demo", "Demo")
             .expect("contextual Java identifiers")
             .version(JavaVersion::JAVA_17)
@@ -3291,8 +2954,8 @@ fn java_target_derives_names_from_binding_ir_parts() {
         #[export]
         pub fn HTTPRequest(r#type: i32) -> i32 { r#type }
     "#;
-    let output = render(source, CoverageMode::Complete);
-    let java = java_source(&output, "com.boltffi.demo", "Demo");
+    let output = render(source);
+    let java = demo_source(&output, "Demo");
 
     assert!(java.contains("public static int httpRequest(int type)"));
 }
@@ -3305,8 +2968,8 @@ fn java_target_renders_safe_function_javadoc() {
         #[export]
         pub fn documented(value: i32) -> i32 { value }
     "#;
-    let output = render(source, CoverageMode::Complete);
-    let java = java_source(&output, "com.boltffi.demo", "Demo");
+    let output = render(source);
+    let java = demo_source(&output, "Demo");
 
     assert!(java.contains("Ends *&#47; safely."));
     assert!(java.contains("Unicode escape &#92;u002a&#92;u002f stays text."));
@@ -3352,525 +3015,6 @@ fn java_host_validates_versioned_unicode_names() {
 }
 
 #[test]
-fn generated_primitive_java_compiles_for_java_eight_when_available() {
-    let Some(compiler) = JavaCompiler::discover() else {
-        return;
-    };
-
-    let output = render_with_host(
-        PRIMITIVE_FUNCTIONS,
-        CoverageMode::Complete,
-        JavaHost::new("com.boltffi.demo", "Demo").expect("Java host"),
-    );
-    compile_generated_java(&compiler, &output, "boltffi-java-primitives");
-}
-
-#[test]
-fn generated_associated_constants_compile_for_java_eight_when_available() {
-    let Some(compiler) = JavaCompiler::discover() else {
-        return;
-    };
-
-    let output = render_with_host(
-        ASSOCIATED_CONSTANTS,
-        CoverageMode::Complete,
-        JavaHost::new("com.boltffi.demo", "Demo").expect("Java host"),
-    );
-    compile_generated_java(&compiler, &output, "boltffi-java-associated-constants");
-
-    let collision = render_with_host(
-        ENUM_ALIAS_COLLISION,
-        CoverageMode::Complete,
-        JavaHost::new("com.boltffi.demo", "Demo").expect("Java host"),
-    );
-    compile_generated_java(&compiler, &collision, "boltffi-java-enum-alias-collision");
-}
-
-#[test]
-fn generated_top_level_constants_compile_for_java_eight_when_available() {
-    let Some(compiler) = JavaCompiler::discover() else {
-        return;
-    };
-
-    [TOP_LEVEL_CONSTANTS, DATA_ENUM_CONSTANT]
-        .into_iter()
-        .enumerate()
-        .for_each(|(index, source)| {
-            let output = render_with_host(
-                source,
-                CoverageMode::Complete,
-                JavaHost::new("com.boltffi.demo", "Demo").expect("Java host"),
-            );
-            compile_generated_java(
-                &compiler,
-                &output,
-                &format!("boltffi-java-top-level-constants-{index}"),
-            );
-        });
-}
-
-#[test]
-fn generated_sealed_interface_accessor_constants_compile_for_java_seventeen_when_available() {
-    let Some(compiler) = JavaCompiler::discover() else {
-        return;
-    };
-
-    let output = render_with_host(
-        DATA_ENUM_ACCESSOR_CONSTANT,
-        CoverageMode::Complete,
-        JavaHost::for_version("com.boltffi.demo", "Demo", JavaVersion::JAVA_17)
-            .expect("Java 17 host"),
-    );
-    compile_generated_java_for_release(&compiler, &output, "boltffi-java-sealed-constants", 17);
-}
-
-#[test]
-fn generated_mutable_parameters_compile_for_java_eight_when_available() {
-    let Some(compiler) = JavaCompiler::discover() else {
-        return;
-    };
-
-    let output = render_with_host(
-        MUTABLE_PARAMETERS,
-        CoverageMode::Complete,
-        JavaHost::new("com.boltffi.demo", "Demo").expect("Java host"),
-    );
-    compile_generated_java(&compiler, &output, "boltffi-java-mutable-parameters");
-}
-
-#[test]
-fn generated_direct_record_java_compiles_for_java_eight_when_available() {
-    let Some(compiler) = JavaCompiler::discover() else {
-        return;
-    };
-
-    let output = render_with_host(
-        DIRECT_RECORD_FUNCTIONS,
-        CoverageMode::Complete,
-        JavaHost::new("com.boltffi.demo", "Demo").expect("Java host"),
-    );
-    compile_generated_java(&compiler, &output, "boltffi-java-direct-records");
-}
-
-#[test]
-fn generated_direct_record_calls_compile_for_java_eight_when_available() {
-    let Some(compiler) = JavaCompiler::discover() else {
-        return;
-    };
-
-    let output = render_with_host(
-        DIRECT_RECORD_CALLS,
-        CoverageMode::Complete,
-        JavaHost::new("com.boltffi.demo", "Demo").expect("Java host"),
-    );
-    compile_generated_java(&compiler, &output, "boltffi-java-direct-record-calls");
-}
-
-#[test]
-fn generated_encoded_record_compiles_for_java_eight_when_available() {
-    let Some(compiler) = JavaCompiler::discover() else {
-        return;
-    };
-
-    let output = render_with_host(
-        ENCODED_RECORD,
-        CoverageMode::Complete,
-        JavaHost::new("com.boltffi.demo", "Demo").expect("Java host"),
-    );
-    compile_generated_java(&compiler, &output, "boltffi-java-encoded-record");
-}
-
-#[test]
-fn generated_custom_types_compile_for_java_eight_when_available() {
-    let Some(compiler) = JavaCompiler::discover() else {
-        return;
-    };
-
-    let output = render_with_host(
-        CUSTOM_TYPES,
-        CoverageMode::Complete,
-        JavaHost::new("com.boltffi.demo", "Demo").expect("Java host"),
-    );
-    compile_generated_java(&compiler, &output, "boltffi-java-custom-types");
-}
-
-#[test]
-fn generated_implicit_direct_record_calls_compile_for_java_eight_when_available() {
-    let Some(compiler) = JavaCompiler::discover() else {
-        return;
-    };
-
-    let output = render_with_host(
-        IMPLICIT_DIRECT_RECORD_CALLS,
-        CoverageMode::Complete,
-        JavaHost::new("com.boltffi.demo", "Demo").expect("Java host"),
-    );
-    compile_generated_java(
-        &compiler,
-        &output,
-        "boltffi-java-implicit-direct-record-calls",
-    );
-}
-
-#[test]
-fn generated_maps_compile_for_java_eight_when_available() {
-    let Some(compiler) = JavaCompiler::discover() else {
-        return;
-    };
-
-    let output = render_with_host(
-        MAP_FUNCTIONS,
-        CoverageMode::Complete,
-        JavaHost::new("com.boltffi.demo", "Demo").expect("Java host"),
-    );
-    compile_generated_java(&compiler, &output, "boltffi-java-map");
-}
-
-#[test]
-fn generated_record_defaults_and_errors_compile_for_java_eight_when_available() {
-    let Some(compiler) = JavaCompiler::discover() else {
-        return;
-    };
-
-    let output = render_with_host(
-        &format!("{RECORD_DEFAULTS}\n{ERROR_RECORD}"),
-        CoverageMode::Complete,
-        JavaHost::new("com.boltffi.demo", "Demo").expect("Java host"),
-    );
-    compile_generated_java(&compiler, &output, "boltffi-java-record-semantics");
-}
-
-#[test]
-fn generated_enum_record_defaults_compile_for_java_eight_when_available() {
-    let Some(compiler) = JavaCompiler::discover() else {
-        return;
-    };
-
-    let output = render_with_host(
-        ENUM_RECORD_DEFAULTS,
-        CoverageMode::Complete,
-        JavaHost::new("com.boltffi.demo", "Demo").expect("Java host"),
-    );
-    compile_generated_java(&compiler, &output, "boltffi-java-enum-record-defaults");
-}
-
-#[test]
-fn generated_enum_record_defaults_compile_for_java_seventeen_when_available() {
-    let Some(compiler) = JavaCompiler::discover() else {
-        return;
-    };
-
-    let output = render_with_host(
-        ENUM_RECORD_DEFAULTS,
-        CoverageMode::Complete,
-        JavaHost::for_version("com.boltffi.demo", "Demo", JavaVersion::JAVA_17)
-            .expect("Java 17 host"),
-    );
-    compile_generated_java_for_release(
-        &compiler,
-        &output,
-        "boltffi-java-enum-record-defaults-sealed",
-        17,
-    );
-}
-
-#[test]
-fn generated_enums_compile_for_java_eight_when_available() {
-    let Some(compiler) = JavaCompiler::discover() else {
-        return;
-    };
-
-    let output = render_with_host(
-        ENUMS,
-        CoverageMode::Complete,
-        JavaHost::new("com.boltffi.demo", "Demo").expect("Java host"),
-    );
-    compile_generated_java(&compiler, &output, "boltffi-java-enums");
-}
-
-#[test]
-fn generated_sealed_enums_compile_for_java_seventeen_when_available() {
-    let Some(compiler) = JavaCompiler::discover() else {
-        return;
-    };
-
-    let output = render_with_host(
-        ENUMS,
-        CoverageMode::Complete,
-        JavaHost::for_version("com.boltffi.demo", "Demo", JavaVersion::JAVA_17)
-            .expect("Java 17 enum host"),
-    );
-    compile_generated_java_for_release(&compiler, &output, "boltffi-java-sealed-enums", 17);
-}
-
-#[test]
-fn generated_enum_errors_compile_for_java_eight_when_available() {
-    let Some(compiler) = JavaCompiler::discover() else {
-        return;
-    };
-
-    let output = render_with_host(
-        ERROR_ENUMS,
-        CoverageMode::Complete,
-        JavaHost::new("com.boltffi.demo", "Demo").expect("Java host"),
-    );
-    compile_generated_java(&compiler, &output, "boltffi-java-enum-errors");
-}
-
-#[test]
-fn generated_classes_compile_for_java_eight_when_available() {
-    let Some(compiler) = JavaCompiler::discover() else {
-        return;
-    };
-
-    let output = render_with_host(
-        CLASSES,
-        CoverageMode::Complete,
-        JavaHost::new("com.boltffi.demo", "Demo").expect("Java host"),
-    );
-    compile_generated_java_with(
-        &compiler,
-        &output,
-        "boltffi-java-classes",
-        &[(
-            "consumer/ClassConsumer.java",
-            r#"
-                package consumer;
-
-                import com.boltffi.demo.Counter;
-                import com.boltffi.demo.Demo;
-                import com.boltffi.demo.Factory;
-                import com.boltffi.demo.FallibleOnly;
-
-                public final class ClassConsumer {
-                    private ClassConsumer() {}
-
-                    public static int exercise() {
-                        try (
-                            Counter counter = new Counter(3);
-                            Factory factory = new Factory();
-                            FallibleOnly opened = new FallibleOnly("ready");
-                            Counter made = factory.make(4)
-                        ) {
-                            counter.set(factory.read(made));
-                            return counter.get()
-                                + Demo.describe(counter).length()
-                                + opened.name().length();
-                        }
-                    }
-                }
-            "#,
-        )],
-    );
-}
-
-#[test]
-fn generated_result_api_compiles_from_an_external_package_when_available() {
-    let Some(compiler) = JavaCompiler::discover() else {
-        return;
-    };
-
-    let output = render_with_host(
-        RESULT_RECORD,
-        CoverageMode::Complete,
-        JavaHost::new("com.boltffi.demo", "Demo").expect("Java host"),
-    );
-    compile_generated_java_with(
-        &compiler,
-        &output,
-        "boltffi-java-result-api",
-        &[(
-            "consumer/ResultConsumer.java",
-            r#"
-                package consumer;
-
-                import com.boltffi.demo.BoltFFIResult;
-                import com.boltffi.demo.ResultHolder;
-
-                public final class ResultConsumer {
-                    private ResultConsumer() {}
-
-                    public static ResultHolder create() {
-                        return new ResultHolder(
-                            BoltFFIResult.<int[], java.util.Optional<String>>ok(
-                                new int[] {1, 2, 3}
-                            )
-                        );
-                    }
-
-                    public static boolean inspect(
-                        BoltFFIResult<int[], java.util.Optional<String>> result
-                    ) {
-                        return result.isOk()
-                            && result.okValue().length == 3
-                            && result.errValue() == null;
-                    }
-                }
-            "#,
-        )],
-    );
-}
-
-fn compile_generated_java(
-    compiler: &JavaCompiler,
-    output: &boltffi_backend::GeneratedOutput,
-    prefix: &str,
-) {
-    compile_generated_java_with(compiler, output, prefix, &[]);
-}
-
-fn compile_generated_java_with(
-    compiler: &JavaCompiler,
-    output: &boltffi_backend::GeneratedOutput,
-    prefix: &str,
-    additional_sources: &[(&str, &str)],
-) {
-    compile_generated_java_with_release(compiler, output, prefix, additional_sources, None);
-}
-
-fn compile_generated_java_for_release(
-    compiler: &JavaCompiler,
-    output: &boltffi_backend::GeneratedOutput,
-    prefix: &str,
-    release: u16,
-) {
-    compile_generated_java_with_release(compiler, output, prefix, &[], Some(release));
-}
-
-fn compile_generated_java_with_release(
-    compiler: &JavaCompiler,
-    output: &boltffi_backend::GeneratedOutput,
-    prefix: &str,
-    additional_sources: &[(&str, &str)],
-    release: Option<u16>,
-) {
-    compile_generated_java_with_release_and_main(
-        compiler,
-        output,
-        prefix,
-        additional_sources,
-        release,
-        None,
-    );
-}
-
-fn compile_and_run_generated_java(
-    compiler: &JavaCompiler,
-    output: &boltffi_backend::GeneratedOutput,
-    prefix: &str,
-    additional_sources: &[(&str, &str)],
-    main_class: &str,
-) {
-    compile_generated_java_with_release_and_main(
-        compiler,
-        output,
-        prefix,
-        additional_sources,
-        None,
-        Some(main_class),
-    );
-}
-
-fn compile_and_run_generated_java_for_release(
-    compiler: &JavaCompiler,
-    output: &boltffi_backend::GeneratedOutput,
-    prefix: &str,
-    additional_sources: &[(&str, &str)],
-    release: u16,
-    main_class: &str,
-) {
-    compile_generated_java_with_release_and_main(
-        compiler,
-        output,
-        prefix,
-        additional_sources,
-        Some(release),
-        Some(main_class),
-    );
-}
-
-fn compile_generated_java_with_release_and_main(
-    compiler: &JavaCompiler,
-    output: &boltffi_backend::GeneratedOutput,
-    prefix: &str,
-    additional_sources: &[(&str, &str)],
-    release: Option<u16>,
-    main_class: Option<&str>,
-) {
-    assert!(output.files().iter().any(|file| {
-        file.path().as_path() == Path::new("com/boltffi/demo/BoltFFINativeRuntime.java")
-    }));
-    let generated = output
-        .files()
-        .iter()
-        .filter(|file| {
-            file.path()
-                .as_path()
-                .extension()
-                .is_some_and(|ext| ext == "java")
-        })
-        .collect::<Vec<_>>();
-    assert!(!generated.is_empty(), "Java target should emit source");
-    let directory = temporary_directory(prefix);
-    let classes = directory.join("classes");
-    let mut sources = generated
-        .into_iter()
-        .map(|generated| {
-            let source = directory.join(generated.path().as_path());
-            fs::create_dir_all(source.parent().expect("generated Java parent"))
-                .expect("create generated Java package");
-            fs::write(&source, generated.contents()).expect("write generated Java source");
-            source
-        })
-        .collect::<Vec<_>>();
-    sources.extend(additional_sources.iter().map(|(path, contents)| {
-        let source = directory.join(path);
-        fs::create_dir_all(source.parent().expect("additional Java parent"))
-            .expect("create additional Java package");
-        fs::write(&source, contents).expect("write additional Java source");
-        source
-    }));
-    fs::create_dir_all(&classes).expect("create Java classes directory");
-
-    let mut javac = Command::new("javac");
-    javac.args(["-encoding", "UTF-8"]);
-    match release {
-        Some(release) if !compiler.configure_release(&mut javac, release) => {
-            fs::remove_dir_all(&directory).expect("remove unsupported Java release test directory");
-            return;
-        }
-        Some(_) => {}
-        None => compiler.configure_java_eight(&mut javac),
-    }
-    let compilation = javac
-        .arg("-d")
-        .arg(&classes)
-        .args(&sources)
-        .output()
-        .expect("javac should execute");
-
-    assert!(
-        compilation.status.success(),
-        "generated Java failed to compile:\n{}",
-        String::from_utf8_lossy(&compilation.stderr)
-    );
-    if let Some(main_class) = main_class {
-        let execution = Command::new("java")
-            .arg("-cp")
-            .arg(&classes)
-            .arg(main_class)
-            .output()
-            .expect("generated Java should execute");
-        assert!(
-            execution.status.success(),
-            "generated Java failed to execute:\n{}",
-            String::from_utf8_lossy(&execution.stderr)
-        );
-    }
-    fs::remove_dir_all(&directory).expect("remove generated Java test directory");
-}
-
-#[test]
 fn selects_java_eight_compiler_flags_from_javac_versions() {
     assert_eq!(
         JavaEightCompilation::from_version_output("javac 1.8.0_402"),
@@ -3886,10 +3030,366 @@ fn selects_java_eight_compiler_flags_from_javac_versions() {
     );
 }
 
+#[test]
+fn java_target_renders_defaulted_long_class_constructors() {
+    [JavaVersion::JAVA_8, JavaVersion::JAVA_16]
+        .into_iter()
+        .for_each(|version| {
+            let output = render_with_host(LONG_CONSTRUCTOR_DEFAULTS, versioned_host(version));
+            let signed = demo_source(&output, "SignedCounter");
+            let unsigned = demo_source(&output, "UnsignedCounter");
+            let stepped = demo_source(&output, "SteppedCounter");
+            assert!(signed.contains("public SignedCounter(long value)"));
+            assert!(signed.contains("public SignedCounter()"));
+            assert!(unsigned.contains("public UnsignedCounter(long value)"));
+            assert!(unsigned.contains("public UnsignedCounter()"));
+            assert!(stepped.contains("public SteppedCounter(long value, int step)"));
+            assert!(stepped.contains("public SteppedCounter(long value)"));
+        });
+}
+
+#[test]
+fn java_target_renders_data_enum_defaults_for_each_enum_form() {
+    let source = data_enum_defaults_source();
+    [JavaVersion::JAVA_8, JavaVersion::JAVA_17]
+        .into_iter()
+        .for_each(|version| {
+            let output = render_with_host(&source, versioned_host(version));
+            let shape = demo_source(&output, "Shape");
+            if version == JavaVersion::JAVA_17 {
+                assert!(shape.contains("public sealed interface Shape"));
+                assert!(shape.contains("default boolean isEmpty()"));
+            } else {
+                assert!(shape.contains("public abstract class Shape"));
+                assert!(shape.contains("public boolean isEmpty()"));
+            }
+            assert!(shape.contains("return isEmpty(true);"));
+            assert!(shape.contains("return asyncIsEmpty(false);"));
+        });
+}
+
+#[test]
+fn java_target_renders_defaults_for_direct_custom_records() {
+    [JavaVersion::JAVA_8, JavaVersion::JAVA_16]
+        .into_iter()
+        .for_each(|version| {
+            let output =
+                render_with_host(&direct_custom_defaults_source(), versioned_host(version));
+            assert!(
+                demo_source(&output, "Demo")
+                    .contains("return defaultAmount(new DefaultAmount(5));")
+            );
+        });
+}
+
+#[test]
+fn java_target_renders_builtin_defaults_and_overloaded_nullable_closures() {
+    let output = render_with_host(BUILTIN_DEFAULTS, versioned_host(JavaVersion::JAVA_8));
+    let module = demo_source(&output, "Demo");
+    assert!(module.contains(
+        "return defaultUuid(new java.util.UUID(0xFEDCBA9876543210L, 0xFFFFFFFFFFFFFFFFL));"
+    ));
+    assert!(module.contains("return defaultOptionalUuid(java.util.Optional.of(new java.util.UUID(0x0123456789ABCDEFL, 0x0123456789ABCDEFL)));"));
+    assert!(module.contains(
+        "return defaultUrl(java.net.URI.create(\"https://example.com/?name=ada&greeting=hello%20ada\"));"
+    ));
+    assert!(module.contains("return apply((ClosureI32ToI32) (null));"));
+}
+
+#[test]
+fn java_nine_stream_publisher_is_lock_free() {
+    let output = render_with_host(STREAMS, versioned_host(JavaVersion::JAVA_9));
+    let module = demo_source(&output, "Demo");
+
+    assert!(module.contains("public java.util.concurrent.Flow.Publisher<T> toPublisher()"));
+    assert!(module.contains("java.util.concurrent.locks.LockSupport.park(this)"));
+    assert!(!module.contains("synchronized"));
+}
+
+fn data_enum_defaults_source() -> String {
+    let source = ENUMS.replace(
+        "pub fn is_empty(&self) -> bool { matches!(self, Self::Empty) }",
+        r#"
+        pub fn is_empty(&self, #[boltffi::default(true)] expected: bool) -> bool {
+            matches!(self, Self::Empty) == expected
+        }
+        pub async fn async_is_empty(&self, #[boltffi::default(false)] expected: bool) -> bool {
+            matches!(self, Self::Empty) == expected
+        }
+        "#,
+    );
+    assert_ne!(source, ENUMS);
+    source
+}
+
+fn direct_custom_defaults_source() -> String {
+    let source = PARAMETER_DEFAULTS.replace(
+        "#[data]\npub struct DefaultAmount",
+        "#[repr(C)]\n#[data]\npub struct DefaultAmount",
+    );
+    assert_ne!(source, PARAMETER_DEFAULTS);
+    source
+}
+
+struct Program {
+    name: &'static str,
+    source: String,
+    versions: &'static [JavaVersion],
+    callers: &'static [(&'static str, &'static str)],
+    main: Option<&'static str>,
+}
+
+impl Program {
+    fn new(name: &'static str, source: impl Into<String>) -> Self {
+        Self {
+            name,
+            source: source.into(),
+            versions: &[JavaVersion::JAVA_8],
+            callers: &[],
+            main: None,
+        }
+    }
+
+    fn on(mut self, versions: &'static [JavaVersion]) -> Self {
+        self.versions = versions;
+        self
+    }
+
+    fn calling(mut self, callers: &'static [(&'static str, &'static str)]) -> Self {
+        self.callers = callers;
+        self
+    }
+
+    fn running(mut self, main: &'static str) -> Self {
+        self.main = Some(main);
+        self
+    }
+
+    fn compile(&self, compiler: &JavaCompiler, version: JavaVersion) {
+        let output = render_with_host(&self.source, versioned_host(version));
+        assert!(output.files().iter().any(|file| {
+            file.path().as_path() == Path::new("com/boltffi/demo/BoltFFINativeRuntime.java")
+        }));
+        let directory =
+            temporary_directory(&format!("boltffi-java-{}-{}", self.name, version.release()));
+        let classes = directory.join("classes");
+        let generated = output
+            .files()
+            .iter()
+            .filter(|file| {
+                file.path()
+                    .as_path()
+                    .extension()
+                    .is_some_and(|extension| extension == "java")
+            })
+            .map(|file| (file.path().as_path().to_path_buf(), file.contents()));
+        let additional = self
+            .callers
+            .iter()
+            .map(|(path, contents)| (PathBuf::from(path), *contents));
+        let sources = generated
+            .chain(additional)
+            .map(|(path, contents)| {
+                let source = directory.join(path);
+                fs::create_dir_all(source.parent().expect("Java source parent"))
+                    .expect("create Java package directory");
+                fs::write(&source, contents).expect("write Java source");
+                source
+            })
+            .collect::<Vec<_>>();
+        fs::create_dir_all(&classes).expect("create Java classes directory");
+
+        let mut javac = Command::new("javac");
+        javac.args(["-encoding", "UTF-8"]);
+        if !compiler.configure_release(&mut javac, version.release().into()) {
+            fs::remove_dir_all(&directory).expect("remove unsupported Java release directory");
+            return;
+        }
+        let compilation = javac
+            .arg("-d")
+            .arg(&classes)
+            .args(&sources)
+            .output()
+            .expect("javac should execute");
+        assert!(
+            compilation.status.success(),
+            "generated Java for {} failed to compile:\n{}",
+            self.name,
+            String::from_utf8_lossy(&compilation.stderr)
+        );
+        if let Some(main) = self.main {
+            let execution = Command::new("java")
+                .arg("-cp")
+                .arg(&classes)
+                .arg(main)
+                .output()
+                .expect("generated Java should execute");
+            assert!(
+                execution.status.success(),
+                "generated Java for {} failed to execute:\n{}",
+                self.name,
+                String::from_utf8_lossy(&execution.stderr)
+            );
+        }
+        fs::remove_dir_all(&directory).expect("remove generated Java test directory");
+    }
+}
+
+fn programs() -> Vec<Program> {
+    vec![
+        Program::new("primitives", PRIMITIVE_FUNCTIONS),
+        Program::new("associated-constants", ASSOCIATED_CONSTANTS),
+        Program::new("enum-alias-collision", ENUM_ALIAS_COLLISION),
+        Program::new("top-level-constants", TOP_LEVEL_CONSTANTS),
+        Program::new("data-enum-constants", DATA_ENUM_CONSTANT),
+        Program::new("sealed-constants", DATA_ENUM_ACCESSOR_CONSTANT).on(&[JavaVersion::JAVA_17]),
+        Program::new("mutable-parameters", MUTABLE_PARAMETERS),
+        Program::new("direct-records", DIRECT_RECORD_FUNCTIONS),
+        Program::new("direct-record-calls", DIRECT_RECORD_CALLS),
+        Program::new("encoded-record", ENCODED_RECORD),
+        Program::new("custom-types", CUSTOM_TYPES),
+        Program::new("implicit-direct-record-calls", IMPLICIT_DIRECT_RECORD_CALLS),
+        Program::new("map", MAP_FUNCTIONS),
+        Program::new(
+            "record-semantics",
+            format!("{RECORD_DEFAULTS}\n{ERROR_RECORD}"),
+        ),
+        Program::new("enum-record-defaults", ENUM_RECORD_DEFAULTS)
+            .on(&[JavaVersion::JAVA_8, JavaVersion::JAVA_17]),
+        Program::new("enums", ENUMS).on(&[JavaVersion::JAVA_8, JavaVersion::JAVA_17]),
+        Program::new("enum-errors", ERROR_ENUMS),
+        Program::new("classes", CLASSES)
+            .calling(&[("consumer/ClassConsumer.java", CLASS_CONSUMER)]),
+        Program::new("class-handle-ownership", CLASSES)
+            .calling(&[("com/boltffi/demo/ClassHandleProbe.java", CLASS_HANDLE_PROBE)])
+            .running("com.boltffi.demo.ClassHandleProbe"),
+        Program::new("result-api", RESULT_RECORD)
+            .calling(&[("consumer/ResultConsumer.java", RESULT_CONSUMER)]),
+        Program::new("long-constructor-defaults", LONG_CONSTRUCTOR_DEFAULTS)
+            .on(&[JavaVersion::JAVA_8, JavaVersion::JAVA_16])
+            .calling(&[(
+                "com/boltffi/demo/LongConstructorCaller.java",
+                LONG_CONSTRUCTOR_CALLER,
+            )]),
+        Program::new("parameter-defaults", PARAMETER_DEFAULTS)
+            .on(&[JavaVersion::JAVA_8, JavaVersion::JAVA_16])
+            .calling(&[(
+                "com/boltffi/demo/DefaultsCaller.java",
+                PARAMETER_DEFAULTS_CALLER,
+            )]),
+        Program::new("data-enum-defaults", data_enum_defaults_source())
+            .on(&[JavaVersion::JAVA_8, JavaVersion::JAVA_17])
+            .calling(&[(
+                "com/boltffi/demo/DefaultsCaller.java",
+                DATA_ENUM_DEFAULTS_CALLER,
+            )]),
+        Program::new("direct-defaults", direct_custom_defaults_source())
+            .on(&[JavaVersion::JAVA_8, JavaVersion::JAVA_16]),
+        Program::new("builtin-defaults", BUILTIN_DEFAULTS),
+        Program::new("callbacks", format!("{CALLBACKS}\n{ENCODED_CALLBACKS}")),
+        Program::new("closures", CLOSURES),
+        Program::new("streams", STREAMS),
+        Program::new("stream-runtime", STREAMS)
+            .calling(&[
+                (
+                    "com/boltffi/demo/StreamRuntimeProbe.java",
+                    STREAM_RUNTIME_PROBE,
+                ),
+                ("com/boltffi/demo/StreamNativeCall.java", STREAM_NATIVE_CALL),
+            ])
+            .running("com.boltffi.demo.StreamRuntimeProbe"),
+        Program::new("stream-flow", STREAMS)
+            .on(&[JavaVersion::JAVA_9])
+            .calling(&[
+                (
+                    "com/boltffi/demo/StreamFlowRuntimeProbe.java",
+                    STREAM_FLOW_RUNTIME_PROBE,
+                ),
+                ("com/boltffi/demo/StreamNativeCall.java", STREAM_NATIVE_CALL),
+            ])
+            .running("com.boltffi.demo.StreamFlowRuntimeProbe"),
+        Program::new("async", ASYNC_FUNCTIONS),
+        Program::new("async-runtime", ASYNC_FUNCTIONS)
+            .calling(&[(
+                "com/boltffi/demo/AsyncRuntimeProbe.java",
+                ASYNC_RUNTIME_PROBE,
+            )])
+            .running("com.boltffi.demo.AsyncRuntimeProbe"),
+        Program::new("async-callbacks", ASYNC_CALLBACKS),
+        Program::new("async-returned-callbacks", ASYNC_RETURNED_CALLBACKS),
+    ]
+}
+
+#[test]
+fn generated_java_compiles_and_runs_when_available() {
+    let Some(compiler) = JavaCompiler::discover() else {
+        return;
+    };
+    let programs = programs();
+    let jobs = programs
+        .iter()
+        .flat_map(|program| {
+            program
+                .versions
+                .iter()
+                .map(move |version| (program, *version))
+        })
+        .collect::<Vec<_>>();
+    let workers = thread::available_parallelism().map_or(1, usize::from);
+    let compiler = &compiler;
+    thread::scope(|scope| {
+        jobs.chunks(workers).for_each(|chunk| {
+            chunk
+                .iter()
+                .map(|(program, version)| scope.spawn(move || program.compile(compiler, *version)))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .for_each(|handle| {
+                    if let Err(panic) = handle.join() {
+                        std::panic::resume_unwind(panic);
+                    }
+                });
+        });
+    });
+}
+
 fn temporary_directory(prefix: &str) -> PathBuf {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("system time after epoch")
         .as_nanos();
     std::env::temp_dir().join(format!("{prefix}-{}-{nonce}", std::process::id()))
+}
+
+#[test]
+fn mutable_direct_parameters_are_refused_instead_of_losing_the_write() {
+    let output = host()
+        .render_with_coverage(
+            &bindings(&support::fixtures(&["exports/mutable_direct_parameters"])),
+            CoverageMode::Partial,
+        )
+        .expect("Java target renders partially");
+    let refused = output
+        .coverage()
+        .unsupported()
+        .iter()
+        .map(|unsupported| {
+            format!(
+                "{} {}: {}",
+                unsupported.declaration().kind(),
+                unsupported.declaration().name(),
+                unsupported.reason()
+            )
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        refused,
+        [
+            "function bump: mutable direct function parameter",
+            "function shift: mutable direct function parameter",
+            "function toggle: mutable direct function parameter",
+        ]
+    );
+    assert!(demo_source(&output, "Demo").contains("public static double readOnly(Point point)"));
 }

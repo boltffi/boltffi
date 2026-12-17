@@ -1,10 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use boltffi_binding::{
-    BuiltinType, ClosureReturn, DeclarationId, DeclarationRef, DirectValueType,
-    DirectVectorElementType, Direction, ErrorChannel, HandlePresence, HandleTarget, Native,
-    ParamDirection, ParamPlanRender, Primitive, RecordDecl, ReturnPlanRender, ReturnValueSlot,
-    TypeRef, native,
+    BuiltinType, Crossing, DeclarationId, DeclarationRef, Native, Param, RecordDecl, Signature,
+    TypeRef,
 };
 
 use crate::{
@@ -73,34 +71,46 @@ impl<'context, 'bindings> ValueTypes<'context, 'bindings> {
                 }
                 declaration
                     .exported_callables()
-                    .try_for_each(|callable| -> Result<()> {
-                        callable
-                            .params()
-                            .iter()
-                            .filter_map(|parameter| parameter.payload().as_value())
-                            .try_for_each(|plan| plan.render_with(&mut types))?;
-                        callable.returns().plan().render_with(&mut types)?;
-                        if let ErrorChannel::Encoded { ty, .. } = callable.error().channel() {
-                            types.declare_owned_and_borrowed(ty)?;
-                        }
-                        Ok(())
-                    })?;
-                declaration
-                    .imported_callables()
-                    .try_for_each(|callable| -> Result<()> {
-                        callable
-                            .params()
-                            .iter()
-                            .filter_map(|parameter| parameter.payload().as_value())
-                            .try_for_each(|plan| plan.render_with(&mut types))?;
-                        callable.returns().plan().render_with(&mut types)?;
-                        if let ErrorChannel::Encoded { ty, .. } = callable.error().channel() {
-                            types.declare_owned_and_borrowed(ty)?;
-                        }
-                        Ok(())
-                    })
+                    .chain(declaration.imported_callables())
+                    .try_for_each(|callable| types.declare_signature(callable))
             })?;
         Ok(types)
+    }
+
+    fn declare_signature(&mut self, signature: &Signature<Native>) -> Result<()> {
+        signature
+            .params()
+            .iter()
+            .map(Param::crossing)
+            .filter(|crossing| crossing.as_closure().is_none())
+            .chain(signature.returns())
+            .try_for_each(|crossing| self.declare_crossing(crossing))?;
+        signature
+            .error()
+            .map(|error| self.declare_owned_and_borrowed(error.ty()))
+            .transpose()
+            .map(|_| ())
+    }
+
+    fn declare_crossing(&mut self, crossing: &Crossing<Native>) -> Result<()> {
+        match crossing {
+            Crossing::Encoded(encoded) => self.declare_owned_and_borrowed(encoded.ty()),
+            Crossing::ScalarOption {
+                enumeration: Some(enumeration),
+                ..
+            } => self.declare_owned_and_borrowed(&TypeRef::Optional(Box::new(TypeRef::Enum(
+                *enumeration,
+            )))),
+            Crossing::Closure(_) => Err(Error::UnsupportedTarget {
+                target: "c",
+                shape: "closure value declarations",
+            }),
+            Crossing::Custom { representation, .. } => self.declare_crossing(representation),
+            Crossing::Direct(_)
+            | Crossing::Handle { .. }
+            | Crossing::ScalarOption { .. }
+            | Crossing::DirectVec { .. } => Ok(()),
+        }
     }
 
     pub fn definitions(&self) -> &str {
@@ -336,95 +346,5 @@ impl<'context, 'bindings> ValueTypes<'context, 'bindings> {
             ));
         }
         Ok(name)
-    }
-}
-
-impl<'plan, D: Direction> ParamPlanRender<'plan, Native, D> for ValueTypes<'_, '_> {
-    type Output = Result<()>;
-
-    fn direct(&mut self, _: &'plan DirectValueType, _: D::Receive) -> Self::Output {
-        Ok(())
-    }
-
-    fn encoded(
-        &mut self,
-        ty: &'plan TypeRef,
-        _: &'plan D::Codec,
-        _: native::BufferShape,
-        _: D::Receive,
-    ) -> Self::Output {
-        self.declare_owned_and_borrowed(ty)
-    }
-
-    fn handle(
-        &mut self,
-        _: &'plan HandleTarget,
-        _: native::HandleCarrier,
-        _: HandlePresence,
-        _: D::Receive,
-    ) -> Self::Output {
-        Ok(())
-    }
-
-    fn scalar_option(&mut self, _: Primitive) -> Self::Output {
-        Ok(())
-    }
-
-    fn direct_vector(&mut self, _: &'plan DirectVectorElementType, _: D::Receive) -> Self::Output {
-        Ok(())
-    }
-}
-
-impl<'plan, D: Direction> ReturnPlanRender<'plan, Native, D> for ValueTypes<'_, '_>
-where
-    D::Opposite: ParamDirection<Native>,
-{
-    type Output = Result<()>;
-
-    fn void(&mut self) -> Self::Output {
-        Ok(())
-    }
-
-    fn direct(&mut self, _: ReturnValueSlot, _: &'plan DirectValueType) -> Self::Output {
-        Ok(())
-    }
-
-    fn encoded(
-        &mut self,
-        _: ReturnValueSlot,
-        ty: &'plan TypeRef,
-        _: &'plan D::Codec,
-        _: native::BufferShape,
-    ) -> Self::Output {
-        self.declare_owned_and_borrowed(ty)
-    }
-
-    fn handle(
-        &mut self,
-        _: ReturnValueSlot,
-        _: &'plan HandleTarget,
-        _: native::HandleCarrier,
-        _: HandlePresence,
-    ) -> Self::Output {
-        Ok(())
-    }
-
-    fn scalar_option(&mut self, _: Primitive) -> Self::Output {
-        Ok(())
-    }
-
-    fn scalar_option_enum(&mut self, _: Primitive, target: &'plan TypeRef) -> Self::Output {
-        self.declare_owned_and_borrowed(&TypeRef::Optional(Box::new(target.clone())))
-    }
-
-    fn direct_vector(&mut self, _: &'plan DirectVectorElementType) -> Self::Output {
-        Ok(())
-    }
-
-    fn closure(&mut self, _: &'plan ClosureReturn<Native, D>) -> Self::Output {
-        Err(Error::UnsupportedTarget {
-            target: "c",
-            shape: "closure value declarations",
-        })
     }
 }

@@ -1,0 +1,114 @@
+---
+source: boltffi_backend/tests/swift.rs
+expression: snapshot
+---
+@@ -16,10 +16,44 @@
+ 
+-public protocol Listener: AnyObject {
+-    func onValue(value: UInt32) -> UInt32
++protocol BoltFFIFallible {
++    init()
++    var outcome: UInt8 { get set }
++    var error: FfiBuf_u8 { get set }
++}
++
++extension BoltFFIFallible {
++    static var succeeded: Self {
++        Self()
++    }
++
++    static func failed(_ error: FfiBuf_u8) -> Self {
++        var fallible = Self()
++        fallible.outcome = 1
++        fallible.error = error
++        return fallible
++    }
++}
++
++protocol BoltFFIFallibleValue: BoltFFIFallible {
++    associatedtype Success
++    var success: Success { get set }
+ }
+ 
+-private final class ListenerWrapper {
+-    let impl: Listener
++extension BoltFFIFallibleValue {
++    static func succeeded(_ success: Success) -> Self {
++        var fallible = Self()
++        fallible.success = success
++        return fallible
++    }
++}
++
++extension FfiFallible_FfiBuf_u8: BoltFFIFallibleValue {}
++
++public protocol MessageMapper: AnyObject {
++    func mapMessage(key: Int32) throws -> String
++}
+ 
+-    init(_ impl: Listener) {
++private final class MessageMapperWrapper {
++    let impl: MessageMapper
++
++    init(_ impl: MessageMapper) {
+         self.impl = impl
+@@ -28,7 +62,7 @@
+ 
+-private var boltffiListenerVtable: ___ListenerVTable = {
+-    ___ListenerVTable(
++private var boltffiMessageMapperVtable: ___MessageMapperVTable = {
++    ___MessageMapperVTable(
+         free: { handle in
+             guard handle != 0 else { return }
+-            Unmanaged<ListenerWrapper>.fromOpaque(UnsafeRawPointer(bitPattern: UInt(handle))!).release()
++            Unmanaged<MessageMapperWrapper>.fromOpaque(UnsafeRawPointer(bitPattern: UInt(handle))!).release()
+         },
+@@ -36,3 +70,3 @@
+             guard handle != 0 else { return 0 }
+-            let wrapper = Unmanaged<ListenerWrapper>.fromOpaque(UnsafeRawPointer(bitPattern: UInt(handle))!)
++            let wrapper = Unmanaged<MessageMapperWrapper>.fromOpaque(UnsafeRawPointer(bitPattern: UInt(handle))!)
+             _ = wrapper.retain()
+@@ -40,6 +74,17 @@
+         },
+-        on_value: { handle, value in
++        map_message: { handle, key in
+             guard handle != 0 else { fatalError("invalid callback handle") }
+-            let wrapper = Unmanaged<ListenerWrapper>.fromOpaque(UnsafeRawPointer(bitPattern: UInt(handle))!).takeUnretainedValue()
+-            return wrapper.impl.onValue(value: value)
++            let wrapper = Unmanaged<MessageMapperWrapper>.fromOpaque(UnsafeRawPointer(bitPattern: UInt(handle))!).takeUnretainedValue()
++            do {
++                let boltffiResult = try wrapper.impl.mapMessage(key: key)
++                let boltffiResultBytes = boltffiEncode { boltffiResultWriter in boltffiResultWriter.writeString(boltffiResult) }
++                return boltffiResultBytes.withUnsafeBufferPointer { boltffiResultBuffer in
++                    FfiFallible_FfiBuf_u8.succeeded(boltffi_buf_from_bytes(boltffiResultBuffer.baseAddress, UInt(boltffiResultBuffer.count)))
++                }
++            } catch {
++                let boltffiErrorBytes = boltffiEncode { boltffiErrorWriter in boltffiErrorWriter.writeString((error as? FfiError)?.message ?? String(describing: error)) }
++                return boltffiErrorBytes.withUnsafeBufferPointer { boltffiErrorBuffer in
++                    FfiFallible_FfiBuf_u8.failed(boltffi_buf_from_bytes(boltffiErrorBuffer.baseAddress, UInt(boltffiErrorBuffer.count)))
++                }
++            }
+         }
+@@ -48,17 +93,13 @@
+ 
+-private enum ListenerBridge {
++private enum MessageMapperBridge {
+     private static let register: Void = {
+-        boltffi_register_callback_4demo8Listener(&boltffiListenerVtable)
++        boltffi_register_callback_4demo13MessageMapper(&boltffiMessageMapperVtable)
+     }()
+ 
+-    static func create(_ impl: Listener) -> BoltFFICallbackHandle {
++    static func create(_ impl: MessageMapper) -> BoltFFICallbackHandle {
+         _ = register
+-        let wrapper = ListenerWrapper(impl)
++        let wrapper = MessageMapperWrapper(impl)
+         let handle = UInt64(UInt(bitPattern: Unmanaged.passRetained(wrapper).toOpaque()))
+-        return boltffi_create_callback_4demo8Listener(handle)
++        return boltffi_create_callback_4demo13MessageMapper(handle)
+     }
+-}
+-
+-public func install(listener: Listener) {
+-    boltffi_function_4demo7install(ListenerBridge.create(listener))
+ }

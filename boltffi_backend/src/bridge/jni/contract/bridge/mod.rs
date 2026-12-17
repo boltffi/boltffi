@@ -1,19 +1,4 @@
-//! Crate-level JNI contract for one generated source file.
-//!
-//! `JniBridgeContract` is the finished JNI view of a crate. It names the owner
-//! JVM class, generated source path, included C header, buffer release function,
-//! and every native method, callback registration, closure registration, stream
-//! protocol, and async callback completion invoker that must appear in the C
-//! file.
-//!
-//! This is the only JNI contract module that sees the whole C bridge contract.
-//! It performs the crate-wide pass once, then hands each feature module the
-//! smaller contract pieces it owns. That prevents templates and leaf modules
-//! from asking broad questions such as which declarations exist, whether stream
-//! helpers are needed, or which closure signatures must be registered.
-
 mod build;
-mod index;
 
 use boltffi_binding::{CallbackId, Native, SymbolId};
 
@@ -22,14 +7,14 @@ use crate::{
         c::{HeaderInclude, Identifier},
         jni::{JniHeaderStyle, JvmClassPath},
     },
-    core::{BridgeCapabilities, BridgeContract, FilePath, contract::sealed},
+    core::{BridgeCapabilities, BridgeContract, Error, Result, contract::sealed},
 };
 
 use super::{
-    CallbackCompletionInvoker, CallbackHandleLifecycle, CallbackRegistration, ClosureRegistration,
-    DirectStreamBatchMethod, NativeMethod, StreamProtocolMethods, SuccessOutWriter,
+    CallbackCompletionArgument, CallbackCompletionInvoker, CallbackHandleLifecycle,
+    CallbackRegistration, ClosureRegistration, DirectStreamBatchMethod, NativeMethod, OptionArray,
+    StreamProtocolMethods,
 };
-use index::SourceIndex;
 
 /// A complete JNI bridge contract for one generated C source file.
 ///
@@ -42,7 +27,6 @@ use index::SourceIndex;
 pub struct JniBridgeContract {
     capabilities: BridgeCapabilities,
     class: JvmClassPath,
-    source_path: FilePath,
     c_header: HeaderInclude,
     header_style: JniHeaderStyle,
     free_buffer: Identifier,
@@ -51,22 +35,16 @@ pub struct JniBridgeContract {
     callback_handle_lifecycle: Option<CallbackHandleLifecycle>,
     callbacks: Vec<CallbackRegistration>,
     callback_completions: Vec<CallbackCompletionInvoker>,
-    success_out_writers: Vec<SuccessOutWriter>,
     closures: Vec<ClosureRegistration>,
     methods: Vec<NativeMethod>,
     streams: Vec<StreamProtocolMethods>,
-    source_index: SourceIndex,
+    options: Vec<OptionArray>,
 }
 
 impl JniBridgeContract {
     /// Returns the JVM class that owns generated native methods.
     pub fn class(&self) -> &JvmClassPath {
         &self.class
-    }
-
-    /// Returns the generated JNI source path.
-    pub fn source_path(&self) -> &FilePath {
-        &self.source_path
     }
 
     /// Returns the C header include path used by the JNI source.
@@ -104,7 +82,9 @@ impl JniBridgeContract {
 
     /// Returns the JNI registration selected for a source callback.
     pub fn source_callback(&self, callback: CallbackId) -> Option<&CallbackRegistration> {
-        self.source_index.callback(callback, &self.callbacks)
+        self.callbacks
+            .iter()
+            .find(|registration| registration.id() == callback)
     }
 
     /// Returns async callback completion invokers.
@@ -112,14 +92,44 @@ impl JniBridgeContract {
         &self.callback_completions
     }
 
-    /// Returns helper methods that write fallible success values.
-    pub fn success_out_writers(&self) -> &[SuccessOutWriter] {
-        &self.success_out_writers
+    /// Returns the shared invoker that completes `completion`.
+    pub fn callback_completion(
+        &self,
+        completion: &CallbackCompletionArgument,
+    ) -> Result<&CallbackCompletionInvoker> {
+        self.callback_completions
+            .iter()
+            .find(|invoker| {
+                invoker.payload() == completion.payload()
+                    && invoker.fallible() == completion.fallible()
+            })
+            .ok_or(Error::BrokenBridgeContract {
+                bridge: "jni",
+                invariant: "async callback completion has a shared JNI invoker",
+            })
     }
 
     /// Returns generated closure trampoline registrations.
     pub fn closures(&self) -> &[ClosureRegistration] {
         &self.closures
+    }
+
+    /// Every method the generated source exports as a `Java_*` function: the plain functions
+    /// first, then each stream's protocol methods. Direct stream batches are listed apart in
+    /// [`Self::direct_batches`].
+    pub fn native_methods(&self) -> impl Iterator<Item = &NativeMethod> {
+        self.methods
+            .iter()
+            .chain(self.streams.iter().flat_map(StreamProtocolMethods::methods))
+    }
+
+    /// Stream batch methods that return all their items in one byte array. They are exported
+    /// apart from [`Self::native_methods`] because their body allocates and copies instead of
+    /// forwarding to a C function.
+    pub fn direct_batches(&self) -> impl Iterator<Item = &DirectStreamBatchMethod> {
+        self.streams
+            .iter()
+            .flat_map(StreamProtocolMethods::direct_batches)
     }
 
     /// Returns generated native methods.
@@ -129,18 +139,24 @@ impl JniBridgeContract {
 
     /// Returns the JNI native method selected for a source symbol.
     pub fn source_method(&self, symbol: SymbolId) -> Option<&NativeMethod> {
-        self.source_index
-            .method(symbol, &self.methods, &self.streams)
+        self.native_methods()
+            .find(|method| method.source_symbol() == symbol)
     }
 
     /// Returns the direct stream batch method selected for a source symbol.
     pub fn source_direct_batch(&self, symbol: SymbolId) -> Option<&DirectStreamBatchMethod> {
-        self.source_index.direct_batch(symbol, &self.streams)
+        self.direct_batches()
+            .find(|batch| batch.source_symbol() == symbol)
     }
 
     /// Returns generated stream protocol methods.
     pub fn streams(&self) -> &[StreamProtocolMethods] {
         &self.streams
+    }
+
+    /// Returns the optional scalars the source file converts between C and the JVM.
+    pub fn options(&self) -> &[OptionArray] {
+        &self.options
     }
 }
 

@@ -1,7 +1,7 @@
 use askama::Template as AskamaTemplate;
 use boltffi_binding::{
     CStyleEnumDecl, CStyleVariantDecl, CanonicalName, DataEnumDecl, EnumDecl, EnumId,
-    ExportedMethodDecl, InitializerDecl, Native, NativeSymbol, Receive,
+    InitializerDecl, MethodDecl, Native, NativeSymbol, Receive,
 };
 
 use crate::{
@@ -71,10 +71,6 @@ impl Enumeration {
         match declaration {
             EnumDecl::CStyle(enumeration) => Self::from_c_style(enumeration, bridge, context),
             EnumDecl::Data(enumeration) => Self::from_data(enumeration, bridge, context),
-            _ => Err(Error::UnsupportedTarget {
-                target: "python",
-                shape: "unknown enum",
-            }),
         }
     }
 
@@ -187,12 +183,6 @@ impl Enumeration {
         self.callables
             .iter()
             .flat_map(function::Function::owned_buffers)
-    }
-
-    pub fn wire_primitives(&self) -> impl Iterator<Item = primitive::Runtime> + '_ {
-        self.callables
-            .iter()
-            .flat_map(function::Function::wire_primitives)
     }
 
     pub fn direct_vector_elements(&self) -> impl Iterator<Item = direct_vector::Element> + '_ {
@@ -384,7 +374,7 @@ impl Enumeration {
     }
 
     fn method(
-        method: &ExportedMethodDecl<Native, NativeSymbol>,
+        method: &MethodDecl<Native, NativeSymbol>,
         symbols: &Symbols,
         receiver: Vec<argument::Conversion>,
         bridge: &PythonCExtBridgeContract,
@@ -445,10 +435,6 @@ impl Symbols {
                 Self::from_c_style(enumeration, c_enum)
             }
             EnumDecl::Data(enumeration) => Self::from_data(enumeration),
-            _ => Err(Error::UnsupportedTarget {
-                target: "python",
-                shape: "unknown enum declaration",
-            }),
         }
     }
 

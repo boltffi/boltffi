@@ -21,8 +21,8 @@ use boltffi_backend::target::{
 };
 use boltffi_backend::{CustomTypeMapping, GeneratedOutput, Target as BackendTarget};
 use boltffi_binding::{
-    Bindings, LowerError, Native, RawSourceRecord, RecordStore, SourceFragmentError, Surface,
-    SurfaceLower, Wasm32, aggregate_records, lower, reachable_from,
+    Bindings, LowerError, Native, RawSourceRecord, SourceFragmentError, Surface, SurfaceLower,
+    Wasm32, aggregate_records, lower, reachable_from,
 };
 use thiserror::Error;
 
@@ -871,31 +871,11 @@ impl Generation {
             .collect()
     }
 
-    /// Runs the records build and keeps its records in Cargo's build directory, where later
-    /// builds of the crate read them to name types by any spelling.
-    ///
-    /// Generating bindings does this too. A caller that compiles the crate before it
-    /// generates, such as `boltffi pack`, prepares the store first, so the first build of a
-    /// fresh checkout already finds it.
-    pub fn prepare_record_store(&self) -> Result<(), GenerationError> {
-        self.records().map(|_| ())
-    }
-
-    /// The record store of this crate, the one that [`Self::prepare_record_store`]
-    /// writes. A packager ships it with a copy of the crate, whose own build directory
-    /// has no store.
-    pub fn record_store(&self) -> Result<RecordStore, GenerationError> {
-        self.records().map(|source| source.record_store())
-    }
-
     fn records(&self) -> Result<SourceMetadata, GenerationError> {
         let source = self.metadata_build().read_source()?;
         if source.source_records.is_empty() {
             return Err(GenerationError::NoSourceRecords);
         }
-        source
-            .write_record_store()
-            .map_err(GenerationError::RecordStore)?;
         Ok(source)
     }
 
@@ -961,9 +941,6 @@ pub enum GenerationError {
     /// The compiled crate carried no per-invocation source records.
     #[error("compiled crate carries no BoltFFI source records; does it export anything?")]
     NoSourceRecords,
-    /// The workspace's record store could not be written.
-    #[error("write the BoltFFI record store: {0}")]
-    RecordStore(std::io::Error),
     /// Per-invocation source records did not aggregate into one contract.
     #[error("aggregate per-invocation source records: {0}")]
     SourceAggregation(SourceFragmentError),

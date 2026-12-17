@@ -126,8 +126,8 @@ pub fn every_block_exports_its_members() -> [*const (); 17] {
         layouts::engine::boltffi_init_class_20class_methods_blocks6Engine3new as *const (),
         layouts::engine::tuning::boltffi_method_class_20class_methods_blocks6Engine5boost
             as *const (),
-        layouts::ffi::boltffi_method_class_20class_methods_blocks6Engine4idle as *const (),
-        layouts::ffi::boltffi_method_class_20class_methods_blocks6Engine7present as *const (),
+        layouts::ffi::boltffi_method_class_20class_methods_blocks5Motor4idle as *const (),
+        layouts::ffi::boltffi_method_class_20class_methods_blocks5Motor7present as *const (),
         layouts::api::boltffi_function_20class_methods_blocks10engine_rpm as *const (),
         layouts::boltffi_method_class_20class_methods_blocks9Generated4name as *const (),
     ]

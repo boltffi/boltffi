@@ -194,6 +194,15 @@ impl Expression {
         Self(format!("({self} * {other})"))
     }
 
+    pub fn sign_extended(self, bits: u8) -> Self {
+        let shift = 32 - bits;
+        Self(format!("(({self} << {shift}) >> {shift})"))
+    }
+
+    pub fn masked(self, mask: u32) -> Self {
+        Self(format!("({self} & {mask:#x})"))
+    }
+
     pub fn unsigned_shift_right(self, bits: u8) -> Self {
         Self(format!("({self} >>> {bits})"))
     }
