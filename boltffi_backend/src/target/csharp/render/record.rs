@@ -56,6 +56,8 @@ struct Field {
     ty: TypeFragment,
     offset: Option<u64>,
     marshal_i1: bool,
+    /// Byte field that stores this `bool`, so that the record stays blittable.
+    backing: Option<Identifier>,
     default: Option<Expression>,
     read: Expression,
     write: Vec<Statement>,
@@ -113,16 +115,27 @@ impl Record {
                         invariant: "direct record field type does not match the C bridge",
                     });
                 }
+                let name = field_name(field.key())?;
+                let backing = (primitive == Primitive::Bool
+                    && !context.features().flexible_struct_interop)
+                    .then(|| {
+                        Identifier::parse(format!(
+                            "boltffi{}",
+                            name.as_str().trim_start_matches('@')
+                        ))
+                    })
+                    .transpose()?;
                 Ok(Field {
                     parameter_documentation: Documentation::parameter(
                         field.meta().doc(),
-                        field_name(field.key())?.as_str(),
+                        name.as_str(),
                         "    ",
                     ),
-                    name: field_name(field.key())?,
+                    name,
                     ty: primitive_type(primitive),
                     offset: explicit_layout.map(|layout| layout.fields()[index].offset().get()),
-                    marshal_i1: primitive == Primitive::Bool,
+                    marshal_i1: primitive == Primitive::Bool && backing.is_none(),
+                    backing,
                     default: field
                         .meta()
                         .default()
@@ -253,6 +266,7 @@ impl Record {
                     ty: type_name::type_ref(field.ty(), context)?,
                     offset: None,
                     marshal_i1: false,
+                    backing: None,
                     default: field
                         .meta()
                         .default()

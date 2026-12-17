@@ -259,6 +259,35 @@ fn csharp_legacy_profiles_marshal_no_generic_structs() {
 }
 
 #[test]
+fn csharp_legacy_profiles_keep_records_with_bool_fields_blittable() {
+    for framework in ["net45", "net48", "netstandard2.1", "net8.0"] {
+        let output = target(profile_host(framework))
+            .render(&bindings(CARRIER_VALUES))
+            .expect("records render");
+        let record = file(&output, "Switches.cs").expect("record file");
+        assert!(!record.contains("MarshalAs"), "{framework}:\n{record}");
+        for expected in [
+            "[StructLayout(LayoutKind.Explicit, Size = 8)]",
+            "        bool First,\n",
+            "        [FieldOffset(4)]\n        private readonly byte boltffiFirst = First ? (byte)1 : (byte)0;",
+            "        [FieldOffset(5)]\n        private readonly byte boltffiSecond",
+            "get => boltffiFirst != 0;",
+        ] {
+            assert!(
+                record.contains(expected),
+                "{framework} lacks {expected}:\n{record}"
+            );
+        }
+    }
+    let modern = target(profile_host("net10.0"))
+        .render(&bindings(CARRIER_VALUES))
+        .expect("records render");
+    let record = file(&modern, "Switches.cs").expect("record file");
+    assert!(record.contains("[field: MarshalAs(UnmanagedType.I1)] bool First"));
+    assert!(!record.contains("boltffiFirst"));
+}
+
+#[test]
 fn csharp_skipped_declarations_leave_no_carriers_behind() {
     let source = r#"
         use boltffi::EventSubscription;
