@@ -1,8 +1,10 @@
 error[E0277]: `Point` is not declared for BoltFFI
- --> tests/diagnostics/undeclared_types/plain_struct_in_signature.rs:8:1
+ --> tests/diagnostics/undeclared_types/plain_struct_in_signature.rs:9:20
   |
 8 | #[boltffi::export]
-  | ^^^^^^^^^^^^^^^^^^ not declared
+  | ------------------ in this attribute macro expansion
+9 | pub fn origin() -> Point {
+  |                    ^^^^^ not declared
   |
 help: the trait `boltffi::__private::crossing::Crosses<_>` is not implemented for `Point`
  --> tests/diagnostics/undeclared_types/plain_struct_in_signature.rs:3:1
@@ -10,6 +12,7 @@ help: the trait `boltffi::__private::crossing::Crosses<_>` is not implemented fo
 3 | pub struct Point {
   | ^^^^^^^^^^^^^^^^
   = note: add `#[data]` or `#[error]` to a record or enum, `#[export]` to a class, or declare a foreign type with `custom_type!`
+  = note: `Duration`, `SystemTime`, `Uuid` and `Url` cross only while boltffi's `duration`, `system-time`, `uuid` and `url` features are on
   = help: the following other types implement trait `boltffi::__private::crossing::Crosses<Home>`:
             `()` implements `boltffi::__private::crossing::Crosses<()>`
             `(A, B)` implements `boltffi::__private::crossing::Crosses<Home>`

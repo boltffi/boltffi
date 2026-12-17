@@ -57,7 +57,9 @@ pub use void::Void;
     message = "`{Self}` is not declared for BoltFFI",
     label = "not declared",
     note = "add `#[data]` or `#[error]` to a record or enum, `#[export]` to a class, or declare a \
-            foreign type with `custom_type!`"
+            foreign type with `custom_type!`",
+    note = "`Duration`, `SystemTime`, `Uuid` and `Url` cross only while boltffi's `duration`, \
+            `system-time`, `uuid` and `url` features are on"
 )]
 pub trait Crosses<Home>: Sized {
     type As: Crossing<Value = Self>;
@@ -117,7 +119,9 @@ pub type HeldMut<Home, T> = <<T as CrossesByMut<Home>>::As as CrossingMut>::Held
     message = "`{Self}` is not declared for BoltFFI",
     label = "not declared",
     note = "add `#[data]` or `#[error]` to a record or enum, `#[export]` to a class, or declare a \
-            foreign type with `custom_type!`"
+            foreign type with `custom_type!`",
+    note = "`Duration`, `SystemTime`, `Uuid` and `Url` cross only while boltffi's `duration`, \
+            `system-time`, `uuid` and `url` features are on"
 )]
 pub trait CrossesInSequence<Home>: Sized {
     type As: Crossing<Value = Vec<Self>>;
@@ -128,7 +132,9 @@ pub trait CrossesInSequence<Home>: Sized {
     message = "`{Self}` is not declared for BoltFFI",
     label = "not declared",
     note = "add `#[data]` or `#[error]` to a record or enum, `#[export]` to a class, or declare a \
-            foreign type with `custom_type!`"
+            foreign type with `custom_type!`",
+    note = "`Duration`, `SystemTime`, `Uuid` and `Url` cross only while boltffi's `duration`, \
+            `system-time`, `uuid` and `url` features are on"
 )]
 pub trait CrossesInOption<Home>: Sized {
     type As: Crossing<Value = Option<Self>>;
@@ -139,7 +145,9 @@ pub trait CrossesInOption<Home>: Sized {
     message = "`{Self}` is not declared for BoltFFI",
     label = "not declared",
     note = "add `#[data]` or `#[error]` to a record or enum, `#[export]` to a class, or declare a \
-            foreign type with `custom_type!`"
+            foreign type with `custom_type!`",
+    note = "`Duration`, `SystemTime`, `Uuid` and `Url` cross only while boltffi's `duration`, \
+            `system-time`, `uuid` and `url` features are on"
 )]
 pub trait CrossesInStream<Home>: Sized {
     type As: CrossingBatch<Value = Self>;
@@ -168,7 +176,9 @@ pub trait CrossesInStream<Home>: Sized {
     message = "`{Self}` is not declared for BoltFFI",
     label = "not declared",
     note = "add `#[data]` or `#[error]` to a record or enum, `#[export]` to a class, or declare a \
-            foreign type with `custom_type!`"
+            foreign type with `custom_type!`",
+    note = "`Duration`, `SystemTime`, `Uuid` and `Url` cross only while boltffi's `duration`, \
+            `system-time`, `uuid` and `url` features are on"
 )]
 pub trait CrossesInSlice<Home>: Sized {
     type As: CrossingRef<Target = [Self]>;
@@ -179,7 +189,9 @@ pub trait CrossesInSlice<Home>: Sized {
     message = "`{Self}` is not declared for BoltFFI",
     label = "not declared",
     note = "add `#[data]` or `#[error]` to a record or enum, `#[export]` to a class, or declare a \
-            foreign type with `custom_type!`"
+            foreign type with `custom_type!`",
+    note = "`Duration`, `SystemTime`, `Uuid` and `Url` cross only while boltffi's `duration`, \
+            `system-time`, `uuid` and `url` features are on"
 )]
 pub trait CrossesInSliceMut<Home>: Sized {
     type As: CrossingMut<Target = [Self]>;
@@ -190,7 +202,9 @@ pub trait CrossesInSliceMut<Home>: Sized {
     message = "`{Self}` is not declared for BoltFFI",
     label = "not declared",
     note = "add `#[data]` or `#[error]` to a record or enum, `#[export]` to a class, or declare a \
-            foreign type with `custom_type!`"
+            foreign type with `custom_type!`",
+    note = "`Duration`, `SystemTime`, `Uuid` and `Url` cross only while boltffi's `duration`, \
+            `system-time`, `uuid` and `url` features are on"
 )]
 pub trait CrossesByRef<Home> {
     type As: CrossingRef<Target = Self>;

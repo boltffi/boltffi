@@ -1,8 +1,10 @@
 error[E0277]: `Counter` can't cross BoltFFI as `&mut`
- --> tests/diagnostics/classes/mutable_method_on_thread_safe_class.rs:8:1
+ --> tests/diagnostics/classes/mutable_method_on_thread_safe_class.rs:9:6
   |
 8 | #[boltffi::export]
-  | ^^^^^^^^^^^^^^^^^^ not passable as `&mut`
+  | ------------------ in this attribute macro expansion
+9 | impl Counter {
+  |      ^^^^^^^ not passable as `&mut`
   |
 help: the trait `boltffi::__private::crossing::CrossesByMut<_>` is not implemented for `Counter`
  --> tests/diagnostics/classes/mutable_method_on_thread_safe_class.rs:4:1
@@ -24,10 +26,12 @@ help: the trait `boltffi::__private::crossing::CrossesByMut<_>` is not implement
   = note: this error originates in the attribute macro `boltffi::export` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error[E0277]: BoltFFI: a `&mut self` method needs `#[export(single_threaded)]` on its class's struct or enum `Counter`, since a thread-safe class can be borrowed from many threads at once
- --> tests/diagnostics/classes/mutable_method_on_thread_safe_class.rs:8:1
+ --> tests/diagnostics/classes/mutable_method_on_thread_safe_class.rs:9:6
   |
 8 | #[boltffi::export]
-  | ^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
+  | ------------------ in this attribute macro expansion
+9 | impl Counter {
+  |      ^^^^^^^ unsatisfied trait bound
   |
 help: the trait `boltffi::__private::SingleThreadedClass` is not implemented for `Counter`
  --> tests/diagnostics/classes/mutable_method_on_thread_safe_class.rs:4:1

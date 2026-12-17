@@ -1,14 +1,16 @@
 error[E0423]: expected value, found trait `D`
- --> tests/diagnostics/functions/impl_trait_of_an_undeclared_trait.rs:3:1
+ --> tests/diagnostics/functions/impl_trait_of_an_undeclared_trait.rs:4:18
   |
 3 | #[boltffi::export]
-  | ^^^^^^^^^^^^^^^^^^
+  | ------------------ in this attribute macro expansion
+4 | pub fn f(d: impl D) {}
+  |                  ^
   |
   = note: this error originates in the attribute macro `boltffi::export` (in Nightly builds, run with -Z macro-backtrace for more info)
 help: a local variable with a similar name exists
   |
-3 - #[boltffi::export]
-3 + d
+4 - pub fn f(d: impl D) {}
+4 + pub fn f(d: impl d) {}
   |
 
 warning: unused variable: `d`

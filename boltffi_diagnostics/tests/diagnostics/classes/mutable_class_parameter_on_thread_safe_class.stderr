@@ -1,8 +1,10 @@
 error[E0277]: `Counter` can't cross BoltFFI as `&mut`
- --> tests/diagnostics/classes/mutable_class_parameter_on_thread_safe_class.rs:6:1
+ --> tests/diagnostics/classes/mutable_class_parameter_on_thread_safe_class.rs:7:18
   |
 6 | #[boltffi::export]
-  | ^^^^^^^^^^^^^^^^^^ not passable as `&mut`
+  | ------------------ in this attribute macro expansion
+7 | pub fn f(c: &mut Counter) {
+  |                  ^^^^^^^ not passable as `&mut`
   |
 help: the trait `boltffi::__private::crossing::CrossesByMut<_>` is not implemented for `Counter`
  --> tests/diagnostics/classes/mutable_class_parameter_on_thread_safe_class.rs:3:1

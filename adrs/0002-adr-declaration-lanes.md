@@ -1,7 +1,11 @@
 # ADR: Declaration Lanes. Per-Invocation Expansion Without a Source Scan
 
 ## Status
-Accepted
+Superseded. Lanes were replaced by declared crossings: every declared type implements the
+`Crosses` trait where it is declared, and a wrapper asks rustc for that impl through ordinary
+trait resolution. Signatures name types through any path, `use` rename or alias, `custom_type!`
+no longer defines a Rust alias for its declared name (D5), and no item expands into the lane
+macros described below. The per-invocation model, no source scan and one classifier still hold.
 
 ## Authors
 - [Henrik](https://github.com/akesson)

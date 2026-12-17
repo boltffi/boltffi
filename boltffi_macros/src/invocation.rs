@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use boltffi_ast::{BuiltinType, EnumId, PackageInfo, RecordId, SourceContract};
@@ -227,6 +228,10 @@ fn expand(
         .map(|(id, _)| id.clone())
         .collect::<HashSet<_>>();
     let rendered = render(kind, &contract, &selected, &shallow, parsed)?;
+    let rendered = match parsed.filter(|_| !matches!(kind, Kind::Data | Kind::Error)) {
+        Some(item) => at_written_types(rendered, &written_type_spans(item)),
+        None => rendered,
+    };
     let data_check = parsed
         .filter(|_| kind == Kind::DataImpl)
         .map(declared_data_check)
@@ -235,6 +240,162 @@ fn expand(
         #rendered
         #data_check
     })
+}
+
+/// Where the item writes each name it uses in a type, first mention first.
+fn written_type_spans(item: &syn::Item) -> HashMap<String, Span> {
+    struct Spans(HashMap<String, Span>);
+    impl<'ast> syn::visit::Visit<'ast> for Spans {
+        fn visit_path_segment(&mut self, segment: &'ast syn::PathSegment) {
+            let name = segment.ident.to_string();
+            if name != "Self" {
+                self.0.entry(name).or_insert_with(|| segment.ident.span());
+            }
+            syn::visit::visit_path_segment(self, segment);
+        }
+
+        fn visit_block(&mut self, _: &'ast syn::Block) {}
+    }
+    let mut spans = Spans(HashMap::new());
+    syn::visit::Visit::visit_item(&mut spans, item);
+    spans.0
+}
+
+/// The generated tokens with every name the item wrote in a type located
+/// where it was written, so rustc points a missing declaration or a bad
+/// bound at the user's type instead of at the attribute. Each token keeps
+/// its own hygiene and stays macro output, so lints such as clippy's still
+/// treat it as generated code.
+///
+/// rustc reports a path across its whole length, and falls back to the
+/// attribute when any token in it came from the macro, so a path whose angle
+/// brackets mention a written name takes that name's span on every token: a
+/// qualified path such as `<Point as Crosses<_>>::receive_param(point)` with
+/// its last segment and arguments, a generic path such as
+/// `IntoRustParam<Vec<Point>, _>`, and a `{ <Point as Crosses<_>>::KIND }`
+/// block.
+fn at_written_types(tokens: TokenStream, spans: &HashMap<String, Span>) -> TokenStream {
+    let mut tokens = tokens
+        .into_iter()
+        .map(|token| match token {
+            TokenTree::Ident(mut ident) => {
+                if let Some(span) = spans.get(&ident.to_string()) {
+                    ident.set_span(ident.span().located_at(*span));
+                }
+                TokenTree::Ident(ident)
+            }
+            TokenTree::Group(group) => {
+                let inner = at_written_types(group.stream(), spans)
+                    .into_iter()
+                    .collect::<Vec<_>>();
+                let span = angle_path(&inner, 0, spans)
+                    .filter(|_| group.delimiter() == proc_macro2::Delimiter::Brace)
+                    .map_or(group.span(), |(_, span)| group.span().located_at(span));
+                let mut respanned = Group::new(group.delimiter(), inner.into_iter().collect());
+                respanned.set_span(span);
+                TokenTree::Group(respanned)
+            }
+            other => other,
+        })
+        .collect::<Vec<_>>();
+    (0..tokens.len())
+        .filter_map(|open| angle_path(&tokens, open, spans))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .for_each(|(positions, span)| {
+            positions.into_iter().for_each(|position| {
+                let located = tokens[position].span().located_at(span);
+                tokens[position].set_span(located);
+            })
+        });
+    tokens.into_iter().collect()
+}
+
+/// The positions rustc measures a path by and the span of the first written
+/// name inside its angle brackets, when `open` is the `<` of such a path.
+fn angle_path(
+    tokens: &[TokenTree],
+    open: usize,
+    spans: &HashMap<String, Span>,
+) -> Option<(Vec<usize>, Span)> {
+    let punct = |position: usize, char| matches!(tokens.get(position), Some(TokenTree::Punct(punct)) if punct.as_char() == char);
+    if !punct(open, '<') {
+        return None;
+    }
+    let (close, cast) = tokens
+        .iter()
+        .enumerate()
+        .skip(open + 1)
+        .try_fold(
+            (1usize, None),
+            |(depth, cast), (position, token)| match token {
+                TokenTree::Punct(punct) if punct.as_char() == '<' => {
+                    ControlFlow::Continue((depth + 1, cast))
+                }
+                TokenTree::Punct(punct)
+                    if punct.as_char() == '>' && !punct_at(tokens, position - 1, &['-', '=']) =>
+                {
+                    match depth {
+                        1 => ControlFlow::Break((position, cast)),
+                        _ => ControlFlow::Continue((depth - 1, cast)),
+                    }
+                }
+                TokenTree::Ident(ident) if depth == 1 && cast.is_none() && ident == "as" => {
+                    ControlFlow::Continue((depth, Some(position)))
+                }
+                _ => ControlFlow::Continue((depth, cast)),
+            },
+        )
+        .break_value()?;
+    let generic = open
+        .checked_sub(1)
+        .filter(|before| matches!(tokens[*before], TokenTree::Ident(_)));
+    let named = match generic {
+        Some(segment) => path_start(tokens, segment)..close,
+        None => open + 1..cast.unwrap_or(close),
+    };
+    let span = tokens[named].iter().find_map(|token| match token {
+        TokenTree::Ident(ident) => spans.get(&ident.to_string()).copied(),
+        _ => None,
+    })?;
+    let positions = match (generic, cast) {
+        (Some(segment), _) => (path_start(tokens, segment)..=close).collect(),
+        (None, Some(_)) => {
+            let segment = (punct(close + 1, ':') && punct(close + 2, ':'))
+                .then_some(close + 3)
+                .filter(|position| matches!(tokens.get(*position), Some(TokenTree::Ident(_))));
+            let arguments = segment.map(|segment| segment + 1).filter(|position| {
+                matches!(
+                    tokens.get(*position),
+                    Some(TokenTree::Group(group)) if group.delimiter() == proc_macro2::Delimiter::Parenthesis
+                )
+            });
+            (open..=arguments.or(segment).unwrap_or(close)).collect()
+        }
+        (None, None) => return None,
+    };
+    Some((positions, span))
+}
+
+/// The first token of the path whose last segment is at `segment`.
+fn path_start(tokens: &[TokenTree], segment: usize) -> usize {
+    let separator = |at: usize| {
+        at >= 2
+            && matches!(&tokens[at - 1], TokenTree::Punct(punct) if punct.as_char() == ':')
+            && matches!(&tokens[at - 2], TokenTree::Punct(punct) if punct.as_char() == ':' && punct.spacing() == proc_macro2::Spacing::Joint)
+    };
+    let mut start = segment;
+    while separator(start) {
+        start -= 2;
+        if start >= 1 && matches!(tokens[start - 1], TokenTree::Ident(_)) {
+            start -= 1;
+        }
+    }
+    start
+}
+
+fn punct_at(tokens: &[TokenTree], position: usize, chars: &[char]) -> bool {
+    matches!(tokens.get(position), Some(TokenTree::Punct(punct)) if chars.contains(&punct.as_char()))
 }
 
 fn stand_in_descriptor(slot: &SlotSource, krate: &str) -> String {

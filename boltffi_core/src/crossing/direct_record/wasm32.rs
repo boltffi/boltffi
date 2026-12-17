@@ -1,7 +1,7 @@
 use super::super::{Crossing, CrossingMut, CrossingRef, Rejected};
 use super::{DeclaredRecord, DirectRecord};
 
-unsafe impl<Record: DeclaredRecord + Copy> Crossing for DirectRecord<Record> {
+unsafe impl<Record: DeclaredRecord> Crossing for DirectRecord<Record> {
     type Value = Record;
     const KIND: u8 = Self::MEMORY_KIND;
     type IntoRustParam = *const u8;
@@ -43,7 +43,7 @@ unsafe impl<Record: DeclaredRecord + Copy> Crossing for DirectRecord<Record> {
     }
 }
 
-unsafe impl<Record: DeclaredRecord + Copy> CrossingRef for DirectRecord<Record> {
+unsafe impl<Record: DeclaredRecord> CrossingRef for DirectRecord<Record> {
     type Target = Record;
     const KIND: u8 = Self::MEMORY_KIND;
     type Param = *const u8;
@@ -60,7 +60,7 @@ unsafe impl<Record: DeclaredRecord + Copy> CrossingRef for DirectRecord<Record> 
     }
 }
 
-unsafe impl<Record: DeclaredRecord + Copy> CrossingMut for DirectRecord<Record> {
+unsafe impl<Record: DeclaredRecord> CrossingMut for DirectRecord<Record> {
     type Target = Record;
     const KIND: u8 = Self::MEMORY_KIND;
     type Param = *mut u8;

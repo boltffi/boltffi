@@ -18,10 +18,12 @@ help: you might be missing a type parameter
   |         +++
 
 error[E0425]: cannot find type `P` in this scope
- --> tests/diagnostics/cfg/gated_type_used_by_an_ungated_function.rs:6:1
+ --> tests/diagnostics/cfg/gated_type_used_by_an_ungated_function.rs:7:13
   |
 6 | #[boltffi::export]
-  | ^^^^^^^^^^^^^^^^^^ not found in this scope
+  | ------------------ in this attribute macro expansion
+7 | pub fn f(a: P) {}
+  |             ^ not found in this scope
   |
 note: found an item that was configured out
  --> tests/diagnostics/cfg/gated_type_used_by_an_ungated_function.rs:5:12

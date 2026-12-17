@@ -19,13 +19,13 @@ pub use layout::{FieldLayout, MemoryLayout, Offsets, Repr};
 /// alignment promise, so the bytes are read and written unaligned.
 pub struct DirectRecord<Record>(PhantomData<Record>);
 
-unsafe impl<Record: DeclaredRecord + Copy> LendingRef for DirectRecord<Record> {
+unsafe impl<Record: DeclaredRecord> LendingRef for DirectRecord<Record> {
     type Lent = <Self as Crossing>::Lent;
     type OutOfRustParam = <Self as Crossing>::OutOfRustParam;
 
     #[inline(always)]
     fn lend(value: &Record) -> Self::Lent {
-        <Self as Crossing>::lend(*value)
+        <Self as Crossing>::lend(unsafe { core::ptr::read(value) })
     }
 
     #[inline(always)]
@@ -48,6 +48,8 @@ unsafe impl<Record: DeclaredRecord + Copy> LendingRef for DirectRecord<Record> {
 /// that then crosses as its memory holds only fixed-width numbers and
 /// `bool`, laid out the same under every supported native ABI, so no
 /// padding is mistaken for a value and all-zero bytes are one of its values.
+/// It must also be `Copy`, which `#[data]` checks, because its ways of
+/// crossing copy it bit for bit.
 pub unsafe trait DeclaredRecord: Sized {
     const REPR: &'static [Repr];
 
@@ -114,7 +116,7 @@ impl<Record: Copy> Copied<Record> for Decided<true> {}
 
 impl<Record> Copied<Record> for Decided<false> {}
 
-impl<Record: DeclaredRecord + Copy> DirectRecord<Record> {
+impl<Record: DeclaredRecord> DirectRecord<Record> {
     const MEMORY_KIND: u8 = {
         assert!(
             Record::CROSSES_AS_MEMORY,
