@@ -266,6 +266,7 @@ impl ClosureArgument {
                 ty: TypeFragment::new("FfiClosure"),
                 modifier: "",
                 marshal_i1: false,
+                aligned: false,
             }],
             invocation_arguments: vec![Expression::new(closure_argument)],
             ownership: OwnedArgument::Closure {

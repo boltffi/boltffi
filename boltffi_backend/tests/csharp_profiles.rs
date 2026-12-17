@@ -157,10 +157,54 @@ const CARRIER_VALUES: &str = r#"
         pub async fn divide_later(left: i32, right: i32) -> Result<i32, String> { Ok(left) }
         "#;
 
+const WIDE_VALUES: &str = r#"
+        use boltffi::EventSubscription;
+        use std::sync::Arc;
+
+        #[repr(C)]
+        #[data]
+        pub struct Sample {
+            pub time: i64,
+            pub value: f64,
+        }
+
+        #[data(impl)]
+        impl Sample {
+            pub fn shift(&mut self, by: f64) {}
+        }
+
+        #[export]
+        pub struct Meter;
+
+        #[export]
+        impl Meter {
+            #[ffi_stream(item = f64, mode = "batch")]
+            pub fn levels(&self) -> Arc<EventSubscription<f64>> { loop {} }
+        }
+
+        #[export]
+        pub trait Summer {
+            fn sum(&self, values: Vec<i64>) -> i64;
+            fn count(&self, values: Vec<i32>) -> i32;
+        }
+
+        #[export]
+        pub fn make_summer() -> Box<dyn Summer> { loop {} }
+        #[export]
+        pub fn total(values: Vec<f64>) -> f64 { 0.0 }
+        #[export]
+        pub fn increment(values: &mut [u64]) {}
+        #[export]
+        pub fn narrow(values: Vec<i32>) -> i32 { 0 }
+        #[export]
+        pub fn read_sample(sample: &Sample) -> f64 { sample.value }
+        "#;
+
 fn net_framework_fixtures() -> Vec<(&'static str, String)> {
     let with_status = |name: &str| format!("{}{STATUS_FUNCTION}", fixture(name));
     vec![
         ("carriers", CARRIER_VALUES.to_owned()),
+        ("wide-values", WIDE_VALUES.to_owned()),
         ("async", fixture("exports/async_handles_and_callbacks")),
         ("async-class", fixture("exports/async_class_methods")),
         ("tuple", fixture("exports/tuple_functions")),
@@ -285,6 +329,41 @@ fn csharp_legacy_profiles_keep_records_with_bool_fields_blittable() {
     let record = file(&modern, "Switches.cs").expect("record file");
     assert!(record.contains("[field: MarshalAs(UnmanagedType.I1)] bool First"));
     assert!(!record.contains("boltffiFirst"));
+}
+
+#[test]
+fn csharp_lends_wide_values_to_rust_through_aligned_memory() {
+    for framework in ["net48", "net10.0"] {
+        let output = target(profile_host(framework))
+            .render(&bindings(WIDE_VALUES))
+            .expect("wide values render");
+        let sources = all_sources(&output);
+        for expected in [
+            "internal readonly unsafe struct FfiAlignedElements",
+            "(nint)buffer0.Length * sizeof(double), false)",
+            "(nint)buffer0.Length * sizeof(ulong), true)",
+            "sizeof(global::Demo.Sample), false)",
+            "sizeof(Sample), true)",
+            "checked((nint)maxCount * sizeof(double)), true)",
+            "FfiAlignedElements boltffivaluesAligned",
+            "boltffivaluesAligned.Dispose();",
+            "fixed (int* pointer0 = buffer0)\n            {",
+        ] {
+            assert!(sources.contains(expected), "{framework} lacks {expected}");
+        }
+        assert_eq!(
+            sources.matches("boltffivaluesAligned.Dispose();").count(),
+            1
+        );
+    }
+    let narrow = all_sources(
+        &target(profile_host("net48"))
+            .render(&bindings(
+                "#[export] pub fn narrow(values: Vec<i32>) -> i32 { 0 }",
+            ))
+            .expect("narrow values render"),
+    );
+    assert!(!narrow.contains("FfiAlignedElements"));
 }
 
 #[test]

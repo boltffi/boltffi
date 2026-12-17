@@ -593,6 +593,8 @@ The bindings are generated once and shared by every runtime identifier, includin
 This is safe because a record is only passed by value when its layout is identical under every
 supported ABI: records with pointer-sized fields, or with 64-bit fields that the 32-bit x86 ABI
 would align differently, are encoded instead. All native entry points use the `cdecl` calling convention.
+In a 32-bit process, arrays and records holding 64-bit values may be copied before a call, because
+32-bit .NET aligns them to 4 bytes and Rust needs 8. Nothing is copied for this in a 64-bit process.
 
 ### Output Structure
 

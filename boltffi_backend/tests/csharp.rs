@@ -753,13 +753,13 @@ fn csharp_direct_stream_batches_lend_a_pinned_span() {
     let output = render(CSharpHost::new(), DIRECT_STREAMS);
     let sources = sources(&output);
     [
-        ("Counts", "int"),
-        ("Flags", "bool"),
-        ("Phases", "Phase"),
-        ("Points", "Point"),
+        ("Counts", "int", "(nint)pointer"),
+        ("Flags", "bool", "(nint)pointer"),
+        ("Phases", "Phase", "(nint)pointer"),
+        ("Points", "Point", "aligned.Pointer"),
     ]
     .into_iter()
-    .for_each(|(stream, item)| {
+    .for_each(|(stream, item, pointer)| {
         assert_contains_all(
             &sources,
             &[
@@ -768,7 +768,7 @@ fn csharp_direct_stream_batches_lend_a_pinned_span() {
                 ),
                 &format!("fixed ({item}* pointer = items)"),
                 &format!(
-                    "count = NativeMethods.NativeEngine{stream}PopBatch(subscription, new FfiSpan {{ ptr = (nint)pointer, len = maxCount }});"
+                    "count = NativeMethods.NativeEngine{stream}PopBatch(subscription, new FfiSpan {{ ptr = {pointer}, len = maxCount }});"
                 ),
             ],
         );

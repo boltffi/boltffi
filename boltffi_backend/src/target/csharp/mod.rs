@@ -1904,9 +1904,11 @@ mod tests {
 
         let module = file(&output, "Demo.cs");
         assert!(module.contains("NativePointDistance(Point receiver)"));
-        assert!(module.contains("NativePointScale(ref Point receiver, double factor)"));
+        assert!(module.contains("NativePointScale(nint receiver, double factor)"));
+        assert!(module.contains("NativePointScale(ref Point argument0, double argument1)"));
         assert!(
-            module.contains("NativePointCopyFrom(Point receiver, in global::Demo.Point other)")
+            module
+                .contains("NativePointCopyFrom(Point argument0, in global::Demo.Point argument1)")
         );
         assert!(module.contains("NativeModeOpposite(Mode receiver)"));
         assert!(output.diagnostics().is_empty());

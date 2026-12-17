@@ -21,8 +21,9 @@ use std::{collections::BTreeMap, fmt, ops::Deref};
 use askama::Template;
 use boltffi_binding::{
     CanonicalName, ClassId, Crossing, DeclarationRef, DirectValueType, DirectVectorElementType,
-    DocComment, Encoded, FunctionDecl, HandlePresence, HandleTarget, InitializerDecl, MethodDecl,
-    Native, NativeSymbol, Primitive, ReadPlan, Receive, Signature, TypeRef, WritePlan, native,
+    DocComment, Encoded, EnumDecl, FunctionDecl, HandlePresence, HandleTarget, InitializerDecl,
+    MethodDecl, Native, NativeSymbol, Primitive, ReadPlan, Receive, RecordDecl, Signature, TypeRef,
+    WritePlan, native,
 };
 
 use crate::{
@@ -142,10 +143,15 @@ enum NativeParameter {
         ty: TypeFragment,
         modifier: &'static str,
         marshal_i1: bool,
+        /// Passed by reference to a value that Rust requires to be 8-byte aligned.
+        aligned: bool,
     },
     Span {
         name: Identifier,
         element: TypeFragment,
+        /// Elements that Rust requires to be 8-byte aligned.
+        aligned: bool,
+        writable: bool,
     },
     Writeback {
         name: Identifier,
@@ -157,9 +163,15 @@ impl fmt::Display for NativeParameter {
         match self {
             Self::Value {
                 name,
+                aligned: true,
+                ..
+            } => write!(formatter, "nint {name}"),
+            Self::Value {
+                name,
                 ty,
                 modifier,
                 marshal_i1,
+                ..
             } => {
                 if *marshal_i1 {
                     formatter.write_str("[MarshalAs(UnmanagedType.I1)] ")?;
@@ -185,7 +197,24 @@ impl NativeParameter {
 
     fn fixed_statement(&self, index: &usize) -> Option<String> {
         match self {
+            Self::Value {
+                ty,
+                modifier,
+                aligned: true,
+                ..
+            } => Some(format!(
+                "fixed ({ty}* pointer{index} = &argument{index})\n            using (FfiAlignedElements aligned{index} = new FfiAlignedElements((nint)pointer{index}, sizeof({ty}), {}))",
+                *modifier == "ref "
+            )),
             Self::Value { .. } => None,
+            Self::Span {
+                element,
+                aligned: true,
+                writable,
+                ..
+            } => Some(format!(
+                "fixed ({element}* pointer{index} = buffer{index})\n            using (FfiAlignedElements aligned{index} = new FfiAlignedElements((nint)pointer{index}, (nint)buffer{index}.Length * sizeof({element}), {writable}))"
+            )),
             Self::Span { element, .. } => {
                 Some(format!("fixed ({element}* pointer{index} = buffer{index})"))
             }
@@ -199,10 +228,21 @@ impl NativeParameter {
 
     fn native_argument(&self, index: &usize) -> String {
         match self {
+            Self::Value { aligned: true, .. } => format!("aligned{index}.Pointer"),
             Self::Value { modifier, .. } => format!("{modifier}argument{index}"),
+            Self::Span { aligned: true, .. } => format!(
+                "new FfiSpan {{ ptr = aligned{index}.Pointer, len = (nuint)buffer{index}.Length }}"
+            ),
             Self::Span { .. } => Self::pinned_span(index),
             Self::Writeback { .. } => format!("ref argument{index}"),
         }
+    }
+
+    fn aligned(&self) -> bool {
+        matches!(
+            self,
+            Self::Value { aligned: true, .. } | Self::Span { aligned: true, .. }
+        )
     }
 
     fn pinned_span(index: &usize) -> String {
@@ -338,6 +378,7 @@ pub(super) enum Runtime {
     Async,
     Callback,
     OwnedClosure,
+    AlignedElements,
 }
 
 impl Runtime {
@@ -354,6 +395,7 @@ impl Runtime {
             Self::Async => "async",
             Self::Callback => "callback",
             Self::OwnedClosure => "owned-closure",
+            Self::AlignedElements => "aligned-elements",
         }
     }
 
@@ -365,6 +407,7 @@ impl Runtime {
             Self::Async,
             Self::Callback,
             Self::OwnedClosure,
+            Self::AlignedElements,
         ]
         .into_iter()
         .find(|runtime| runtime.name() == name)
@@ -377,6 +420,7 @@ impl Runtime {
             Self::Async => AsyncRuntimeTemplate { features }.render()?,
             Self::Callback => CallbackRuntimeTemplate.render()?,
             Self::OwnedClosure => OwnedClosureTemplate.render()?,
+            Self::AlignedElements => AlignedElementsTemplate.render()?,
         })
     }
 
@@ -393,6 +437,10 @@ impl Runtime {
 struct AsyncRuntimeTemplate {
     features: CSharpFeatures,
 }
+
+#[derive(Template)]
+#[template(path = "target/csharp/aligned_elements.cs", escape = "none")]
+struct AlignedElementsTemplate;
 
 #[derive(Template)]
 #[template(path = "target/csharp/option.cs", escape = "none")]
@@ -757,10 +805,10 @@ impl Function {
                     lower_encoded_receiver(receive, receiver, type_namespace, context)?
                 }
                 (CallSite::Record { owner, name }, None) => {
-                    lower_receiver(owner, name, receive, false)?
+                    lower_receiver(owner, name, receive, false, context)?
                 }
                 (CallSite::Enumeration { owner, name }, None) => {
-                    lower_receiver(owner, name, receive, true)?
+                    lower_receiver(owner, name, receive, true, context)?
                 }
                 (CallSite::Free, _) => return unsupported("free function receiver"),
             };
@@ -796,6 +844,7 @@ impl Function {
                         ty: rendered_type,
                         modifier,
                         marshal_i1,
+                        aligned: !modifier.is_empty() && requires_alignment(ty, context),
                     });
                     invocation_arguments.push(Expression::identifier(name));
                 }
@@ -846,6 +895,8 @@ impl Function {
                                 NativeParameter::Span {
                                     name: span,
                                     element: TypeFragment::new("byte"),
+                                    aligned: false,
+                                    writable: false,
                                 },
                                 Expression::identifier(bytes),
                             )
@@ -920,6 +971,7 @@ impl Function {
                         ty: handle_carrier_type(*carrier)?,
                         modifier: "",
                         marshal_i1: false,
+                        aligned: false,
                     });
                     invocation_arguments.push(Expression::new(argument));
                 }
@@ -937,12 +989,14 @@ impl Function {
                         ty: callback::c_type(c_type, bridge, context)?,
                         modifier: "",
                         marshal_i1: false,
+                        aligned: false,
                     });
                     invocation_arguments.push(Expression::identifier(name.clone()));
                 }
                 Crossing::DirectVec { element, .. } => {
                     let element_type =
                         direct_vector_element_type(element, type_namespace, context)?;
+                    let aligned = element_requires_alignment(element, context);
                     parameters.push(Parameter {
                         name: name.clone(),
                         ty: TypeFragment::new(format!("{element_type}[]")),
@@ -951,6 +1005,8 @@ impl Function {
                     native_parameters.push(NativeParameter::Span {
                         name: generated_identifier(&name, "Span")?,
                         element: element_type,
+                        aligned,
+                        writable: receive == Receive::ByMutRef,
                     });
                     invocation_arguments.push(Expression::identifier(name));
                     requires_wire_runtime = true;
@@ -1296,6 +1352,9 @@ impl Function {
                 text: helper.source.to_string().into(),
             });
         }
+        if self.native_parameters.iter().any(NativeParameter::aligned) {
+            emitted = emitted.with_aux(Runtime::AlignedElements.forward_decl());
+        }
         if !self.closure_helpers.is_empty() {
             emitted = emitted.with_aux(Runtime::OwnedClosure.forward_decl());
         }
@@ -1330,7 +1389,7 @@ impl Function {
     fn pins_arguments(&self) -> bool {
         self.native_parameters
             .iter()
-            .any(|parameter| !matches!(parameter, NativeParameter::Value { .. }))
+            .any(|parameter| !matches!(parameter, NativeParameter::Value { aligned: false, .. }))
     }
 
     fn returns_native_value(&self) -> bool {
@@ -1825,6 +1884,7 @@ fn lower_receiver(
     owner_name: &Identifier,
     receive: Receive,
     extension: bool,
+    context: &Context,
 ) -> Result<LoweredReceiver> {
     let receiver_expression = Expression::new(match extension {
         true => "self",
@@ -1840,6 +1900,7 @@ fn lower_receiver(
                     ty: ty.clone(),
                     modifier: "ref ",
                     marshal_i1: false,
+                    aligned: requires_alignment(owner, context),
                 }],
                 arguments: vec![Expression::new(format!("ref {receiver}"))],
                 return_after_status: Some(Expression::identifier(receiver.clone())),
@@ -1856,6 +1917,7 @@ fn lower_receiver(
                 ty: TypeFragment::new(owner_name.to_string()),
                 modifier: "",
                 marshal_i1: false,
+                aligned: false,
             }],
             arguments: vec![receiver_expression],
             return_after_status: None,
@@ -1876,6 +1938,7 @@ fn lower_class_receiver(carrier: native::HandleCarrier) -> Result<LoweredReceive
             ty: handle_carrier_type(carrier)?,
             modifier: "",
             marshal_i1: false,
+            aligned: false,
         }],
         arguments: vec![Expression::new("this.Handle")],
         return_after_status: None,
@@ -1905,6 +1968,8 @@ fn lower_encoded_receiver(
             native_parameters: vec![NativeParameter::Span {
                 name: generated_identifier(&receiver, "Span")?,
                 element: TypeFragment::new("byte"),
+                aligned: false,
+                writable: false,
             }],
             arguments: vec![Expression::identifier(bytes)],
             return_after_status: None,
@@ -2118,6 +2183,7 @@ impl<'module> Module<'module> {
                 Runtime::OwnedClosure,
                 &["FfiClosure", "BoltFFIOwnedClosure"][..],
             ),
+            (Runtime::AlignedElements, &["FfiAlignedElements"][..]),
         ] {
             if support.contains_key(&source.render(features)?)
                 && names.contains(&self.class_name.as_str().trim_start_matches('@'))
@@ -2395,6 +2461,37 @@ fn lent_elements_reader(
         "WireReader {reader} = new WireReader({span}.ptr, checked({span}.len * (nuint){}));",
         context.features().element_size(&element_type.to_string())
     )
+}
+
+/// Whether Rust requires values of this type to be 8-byte aligned in memory,
+/// which 32-bit .NET does not guarantee for managed arrays and locals.
+fn requires_alignment(ty: &DirectValueType, context: &Context) -> bool {
+    let wide = |primitive| matches!(primitive, Primitive::I64 | Primitive::U64 | Primitive::F64);
+    match ty {
+        DirectValueType::Primitive(primitive) => wide(*primitive),
+        DirectValueType::Record(id) => matches!(
+            context.record(*id),
+            Some(RecordDecl::Direct(record)) if record
+                .fields()
+                .iter()
+                .any(|field| wide(field.ty().primitive()))
+        ),
+        DirectValueType::Enum(id) => matches!(
+            context.enumeration(*id),
+            Some(EnumDecl::CStyle(enumeration)) if wide(enumeration.repr().primitive())
+        ),
+    }
+}
+
+fn element_requires_alignment(element: &DirectVectorElementType, context: &Context) -> bool {
+    match element {
+        DirectVectorElementType::Primitive(primitive) => {
+            requires_alignment(&DirectValueType::Primitive(primitive.primitive()), context)
+        }
+        DirectVectorElementType::Record(record) => {
+            requires_alignment(&DirectValueType::Record(*record), context)
+        }
+    }
 }
 
 fn direct_vector_element_type(

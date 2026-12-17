@@ -1,7 +1,8 @@
 use askama::Template;
 use boltffi_binding::{
     CallbackDecl, CanonicalName, Crossing, DirectValueType, DirectVectorElementType, EnumDecl,
-    HandlePresence, HandleTarget, MethodDecl, Native, Primitive, TypeRef, VTableSlot, native,
+    HandlePresence, HandleTarget, MethodDecl, Native, Primitive, Receive, TypeRef, VTableSlot,
+    native,
 };
 
 use crate::{
@@ -18,7 +19,7 @@ use super::super::{
 use super::Context;
 use super::{
     CopyBufferTemplate, FreeBufferTemplate, OwnedArgument, OwnedCallTemplate, Runtime, direct_type,
-    direct_vector_element_type, lent_elements_reader, primitive_type,
+    direct_vector_element_type, element_requires_alignment, lent_elements_reader, primitive_type,
 };
 
 #[derive(Template)]
@@ -61,6 +62,7 @@ struct CallbackMethod {
     proxy_body: Statement,
     completion_delegate: Option<String>,
     requires_wire_runtime: bool,
+    lends_aligned_elements: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -94,6 +96,7 @@ struct LoweredParameters {
     proxy_arguments: Vec<String>,
     proxy_cleanup: Vec<String>,
     wire: bool,
+    aligned: bool,
 }
 
 impl Callback {
@@ -173,6 +176,13 @@ impl Callback {
             .with_aux(Runtime::Callback.forward_decl());
         if self.requires_wire_runtime {
             emitted = emitted.with_aux(Runtime::Wire.forward_decl());
+        }
+        if self
+            .methods
+            .iter()
+            .any(|method| method.lends_aligned_elements)
+        {
+            emitted = emitted.with_aux(Runtime::AlignedElements.forward_decl());
         }
         if self.requires_async_runtime {
             emitted = emitted.with_aux(Runtime::Async.forward_decl());
@@ -276,6 +286,7 @@ impl CallbackMethod {
             proxy_body,
             completion_delegate,
             requires_wire_runtime: lowered.wire,
+            lends_aligned_elements: lowered.aligned,
         })
     }
 
@@ -307,6 +318,7 @@ impl LoweredParameters {
             proxy_arguments: Vec::new(),
             proxy_cleanup: Vec::new(),
             wire: false,
+            aligned: false,
         };
         for (parameter, c_parameter) in declaration.callable().params().iter().zip(slot.params()) {
             if parameter.crossing().as_closure().is_some() {
@@ -420,8 +432,22 @@ impl LoweredParameters {
                     lowered.proxy_setup.push(format!(
                         "global::System.Runtime.InteropServices.GCHandle {pin} = default;\nnint {ptr} = 0;\nif ({name}.Length != 0)\n{{\n    {pin} = global::System.Runtime.InteropServices.GCHandle.Alloc({pinned_value}, global::System.Runtime.InteropServices.GCHandleType.Pinned);\n    {ptr} = {pin}.AddrOfPinnedObject();\n}}"
                     ));
+                    let lent = match element_requires_alignment(element, context) {
+                        false => ptr.to_string(),
+                        true => {
+                            lowered.aligned = true;
+                            let aligned = Identifier::parse(format!("boltffi{name}Aligned"))?;
+                            lowered.proxy_setup.push(format!(
+                                "FfiAlignedElements {aligned} = new FfiAlignedElements({ptr}, (nint){name}.Length * {}, {});",
+                                context.features().element_size(&element_type.to_string()),
+                                parameter.receive() == Receive::ByMutRef
+                            ));
+                            lowered.proxy_cleanup.push(format!("{aligned}.Dispose();"));
+                            format!("{aligned}.Pointer")
+                        }
+                    };
                     lowered.proxy_arguments.push(format!(
-                        "new FfiSpan {{ ptr = {ptr}, len = (nuint){name}.Length }}"
+                        "new FfiSpan {{ ptr = {lent}, len = (nuint){name}.Length }}"
                     ));
                     lowered
                         .proxy_cleanup

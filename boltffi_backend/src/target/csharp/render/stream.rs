@@ -15,7 +15,7 @@ use super::super::{
     type_name,
 };
 use super::Context;
-use super::{Documentation, FreeBufferTemplate, Runtime, direct_type};
+use super::{Documentation, FreeBufferTemplate, Runtime, direct_type, requires_alignment};
 use askama::Template;
 
 pub(in crate::target::csharp) struct Stream {
@@ -40,6 +40,7 @@ struct StreamItem {
     ty: TypeFragment,
     read_batch: String,
     encoded: bool,
+    aligned: bool,
 }
 
 struct StreamItemRenderer<'a> {
@@ -117,6 +118,9 @@ impl Stream {
                 text: self.native_source().into(),
             })
             .with_aux(Runtime::Wire.forward_decl());
+        if self.item.aligned {
+            emitted = emitted.with_aux(Runtime::AlignedElements.forward_decl());
+        }
         if self.item.encoded {
             emitted = emitted.with_aux(AuxChunk::Helper {
                 id: HelperId::new(CanonicalName::single("csharp_free_buffer")),
@@ -306,14 +310,25 @@ impl<'plan> StreamItemPlanRender<'plan, Native> for StreamItemRenderer<'_> {
                 invariant: "C# direct stream item disagrees with the C bridge",
             });
         }
+        let aligned = requires_alignment(ty, self.context);
         let ty = direct_type(ty, self.context)?;
+        let (align, pointer) = match aligned {
+            true => (
+                format!(
+                    "\n    using (FfiAlignedElements aligned = new FfiAlignedElements((nint)pointer, checked((nint)maxCount * sizeof({ty})), true))"
+                ),
+                "aligned.Pointer",
+            ),
+            false => (String::new(), "(nint)pointer"),
+        };
         let read_batch = format!(
-            "if (maxCount == 0) return global::System.Array.Empty<{ty}>();\n{ty}[] items = new {ty}[checked((int)maxCount)];\nnuint count;\nunsafe\n{{\n    fixed ({ty}* pointer = items)\n    {{\n        count = NativeMethods.NativeStreamPopBatch(subscription, new FfiSpan {{ ptr = (nint)pointer, len = maxCount }});\n    }}\n}}\nif (count > maxCount) throw new global::System.InvalidOperationException(\"stream batch exceeded capacity\");\nif (count != maxCount) global::System.Array.Resize(ref items, checked((int)count));\nreturn items;"
+            "if (maxCount == 0) return global::System.Array.Empty<{ty}>();\n{ty}[] items = new {ty}[checked((int)maxCount)];\nnuint count;\nunsafe\n{{\n    fixed ({ty}* pointer = items){align}\n    {{\n        count = NativeMethods.NativeStreamPopBatch(subscription, new FfiSpan {{ ptr = {pointer}, len = maxCount }});\n    }}\n}}\nif (count > maxCount) throw new global::System.InvalidOperationException(\"stream batch exceeded capacity\");\nif (count != maxCount) global::System.Array.Resize(ref items, checked((int)count));\nreturn items;"
         );
         Ok(StreamItem {
             ty,
             read_batch,
             encoded: false,
+            aligned,
         })
     }
 
@@ -337,6 +352,7 @@ impl<'plan> StreamItemPlanRender<'plan, Native> for StreamItemRenderer<'_> {
                 "FfiBuf buffer = NativeMethods.NativeStreamPopBatch(subscription, maxCount);\ntry\n{{\n    if (buffer.ptr == 0 || buffer.len == 0) return global::System.Array.Empty<{ty}>();\n    WireReader {reader} = new WireReader(buffer);\n    int count = checked((int){reader}.ReadU32());\n    {ty}[] items = new {ty}[count];\n    for (int index = 0; index < count; index++) items[index] = {decode};\n    return items;\n}}\nfinally\n{{\n    NativeMethods.FreeBuf(buffer);\n}}"
             ),
             encoded: true,
+            aligned: false,
         })
     }
 }
