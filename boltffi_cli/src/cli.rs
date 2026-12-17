@@ -68,7 +68,7 @@ pub enum Commands {
 
     #[command(
         about = "Check toolchain + required rust targets",
-        long_about = "Check toolchain + required rust targets.\n\nWithout platform flags, boltffi checks the targets enabled in boltffi.toml (all of them when there is no boltffi.toml); Apple is checked only on macOS. Platform flags narrow the check to those platforms.\n\nExamples:\n  boltffi check\n  boltffi check --apple\n  boltffi check --android\n  boltffi check --wasm\n  boltffi check --fix\n"
+        long_about = "Check toolchain + required rust targets.\n\nWithout platform flags, boltffi checks the targets enabled in boltffi.toml (all of them when there is no boltffi.toml); Apple is checked only on macOS. Platform flags narrow the check to those platforms.\n\nWithout platform flags the check only reports and exits 0. With platform flags it exits non-zero when a selected platform is not ready.\n\nExamples:\n  boltffi check\n  boltffi check --apple\n  boltffi check --android\n  boltffi check --wasm\n  boltffi check --fix\n"
     )]
     Check {
         #[arg(long, help = "Install missing rust targets")]
@@ -477,7 +477,8 @@ pub(crate) fn execute_command(
             wasm,
         } => {
             let config = load_config_if_present(config_paths)?;
-            let (check_apple, check_android, check_wasm) = if apple || android || wasm {
+            let platform_selected = apple || android || wasm;
+            let (check_apple, check_android, check_wasm) = if platform_selected {
                 (apple, android, wasm)
             } else {
                 note_apple_skipped_off_macos(config.as_ref(), cfg!(target_os = "macos"));
@@ -497,8 +498,14 @@ pub(crate) fn execute_command(
                 wasm: check_wasm,
                 wasm_target_triple,
             };
-            if !run_check(options)? {
+            let ready = run_check(options)?;
+            if !ready && platform_selected {
                 return Err(CliError::EnvironmentCheckFailed);
+            }
+            if !ready {
+                println!(
+                    "Pass --apple, --android or --wasm to exit non-zero when a platform is not ready."
+                );
             }
             Ok(())
         }

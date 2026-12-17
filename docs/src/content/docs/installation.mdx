@@ -95,4 +95,4 @@ boltffi::scaffolding!();
 boltffi check
 ```
 
-This verifies you have the required tools and Rust targets for the targets enabled in `boltffi.toml`. Apple is checked only on macOS. Flags such as `--android` or `--wasm` narrow the check to those platforms. Run `boltffi check --fix` to auto-install missing targets.
+This verifies you have the required tools and Rust targets for the targets enabled in `boltffi.toml`. Apple is checked only on macOS. Flags such as `--android` or `--wasm` narrow the check to those platforms and make it exit non-zero when one of them is not ready; without flags it only reports. Run `boltffi check --fix` to auto-install missing targets.
