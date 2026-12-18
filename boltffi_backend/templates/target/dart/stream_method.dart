@@ -17,26 +17,21 @@
   return _l$context.stream<{{ method.item_type() }}>(
     (handle, batchSize, itemSize, controller) {
       {{ method.delivery().setup() }}
-      if (!({{ method.delivery().has_items() }})) {
-{%- match method.delivery().cleanup() %}
-{%- when Some with (cleanup) %}
-        {{ cleanup }}
-{%- when None %}
-{%- endmatch %}
-        return false;
-      }
+      final List<{{ method.item_type() }}> _l$items;
+      try {
+        if (!({{ method.delivery().has_items() }})) {
+          return false;
+        }
 {%- match method.delivery().prepare() %}
 {%- when Some with (prepare) %}
-      {{ prepare }}
+        {{ prepare }}
 {%- when None %}
 {%- endmatch %}
-      final _l$items = {{ method.delivery().read() }};
+        _l$items = {{ method.delivery().read() }};
+      } finally {
+        {{ method.delivery().cleanup() }}
+      }
       _l$items.forEach(controller.add);
-{%- match method.delivery().cleanup() %}
-{%- when Some with (cleanup) %}
-      {{ cleanup }}
-{%- when None %}
-{%- endmatch %}
       return _l$items.length >= batchSize;
     },
   );
@@ -44,26 +39,21 @@
   final stream = _l$context.stream<{{ method.item_type() }}>(
     (handle, batchSize, itemSize, controller) {
       {{ method.delivery().setup() }}
-      if (!({{ method.delivery().has_items() }})) {
-{%- match method.delivery().cleanup() %}
-{%- when Some with (cleanup) %}
-        {{ cleanup }}
-{%- when None %}
-{%- endmatch %}
-        return false;
-      }
+      final List<{{ method.item_type() }}> _l$items;
+      try {
+        if (!({{ method.delivery().has_items() }})) {
+          return false;
+        }
 {%- match method.delivery().prepare() %}
 {%- when Some with (prepare) %}
-      {{ prepare }}
+        {{ prepare }}
 {%- when None %}
 {%- endmatch %}
-      final _l$items = {{ method.delivery().read() }};
+        _l$items = {{ method.delivery().read() }};
+      } finally {
+        {{ method.delivery().cleanup() }}
+      }
       _l$items.forEach(controller.add);
-{%- match method.delivery().cleanup() %}
-{%- when Some with (cleanup) %}
-      {{ cleanup }}
-{%- when None %}
-{%- endmatch %}
       return _l$items.length >= batchSize;
     },
   );
@@ -72,26 +62,19 @@
   return _l$context.batch<{{ method.item_type() }}>(
     (handle, batchSize, itemSize) {
       {{ method.delivery().setup() }}
-      if (!({{ method.delivery().has_items() }})) {
-{%- match method.delivery().cleanup() %}
-{%- when Some with (cleanup) %}
-        {{ cleanup }}
-{%- when None %}
-{%- endmatch %}
-        return [];
-      }
+      try {
+        if (!({{ method.delivery().has_items() }})) {
+          return [];
+        }
 {%- match method.delivery().prepare() %}
 {%- when Some with (prepare) %}
-      {{ prepare }}
+        {{ prepare }}
 {%- when None %}
 {%- endmatch %}
-      final items = {{ method.delivery().read() }};
-{%- match method.delivery().cleanup() %}
-{%- when Some with (cleanup) %}
-      {{ cleanup }}
-{%- when None %}
-{%- endmatch %}
-      return items;
+        return {{ method.delivery().read() }};
+      } finally {
+        {{ method.delivery().cleanup() }}
+      }
     },
   );
 {%- endif %}

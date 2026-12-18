@@ -958,3 +958,19 @@ fn kotlin_stream_handles_outlive_in_flight_native_calls() {
         include_str!("fixtures/kotlin/stream_lifecycle.kt"),
     );
 }
+
+#[test]
+fn kotlin_wire_writer_pool_evicts_oversized_writers_at_runtime() {
+    let Some(compiler) = kotlin_compiler() else {
+        eprintln!("Kotlin compiler is unavailable; skipping wire writer pool runtime assertions");
+        return;
+    };
+
+    run_with_generated_kotlin(
+        &compiler,
+        "wire-writer-pool",
+        files(&support::fixture("records/array_fields")),
+        "WireWriterPool.kt",
+        include_str!("fixtures/kotlin/wire_writer_pool.kt"),
+    );
+}

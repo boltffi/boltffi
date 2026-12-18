@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:test/test.dart';
@@ -100,6 +101,31 @@ void main() {
       } finally {
         bus.dispose$();
       }
+    }
+  });
+
+  test('cancelling with a pending poll releases the subscription', () async {
+    final bus = EventBus();
+    try {
+      for (var round = 0; round < 40; round++) {
+        final delivered = Completer<int>();
+        final subscription = bus.subscribeValues().listen((value) {
+          if (!delivered.isCompleted) delivered.complete(value);
+        });
+        bus.emitValue(round);
+        expect(await delivered.future.timeout(Duration(seconds: 5)), round);
+        await subscription.cancel();
+        await Future.delayed(Duration(milliseconds: 5));
+      }
+      final received = Completer<int>();
+      final subscription = bus.subscribeValues().listen((value) {
+        if (!received.isCompleted) received.complete(value);
+      });
+      bus.emitValue(-1);
+      expect(await received.future.timeout(Duration(seconds: 5)), -1);
+      await subscription.cancel();
+    } finally {
+      bus.dispose$();
     }
   });
 }

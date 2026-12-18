@@ -97,10 +97,7 @@
         bundledLibraryDirectory?.let { return it }
         synchronized(this) {
             bundledLibraryDirectory?.let { return it }
-            val created = java.io.File.createTempFile("boltffi-native-", "")
-            if (!created.delete() || !created.mkdir()) {
-                throw java.io.IOException("failed to create temp directory for bundled native extraction")
-            }
+            val created = java.nio.file.Files.createTempDirectory("boltffi-native-").toFile()
             created.deleteOnExit()
             bundledLibraryDirectory = created
             return created
