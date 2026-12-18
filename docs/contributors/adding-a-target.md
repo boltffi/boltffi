@@ -1,6 +1,6 @@
 # Adding a new target language
 
-A new language uses the IR-based path. Do not copy a folder out of `boltffi_bindgen/src/render/<lang>/`, that is the old path and it is frozen. A target is a host backend that renders from the Binding IR. The IR already carries every decision about how a value crosses the boundary, so the host reads declarations and emits source text, nothing more.
+A new language uses the IR-based path in `boltffi_backend`. A target is a host backend that renders from the Binding IR. The IR already carries every decision about how a value crosses the boundary, so the host reads declarations and emits source text, nothing more.
 
 The plumbing comes first so the CLI can reach the target, and after that the demo renders one feature at a time. The steps below follow that order.
 

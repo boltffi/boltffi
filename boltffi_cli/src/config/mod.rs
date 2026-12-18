@@ -421,6 +421,10 @@ impl Config {
         self.targets.dart_web.enabled
     }
 
+    pub fn builds_wasm(&self) -> bool {
+        self.is_wasm_enabled() || (self.is_dart_enabled() && self.is_dart_web_enabled())
+    }
+
     pub fn is_python_enabled(&self) -> bool {
         self.targets.python.enabled
     }
