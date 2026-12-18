@@ -311,8 +311,6 @@ impl<Home, T: WireEncode<Home>> WireEncode<Home> for Option<T> {
 }
 
 impl<Home, T: WireEncode<Home>> WireEncode<Home> for Box<T> {
-    const ENCODING_KIND: WireEncodingKind = T::ENCODING_KIND;
-
     #[inline]
     fn is_fixed_size() -> bool {
         T::is_fixed_size()
@@ -984,8 +982,26 @@ mod tests {
         }
 
         #[test]
-        fn box_i32_encoding_kind_is_blittable() {
-            assert_eq!(<Box<i32>>::ENCODING_KIND, WireEncodingKind::Blittable);
+        fn box_i32_encoding_kind_is_general() {
+            assert_eq!(<Box<i32>>::ENCODING_KIND, WireEncodingKind::General);
+        }
+
+        #[test]
+        fn vec_box_i32_roundtrips_values() {
+            let values = vec![Box::new(10i32), Box::new(-20i32), Box::new(30i32)];
+            let encoded = crate::wire::encode(&values);
+            let expected = [
+                3u32.to_le_bytes(),
+                10i32.to_le_bytes(),
+                (-20i32).to_le_bytes(),
+                30i32.to_le_bytes(),
+            ]
+            .concat();
+            assert_eq!(encoded, expected);
+
+            let decoded: Vec<Box<i32>> =
+                crate::wire::decode(&encoded).expect("Vec<Box<i32>> should decode");
+            assert_eq!(decoded, values);
         }
 
         #[test]
