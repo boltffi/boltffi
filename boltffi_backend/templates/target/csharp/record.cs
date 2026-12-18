@@ -15,10 +15,19 @@ namespace {{ record.namespace }}
 {% endfor %}    );
 {% endif %}{% else %}{% if record.fields.is_empty() %}    public readonly record struct {{ record.name }}
 {% else %}    public readonly record struct {{ record.name }}(
-{% for field in record.fields %}        {% if let Some(offset) = field.offset %}[field: FieldOffset({{ offset }})] {% endif %}{% if field.marshal_i1 %}[field: MarshalAs(UnmanagedType.I1)] {% endif %}{{ field.ty }} {{ field.name }}{% if !loop.last %},{% endif %}
+{% for field in record.fields %}        {% if field.backing.is_none() %}{% if let Some(offset) = field.offset %}[field: FieldOffset({{ offset }})] {% endif %}{% endif %}{% if field.marshal_i1 %}[field: MarshalAs(UnmanagedType.I1)] {% endif %}{{ field.ty }} {{ field.name }}{% if !loop.last %},{% endif %}
 {% endfor %}    )
 {% endif %}    {
-{% for constructor in record.default_constructors %}        public {{ record.name }}({% for parameter in constructor.parameters %}{{ parameter.ty }} {{ parameter.name }}{% if !loop.last %}, {% endif %}{% endfor %})
+{% for field in record.fields %}{% if let Some(backing) = field.backing %}{% if let Some(offset) = field.offset %}        [FieldOffset({{ offset }})]
+{% endif %}        private readonly byte {{ backing }} = {{ field.name }} ? (byte)1 : (byte)0;
+
+        public bool {{ field.name }}
+        {
+            get => {{ backing }} != 0;
+            init => {{ backing }} = value ? (byte)1 : (byte)0;
+        }
+
+{% endif %}{% endfor %}{% for constructor in record.default_constructors %}        public {{ record.name }}({% for parameter in constructor.parameters %}{{ parameter.ty }} {{ parameter.name }}{% if !loop.last %}, {% endif %}{% endfor %})
             : this({% for argument in constructor.arguments %}{{ argument }}{% if !loop.last %}, {% endif %}{% endfor %})
         {
         }

@@ -16,13 +16,14 @@ pub(in crate::target::csharp) use enumeration::Enumeration;
 pub(in crate::target::csharp) use record::Record;
 pub(in crate::target::csharp) use stream::Stream;
 
-use std::{collections::BTreeMap, fmt};
+use std::{collections::BTreeMap, fmt, ops::Deref};
 
 use askama::Template;
 use boltffi_binding::{
     CanonicalName, ClassId, Crossing, DeclarationRef, DirectValueType, DirectVectorElementType,
-    DocComment, Encoded, FunctionDecl, HandlePresence, HandleTarget, InitializerDecl, MethodDecl,
-    Native, NativeSymbol, Primitive, ReadPlan, Receive, Signature, TypeRef, WritePlan, native,
+    DocComment, Encoded, EnumDecl, FunctionDecl, HandlePresence, HandleTarget, InitializerDecl,
+    MethodDecl, Native, NativeSymbol, Primitive, ReadPlan, Receive, RecordDecl, Signature, TypeRef,
+    WritePlan, native,
 };
 
 use crate::{
@@ -35,6 +36,7 @@ use crate::{
 };
 
 use super::{
+    CSharpFeatures,
     codec::{ReadExpression, Reader, Writer},
     name_style::{Name, Namespace},
     syntax::{ArgumentList, Expression, Identifier, Literal, Statement, Syntax, TypeFragment},
@@ -44,6 +46,33 @@ use documentation::Documentation;
 use parameter::{Overload, Parameter};
 
 const TARGET: &str = "csharp";
+
+/// Binding context together with the runtime features of the selected profile.
+pub(in crate::target::csharp) struct Context<'context, 'bindings> {
+    render: &'context RenderContext<'bindings, Native>,
+    features: CSharpFeatures,
+}
+
+impl<'context, 'bindings> Context<'context, 'bindings> {
+    pub(in crate::target::csharp) const fn new(
+        render: &'context RenderContext<'bindings, Native>,
+        features: CSharpFeatures,
+    ) -> Self {
+        Self { render, features }
+    }
+
+    pub(in crate::target::csharp) const fn features(&self) -> CSharpFeatures {
+        self.features
+    }
+}
+
+impl<'bindings> Deref for Context<'_, 'bindings> {
+    type Target = RenderContext<'bindings, Native>;
+
+    fn deref(&self) -> &Self::Target {
+        self.render
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct FunctionNames {
@@ -114,10 +143,15 @@ enum NativeParameter {
         ty: TypeFragment,
         modifier: &'static str,
         marshal_i1: bool,
+        /// Passed by reference to a value that Rust requires to be 8-byte aligned.
+        aligned: bool,
     },
     Span {
         name: Identifier,
         element: TypeFragment,
+        /// Elements that Rust requires to be 8-byte aligned.
+        aligned: bool,
+        writable: bool,
     },
     Writeback {
         name: Identifier,
@@ -129,9 +163,15 @@ impl fmt::Display for NativeParameter {
         match self {
             Self::Value {
                 name,
+                aligned: true,
+                ..
+            } => write!(formatter, "nint {name}"),
+            Self::Value {
+                name,
                 ty,
                 modifier,
                 marshal_i1,
+                ..
             } => {
                 if *marshal_i1 {
                     formatter.write_str("[MarshalAs(UnmanagedType.I1)] ")?;
@@ -157,7 +197,24 @@ impl NativeParameter {
 
     fn fixed_statement(&self, index: &usize) -> Option<String> {
         match self {
+            Self::Value {
+                ty,
+                modifier,
+                aligned: true,
+                ..
+            } => Some(format!(
+                "fixed ({ty}* pointer{index} = &argument{index})\n            using (FfiAlignedElements aligned{index} = new FfiAlignedElements((nint)pointer{index}, sizeof({ty}), {}))",
+                *modifier == "ref "
+            )),
             Self::Value { .. } => None,
+            Self::Span {
+                element,
+                aligned: true,
+                writable,
+                ..
+            } => Some(format!(
+                "fixed ({element}* pointer{index} = buffer{index})\n            using (FfiAlignedElements aligned{index} = new FfiAlignedElements((nint)pointer{index}, (nint)buffer{index}.Length * sizeof({element}), {writable}))"
+            )),
             Self::Span { element, .. } => {
                 Some(format!("fixed ({element}* pointer{index} = buffer{index})"))
             }
@@ -171,10 +228,21 @@ impl NativeParameter {
 
     fn native_argument(&self, index: &usize) -> String {
         match self {
+            Self::Value { aligned: true, .. } => format!("aligned{index}.Pointer"),
             Self::Value { modifier, .. } => format!("{modifier}argument{index}"),
+            Self::Span { aligned: true, .. } => format!(
+                "new FfiSpan {{ ptr = aligned{index}.Pointer, len = (nuint)buffer{index}.Length }}"
+            ),
             Self::Span { .. } => Self::pinned_span(index),
             Self::Writeback { .. } => format!("ref argument{index}"),
         }
+    }
+
+    fn aligned(&self) -> bool {
+        matches!(
+            self,
+            Self::Value { aligned: true, .. } | Self::Span { aligned: true, .. }
+        )
     }
 
     fn pinned_span(index: &usize) -> String {
@@ -289,19 +357,102 @@ struct StatusTemplate;
 
 #[derive(Template)]
 #[template(path = "target/csharp/wire.cs", escape = "none")]
-struct WireTemplate;
+struct WireTemplate {
+    features: CSharpFeatures,
+}
+
+#[derive(Template)]
+#[template(path = "target/csharp/polyfill.cs", escape = "none")]
+struct PolyfillTemplate {
+    features: CSharpFeatures,
+}
+
+/// Support source shared by every generated file of one module.
+///
+/// Renderers request a unit by marker and the module expands it for the
+/// profile it renders, so the text of each unit is chosen in one place.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Runtime {
+    Status,
+    Wire,
+    Async,
+    Callback,
+    OwnedClosure,
+    AlignedElements,
+}
+
+impl Runtime {
+    const MARKER: &'static str = "//boltffi-runtime:";
+
+    pub(super) fn forward_decl(self) -> AuxChunk {
+        AuxChunk::ForwardDecl(format!("{}{}", Self::MARKER, self.name()).into())
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Status => "status",
+            Self::Wire => "wire",
+            Self::Async => "async",
+            Self::Callback => "callback",
+            Self::OwnedClosure => "owned-closure",
+            Self::AlignedElements => "aligned-elements",
+        }
+    }
+
+    fn from_marker(text: &str) -> Option<Self> {
+        let name = text.strip_prefix(Self::MARKER)?;
+        [
+            Self::Status,
+            Self::Wire,
+            Self::Async,
+            Self::Callback,
+            Self::OwnedClosure,
+            Self::AlignedElements,
+        ]
+        .into_iter()
+        .find(|runtime| runtime.name() == name)
+    }
+
+    fn render(self, features: CSharpFeatures) -> Result<String> {
+        Ok(match self {
+            Self::Status => StatusTemplate.render()?,
+            Self::Wire => WireTemplate { features }.render()?,
+            Self::Async => AsyncRuntimeTemplate { features }.render()?,
+            Self::Callback => CallbackRuntimeTemplate.render()?,
+            Self::OwnedClosure => OwnedClosureTemplate.render()?,
+            Self::AlignedElements => AlignedElementsTemplate.render()?,
+        })
+    }
+
+    fn expand(text: String, features: CSharpFeatures) -> Result<String> {
+        match Self::from_marker(&text) {
+            Some(runtime) => runtime.render(features),
+            None => Ok(text),
+        }
+    }
+}
 
 #[derive(Template)]
 #[template(path = "target/csharp/async.cs", escape = "none")]
-struct AsyncRuntimeTemplate;
+struct AsyncRuntimeTemplate {
+    features: CSharpFeatures,
+}
+
+#[derive(Template)]
+#[template(path = "target/csharp/aligned_elements.cs", escape = "none")]
+struct AlignedElementsTemplate;
 
 #[derive(Template)]
 #[template(path = "target/csharp/option.cs", escape = "none")]
-struct OptionRuntimeTemplate;
+struct OptionRuntimeTemplate<'carriers> {
+    carriers: &'carriers [Carrier],
+}
 
 #[derive(Template)]
 #[template(path = "target/csharp/fallible.cs", escape = "none")]
-struct FallibleRuntimeTemplate;
+struct FallibleRuntimeTemplate<'carriers> {
+    carriers: &'carriers [Carrier],
+}
 
 #[derive(Template)]
 #[template(path = "target/csharp/callback_runtime.cs", escape = "none")]
@@ -347,7 +498,7 @@ impl Function {
         symbol: &NativeSymbol,
         callable: &Signature<Native>,
         bridge: &CBridgeContract,
-        context: &RenderContext<Native>,
+        context: &Context,
     ) -> Result<Self> {
         let name = Name::new(name).pascal()?;
         let mut function = Self::from_callable(
@@ -373,7 +524,7 @@ impl Function {
         declaration: &FunctionDecl<Native>,
         type_namespace: Option<&Namespace>,
         bridge: &CBridgeContract,
-        context: &RenderContext<Native>,
+        context: &Context,
     ) -> Result<Self> {
         let name = Name::new(declaration.name()).pascal()?;
         Self::from_callable(
@@ -398,7 +549,7 @@ impl Function {
         extension: bool,
         type_namespace: Option<&Namespace>,
         bridge: &CBridgeContract,
-        context: &RenderContext<Native>,
+        context: &Context,
     ) -> Result<Self> {
         Self::from_associated(
             declaration.name(),
@@ -422,7 +573,7 @@ impl Function {
         carrier: native::HandleCarrier,
         type_namespace: Option<&Namespace>,
         bridge: &CBridgeContract,
-        context: &RenderContext<Native>,
+        context: &Context,
     ) -> Result<(Self, bool)> {
         let source_name = Name::new(declaration.name()).pascal()?;
         let primary = source_name.as_str() == "New" && !declaration.callable().is_async();
@@ -458,7 +609,7 @@ impl Function {
         carrier: native::HandleCarrier,
         type_namespace: Option<&Namespace>,
         bridge: &CBridgeContract,
-        context: &RenderContext<Native>,
+        context: &Context,
     ) -> Result<Self> {
         let name = Name::new(declaration.name()).pascal()?;
         Self::from_callable(
@@ -485,7 +636,7 @@ impl Function {
         owner_name: &Identifier,
         namespace: &Namespace,
         bridge: &CBridgeContract,
-        context: &RenderContext<Native>,
+        context: &Context,
     ) -> Result<Self> {
         Self::from_associated(
             declaration.name(),
@@ -509,7 +660,7 @@ impl Function {
         extension: bool,
         type_namespace: Option<&Namespace>,
         bridge: &CBridgeContract,
-        context: &RenderContext<Native>,
+        context: &Context,
     ) -> Result<Self> {
         Self::from_associated(
             declaration.name(),
@@ -535,7 +686,7 @@ impl Function {
         write: &WritePlan,
         type_namespace: Option<&Namespace>,
         bridge: &CBridgeContract,
-        context: &RenderContext<Native>,
+        context: &Context,
     ) -> Result<Self> {
         Self::from_associated(
             declaration.name(),
@@ -563,7 +714,7 @@ impl Function {
         type_namespace: Option<&Namespace>,
         encoded_receiver: Option<EncodedReceiverPlan<'_>>,
         bridge: &CBridgeContract,
-        context: &RenderContext<Native>,
+        context: &Context,
     ) -> Result<Self> {
         let name = Name::new(declaration_name).pascal()?;
         let call_site = match extension {
@@ -601,7 +752,7 @@ impl Function {
         type_namespace: Option<&Namespace>,
         encoded_receiver: Option<EncodedReceiverPlan<'_>>,
         bridge: &CBridgeContract,
-        context: &RenderContext<Native>,
+        context: &Context,
     ) -> Result<Self> {
         let c_function = bridge_function(symbol, bridge)?;
         let (return_function, async_symbols) = match callable.execution() {
@@ -654,10 +805,10 @@ impl Function {
                     lower_encoded_receiver(receive, receiver, type_namespace, context)?
                 }
                 (CallSite::Record { owner, name }, None) => {
-                    lower_receiver(owner, name, receive, false)?
+                    lower_receiver(owner, name, receive, false, context)?
                 }
                 (CallSite::Enumeration { owner, name }, None) => {
-                    lower_receiver(owner, name, receive, true)?
+                    lower_receiver(owner, name, receive, true, context)?
                 }
                 (CallSite::Free, _) => return unsupported("free function receiver"),
             };
@@ -693,6 +844,7 @@ impl Function {
                         ty: rendered_type,
                         modifier,
                         marshal_i1,
+                        aligned: !modifier.is_empty() && requires_alignment(ty, context),
                     });
                     invocation_arguments.push(Expression::identifier(name));
                 }
@@ -743,6 +895,8 @@ impl Function {
                                 NativeParameter::Span {
                                     name: span,
                                     element: TypeFragment::new("byte"),
+                                    aligned: false,
+                                    writable: false,
                                 },
                                 Expression::identifier(bytes),
                             )
@@ -817,6 +971,7 @@ impl Function {
                         ty: handle_carrier_type(*carrier)?,
                         modifier: "",
                         marshal_i1: false,
+                        aligned: false,
                     });
                     invocation_arguments.push(Expression::new(argument));
                 }
@@ -834,12 +989,14 @@ impl Function {
                         ty: callback::c_type(c_type, bridge, context)?,
                         modifier: "",
                         marshal_i1: false,
+                        aligned: false,
                     });
                     invocation_arguments.push(Expression::identifier(name.clone()));
                 }
                 Crossing::DirectVec { element, .. } => {
                     let element_type =
                         direct_vector_element_type(element, type_namespace, context)?;
+                    let aligned = element_requires_alignment(element, context);
                     parameters.push(Parameter {
                         name: name.clone(),
                         ty: TypeFragment::new(format!("{element_type}[]")),
@@ -848,6 +1005,8 @@ impl Function {
                     native_parameters.push(NativeParameter::Span {
                         name: generated_identifier(&name, "Span")?,
                         element: element_type,
+                        aligned,
+                        writable: receive == Receive::ByMutRef,
                     });
                     invocation_arguments.push(Expression::identifier(name));
                     requires_wire_runtime = true;
@@ -1181,7 +1340,7 @@ impl Function {
         });
         if let Some(asynchronous) = &self.asynchronous {
             emitted = emitted
-                .with_aux(AuxChunk::ForwardDecl(AsyncRuntimeTemplate.render()?.into()))
+                .with_aux(Runtime::Async.forward_decl())
                 .with_aux(AuxChunk::Helper {
                     id: asynchronous.helper_id.clone(),
                     text: AsyncNativeTemplate { asynchronous }.render()?.into(),
@@ -1193,22 +1352,22 @@ impl Function {
                 text: helper.source.to_string().into(),
             });
         }
+        if self.native_parameters.iter().any(NativeParameter::aligned) {
+            emitted = emitted.with_aux(Runtime::AlignedElements.forward_decl());
+        }
         if !self.closure_helpers.is_empty() {
-            emitted =
-                emitted.with_aux(AuxChunk::ForwardDecl(OwnedClosureTemplate.render()?.into()));
+            emitted = emitted.with_aux(Runtime::OwnedClosure.forward_decl());
         }
         let emitted = match self.checks_status || self.asynchronous.is_some() {
-            true => emitted.with_aux(AuxChunk::ForwardDecl(StatusTemplate.render()?.into())),
+            true => emitted.with_aux(Runtime::Status.forward_decl()),
             false => emitted,
         };
         let emitted = match self.requires_wire_runtime {
-            true => emitted.with_aux(AuxChunk::ForwardDecl(WireTemplate.render()?.into())),
+            true => emitted.with_aux(Runtime::Wire.forward_decl()),
             false => emitted,
         };
         let emitted = match self.requires_callback_runtime {
-            true => emitted.with_aux(AuxChunk::ForwardDecl(
-                CallbackRuntimeTemplate.render()?.into(),
-            )),
+            true => emitted.with_aux(Runtime::Callback.forward_decl()),
             false => emitted,
         };
         let emitted = match &self.free_buffer_entry {
@@ -1230,7 +1389,7 @@ impl Function {
     fn pins_arguments(&self) -> bool {
         self.native_parameters
             .iter()
-            .any(|parameter| !matches!(parameter, NativeParameter::Value { .. }))
+            .any(|parameter| !matches!(parameter, NativeParameter::Value { aligned: false, .. }))
     }
 
     fn returns_native_value(&self) -> bool {
@@ -1348,7 +1507,7 @@ impl AsyncCall {
 fn encoded_bytes(
     name: &Identifier,
     codec: &WritePlan,
-    context: &RenderContext<Native>,
+    context: &Context,
     setup: &mut Vec<Statement>,
 ) -> Result<Identifier> {
     encoded_bytes_of(
@@ -1364,7 +1523,7 @@ fn encoded_bytes_of(
     name: &Identifier,
     codec: &WritePlan,
     value: Expression,
-    context: &RenderContext<Native>,
+    context: &Context,
     setup: &mut Vec<Statement>,
 ) -> Result<Identifier> {
     let writer = generated_identifier(name, "Writer")?;
@@ -1386,7 +1545,7 @@ fn encoded_bytes_of(
 fn caught_error(
     ty: &TypeRef,
     codec: &WritePlan,
-    context: &RenderContext<Native>,
+    context: &Context,
     fail: impl FnOnce(String) -> String,
 ) -> Result<(TypeFragment, Identifier, Vec<String>)> {
     let error = Identifier::parse("boltffiError")?;
@@ -1420,7 +1579,7 @@ fn lent_writeback(
     reader: &Identifier,
     read: &ReadPlan,
     type_namespace: Option<&Namespace>,
-    context: &RenderContext<Native>,
+    context: &Context,
     setup: &mut Vec<Statement>,
 ) -> Result<(Identifier, Expression)> {
     let writeback = generated_identifier(name, "Writeback")?;
@@ -1449,7 +1608,7 @@ fn lower_error(
     error: Option<&Encoded<Native>>,
     type_namespace: Option<&Namespace>,
     c_function: &CFunction,
-    context: &RenderContext<Native>,
+    context: &Context,
 ) -> Result<Option<EncodedError>> {
     let Some(error) = error else {
         return match c_function.returns() {
@@ -1725,6 +1884,7 @@ fn lower_receiver(
     owner_name: &Identifier,
     receive: Receive,
     extension: bool,
+    context: &Context,
 ) -> Result<LoweredReceiver> {
     let receiver_expression = Expression::new(match extension {
         true => "self",
@@ -1740,6 +1900,7 @@ fn lower_receiver(
                     ty: ty.clone(),
                     modifier: "ref ",
                     marshal_i1: false,
+                    aligned: requires_alignment(owner, context),
                 }],
                 arguments: vec![Expression::new(format!("ref {receiver}"))],
                 return_after_status: Some(Expression::identifier(receiver.clone())),
@@ -1756,6 +1917,7 @@ fn lower_receiver(
                 ty: TypeFragment::new(owner_name.to_string()),
                 modifier: "",
                 marshal_i1: false,
+                aligned: false,
             }],
             arguments: vec![receiver_expression],
             return_after_status: None,
@@ -1776,6 +1938,7 @@ fn lower_class_receiver(carrier: native::HandleCarrier) -> Result<LoweredReceive
             ty: handle_carrier_type(carrier)?,
             modifier: "",
             marshal_i1: false,
+            aligned: false,
         }],
         arguments: vec![Expression::new("this.Handle")],
         return_after_status: None,
@@ -1789,7 +1952,7 @@ fn lower_encoded_receiver(
     receive: Receive,
     plan: EncodedReceiverPlan<'_>,
     type_namespace: Option<&Namespace>,
-    context: &RenderContext<Native>,
+    context: &Context,
 ) -> Result<LoweredReceiver> {
     if matches!(receive, Receive::ByValue | Receive::ByRef) {
         let receiver = Identifier::parse("boltffiReceiver")?;
@@ -1805,6 +1968,8 @@ fn lower_encoded_receiver(
             native_parameters: vec![NativeParameter::Span {
                 name: generated_identifier(&receiver, "Span")?,
                 element: TypeFragment::new("byte"),
+                aligned: false,
+                writable: false,
             }],
             arguments: vec![Expression::identifier(bytes)],
             return_after_status: None,
@@ -1856,6 +2021,7 @@ pub(super) struct Module<'module> {
     library: Literal,
     copy_buffer_entry: Literal,
     bridge: &'module CBridgeContract,
+    context: &'module Context<'module, 'module>,
 }
 
 impl<'module> Module<'module> {
@@ -1865,6 +2031,7 @@ impl<'module> Module<'module> {
         library: Literal,
         copy_buffer_entry: Literal,
         bridge: &'module CBridgeContract,
+        context: &'module Context<'module, 'module>,
     ) -> Self {
         Self {
             namespace,
@@ -1872,6 +2039,7 @@ impl<'module> Module<'module> {
             library,
             copy_buffer_entry,
             bridge,
+            context,
         }
     }
 
@@ -1885,6 +2053,7 @@ impl<'module> Module<'module> {
                 declaration: "the generated native method container".to_owned(),
             });
         }
+        let features = self.context.features();
         let mut functions = Vec::new();
         let mut native_functions = BTreeMap::<HelperId, Statement>::new();
         let mut support = BTreeMap::<String, Statement>::new();
@@ -1936,7 +2105,7 @@ impl<'module> Module<'module> {
                             .or_insert_with(|| Statement::new(text.into_string()));
                     }
                     AuxChunk::ForwardDecl(forward) => {
-                        let forward = forward.into_string();
+                        let forward = Runtime::expand(forward.into_string(), features)?;
                         support
                             .entry(forward.clone())
                             .or_insert_with(|| Statement::new(forward));
@@ -1951,27 +2120,37 @@ impl<'module> Module<'module> {
             }
         }
 
-        let carriers = [
-            self.bridge
-                .options()
-                .next()
-                .map(|_| OptionRuntimeTemplate.render()),
-            self.bridge
-                .fallibles()
-                .next()
-                .map(|_| FallibleRuntimeTemplate.render()),
-        ];
-        carriers
-            .into_iter()
-            .flatten()
-            .try_for_each(|runtime| -> Result<()> {
-                let runtime = runtime?;
-                support
-                    .entry(runtime.clone())
-                    .or_insert_with(|| Statement::new(runtime));
-                Ok(())
-            })?;
-        let wire_runtime = WireTemplate.render()?;
+        let mut sources = files
+            .iter()
+            .map(|file| file.contents().to_owned())
+            .chain(
+                functions
+                    .iter()
+                    .chain(native_functions.values())
+                    .map(ToString::to_string),
+            )
+            .collect::<String>();
+        if self.bridge.fallibles().next().is_some() {
+            let carriers = self.fallible_carriers(&sources)?;
+            let runtime = FallibleRuntimeTemplate {
+                carriers: &carriers,
+            }
+            .render()?;
+            sources.push_str(&runtime);
+            support.insert(runtime.clone(), Statement::new(runtime));
+            // Every outcome carries its error in an `FfiBuf`, which the wire runtime declares.
+            let wire = Runtime::Wire.render(features)?;
+            support.insert(wire.clone(), Statement::new(wire));
+        }
+        if self.bridge.options().next().is_some() {
+            let carriers = self.option_carriers(&sources)?;
+            let runtime = OptionRuntimeTemplate {
+                carriers: &carriers,
+            }
+            .render()?;
+            support.insert(runtime.clone(), Statement::new(runtime));
+        }
+        let wire_runtime = Runtime::Wire.render(features)?;
         if support.contains_key(&wire_runtime) {
             native_functions
                 .entry(HelperId::new(CanonicalName::single("csharp_copy_buffer")))
@@ -1984,23 +2163,29 @@ impl<'module> Module<'module> {
         }
 
         let native_functions = native_functions.into_values().collect::<Vec<_>>();
+        let mut wire_names = vec!["FfiBuf", "WireReader", "WireWriter", "BoltException"];
+        if !features.bit_converter_single_bits {
+            wire_names.push("BoltFFISingleBits");
+        }
+        if !features.array_empty {
+            wire_names.push("BoltFFIEmptyArray");
+        }
+        let mut async_names = vec!["BoltFFIAsync"];
+        if !features.run_continuations_asynchronously {
+            async_names.push("BoltFFICompletionSource");
+        }
         for (source, names) in [
-            (StatusTemplate.render()?, &["FfiStatus"][..]),
+            (Runtime::Status, &["FfiStatus"][..]),
+            (Runtime::Wire, wire_names.as_slice()),
+            (Runtime::Async, async_names.as_slice()),
+            (Runtime::Callback, &["BoltFFICallbackHandle"][..]),
             (
-                WireTemplate.render()?,
-                &["FfiBuf", "WireReader", "WireWriter", "BoltException"][..],
-            ),
-            (AsyncRuntimeTemplate.render()?, &["BoltFFIAsync"][..]),
-            (
-                CallbackRuntimeTemplate.render()?,
-                &["BoltFFICallbackHandle"][..],
-            ),
-            (
-                OwnedClosureTemplate.render()?,
+                Runtime::OwnedClosure,
                 &["FfiClosure", "BoltFFIOwnedClosure"][..],
             ),
+            (Runtime::AlignedElements, &["FfiAlignedElements"][..]),
         ] {
-            if support.contains_key(&source)
+            if support.contains_key(&source.render(features)?)
                 && names.contains(&self.class_name.as_str().trim_start_matches('@'))
             {
                 return Err(Error::CSharpModuleClassCollision {
@@ -2021,8 +2206,103 @@ impl<'module> Module<'module> {
         .render()?;
         let path = FilePath::new(format!("{}.cs", self.class_name.as_str()))?;
         files.push(GeneratedFile::new(path, source));
+        if features.needs_polyfills() {
+            files.push(GeneratedFile::new(
+                FilePath::new(super::POLYFILLS_FILE)?,
+                PolyfillTemplate { features }.render()?,
+            ));
+        }
         Ok(GeneratedOutput::new(files, diagnostics))
     }
+
+    fn option_carriers(&self, sources: &str) -> Result<Vec<Carrier>> {
+        let features = self.context.features();
+        let values = self
+            .bridge
+            .options()
+            .filter_map(|ty| match ty {
+                CBridgeType::Option(value) if value.as_ref() != &CBridgeType::Bool => {
+                    Some(value.as_ref())
+                }
+                _ => None,
+            })
+            .map(|value| callback::c_type(value, self.bridge, self.context));
+        match features.flexible_struct_interop {
+            true => Ok(vec![Carrier::generic(features.option_type("T"))]),
+            false => Carrier::concrete(values, |value| features.option_type(value), sources),
+        }
+    }
+
+    fn fallible_carriers(&self, sources: &str) -> Result<Vec<Carrier>> {
+        let features = self.context.features();
+        let values = self
+            .bridge
+            .fallibles()
+            .filter_map(|ty| match ty {
+                CBridgeType::Fallible(success) if success.as_ref() != &CBridgeType::Void => {
+                    Some(success.as_ref())
+                }
+                _ => None,
+            })
+            .map(|success| callback::fallible_success_type(success, self.bridge, self.context));
+        match features.flexible_struct_interop {
+            true => Ok(vec![Carrier::generic(features.fallible_type("T"))]),
+            false => Carrier::concrete(values, |value| features.fallible_type(value), sources),
+        }
+    }
+}
+
+/// One by-value struct that carries an optional or fallible value across the C ABI.
+struct Carrier {
+    name: String,
+    value: String,
+    constraint: &'static str,
+}
+
+impl Carrier {
+    fn generic(name: String) -> Self {
+        Self {
+            name,
+            value: "T".to_owned(),
+            constraint: " where T : unmanaged",
+        }
+    }
+
+    /// Declares one struct per carried type that `sources` mentions.
+    ///
+    /// Carriers of skipped declarations are left out because the types they
+    /// hold may not have been generated.
+    fn concrete(
+        values: impl Iterator<Item = Result<TypeFragment>>,
+        name: impl Fn(&str) -> String,
+        sources: &str,
+    ) -> Result<Vec<Self>> {
+        let mut carriers = BTreeMap::new();
+        for value in values {
+            let value = value?.to_string();
+            let name = name(&value);
+            if mentions(sources, &name) {
+                carriers.insert(
+                    name.clone(),
+                    Self {
+                        name,
+                        value,
+                        constraint: "",
+                    },
+                );
+            }
+        }
+        Ok(carriers.into_values().collect())
+    }
+}
+
+/// Returns whether `source` contains `identifier` as a whole word.
+fn mentions(source: &str, identifier: &str) -> bool {
+    let continues = |character: char| character == '_' || character.is_alphanumeric();
+    source.match_indices(identifier).any(|(start, _)| {
+        !source[..start].ends_with(continues)
+            && !source[start + identifier.len()..].starts_with(continues)
+    })
 }
 
 fn bridge_function<'bridge>(
@@ -2093,10 +2373,7 @@ fn handle_carrier_type(carrier: native::HandleCarrier) -> Result<TypeFragment> {
     }
 }
 
-fn handle_target_type(
-    target: &HandleTarget,
-    context: &RenderContext<Native>,
-) -> Result<TypeFragment> {
+fn handle_target_type(target: &HandleTarget, context: &Context) -> Result<TypeFragment> {
     match target {
         HandleTarget::Class(class) => type_name::class(*class, context),
         HandleTarget::Callback(callback) => type_name::callback(*callback, context),
@@ -2107,7 +2384,7 @@ fn handle_target_type(
 fn handle_public_type(
     target: &HandleTarget,
     presence: HandlePresence,
-    context: &RenderContext<Native>,
+    context: &Context,
 ) -> Result<TypeFragment> {
     let ty = handle_target_type(target, context)?;
     match presence {
@@ -2134,7 +2411,7 @@ fn handle_value_expression(
     }
 }
 
-fn direct_type(ty: &DirectValueType, context: &RenderContext<Native>) -> Result<TypeFragment> {
+fn direct_type(ty: &DirectValueType, context: &Context) -> Result<TypeFragment> {
     match ty {
         DirectValueType::Primitive(primitive) => Ok(primitive_type(*primitive)),
         DirectValueType::Record(id) => context
@@ -2161,7 +2438,7 @@ fn direct_type(ty: &DirectValueType, context: &RenderContext<Native>) -> Result<
 fn direct_type_with(
     ty: &DirectValueType,
     namespace: Option<&Namespace>,
-    context: &RenderContext<Native>,
+    context: &Context,
 ) -> Result<TypeFragment> {
     let rendered = direct_type(ty, context)?;
     Ok(match (ty, namespace) {
@@ -2177,17 +2454,50 @@ fn direct_type_with(
 fn lent_elements_reader(
     reader: &Identifier,
     span: &Identifier,
-    element_type: &impl fmt::Display,
+    element_type: &TypeFragment,
+    context: &Context,
 ) -> String {
     format!(
-        "WireReader {reader} = new WireReader({span}.ptr, checked({span}.len * (nuint)global::System.Runtime.CompilerServices.Unsafe.SizeOf<{element_type}>()));"
+        "WireReader {reader} = new WireReader({span}.ptr, checked({span}.len * (nuint){}));",
+        context.features().element_size(&element_type.to_string())
     )
+}
+
+/// Whether Rust requires values of this type to be 8-byte aligned in memory,
+/// which 32-bit .NET does not guarantee for managed arrays and locals.
+fn requires_alignment(ty: &DirectValueType, context: &Context) -> bool {
+    let wide = |primitive| matches!(primitive, Primitive::I64 | Primitive::U64 | Primitive::F64);
+    match ty {
+        DirectValueType::Primitive(primitive) => wide(*primitive),
+        DirectValueType::Record(id) => matches!(
+            context.record(*id),
+            Some(RecordDecl::Direct(record)) if record
+                .fields()
+                .iter()
+                .any(|field| wide(field.ty().primitive()))
+        ),
+        DirectValueType::Enum(id) => matches!(
+            context.enumeration(*id),
+            Some(EnumDecl::CStyle(enumeration)) if wide(enumeration.repr().primitive())
+        ),
+    }
+}
+
+fn element_requires_alignment(element: &DirectVectorElementType, context: &Context) -> bool {
+    match element {
+        DirectVectorElementType::Primitive(primitive) => {
+            requires_alignment(&DirectValueType::Primitive(primitive.primitive()), context)
+        }
+        DirectVectorElementType::Record(record) => {
+            requires_alignment(&DirectValueType::Record(*record), context)
+        }
+    }
 }
 
 fn direct_vector_element_type(
     element: &DirectVectorElementType,
     namespace: Option<&Namespace>,
-    context: &RenderContext<Native>,
+    context: &Context,
 ) -> Result<TypeFragment> {
     match element {
         DirectVectorElementType::Primitive(primitive) => Ok(primitive_type(primitive.primitive())),
@@ -2200,7 +2510,7 @@ fn direct_vector_element_type(
 fn render_type_ref(
     ty: &boltffi_binding::TypeRef,
     namespace: Option<&Namespace>,
-    context: &RenderContext<Native>,
+    context: &Context,
 ) -> Result<TypeFragment> {
     match namespace {
         Some(namespace) => type_name::type_ref_qualified(ty, namespace, context),

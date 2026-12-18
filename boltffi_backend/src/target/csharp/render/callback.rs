@@ -1,12 +1,13 @@
 use askama::Template;
 use boltffi_binding::{
     CallbackDecl, CanonicalName, Crossing, DirectValueType, DirectVectorElementType, EnumDecl,
-    HandlePresence, HandleTarget, MethodDecl, Native, Primitive, TypeRef, VTableSlot, native,
+    HandlePresence, HandleTarget, MethodDecl, Native, Primitive, Receive, TypeRef, VTableSlot,
+    native,
 };
 
 use crate::{
     bridge::c::{self as c, CBridgeContract, CallbackSlot, ParameterKind, Type as CBridgeType},
-    core::{AuxChunk, Emitted, Error, HelperId, RenderContext, Result},
+    core::{AuxChunk, Emitted, Error, HelperId, Result},
 };
 
 use super::super::{
@@ -15,10 +16,10 @@ use super::super::{
     syntax::{Expression, Identifier, Statement, TypeFragment},
     type_name,
 };
+use super::Context;
 use super::{
-    CallbackRuntimeTemplate, CopyBufferTemplate, FreeBufferTemplate, OwnedArgument,
-    OwnedCallTemplate, WireTemplate, direct_type, direct_vector_element_type, lent_elements_reader,
-    primitive_type,
+    CopyBufferTemplate, FreeBufferTemplate, OwnedArgument, OwnedCallTemplate, Runtime, direct_type,
+    direct_vector_element_type, element_requires_alignment, lent_elements_reader, primitive_type,
 };
 
 #[derive(Template)]
@@ -37,6 +38,11 @@ pub(in crate::target::csharp) struct Callback {
     create_entry: String,
     methods: Vec<CallbackMethod>,
     requires_wire_runtime: bool,
+    requires_async_runtime: bool,
+    vtable_read: String,
+    vtable_size: String,
+    clone_delegate: String,
+    free_delegate: String,
     free_buffer_entry: super::super::syntax::Literal,
     copy_buffer_entry: super::super::syntax::Literal,
 }
@@ -56,6 +62,7 @@ struct CallbackMethod {
     proxy_body: Statement,
     completion_delegate: Option<String>,
     requires_wire_runtime: bool,
+    lends_aligned_elements: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -89,6 +96,7 @@ struct LoweredParameters {
     proxy_arguments: Vec<String>,
     proxy_cleanup: Vec<String>,
     wire: bool,
+    aligned: bool,
 }
 
 impl Callback {
@@ -96,7 +104,7 @@ impl Callback {
         declaration: &CallbackDecl<Native>,
         namespace: Namespace,
         bridge: &CBridgeContract,
-        context: &RenderContext<Native>,
+        context: &Context,
     ) -> Result<Self> {
         let c_callback =
             bridge
@@ -121,9 +129,20 @@ impl Callback {
                 CallbackMethod::from_declaration(method, slot, &bridge_name, bridge, context)
             })
             .collect::<Result<Vec<_>>>()?;
+        let features = context.features();
+        let requires_async_runtime = !features.run_continuations_asynchronously
+            && methods.iter().any(|method| method.asynchronous);
         Ok(Self {
             namespace,
             proxy_name: Identifier::parse(format!("{name}Proxy"))?,
+            vtable_read: features
+                .ptr_to_structure(&format!("{bridge_name}.VTable"), "handle.vtable"),
+            vtable_size: features.marshal_size_of("VTable"),
+            clone_delegate: features
+                .delegate_for_pointer(&format!("{bridge_name}.CloneFn"), "vtable.clone"),
+            free_delegate: features
+                .delegate_for_pointer(&format!("{bridge_name}.FreeFn"), "vtable.free"),
+            requires_async_runtime,
             bridge_name,
             register_entry: declaration.protocol().register().name().as_str().to_owned(),
             create_entry: declaration
@@ -153,11 +172,20 @@ impl Callback {
     }
 
     pub(in crate::target::csharp) fn render(&self) -> Result<Emitted> {
-        let mut emitted = Emitted::primary(CallbackTemplate { callback: self }.render()?).with_aux(
-            AuxChunk::ForwardDecl(CallbackRuntimeTemplate.render()?.into()),
-        );
+        let mut emitted = Emitted::primary(CallbackTemplate { callback: self }.render()?)
+            .with_aux(Runtime::Callback.forward_decl());
         if self.requires_wire_runtime {
-            emitted = emitted.with_aux(AuxChunk::ForwardDecl(WireTemplate.render()?.into()));
+            emitted = emitted.with_aux(Runtime::Wire.forward_decl());
+        }
+        if self
+            .methods
+            .iter()
+            .any(|method| method.lends_aligned_elements)
+        {
+            emitted = emitted.with_aux(Runtime::AlignedElements.forward_decl());
+        }
+        if self.requires_async_runtime {
+            emitted = emitted.with_aux(Runtime::Async.forward_decl());
         }
         emitted = emitted
             .with_aux(AuxChunk::Helper {
@@ -186,7 +214,7 @@ impl CallbackMethod {
         slot: &CallbackSlot,
         bridge_name: &Identifier,
         bridge: &CBridgeContract,
-        context: &RenderContext<Native>,
+        context: &Context,
     ) -> Result<Self> {
         let name = Name::new(declaration.name()).pascal()?;
         let asynchronous = declaration.callable().is_async();
@@ -258,6 +286,7 @@ impl CallbackMethod {
             proxy_body,
             completion_delegate,
             requires_wire_runtime: lowered.wire,
+            lends_aligned_elements: lowered.aligned,
         })
     }
 
@@ -277,7 +306,7 @@ impl LoweredParameters {
         declaration: &MethodDecl<Native, VTableSlot>,
         slot: &CallbackSlot,
         _bridge: &CBridgeContract,
-        context: &RenderContext<Native>,
+        context: &Context,
     ) -> Result<Self> {
         let mut lowered = Self {
             received_classes: Vec::new(),
@@ -289,6 +318,7 @@ impl LoweredParameters {
             proxy_arguments: Vec::new(),
             proxy_cleanup: Vec::new(),
             wire: false,
+            aligned: false,
         };
         for (parameter, c_parameter) in declaration.callable().params().iter().zip(slot.params()) {
             if parameter.crossing().as_closure().is_some() {
@@ -371,9 +401,12 @@ impl LoweredParameters {
                         name: name.clone(),
                         ty: TypeFragment::new(format!("{element_type}[]")),
                     });
-                    lowered
-                        .entry_setup
-                        .push(lent_elements_reader(&reader, &span, &element_type));
+                    lowered.entry_setup.push(lent_elements_reader(
+                        &reader,
+                        &span,
+                        &element_type,
+                        context,
+                    ));
                     lowered.entry_arguments.push(match element {
                         DirectVectorElementType::Primitive(primitive)
                             if primitive.primitive() == Primitive::Bool =>
@@ -399,8 +432,22 @@ impl LoweredParameters {
                     lowered.proxy_setup.push(format!(
                         "global::System.Runtime.InteropServices.GCHandle {pin} = default;\nnint {ptr} = 0;\nif ({name}.Length != 0)\n{{\n    {pin} = global::System.Runtime.InteropServices.GCHandle.Alloc({pinned_value}, global::System.Runtime.InteropServices.GCHandleType.Pinned);\n    {ptr} = {pin}.AddrOfPinnedObject();\n}}"
                     ));
+                    let lent = match element_requires_alignment(element, context) {
+                        false => ptr.to_string(),
+                        true => {
+                            lowered.aligned = true;
+                            let aligned = Identifier::parse(format!("boltffi{name}Aligned"))?;
+                            lowered.proxy_setup.push(format!(
+                                "FfiAlignedElements {aligned} = new FfiAlignedElements({ptr}, (nint){name}.Length * {}, {});",
+                                context.features().element_size(&element_type.to_string()),
+                                parameter.receive() == Receive::ByMutRef
+                            ));
+                            lowered.proxy_cleanup.push(format!("{aligned}.Dispose();"));
+                            format!("{aligned}.Pointer")
+                        }
+                    };
                     lowered.proxy_arguments.push(format!(
-                        "new FfiSpan {{ ptr = {ptr}, len = (nuint){name}.Length }}"
+                        "new FfiSpan {{ ptr = {lent}, len = (nuint){name}.Length }}"
                     ));
                     lowered
                         .proxy_cleanup
@@ -485,7 +532,7 @@ fn render_entry_body(
     method_name: &Identifier,
     parameters: &LoweredParameters,
     slot: &CallbackSlot,
-    context: &RenderContext<Native>,
+    context: &Context,
 ) -> Result<Statement> {
     let arguments = parameters.entry_arguments.join(", ");
     let mut body = vec![format!(
@@ -561,7 +608,7 @@ fn render_fallible_entry_body(
     parameters: &LoweredParameters,
     slot: &CallbackSlot,
     bridge: &CBridgeContract,
-    context: &RenderContext<Native>,
+    context: &Context,
 ) -> Result<Statement> {
     let Some(error) = declaration
         .callable()
@@ -638,14 +685,18 @@ fn render_proxy_body(
     method_name: &Identifier,
     bridge_name: &Identifier,
     parameters: &LoweredParameters,
-    context: &RenderContext<Native>,
+    context: &Context,
 ) -> Result<Statement> {
     let slot_name = Name::new(declaration.name()).snake();
     let mut before = vec![
         "if (this.handle.IsNull) throw new global::System.ObjectDisposedException(GetType().Name);"
             .to_owned(),
         format!(
-            "{bridge_name}.{method_name}Fn invoke = global::System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<{bridge_name}.{method_name}Fn>(vtable.{slot_name});"
+            "{bridge_name}.{method_name}Fn invoke = {};",
+            context.features().delegate_for_pointer(
+                &format!("{bridge_name}.{method_name}Fn"),
+                &format!("vtable.{slot_name}")
+            )
         ),
     ];
     before.extend(parameters.proxy_setup.iter().cloned());
@@ -750,7 +801,7 @@ fn render_fallible_proxy_body(
     bridge_name: &Identifier,
     parameters: &LoweredParameters,
     slot: &CallbackSlot,
-    context: &RenderContext<Native>,
+    context: &Context,
 ) -> Result<Statement> {
     let Some(error) = declaration
         .callable()
@@ -768,7 +819,11 @@ fn render_fallible_proxy_body(
         "if (this.handle.IsNull) throw new global::System.ObjectDisposedException(GetType().Name);"
             .to_owned(),
         format!(
-            "{bridge_name}.{method_name}Fn invoke = global::System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<{bridge_name}.{method_name}Fn>(vtable.{slot_name});"
+            "{bridge_name}.{method_name}Fn invoke = {};",
+            context.features().delegate_for_pointer(
+                &format!("{bridge_name}.{method_name}Fn"),
+                &format!("vtable.{slot_name}")
+            )
         ),
     ];
     before.extend(parameters.proxy_setup.iter().cloned());
@@ -836,7 +891,7 @@ fn render_fallible_proxy_body(
 fn callback_error_throw(
     ty: &TypeRef,
     decoded: Expression,
-    context: &RenderContext<Native>,
+    context: &Context,
 ) -> Result<Expression> {
     match ty {
         TypeRef::String => Ok(Expression::new(format!("new BoltException({decoded})"))),
@@ -848,10 +903,7 @@ fn callback_error_throw(
     }
 }
 
-fn public_return_type(
-    plan: Option<&Crossing<Native>>,
-    context: &RenderContext<Native>,
-) -> Result<TypeFragment> {
+fn public_return_type(plan: Option<&Crossing<Native>>, context: &Context) -> Result<TypeFragment> {
     match plan.map(Crossing::resolved) {
         None => Ok(TypeFragment::void()),
         Some(Crossing::Direct(ty)) => direct_type(ty, context),
@@ -884,7 +936,7 @@ fn public_return_type(
 pub(in crate::target::csharp) fn c_type(
     ty: &CBridgeType,
     bridge: &CBridgeContract,
-    context: &RenderContext<Native>,
+    context: &Context,
 ) -> Result<TypeFragment> {
     Ok(match ty {
         CBridgeType::Void => TypeFragment::void(),
@@ -906,15 +958,19 @@ pub(in crate::target::csharp) fn c_type(
         CBridgeType::Span => TypeFragment::new("FfiSpan"),
         CBridgeType::Option(value) => match value.as_ref() {
             CBridgeType::Bool => TypeFragment::new("FfiOptionBool"),
-            _ => TypeFragment::new(format!("FfiOption<{}>", c_type(value, bridge, context)?)),
+            _ => TypeFragment::new(
+                context
+                    .features()
+                    .option_type(&c_type(value, bridge, context)?.to_string()),
+            ),
         },
         CBridgeType::Fallible(success) => match success.as_ref() {
             CBridgeType::Void => TypeFragment::new("FfiFallibleVoid"),
-            CBridgeType::Bool => TypeFragment::new("FfiFallible<byte>"),
-            _ => TypeFragment::new(format!(
-                "FfiFallible<{}>",
-                c_type(success, bridge, context)?
-            )),
+            _ => TypeFragment::new(
+                context
+                    .features()
+                    .fallible_type(&fallible_success_type(success, bridge, context)?.to_string()),
+            ),
         },
         CBridgeType::FutureHandle | CBridgeType::ConstPointer(_) | CBridgeType::MutPointer(_) => {
             TypeFragment::new("nint")
@@ -946,12 +1002,24 @@ pub(in crate::target::csharp) fn c_type(
     })
 }
 
+/// Spells the success field of a fallible carrier, which holds `bool` as a byte.
+pub(super) fn fallible_success_type(
+    success: &CBridgeType,
+    bridge: &CBridgeContract,
+    context: &Context,
+) -> Result<TypeFragment> {
+    match success {
+        CBridgeType::Bool => Ok(TypeFragment::new("byte")),
+        _ => c_type(success, bridge, context),
+    }
+}
+
 fn native_parameter(
     name: &str,
     ty: &CBridgeType,
     completion: Option<&Identifier>,
     bridge: &CBridgeContract,
-    context: &RenderContext<Native>,
+    context: &Context,
 ) -> Result<String> {
     let name = Identifier::escape(name)?;
     match ty {
@@ -978,7 +1046,7 @@ fn completion_delegate(
     method: &Identifier,
     slot: &CallbackSlot,
     bridge: &CBridgeContract,
-    context: &RenderContext<Native>,
+    context: &Context,
 ) -> Result<Option<String>> {
     let Some(completion) = slot
         .completion()
@@ -1022,7 +1090,7 @@ fn render_async_entry_body(
     parameters: &LoweredParameters,
     slot: &CallbackSlot,
     bridge: &CBridgeContract,
-    context: &RenderContext<Native>,
+    context: &Context,
 ) -> Result<Statement> {
     let Some(completion) = slot.completion() else {
         return broken_callback("async callback completion group");
@@ -1192,7 +1260,7 @@ fn render_async_proxy_body(
     bridge_name: &Identifier,
     parameters: &LoweredParameters,
     slot: &CallbackSlot,
-    context: &RenderContext<Native>,
+    context: &Context,
 ) -> Result<Statement> {
     let Some(ParameterKind::CallbackCompletion { payload }) =
         slot.completion().map(c::Parameter::kind)
@@ -1219,12 +1287,17 @@ fn render_async_proxy_body(
         "if (this.handle.IsNull) throw new global::System.ObjectDisposedException(GetType().Name);"
             .to_owned(),
         format!(
-            "{bridge_name}.{method_name}Fn invoke = global::System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<{bridge_name}.{method_name}Fn>(vtable.{slot_name});"
+            "{bridge_name}.{method_name}Fn invoke = {};",
+            context.features().delegate_for_pointer(
+                &format!("{bridge_name}.{method_name}Fn"),
+                &format!("vtable.{slot_name}")
+            )
         ),
     ];
     body.extend(parameters.proxy_setup.iter().cloned());
     body.push(format!(
-        "var boltffiCompletionSource = new global::System.Threading.Tasks.TaskCompletionSource<{task_type}>(global::System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);"
+        "var boltffiCompletionSource = {};",
+        context.features().completion_source(&task_type.to_string())
     ));
     body.push(
         "global::System.Runtime.InteropServices.GCHandle boltffiCompletionHandle = default;"
@@ -1377,7 +1450,7 @@ fn direct_wire_write(
     ty: &DirectValueType,
     writer: &str,
     value: &str,
-    context: &RenderContext<Native>,
+    context: &Context,
 ) -> Result<String> {
     match ty {
         DirectValueType::Primitive(primitive) => Ok(format!(

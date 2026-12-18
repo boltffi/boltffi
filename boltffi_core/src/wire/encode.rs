@@ -140,7 +140,15 @@ macro_rules! impl_casted_wire_encode {
     ($($ty:ty => $repr:ty),* $(,)?) => {
         $(
             impl WireEncode for $ty {
-                const ENCODING_KIND: WireEncodingKind = WireEncodingKind::Blittable;
+                // Elements narrower in memory than on the wire cannot be copied in bulk.
+                // The TypeScript bindings read bulk elements at the wasm32 width.
+                const ENCODING_KIND: WireEncodingKind = if cfg!(target_family = "wasm")
+                    || core::mem::size_of::<$ty>() == core::mem::size_of::<$repr>()
+                {
+                    WireEncodingKind::Blittable
+                } else {
+                    WireEncodingKind::General
+                };
 
                 #[inline]
                 fn fixed_size() -> Option<usize> {
