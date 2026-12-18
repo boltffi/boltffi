@@ -68,7 +68,7 @@ pub enum Commands {
 
     #[command(
         about = "Check toolchain + required rust targets",
-        long_about = "Check toolchain + required rust targets.\n\nIf no platform flags are provided, boltffi checks Apple, Android, and WASM.\n\nExamples:\n  boltffi check\n  boltffi check --apple\n  boltffi check --android\n  boltffi check --wasm\n  boltffi check --fix\n"
+        long_about = "Check toolchain + required rust targets.\n\nWithout platform flags, boltffi checks the targets enabled in boltffi.toml (all of them when there is no boltffi.toml); Apple is checked only on macOS. Platform flags narrow the check to those platforms.\n\nWithout platform flags the check only reports and exits 0. With platform flags it exits non-zero when a selected platform is not ready.\n\nExamples:\n  boltffi check\n  boltffi check --apple\n  boltffi check --android\n  boltffi check --wasm\n  boltffi check --fix\n"
     )]
     Check {
         #[arg(long, help = "Install missing rust targets")]
@@ -476,9 +476,14 @@ pub(crate) fn execute_command(
             android,
             wasm,
         } => {
-            let explicit_target_selected = apple || android || wasm;
             let config = load_config_if_present(config_paths)?;
-            let check_wasm = if explicit_target_selected { wasm } else { true };
+            let platform_selected = apple || android || wasm;
+            let (check_apple, check_android, check_wasm) = if platform_selected {
+                (apple, android, wasm)
+            } else {
+                note_apple_skipped_off_macos(config.as_ref(), cfg!(target_os = "macos"));
+                default_check_platforms(config.as_ref(), cfg!(target_os = "macos"))
+            };
             let wasm_target_triple = if check_wasm {
                 configured_wasm_target_triple_for_diagnostics(config.as_ref())
             } else {
@@ -486,22 +491,23 @@ pub(crate) fn execute_command(
             };
             let options = CheckOptions {
                 fix,
-                apple: if explicit_target_selected {
-                    apple
-                } else {
-                    true
-                },
+                apple: check_apple,
                 apple_targets: configured_apple_targets_for_diagnostics(config.as_ref()),
-                android: if explicit_target_selected {
-                    android
-                } else {
-                    true
-                },
+                android: check_android,
                 android_targets: configured_android_targets_for_diagnostics(config.as_ref()),
                 wasm: check_wasm,
                 wasm_target_triple,
             };
-            run_check(options).map(|_| ())
+            let ready = run_check(options)?;
+            if !ready && platform_selected {
+                return Err(CliError::EnvironmentCheckFailed);
+            }
+            if !ready {
+                println!(
+                    "Pass --apple, --android or --wasm to exit non-zero when a platform is not ready."
+                );
+            }
+            Ok(())
         }
 
         Commands::Doctor {
@@ -868,6 +874,41 @@ fn load_config_if_present(config_paths: &ConfigPaths) -> Result<Option<Config>> 
     .map_err(Into::into)
 }
 
+fn default_check_platforms(config: Option<&Config>, host_is_macos: bool) -> (bool, bool, bool) {
+    (
+        host_is_macos && config.is_none_or(Config::is_apple_enabled),
+        config.is_none_or(Config::is_android_enabled),
+        config.is_none_or(Config::builds_wasm),
+    )
+}
+
+fn note_apple_skipped_off_macos(config: Option<&Config>, host_is_macos: bool) {
+    if !host_is_macos && config.is_none_or(Config::is_apple_enabled) {
+        println!("Apple: skipped (requires macOS)");
+    }
+}
+
+fn release_check_platforms(
+    config: &Config,
+    platform: Option<BuildPlatformArg>,
+    host_is_macos: bool,
+) -> (bool, bool, bool) {
+    match platform {
+        None | Some(BuildPlatformArg::All) => {
+            note_apple_skipped_off_macos(Some(config), host_is_macos);
+            default_check_platforms(Some(config), host_is_macos)
+        }
+        Some(BuildPlatformArg::Apple) => (config.is_apple_enabled(), false, false),
+        Some(BuildPlatformArg::Android) => (false, config.is_android_enabled(), false),
+        Some(BuildPlatformArg::Wasm) => (false, false, config.is_wasm_enabled()),
+        Some(BuildPlatformArg::Dart) => (
+            false,
+            false,
+            config.is_dart_enabled() && config.is_dart_web_enabled(),
+        ),
+    }
+}
+
 fn configured_apple_targets_for_diagnostics(
     config: Option<&Config>,
 ) -> Vec<crate::target::RustTarget> {
@@ -948,13 +989,15 @@ fn run_release(
 ) -> Result<()> {
     reporter.section("🚀", "Running full release pipeline");
 
+    let (apple, android, wasm) =
+        release_check_platforms(config, platform, cfg!(target_os = "macos"));
     let check_options = CheckOptions {
         fix: false,
-        apple: config.is_apple_enabled(),
+        apple,
         apple_targets: config.apple_targets(),
-        android: config.is_android_enabled(),
+        android,
         android_targets: config.android_targets(),
-        wasm: config.is_wasm_enabled(),
+        wasm,
         wasm_target_triple: Some(config.wasm_triple().to_string()),
     };
 
@@ -962,8 +1005,7 @@ fn run_release(
     let env_ok = run_check(check_options)?;
 
     if !env_ok {
-        println!("Environment check failed. Run 'boltffi check --fix' to install missing targets.");
-        return Ok(());
+        return Err(CliError::EnvironmentCheckFailed);
     }
 
     if release_requires_java_environment_validation(config, platform)
@@ -1236,9 +1278,9 @@ mod tests {
     use super::{
         BuildPlatformArg, Cli, Commands, ConfigPaths, GenerateTargetArg, PackTargetArg,
         configured_android_targets_for_diagnostics, configured_apple_targets_for_diagnostics,
-        configured_wasm_target_triple_for_diagnostics, load_config_if_present,
-        release_pack_commands, release_requires_java_environment_validation, resolve_doctor_config,
-        resolve_init_options,
+        configured_wasm_target_triple_for_diagnostics, default_check_platforms,
+        load_config_if_present, release_check_platforms, release_pack_commands,
+        release_requires_java_environment_validation, resolve_doctor_config, resolve_init_options,
     };
     use crate::commands::doctor::ConfigSummary;
     use crate::commands::pack::PackCommand;
@@ -2019,6 +2061,104 @@ enabled = true
     }
 
     #[test]
+    fn default_check_skips_apple_off_macos_and_when_disabled() {
+        let apple_disabled = parse_config(
+            r#"
+[package]
+name = "mylib"
+
+[targets.apple]
+enabled = false
+"#,
+        );
+        let defaults = parse_config(
+            r#"
+[package]
+name = "mylib"
+"#,
+        );
+
+        assert_eq!(default_check_platforms(None, true), (true, true, true));
+        assert_eq!(default_check_platforms(None, false), (false, true, true));
+        assert_eq!(
+            default_check_platforms(Some(&defaults), false),
+            (false, true, true)
+        );
+        assert_eq!(
+            default_check_platforms(Some(&apple_disabled), true),
+            (false, true, true)
+        );
+    }
+
+    #[test]
+    fn default_check_includes_wasm_for_dart_web_only_projects() {
+        let dart_web_only = parse_config(
+            r#"
+experimental = ["dart", "dart_web"]
+
+[package]
+name = "mylib"
+
+[targets.wasm]
+enabled = false
+
+[targets.dart]
+enabled = true
+
+[targets.dart_web]
+enabled = true
+"#,
+        );
+        let dart_without_web = parse_config(
+            r#"
+experimental = ["dart"]
+
+[package]
+name = "mylib"
+
+[targets.wasm]
+enabled = false
+
+[targets.dart]
+enabled = true
+
+[targets.dart_web]
+enabled = false
+"#,
+        );
+
+        assert!(default_check_platforms(Some(&dart_web_only), true).2);
+        assert!(!default_check_platforms(Some(&dart_without_web), true).2);
+    }
+
+    #[test]
+    fn release_checks_only_the_requested_platform() {
+        let config = parse_config(
+            r#"
+[package]
+name = "mylib"
+"#,
+        );
+
+        assert_eq!(
+            release_check_platforms(&config, Some(BuildPlatformArg::Android), false),
+            (false, true, false)
+        );
+        assert_eq!(
+            release_check_platforms(&config, Some(BuildPlatformArg::Apple), true),
+            (true, false, false)
+        );
+        assert_eq!(
+            release_check_platforms(&config, None, false),
+            (false, true, true)
+        );
+        assert_eq!(
+            release_check_platforms(&config, Some(BuildPlatformArg::All), true),
+            (true, true, true)
+        );
+    }
+
+    #[test]
     fn release_all_requires_java_environment_validation_when_enabled() {
         let config = parse_config(
             r#"
@@ -2111,6 +2251,11 @@ pub enum CliError {
 
     #[error("unsupported language: {0}")]
     UnsupportedLanguage(String),
+
+    #[error(
+        "environment check failed; fix the [missing] items above (`boltffi check --fix` installs missing Rust targets)"
+    )]
+    EnvironmentCheckFailed,
 
     #[error("verification error: {0}")]
     VerifyError(String),

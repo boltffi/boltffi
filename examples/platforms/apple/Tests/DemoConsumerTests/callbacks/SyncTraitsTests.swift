@@ -23,6 +23,12 @@ final class SyncTraitsTests: DemoTestCase {
         func process(values: [Int32]) -> [Int32] { values.map { $0 * $0 } }
     }
 
+    final class SwiftPointVecProcessor: PointVecProcessor {
+        func process(points: [Point]) -> [Point] {
+            points.filter { $0.x >= 0 }.map { Point(x: $0.x * 2.0, y: $0.y + 1.0) }
+        }
+    }
+
     final class SwiftMessageFormatter: MessageFormatter {
         func formatMessage(scope: String, message: String) -> String { "\(scope)::\(message.uppercased())" }
     }
@@ -112,6 +118,7 @@ final class SyncTraitsTests: DemoTestCase {
         let offsetCallback = SwiftOffsetCallback()
         let falliblePointTransformer = SwiftFalliblePointTransformer()
         let vecProcessor = SwiftVecProcessor()
+        let pointVecProcessor = SwiftPointVecProcessor()
         let messageFormatter = SwiftMessageFormatter()
         let optionalMessageCallback = SwiftOptionalMessageCallback()
         let resultMessageCallback = SwiftResultMessageCallback()
@@ -168,6 +175,12 @@ final class SyncTraitsTests: DemoTestCase {
         XCTAssertEqual(flipper.mapStatus(status: .active), .inactive)
         XCTAssertEqual(mapStatus(mapper: flipper, status: .inactive), .pending)
         XCTAssertEqual(processVec(processor: vecProcessor, values: [1, 2, 3]), [1, 4, 9])
+        XCTAssertEqual(
+            processPoints(processor: pointVecProcessor, points: [Point(x: 1.0, y: 2.0), Point(x: -1.0, y: 0.0)]),
+            [Point(x: 2.0, y: 3.0)]
+        )
+        XCTAssertEqual(processPoints(processor: pointVecProcessor, points: [Point(x: -1.0, y: 0.0)]), [])
+        XCTAssertEqual(processPoints(processor: pointVecProcessor, points: []), [])
         XCTAssertEqual(invokeMultiMethod(callback: multiMethod, x: 3, y: 4), 21)
         XCTAssertEqual(invokeMultiMethodBoxed(callback: multiMethod, x: 3, y: 4), 21)
         XCTAssertEqual(invokeTwoCallbacks(first: doubler, second: tripler, value: 5), 25)

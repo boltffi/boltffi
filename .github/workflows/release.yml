@@ -58,9 +58,6 @@ jobs:
         with:
           cache-on-failure: true
 
-      - name: Run tests
-        run: cargo test --workspace --all-features
-
       - name: Install cargo-edit
         run: cargo install cargo-edit
 
@@ -81,16 +78,25 @@ jobs:
           cd runtime/typescript
           npm version ${{ inputs.version }} --no-git-tag-version
 
-      - name: Commit, tag, and push
+      - name: Commit release
         run: |
-          VERSION="${{ inputs.version }}"
           git config user.name "boltffi-bot"
           git config user.email "boltffi-bot@users.noreply.github.com"
-          git remote set-url origin https://x-access-token:${{ secrets.RELEASE_TOKEN }}@github.com/boltffi/boltffi.git
           git add -A
-          git commit -m "release v$VERSION"
+          git commit -m "release v${{ inputs.version }}"
+
+      - name: Run tests
+        run: cargo test --workspace --all-features
+
+      - name: Tag and push
+        run: |
+          VERSION="${{ inputs.version }}"
+          git remote set-url origin https://x-access-token:${{ secrets.RELEASE_TOKEN }}@github.com/boltffi/boltffi.git
           git fetch origin main
-          git rebase origin/main
+          if [[ "$(git rev-parse origin/main)" != "$(git rev-parse HEAD^)" ]]; then
+            echo "::error::main moved during the release run; nothing was tagged or pushed. Re-dispatch the Release workflow to release the new main."
+            exit 1
+          fi
           git tag "v$VERSION"
           git push --atomic origin HEAD:main "v$VERSION"
 

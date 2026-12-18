@@ -196,6 +196,7 @@ fn generate_dart_web(config: &Config, options: &GenerateOptions) -> Result<()> {
 
     expansion
         .generation()
+        .triple(config.wasm_triple())
         .coverage_mode(CoverageMode::Partial)
         .dart_web_module(config.dart_web_module_name())
         .render(Target::DartWeb)

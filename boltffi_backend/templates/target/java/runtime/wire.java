@@ -437,6 +437,7 @@ final class WireLease implements AutoCloseable {
 
 final class WireWriterPoolState {
     private static final int CACHE_SIZE = 4;
+    private static final int MAX_CACHED_LEASE_BYTES = 1024 * 1024;
     private final java.util.ArrayDeque<WireLease> leases = new java.util.ArrayDeque<>(CACHE_SIZE);
 
     WireLease acquire(int capacity) {
@@ -452,9 +453,13 @@ final class WireWriterPoolState {
     }
 
     void release(WireLease lease) {
-        if (leases.size() < CACHE_SIZE) {
-            leases.addFirst(lease);
+        if (lease.capacity() > MAX_CACHED_LEASE_BYTES) {
+            return;
         }
+        if (leases.size() == CACHE_SIZE) {
+            leases.pollLast();
+        }
+        leases.addFirst(lease);
     }
 }
 

@@ -621,6 +621,10 @@ private class WireWriterPoolState(private val cacheSize: Int = 4) {
 
     fun release() {
         depth -= 1
+        val cached = cachedWriters.getOrNull(depth) ?: return
+        if (cached.directBuffer().capacity() > MAX_CACHED_WIRE_WRITER_BYTES) {
+            cachedWriters[depth] = null
+        }
     }
 }
 
