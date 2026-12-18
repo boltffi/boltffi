@@ -45,6 +45,9 @@ export async function run() {
   const vecProcessor = {
     process: (values) => values.map((value) => value * value),
   };
+  const pointVecProcessor = {
+    process: (points) => points.filter((point) => point.x >= 0).map((point) => ({ x: point.x * 2, y: point.y + 1 })),
+  };
 
   assert.equal(demo.invokeValueCallback(doubler, 4), 8);
   assert.equal(demo.invokeValueCallbackTwice(doubler, 3, 4), 14);
@@ -96,6 +99,12 @@ export async function run() {
   assert.equal(flipper.mapStatus(demo.Status.Active), demo.Status.Inactive);
   assert.equal(demo.mapStatus(flipper, demo.Status.Inactive), demo.Status.Pending);
   assertArrayEqual(demo.processVec(vecProcessor, [1, 2, 3]), [1, 4, 9]);
+  const processedPoints = demo.processPoints(pointVecProcessor, [{ x: 1, y: 2 }, { x: -1, y: 0 }, { x: 3.5, y: -4 }]);
+  assert.equal(processedPoints.length, 2);
+  assertPoint(processedPoints[0], { x: 2, y: 3 });
+  assertPoint(processedPoints[1], { x: 7, y: -3 });
+  assert.equal(demo.processPoints(pointVecProcessor, [{ x: -1, y: 0 }, { x: -2, y: 5 }]).length, 0);
+  assert.equal(demo.processPoints(pointVecProcessor, []).length, 0);
   assert.equal(demo.invokeMultiMethod(multiMethodCallback, 3, 4), 21);
   assert.equal(demo.invokeMultiMethodBoxed(multiMethodCallback, 3, 4), 21);
   assert.equal(demo.invokeTwoCallbacks(doubler, tripler, 5), 25);

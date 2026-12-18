@@ -72,7 +72,11 @@ unsafe impl<Element: Copy + Send + 'static> Crossing for DirectVec<Element> {
     }
 
     unsafe fn receive_return(returned: FfiBuf) -> Result<Vec<Element>, Rejected> {
-        Ok(unsafe { returned.into_vec::<Element>() })
+        if returned.holds_vec_of::<Element>() {
+            return Ok(unsafe { returned.into_vec::<Element>() });
+        }
+        let bytes = unsafe { returned.as_byte_slice() };
+        unsafe { Self::receive_bytes(FfiSpan::of(bytes)) }
     }
 }
 
@@ -131,6 +135,58 @@ unsafe impl<Element: Copy> CrossingMut for DirectSliceMut<Element> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    #[repr(C)]
+    struct Triple {
+        first: u32,
+        second: u32,
+        third: u32,
+    }
+
+    fn host_buffer(bytes: &[u8], capacity: usize) -> FfiBuf {
+        let layout = std::alloc::Layout::from_size_align(capacity, 8).expect("host layout");
+        let pointer = unsafe { std::alloc::alloc(layout) };
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer, bytes.len()) };
+        unsafe { FfiBuf::from_raw_parts(pointer, bytes.len(), capacity, 8) }
+    }
+
+    #[test]
+    fn a_returned_vec_in_a_host_buffer_is_copied_out() {
+        let triple = Triple {
+            first: 1,
+            second: 2,
+            third: 3,
+        };
+        let bytes = [1u32, 2, 3].map(u32::to_ne_bytes).concat();
+
+        let received =
+            unsafe { <DirectVec<Triple> as Crossing>::receive_return(host_buffer(&bytes, 64)) }
+                .expect("whole elements are received");
+
+        assert_eq!(received, vec![triple]);
+    }
+
+    #[test]
+    fn a_returned_vec_that_splits_an_element_is_rejected() {
+        let received =
+            unsafe { <DirectVec<u32> as Crossing>::receive_return(host_buffer(&[0; 10], 64)) };
+
+        assert!(matches!(received, Err(Rejected::Invalid(_))));
+    }
+
+    #[test]
+    fn a_returned_vec_with_its_own_layout_is_taken_over() {
+        let values = vec![1u64, 2, 3];
+        let pointer = values.as_ptr();
+
+        let received =
+            unsafe { <DirectVec<u64> as Crossing>::receive_return(FfiBuf::from_vec(values)) }
+                .expect("own layout is received");
+
+        assert_eq!(received.as_ptr(), pointer);
+        assert_eq!(received, vec![1, 2, 3]);
+    }
 
     #[test]
     fn a_borrowed_slice_is_lent_in_place() {
