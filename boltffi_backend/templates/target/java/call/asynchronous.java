@@ -1,4 +1,5 @@
 {% if let Some(asynchronous) = call.async_call() %}        return BoltFfiAsync.call(
+            {{ asynchronous.operation_index }},
             () -> {
 {% for statement in asynchronous.create_acquire() %}                {{ statement }}
 {% endfor %}{% if asynchronous.has_create_cleanup() %}                try {

@@ -31,6 +31,7 @@ use crate::{
 struct RecordTemplate<'record> {
     package: &'record JavaPackage,
     record: &'record Record,
+    async_namespace: Option<&'record super::async_api::AsyncNamespace>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -103,11 +104,16 @@ impl Record {
         }
     }
 
-    pub fn render(&self, package: &JavaPackage) -> Result<Emitted> {
+    pub fn render(
+        &self,
+        package: &JavaPackage,
+        async_namespace: Option<&super::async_api::AsyncNamespace>,
+    ) -> Result<Emitted> {
         let emitted = Emitted::primary(
             RecordTemplate {
                 package,
                 record: self,
+                async_namespace,
             }
             .render()?,
         );

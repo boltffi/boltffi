@@ -2,6 +2,7 @@ use super::*;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AsyncCall {
+    pub operation_index: usize,
     create_acquire: Vec<Statement>,
     create_prepare: Vec<Statement>,
     create: Vec<Statement>,
@@ -123,6 +124,10 @@ impl AsyncCall {
             })?]
         };
         Ok(Self {
+            operation_index: super::super::async_api::operation_index(
+                scope.context.bindings(),
+                protocol,
+            )?,
             create_acquire: arguments
                 .receiver
                 .into_iter()

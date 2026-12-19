@@ -1,3 +1,4 @@
+pub(super) mod async_api;
 mod call;
 mod callback;
 mod class;
