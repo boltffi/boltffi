@@ -191,6 +191,15 @@ fn swift_target_renders_expected_fragments() {
             &[],
         ),
         (
+            &["callback/foreign_callback_parameter"],
+            &[
+                "private let boltffiListenerVtable: ___ListenerVTable",
+                "vtable.initialize(to: boltffiListenerVtable)",
+                "boltffi_register_callback_4demo8Listener(vtable)",
+            ],
+            &["private var boltffiListenerVtable"],
+        ),
+        (
             &["exports/fallible_unit_vectors"],
             &[
                 "_ = try ids.withUnsafeBufferPointer",
@@ -418,4 +427,47 @@ fn swift_stream_handles_outlive_in_flight_native_calls() {
         String::from_utf8_lossy(&execution.stderr)
     );
     fs::remove_dir_all(directory).expect("remove Swift stream directory");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn swift_callback_traits_compile_in_swift_6_language_mode() {
+    let directory = env::temp_dir().join(format!(
+        "boltffi-swift-callbacks-{}-{}",
+        std::process::id(),
+        UNIX_EPOCH.elapsed().expect("system clock").as_nanos()
+    ));
+    fs::create_dir_all(&directory).expect("create Swift compilation directory");
+    let output = rendered_output(
+        &support::fixture("callback/foreign_callback_parameter"),
+        host(),
+    );
+    output.files().iter().for_each(|file| {
+        let path = directory.join(file.path().as_path());
+        fs::create_dir_all(path.parent().expect("generated file directory"))
+            .expect("create generated file directory");
+        fs::write(path, file.contents()).expect("write generated file");
+    });
+    fs::write(
+        directory.join("module.modulemap"),
+        "module DemoFFI { header \"boltffi.h\" export * }\n",
+    )
+    .expect("write C module map");
+    let compilation = Command::new("swiftc")
+        .args(["-typecheck", "-swift-version", "6", "-I"])
+        .arg(&directory)
+        .arg(directory.join(swift_file(&output).path().as_path()))
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/swift/callback_traits.swift"
+        ))
+        .output()
+        .expect("run Swift compiler");
+    assert!(
+        compilation.status.success(),
+        "generated Swift failed to compile in Swift 6 language mode:\n{}\n{}",
+        String::from_utf8_lossy(&compilation.stdout),
+        String::from_utf8_lossy(&compilation.stderr)
+    );
+    fs::remove_dir_all(directory).expect("remove Swift compilation directory");
 }

@@ -53,9 +53,9 @@ expression: snapshot
 +    }
 +}
  
--private var boltffiListenerVtable: ___ListenerVTable = {
+-private let boltffiListenerVtable: ___ListenerVTable = {
 -    ___ListenerVTable(
-+private var boltffiProducerVtable: ___ProducerVTable = {
++private let boltffiProducerVtable: ___ProducerVTable = {
 +    ___ProducerVTable(
          free: { handle in
              guard handle != 0 else { return }
@@ -80,13 +80,18 @@ expression: snapshot
 +                return boltffi_buf_from_bytes(UnsafeRawPointer(boltffiResultBuffer.baseAddress)?.assumingMemoryBound(to: UInt8.self), UInt(boltffiResultBuffer.count * MemoryLayout<Int32>.stride))
 +            }
          }
-@@ -48,17 +83,39 @@
+@@ -48,15 +83,37 @@
  
 -private enum ListenerBridge {
 +private enum ProducerBridge {
      private static let register: Void = {
--        boltffi_register_callback_4demo8Listener(&boltffiListenerVtable)
-+        boltffi_register_callback_4demo8Producer(&boltffiProducerVtable)
+         // Rust keeps this pointer for the life of the process, so it is never freed.
+-        let vtable = UnsafeMutablePointer<___ListenerVTable>.allocate(capacity: 1)
+-        vtable.initialize(to: boltffiListenerVtable)
+-        boltffi_register_callback_4demo8Listener(vtable)
++        let vtable = UnsafeMutablePointer<___ProducerVTable>.allocate(capacity: 1)
++        vtable.initialize(to: boltffiProducerVtable)
++        boltffi_register_callback_4demo8Producer(vtable)
      }()
 +    static func release(_ handle: BoltFFICallbackHandle) {
 +        guard handle.handle != 0,
@@ -115,12 +120,12 @@ expression: snapshot
          let handle = UInt64(UInt(bitPattern: Unmanaged.passRetained(wrapper).toOpaque()))
 -        return boltffi_create_callback_4demo8Listener(handle)
 +        return boltffi_create_callback_4demo8Producer(handle)
-     }
++    }
 +    static func wrap(_ handle: BoltFFICallbackHandle) -> any Producer {
 +        _ = register
 +        return ProducerProxy(handle)
-+    }
- }
+     }
+@@ -64,4 +121,4 @@
  
 -public func install(listener: Listener) {
 -    boltffi_function_4demo7install(ListenerBridge.create(listener))
