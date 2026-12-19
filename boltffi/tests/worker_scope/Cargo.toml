@@ -1,0 +1,13 @@
+[workspace]
+
+[package]
+name = "worker_scope"
+edition = "2024"
+version = "0.0.0"
+publish = false
+
+[lib]
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+boltffi = { path = "../.." }

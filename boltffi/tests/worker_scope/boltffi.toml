@@ -1,0 +1,8 @@
+[package]
+name = "worker_scope"
+
+[targets.java]
+package = "dev.boltffi.scope"
+
+[targets.java.jvm]
+enabled = true
