@@ -97,13 +97,23 @@ describe("borrowed reads do not alias the payload", () => {
 });
 
 describe("memory growth", () => {
-  it("preserves UTF-8 across memory growth when the browser forbids shared encodeInto", ({ onTestFinished }) => {
+  it("preserves UTF-8 across memory growth when the browser rejects shared text buffers", ({ onTestFinished }) => {
     const encodeInto = TextEncoder.prototype.encodeInto;
     const browser = vi.spyOn(TextEncoder.prototype, "encodeInto").mockImplementation(function (value, target) {
       if (target.buffer instanceof SharedArrayBuffer) throw new TypeError("Shared destination");
       return encodeInto.call(this, value, target);
     });
-    onTestFinished(() => browser.mockRestore());
+    const decode = TextDecoder.prototype.decode;
+    const decoder = vi.spyOn(TextDecoder.prototype, "decode").mockImplementation(function (source, options) {
+      if (ArrayBuffer.isView(source) && source.buffer instanceof SharedArrayBuffer) {
+        throw new TypeError("Shared source");
+      }
+      return decode.call(this, source, options);
+    });
+    onTestFinished(() => {
+      browser.mockRestore();
+      decoder.mockRestore();
+    });
     const fake = createFakeModule({ initial: 1, maximum: 4, shared: true });
     const street = "Kärntner Straße 🚋";
     const writer = fake.module.allocWriter(64);
@@ -112,6 +122,9 @@ describe("memory growth", () => {
     const allocation = fake.module.allocWireString(street);
     expect(fake.module.readerFromWriter(writer).readString()).toBe(street);
     expect(new WireReader(fake.memory.buffer, allocation.ptr).readString()).toBe(street);
+    const bytes = new TextEncoder().encode(street);
+    expect(fake.module.takeUtf8String(fake.returned(bytes))).toBe(street);
+    expect(fake.module.takeWireString(fake.returnedRaw(allocation.ptr, bytes.length + 4))).toBe(street);
   });
 
   it.each([false, true])("exchanges values past the original memory (shared=%s)", (shared) => {
