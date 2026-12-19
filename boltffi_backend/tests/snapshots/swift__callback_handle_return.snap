@@ -47,7 +47,7 @@ expression: snapshot
 +    }
 +}
 +
- private var boltffiListenerVtable: ___ListenerVTable = {
+ private let boltffiListenerVtable: ___ListenerVTable = {
 @@ -44,2 +83,8 @@
              return wrapper.impl.onValue(value: value)
 +        },
@@ -57,7 +57,7 @@ expression: snapshot
 +            var boltffiNameReader: WireReader = WireReader(ptr: name.ptr!, len: Int(name.len))
 +            wrapper.impl.onName(name: boltffiNameReader.readString())
          }
-@@ -52,5 +97,23 @@
+@@ -55,5 +100,23 @@
      }()
 +    static func release(_ handle: BoltFFICallbackHandle) {
 +        guard handle.handle != 0,
@@ -81,7 +81,7 @@ expression: snapshot
 +            return bridgeable._boltffiRetainedCallbackHandle()
 +        }
          let wrapper = ListenerWrapper(impl)
-@@ -59,6 +122,10 @@
+@@ -62,6 +125,10 @@
      }
 +    static func wrap(_ handle: BoltFFICallbackHandle) -> any Listener {
 +        _ = register

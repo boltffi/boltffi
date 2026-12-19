@@ -2,12 +2,13 @@
 source: boltffi_backend/tests/swift.rs
 expression: snapshot
 ---
-@@ -16,4 +16,50 @@
+@@ -16,3 +16,3 @@
  
+-public protocol Listener: AnyObject {
 +public protocol Child: AnyObject {
-+    func onValue(value: UInt32) -> UInt32
-+}
-+
+     func onValue(value: UInt32) -> UInt32
+@@ -20,2 +20,51 @@
+ 
 +private final class ChildWrapper {
 +    let impl: Child
 +
@@ -16,7 +17,7 @@ expression: snapshot
 +    }
 +}
 +
-+private var boltffiChildVtable: ___ChildVTable = {
++private let boltffiChildVtable: ___ChildVTable = {
 +    ___ChildVTable(
 +        free: { handle in
 +            guard handle != 0 else { return }
@@ -38,7 +39,10 @@ expression: snapshot
 +
 +private enum ChildBridge {
 +    private static let register: Void = {
-+        boltffi_register_callback_4demo5Child(&boltffiChildVtable)
++        // Rust keeps this pointer for the life of the process, so it is never freed.
++        let vtable = UnsafeMutablePointer<___ChildVTable>.allocate(capacity: 1)
++        vtable.initialize(to: boltffiChildVtable)
++        boltffi_register_callback_4demo5Child(vtable)
 +    }()
 +
 +    static func create(_ impl: Child) -> BoltFFICallbackHandle {
@@ -49,12 +53,13 @@ expression: snapshot
 +    }
 +}
 +
- public protocol Listener: AnyObject {
--    func onValue(value: UInt32) -> UInt32
++public protocol Listener: AnyObject {
 +    func child() async -> Child
 +    func sibling() async -> Sibling
- }
-@@ -40,6 +86,17 @@
++}
++
+ private final class ListenerWrapper {
+@@ -40,6 +89,17 @@
          },
 -        on_value: { handle, value in
 -            guard handle != 0 else { fatalError("invalid callback handle") }
@@ -75,7 +80,7 @@ expression: snapshot
 +                completion?(completionContext, FfiStatus(code: 0), SiblingBridge.create(boltffiResult))
 +            }
          }
-@@ -61,4 +118,46 @@
+@@ -64,4 +124,49 @@
  
 -public func install(listener: Listener) {
 -    boltffi_function_4demo7install(ListenerBridge.create(listener))
@@ -91,7 +96,7 @@ expression: snapshot
 +    }
 +}
 +
-+private var boltffiSiblingVtable: ___SiblingVTable = {
++private let boltffiSiblingVtable: ___SiblingVTable = {
 +    ___SiblingVTable(
 +        free: { handle in
 +            guard handle != 0 else { return }
@@ -114,7 +119,10 @@ expression: snapshot
 +
 +private enum SiblingBridge {
 +    private static let register: Void = {
-+        boltffi_register_callback_4demo7Sibling(&boltffiSiblingVtable)
++        // Rust keeps this pointer for the life of the process, so it is never freed.
++        let vtable = UnsafeMutablePointer<___SiblingVTable>.allocate(capacity: 1)
++        vtable.initialize(to: boltffiSiblingVtable)
++        boltffi_register_callback_4demo7Sibling(vtable)
 +    }()
 +
 +    static func create(_ impl: Sibling) -> BoltFFICallbackHandle {
