@@ -85,6 +85,9 @@ jobs:
           git add -A
           git commit -m "release v${{ inputs.version }}"
 
+      - name: Check crate packaging
+        run: cargo publish --workspace --dry-run --no-verify
+
       - name: Run tests
         run: cargo test --workspace --all-features
 
