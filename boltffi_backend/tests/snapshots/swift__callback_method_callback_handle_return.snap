@@ -2,12 +2,13 @@
 source: boltffi_backend/tests/swift.rs
 expression: snapshot
 ---
-@@ -16,4 +16,98 @@
+@@ -16,3 +16,3 @@
  
+-public protocol Listener: AnyObject {
 +public protocol Child: AnyObject {
-+    func onValue(value: UInt32) -> UInt32
-+}
-+
+     func onValue(value: UInt32) -> UInt32
+@@ -20,2 +20,99 @@
+ 
 +private final class ChildWrapper {
 +    let impl: Child
 +
@@ -43,7 +44,7 @@ expression: snapshot
 +    }
 +}
 +
-+private var boltffiChildVtable: ___ChildVTable = {
++private let boltffiChildVtable: ___ChildVTable = {
 +    ___ChildVTable(
 +        free: { handle in
 +            guard handle != 0 else { return }
@@ -65,7 +66,10 @@ expression: snapshot
 +
 +private enum ChildBridge {
 +    private static let register: Void = {
-+        boltffi_register_callback_4demo5Child(&boltffiChildVtable)
++        // Rust keeps this pointer for the life of the process, so it is never freed.
++        let vtable = UnsafeMutablePointer<___ChildVTable>.allocate(capacity: 1)
++        vtable.initialize(to: boltffiChildVtable)
++        boltffi_register_callback_4demo5Child(vtable)
 +    }()
 +    static func release(_ handle: BoltFFICallbackHandle) {
 +        guard handle.handle != 0,
@@ -98,11 +102,12 @@ expression: snapshot
 +    }
 +}
 +
- public protocol Listener: AnyObject {
--    func onValue(value: UInt32) -> UInt32
++public protocol Listener: AnyObject {
 +    func child() -> Child
- }
-@@ -40,6 +134,6 @@
++}
++
+ private final class ListenerWrapper {
+@@ -40,6 +137,6 @@
          },
 -        on_value: { handle, value in
 +        child: { handle in
@@ -111,7 +116,7 @@ expression: snapshot
 -            return wrapper.impl.onValue(value: value)
 +            return ChildBridge.create(wrapper.impl.child())
          }
-@@ -59,6 +153,2 @@
+@@ -62,6 +159,2 @@
      }
 -}
 -

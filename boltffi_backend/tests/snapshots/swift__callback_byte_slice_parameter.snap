@@ -17,7 +17,7 @@ expression: snapshot
 +            var boltffiNameReader: WireReader = WireReader(ptr: name.ptr!, len: Int(name.len))
 +            wrapper.impl.onName(name: boltffiNameReader.readString())
          }
-@@ -59,6 +60,2 @@
+@@ -62,6 +63,2 @@
      }
 -}
 -

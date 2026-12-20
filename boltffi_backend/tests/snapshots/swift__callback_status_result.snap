@@ -28,35 +28,35 @@ expression: snapshot
 +protocol BoltFFIFallibleValue: BoltFFIFallible {
 +    associatedtype Success
 +    var success: Success { get set }
-+}
-+
+ }
+ 
+-private final class ListenerWrapper {
+-    let impl: Listener
 +extension BoltFFIFallibleValue {
 +    static func succeeded(_ success: Success) -> Self {
 +        var fallible = Self()
 +        fallible.success = success
 +        return fallible
 +    }
- }
- 
--private final class ListenerWrapper {
--    let impl: Listener
++}
++
 +extension FfiFallible_int32_t: BoltFFIFallibleValue {}
 +
 +public protocol StatusMapper: AnyObject {
 +    func mapStatus(status: Int32) throws -> Int32
 +}
-+
-+private final class StatusMapperWrapper {
-+    let impl: StatusMapper
  
 -    init(_ impl: Listener) {
++private final class StatusMapperWrapper {
++    let impl: StatusMapper
++
 +    init(_ impl: StatusMapper) {
          self.impl = impl
 @@ -28,7 +62,7 @@
  
--private var boltffiListenerVtable: ___ListenerVTable = {
+-private let boltffiListenerVtable: ___ListenerVTable = {
 -    ___ListenerVTable(
-+private var boltffiStatusMapperVtable: ___StatusMapperVTable = {
++private let boltffiStatusMapperVtable: ___StatusMapperVTable = {
 +    ___StatusMapperVTable(
          free: { handle in
              guard handle != 0 else { return }
@@ -85,13 +85,18 @@ expression: snapshot
 +                }
 +            }
          }
-@@ -48,17 +89,13 @@
+@@ -48,20 +89,16 @@
  
 -private enum ListenerBridge {
 +private enum StatusMapperBridge {
      private static let register: Void = {
--        boltffi_register_callback_4demo8Listener(&boltffiListenerVtable)
-+        boltffi_register_callback_4demo12StatusMapper(&boltffiStatusMapperVtable)
+         // Rust keeps this pointer for the life of the process, so it is never freed.
+-        let vtable = UnsafeMutablePointer<___ListenerVTable>.allocate(capacity: 1)
+-        vtable.initialize(to: boltffiListenerVtable)
+-        boltffi_register_callback_4demo8Listener(vtable)
++        let vtable = UnsafeMutablePointer<___StatusMapperVTable>.allocate(capacity: 1)
++        vtable.initialize(to: boltffiStatusMapperVtable)
++        boltffi_register_callback_4demo12StatusMapper(vtable)
      }()
  
 -    static func create(_ impl: Listener) -> BoltFFICallbackHandle {
