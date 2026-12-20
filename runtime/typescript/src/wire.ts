@@ -181,7 +181,7 @@ export class WireReader {
         return String.fromCharCode.apply(null, scratch);
       }
     }
-    return UTF8_DECODER.decode(new Uint8Array(this.view.buffer, start, len));
+    return readUtf8(new Uint8Array(this.view.buffer, start, len));
   }
 
   /** Whole-buffer view of the reader's memory, for the fast path above. */
@@ -759,6 +759,10 @@ export function utf8ByteCount(value: string): number {
     }
   }
   return bytes;
+}
+
+export function readUtf8(bytes: Uint8Array): string {
+  return UTF8_DECODER.decode(bytes.buffer instanceof ArrayBuffer ? bytes : bytes.slice());
 }
 
 export function writeUtf8(value: string, target: Uint8Array): void {
