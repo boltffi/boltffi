@@ -1,12 +1,12 @@
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct FfiFallible<T> where T : unmanaged
+{% for carrier in carriers %}    [StructLayout(LayoutKind.Sequential)]
+    internal struct {{ carrier.name }}{{ carrier.constraint }}
     {
         internal byte outcome;
-        internal T success;
+        internal {{ carrier.value }} success;
         internal FfiBuf error;
     }
 
-    [StructLayout(LayoutKind.Sequential)]
+{% endfor %}    [StructLayout(LayoutKind.Sequential)]
     internal struct FfiFallibleVoid
     {
         internal byte outcome;

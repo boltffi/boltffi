@@ -1,4 +1,4 @@
-        [DllImport(LibName, EntryPoint = {{ function.entry_point }})]
+        [DllImport(LibName, EntryPoint = {{ function.entry_point }}, CallingConvention = global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
 {% if function.return_marshal_i1 %}        [return: MarshalAs(UnmanagedType.I1)]
 {% endif %}        internal static extern {{ function.native_return_type }} {{ function.native_name }}({% for parameter in function.native_parameters %}{{ parameter }}{% if !loop.last %}, {% endif %}{% endfor %});{% if function.pins_arguments() %}
 

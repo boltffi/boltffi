@@ -408,6 +408,21 @@ mod tests {
     use super::decode_bytes;
     use crate::wire::encode;
 
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn vectors_of_pointer_sized_integers_use_the_wire_width_on_every_target() {
+        let lengths = vec![7usize, 9];
+        let offsets = vec![-7isize, 9];
+
+        let encoded = encode(&lengths);
+        let decoded_lengths: Vec<usize> = crate::wire::decode(&encoded).expect("lengths");
+        let decoded_offsets: Vec<isize> = crate::wire::decode(&encode(&offsets)).expect("offsets");
+
+        assert_eq!(encoded.len(), 4 + 2 * 8);
+        assert_eq!(decoded_lengths, lengths);
+        assert_eq!(decoded_offsets, offsets);
+    }
+
     #[test]
     fn decode_bytes_borrows_the_payload_without_copying() {
         let encoded = encode(&vec![1u8, 2, 3, 4]);

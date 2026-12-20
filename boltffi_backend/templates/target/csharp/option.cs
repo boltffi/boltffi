@@ -1,17 +1,17 @@
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct FfiOption<T> where T : unmanaged
+{% for carrier in carriers %}    [StructLayout(LayoutKind.Sequential)]
+    internal struct {{ carrier.name }}{{ carrier.constraint }}
     {
         internal byte isSome;
-        internal T value;
+        internal {{ carrier.value }} value;
 
-        public static implicit operator FfiOption<T>(T? optional) =>
-            optional.HasValue ? new FfiOption<T> { isSome = 1, value = optional.Value } : default;
+        public static implicit operator {{ carrier.name }}({{ carrier.value }}? optional) =>
+            optional.HasValue ? new {{ carrier.name }} { isSome = 1, value = optional.Value } : default;
 
-        public static implicit operator T?(FfiOption<T> option) =>
+        public static implicit operator {{ carrier.value }}?({{ carrier.name }} option) =>
             option.isSome != 0 ? option.value : null;
     }
 
-    [StructLayout(LayoutKind.Sequential)]
+{% endfor %}    [StructLayout(LayoutKind.Sequential)]
     internal struct FfiOptionBool
     {
         internal byte isSome;

@@ -5,7 +5,7 @@ use boltffi_binding::{
 
 use crate::{
     bridge::c::{CBridgeContract, ClosureCall, Type as CBridgeType},
-    core::{Error, HelperId, RenderContext, Result},
+    core::{Error, HelperId, Result},
 };
 
 use super::super::{
@@ -13,6 +13,7 @@ use super::super::{
     syntax::{Expression, Identifier, Statement, TypeFragment},
     type_name,
 };
+use super::Context;
 use super::{
     NativeParameter, OwnedArgument, Parameter, direct_type, direct_vector_element_type,
     lent_elements_reader,
@@ -41,7 +42,7 @@ impl ClosureArgument {
         declaration: &Closure<Native>,
         c_closure: &ClosureCall,
         bridge: &CBridgeContract,
-        context: &RenderContext<Native>,
+        context: &Context,
     ) -> Result<Self> {
         let mut public_parameters = Vec::new();
         let mut native_parameters = vec!["nint context".to_owned()];
@@ -95,7 +96,7 @@ impl ClosureArgument {
                     let reader = Identifier::parse(format!("boltffi{span}Reader"))?;
                     public_parameters.push(TypeFragment::new(format!("{element_type}[]")));
                     native_parameters.push(format!("FfiSpan {span}"));
-                    entry_setup.push(lent_elements_reader(&reader, &span, &element_type));
+                    entry_setup.push(lent_elements_reader(&reader, &span, &element_type, context));
                     invocation_arguments.push(match element {
                         DirectVectorElementType::Primitive(primitive)
                             if primitive.primitive() == Primitive::Bool =>
@@ -265,6 +266,7 @@ impl ClosureArgument {
                 ty: TypeFragment::new("FfiClosure"),
                 modifier: "",
                 marshal_i1: false,
+                aligned: false,
             }],
             invocation_arguments: vec![Expression::new(closure_argument)],
             ownership: OwnedArgument::Closure {
