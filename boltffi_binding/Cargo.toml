@@ -15,7 +15,8 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-boltffi_core.workspace = true
+# Keep this test dependency path-only to avoid a publish cycle through boltffi_macros.
+boltffi_core = { path = "../boltffi_core", default-features = false }
 boltffi_test_source.workspace = true
 boltffi_testing.workspace = true
 syn.workspace = true

@@ -308,14 +308,14 @@ internal class WireReader(private val bytes: ByteArray) {
         return values
     }
 
-    fun <T> readOptionalValue(read: (WireReader) -> T): T? = readOptional(read)
+    inline fun <T> readOptionalValue(read: (WireReader) -> T): T? = readOptional(read)
 
-    fun <T> readSequence(read: (WireReader) -> T): List<T> {
+    inline fun <T> readSequence(read: (WireReader) -> T): List<T> {
         val length = readU32().toInt()
         return List(length) { read(this) }
     }
 
-    fun <K, V> readMap(readKey: (WireReader) -> K, readValue: (WireReader) -> V): kotlin.collections.Map<K, V> {
+    inline fun <K, V> readMap(readKey: (WireReader) -> K, readValue: (WireReader) -> V): kotlin.collections.Map<K, V> {
         val length = readU32().toInt()
         val values = LinkedHashMap<K, V>(length)
         repeat(length) {
@@ -328,7 +328,7 @@ internal class WireReader(private val bytes: ByteArray) {
         return values
     }
 
-    private inline fun <T> readOptional(read: (WireReader) -> T): T? {
+    internal inline fun <T> readOptional(read: (WireReader) -> T): T? {
         return when (readU8().toInt()) {
             0 -> null
             1 -> read(this)
@@ -348,15 +348,17 @@ internal class WireWriter(initialCapacity: Int) {
             buffer = java.nio.ByteBuffer
                 .allocateDirect(requiredCapacity)
                 .order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        } else {
+            buffer.clear()
         }
         position = 0
     }
 
     fun toByteArray(): ByteArray {
         val bytes = ByteArray(position)
-        val view = buffer.duplicate()
-        view.position(0)
-        view.get(bytes, 0, position)
+        buffer.position(0)
+        buffer.get(bytes, 0, position)
+        buffer.position(0)
         return bytes
     }
 
@@ -463,9 +465,36 @@ internal class WireWriter(initialCapacity: Int) {
     }
 
     fun writeString(value: String) {
+        val charCount = value.length
+        if (charCount == 0) {
+            writeU32(0u)
+            return
+        }
+        if (charCount <= 32 && tryWriteShortAscii(value, charCount)) {
+            return
+        }
         val bytes = value.toByteArray(Charsets.UTF_8)
         writeU32(bytes.size.toUInt())
         writeBytesRaw(bytes)
+    }
+
+    private fun tryWriteShortAscii(value: String, charCount: Int): Boolean {
+        ensureCapacity(4 + charCount)
+        val buf = buffer
+        val lengthPosition = position
+        var pos = lengthPosition + 4
+        var index = 0
+        while (index < charCount) {
+            val ch = value[index]
+            if (ch.code >= 0x80) {
+                return false
+            }
+            buf.put(pos++, ch.code.toByte())
+            index += 1
+        }
+        buf.putInt(lengthPosition, charCount)
+        position = pos
+        return true
     }
 
     fun writeBytes(value: ByteArray) {
@@ -474,13 +503,29 @@ internal class WireWriter(initialCapacity: Int) {
     }
 
     fun pad(count: Int): WireWriter {
-        repeat(count) { writeI8(0) }
+        if (count <= 0) {
+            return this
+        }
+        ensureCapacity(count)
+        val buf = buffer
+        var pos = position
+        val end = pos + count
+        while (pos < end) {
+            buf.put(pos++, 0.toByte())
+        }
+        position = pos
         return this
     }
 
     fun writeBooleanArray(values: BooleanArray) {
         writeU32(values.size.toUInt())
-        values.forEach { writeBool(it) }
+        ensureCapacity(values.size)
+        val buf = buffer
+        var pos = position
+        for (value in values) {
+            buf.put(pos++, if (value) 1.toByte() else 0.toByte())
+        }
+        position = pos
     }
 
     fun writeByteArray(values: ByteArray) = writeBytes(values)
@@ -489,9 +534,9 @@ internal class WireWriter(initialCapacity: Int) {
         writeU32(values.size.toUInt())
         val byteCount = values.size * 2
         ensureCapacity(byteCount)
-        val view = buffer.duplicate().order(java.nio.ByteOrder.LITTLE_ENDIAN)
-        view.position(position)
-        view.asShortBuffer().put(values)
+        buffer.position(position)
+        buffer.asShortBuffer().put(values)
+        buffer.position(0)
         position += byteCount
     }
 
@@ -502,9 +547,9 @@ internal class WireWriter(initialCapacity: Int) {
         writeU32(values.size.toUInt())
         val byteCount = values.size * 4
         ensureCapacity(byteCount)
-        val view = buffer.duplicate().order(java.nio.ByteOrder.LITTLE_ENDIAN)
-        view.position(position)
-        view.asIntBuffer().put(values)
+        buffer.position(position)
+        buffer.asIntBuffer().put(values)
+        buffer.position(0)
         position += byteCount
     }
 
@@ -515,9 +560,9 @@ internal class WireWriter(initialCapacity: Int) {
         writeU32(values.size.toUInt())
         val byteCount = values.size * 8
         ensureCapacity(byteCount)
-        val view = buffer.duplicate().order(java.nio.ByteOrder.LITTLE_ENDIAN)
-        view.position(position)
-        view.asLongBuffer().put(values)
+        buffer.position(position)
+        buffer.asLongBuffer().put(values)
+        buffer.position(0)
         position += byteCount
     }
 
@@ -528,9 +573,9 @@ internal class WireWriter(initialCapacity: Int) {
         writeU32(values.size.toUInt())
         val byteCount = values.size * 4
         ensureCapacity(byteCount)
-        val view = buffer.duplicate().order(java.nio.ByteOrder.LITTLE_ENDIAN)
-        view.position(position)
-        view.asFloatBuffer().put(values)
+        buffer.position(position)
+        buffer.asFloatBuffer().put(values)
+        buffer.position(0)
         position += byteCount
     }
 
@@ -538,28 +583,30 @@ internal class WireWriter(initialCapacity: Int) {
         writeU32(values.size.toUInt())
         val byteCount = values.size * 8
         ensureCapacity(byteCount)
-        val view = buffer.duplicate().order(java.nio.ByteOrder.LITTLE_ENDIAN)
-        view.position(position)
-        view.asDoubleBuffer().put(values)
+        buffer.position(position)
+        buffer.asDoubleBuffer().put(values)
+        buffer.position(0)
         position += byteCount
     }
 
-    fun <T> writeOptionalValue(value: T?, write: (WireWriter, T) -> Unit) {
+    inline fun <T> writeOptionalValue(value: T?, write: (WireWriter, T) -> Unit) {
         writeOptional(value, write)
     }
 
-    fun <T> writeSequence(value: Iterable<T>, count: Int, write: (WireWriter, T) -> Unit) {
+    inline fun <T> writeSequence(value: Iterable<T>, count: Int, write: (WireWriter, T) -> Unit) {
         writeU32(count.toUInt())
-        value.forEach { item -> write(this, item) }
+        for (item in value) {
+            write(this, item)
+        }
     }
 
-    fun <K, V> writeMap(
+    inline fun <K, V> writeMap(
         value: kotlin.collections.Map<K, V>,
         writeKey: (WireWriter, K) -> Unit,
         writeValue: (WireWriter, V) -> Unit,
     ) {
         writeU32(value.size.toUInt())
-        value.entries.forEach { entry ->
+        for (entry in value.entries) {
             writeKey(this, entry.key)
             writeValue(this, entry.value)
         }
@@ -567,9 +614,9 @@ internal class WireWriter(initialCapacity: Int) {
 
     private fun writeBytesRaw(bytes: ByteArray) {
         ensureCapacity(bytes.size)
-        val view = buffer.duplicate().order(java.nio.ByteOrder.LITTLE_ENDIAN)
-        view.position(position)
-        view.put(bytes)
+        buffer.position(position)
+        buffer.put(bytes)
+        buffer.position(0)
         position += bytes.size
     }
 
@@ -582,14 +629,13 @@ internal class WireWriter(initialCapacity: Int) {
         val next = java.nio.ByteBuffer
             .allocateDirect(nextCapacity)
             .order(java.nio.ByteOrder.LITTLE_ENDIAN)
-        val source = buffer.duplicate().order(java.nio.ByteOrder.LITTLE_ENDIAN)
-        source.limit(position)
-        source.position(0)
-        next.put(source)
+        buffer.limit(position)
+        buffer.position(0)
+        next.put(buffer)
         buffer = next
     }
 
-    private inline fun <T> writeOptional(value: T?, write: (WireWriter, T) -> Unit) {
+    internal inline fun <T> writeOptional(value: T?, write: (WireWriter, T) -> Unit) {
         if (value == null) {
             writeU8(0u)
             return

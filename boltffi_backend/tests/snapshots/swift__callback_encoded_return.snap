@@ -20,7 +20,7 @@ expression: snapshot
 +                boltffi_buf_from_bytes(boltffiResultBuffer.baseAddress, UInt(boltffiResultBuffer.count))
 +            }
          }
-@@ -59,6 +63,2 @@
+@@ -62,6 +66,2 @@
      }
 -}
 -

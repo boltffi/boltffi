@@ -42,7 +42,7 @@ expression: snapshot
 -            return wrapper.impl.onValue(value: value)
 +            return FfiOption_uint32_t(wrapper.impl.next())
          }
-@@ -59,6 +84,2 @@
+@@ -62,6 +87,2 @@
      }
 -}
 -

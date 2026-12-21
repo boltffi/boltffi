@@ -1,4 +1,4 @@
-import { WireReader, WireWriter, utf8ByteCount, writeUtf8 } from "./wire.js";
+import { WireReader, WireWriter, readUtf8, utf8ByteCount, writeUtf8 } from "./wire.js";
 import type { WasmWireWriterAllocator } from "./wire.js";
 import { StreamPollManager } from "./stream.js";
 import type { WasmBindgenModule } from "./wasm-bindgen.js";
@@ -346,7 +346,6 @@ export class BoltFFIModule {
   private readonly borrowedReader = new WireReader(EMPTY_BUFFER, 0, true, 0);
   private borrowedReaderInUse = false;
   private _encoder: TextEncoder;
-  private _decoder: TextDecoder;
   private _writerPool: Map<number, WriterAlloc[]>;
   private _views;
   private _optionF64Storage = new ArrayBuffer(8);
@@ -369,7 +368,6 @@ export class BoltFFIModule {
     this._memory = this.exports.memory;
     this._views = BoltFFIModule.memoryViews(this._memory.buffer);
     this._encoder = new TextEncoder();
-    this._decoder = new TextDecoder("utf-8");
     this._writerPool = new Map();
     this.asyncManager = asyncManager;
     this.streamManager = streamManager;
@@ -1251,7 +1249,7 @@ export class BoltFFIModule {
       return "";
     }
     try {
-      return this._decoder.decode(new Uint8Array(views.buffer, pointer, length));
+      return readUtf8(new Uint8Array(views.buffer, pointer, length));
     } finally {
       this.freeReturned(pointer, capacity, alignment);
     }
@@ -1295,7 +1293,7 @@ export class BoltFFIModule {
         throw new Error("Invalid returned wire string length");
       }
       const start = pointer + 4;
-      return this._decoder.decode(bytes.subarray(start, start + payloadLength));
+      return readUtf8(bytes.subarray(start, start + payloadLength));
     } finally {
       this.freeReturned(pointer, capacity, alignment);
     }

@@ -28,10 +28,8 @@ expression: snapshot
 +protocol BoltFFIFallibleValue: BoltFFIFallible {
 +    associatedtype Success
 +    var success: Success { get set }
- }
- 
--private final class ListenerWrapper {
--    let impl: Listener
++}
++
 +extension BoltFFIFallibleValue {
 +    static func succeeded(_ success: Success) -> Self {
 +        var fallible = Self()
@@ -44,19 +42,21 @@ expression: snapshot
 +
 +public protocol MessageMapper: AnyObject {
 +    func mapMessage(key: Int32) throws -> String
-+}
+ }
  
--    init(_ impl: Listener) {
+-private final class ListenerWrapper {
+-    let impl: Listener
 +private final class MessageMapperWrapper {
 +    let impl: MessageMapper
-+
+ 
+-    init(_ impl: Listener) {
 +    init(_ impl: MessageMapper) {
          self.impl = impl
 @@ -28,7 +62,7 @@
  
--private var boltffiListenerVtable: ___ListenerVTable = {
+-private let boltffiListenerVtable: ___ListenerVTable = {
 -    ___ListenerVTable(
-+private var boltffiMessageMapperVtable: ___MessageMapperVTable = {
++private let boltffiMessageMapperVtable: ___MessageMapperVTable = {
 +    ___MessageMapperVTable(
          free: { handle in
              guard handle != 0 else { return }
@@ -89,13 +89,18 @@ expression: snapshot
 +                }
 +            }
          }
-@@ -48,17 +93,13 @@
+@@ -48,20 +93,16 @@
  
 -private enum ListenerBridge {
 +private enum MessageMapperBridge {
      private static let register: Void = {
--        boltffi_register_callback_4demo8Listener(&boltffiListenerVtable)
-+        boltffi_register_callback_4demo13MessageMapper(&boltffiMessageMapperVtable)
+         // Rust keeps this pointer for the life of the process, so it is never freed.
+-        let vtable = UnsafeMutablePointer<___ListenerVTable>.allocate(capacity: 1)
+-        vtable.initialize(to: boltffiListenerVtable)
+-        boltffi_register_callback_4demo8Listener(vtable)
++        let vtable = UnsafeMutablePointer<___MessageMapperVTable>.allocate(capacity: 1)
++        vtable.initialize(to: boltffiMessageMapperVtable)
++        boltffi_register_callback_4demo13MessageMapper(vtable)
      }()
  
 -    static func create(_ impl: Listener) -> BoltFFICallbackHandle {

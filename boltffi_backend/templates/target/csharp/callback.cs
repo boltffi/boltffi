@@ -13,19 +13,18 @@ namespace {{ callback.namespace }}
     public sealed class {{ callback.proxy_name }} : {{ callback.name }}, global::System.IDisposable
     {
         private BoltFFICallbackHandle handle;
-        private {{ callback.bridge_name }}.VTable vtable;
+        private readonly {{ callback.bridge_name }}.Invokers invokers;
 
         internal {{ callback.proxy_name }}(BoltFFICallbackHandle handle)
         {
             this.handle = handle;
-            vtable = global::System.Runtime.InteropServices.Marshal.PtrToStructure<{{ callback.bridge_name }}.VTable>(handle.vtable);
+            invokers = {{ callback.bridge_name }}.Invokers.For(handle.vtable);
         }
 
         internal BoltFFICallbackHandle CloneHandle()
         {
             if (handle.IsNull) return BoltFFICallbackHandle.Null;
-            var clone = global::System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<{{ callback.bridge_name }}.CloneFn>(vtable.clone);
-            ulong cloned = clone(handle.handle);
+            ulong cloned = invokers.clone(handle.handle);
             return cloned == 0 ? BoltFFICallbackHandle.Null : new BoltFFICallbackHandle { handle = cloned, vtable = handle.vtable };
         }
 
@@ -37,10 +36,9 @@ namespace {{ callback.namespace }}
 {% endfor %}        private void Release()
         {
             if (handle.IsNull) return;
-            var free = global::System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<{{ callback.bridge_name }}.FreeFn>(vtable.free);
             ulong released = handle.handle;
             handle = BoltFFICallbackHandle.Null;
-            free(released);
+            invokers.free(released);
         }
 
         ~{{ callback.proxy_name }}() => Release();
@@ -109,6 +107,26 @@ namespace {{ callback.namespace }}
             internal nint clone;
 {% for method in callback.methods %}            internal nint {{ method.slot_name }};
 {% endfor %}        }
+
+        internal sealed class Invokers
+        {
+            private static readonly global::System.Collections.Concurrent.ConcurrentDictionary<nint, Invokers> Cache = new();
+
+            internal readonly FreeFn free;
+            internal readonly CloneFn clone;
+{% for method in callback.methods %}            internal readonly {{ method.name }}Fn {{ method.slot_name }};
+{% endfor %}
+            private Invokers(nint pointer)
+            {
+                VTable table = global::System.Runtime.InteropServices.Marshal.PtrToStructure<VTable>(pointer);
+                free = global::System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<FreeFn>(table.free);
+                clone = global::System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<CloneFn>(table.clone);
+{% for method in callback.methods %}                {{ method.slot_name }} = global::System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<{{ method.name }}Fn>(table.{{ method.slot_name }});
+{% endfor %}            }
+
+            internal static Invokers For(nint pointer) =>
+                Cache.GetOrAdd(pointer, static pointer => new Invokers(pointer));
+        }
 
         [global::System.Runtime.InteropServices.UnmanagedFunctionPointer(global::System.Runtime.InteropServices.CallingConvention.Cdecl)]
         internal delegate void FreeFn(ulong handle);

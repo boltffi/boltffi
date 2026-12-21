@@ -43,7 +43,7 @@ expression: snapshot
 +    }
 +}
  
-@@ -52,2 +87,17 @@
+@@ -55,2 +90,17 @@
      }()
 +    static func release(_ handle: BoltFFICallbackHandle) {
 +        guard handle.handle != 0,
@@ -61,13 +61,13 @@ expression: snapshot
 +        return BoltFFICallbackHandle(handle: clone(handle.handle), vtable: handle.vtable)
 +    }
  
-@@ -55,2 +105,5 @@
+@@ -58,2 +108,5 @@
          _ = register
 +        if let bridgeable = impl as? ListenerBridgeable {
 +            return bridgeable._boltffiRetainedCallbackHandle()
 +        }
          let wrapper = ListenerWrapper(impl)
-@@ -59,6 +112,19 @@
+@@ -62,6 +115,19 @@
      }
 +    static func wrap(_ handle: BoltFFICallbackHandle) -> any Listener {
 +        _ = register
