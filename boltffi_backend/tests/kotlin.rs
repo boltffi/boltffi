@@ -974,3 +974,19 @@ fn kotlin_wire_writer_pool_evicts_oversized_writers_at_runtime() {
         include_str!("fixtures/kotlin/wire_writer_pool.kt"),
     );
 }
+
+#[test]
+fn kotlin_wire_writer_encodes_utf8_and_arrays_at_runtime() {
+    let Some(compiler) = kotlin_compiler() else {
+        eprintln!("Kotlin compiler is unavailable; skipping wire writer UTF-8 runtime assertions");
+        return;
+    };
+
+    run_with_generated_kotlin(
+        &compiler,
+        "wire-writer-utf8",
+        files(&support::fixture("records/array_fields")),
+        "WireWriterUtf8.kt",
+        include_str!("fixtures/kotlin/wire_writer_utf8.kt"),
+    );
+}
