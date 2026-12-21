@@ -2,7 +2,7 @@
 source: boltffi_backend/tests/kotlin.rs
 expression: snapshot
 ---
-@@ -4,9 +4,187 @@
+@@ -4,9 +4,193 @@
  package com.boltffi.demo
 +
 +import kotlinx.coroutines.launch
@@ -181,8 +181,14 @@ expression: snapshot
 +    suspend fun length(): Double {
 +        return boltffiCallAsync(
 +            createFuture = {
-+                val __boltffi_receiver = this.toDirectBuffer()
-+                Native.boltffi_method_data_4demo5Point6length(__boltffi_receiver)
++                val __boltffi_receiver_wire = WireWriterPool.acquire(16)
++                val __boltffi_receiver = __boltffi_receiver_wire.nativeDirectBuffer()
++                this.writeTo(__boltffi_receiver, 0)
++                try {
++                    Native.boltffi_method_data_4demo5Point6length(__boltffi_receiver)
++                } finally {
++                    __boltffi_receiver_wire.close()
++                }
 +            },
 +            poll = { future, contHandle -> Native.boltffi_async_method_data_4demo5Point6length_poll(future, contHandle) },
 +            complete = { future ->

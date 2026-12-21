@@ -255,6 +255,78 @@ impl Record {
         ))
     }
 
+    pub fn pooled_direct_buffer(
+        name: &Name,
+        value: Expression,
+        size: u64,
+    ) -> Result<(Vec<Statement>, Identifier, Vec<Statement>)> {
+        let wire = name.generated("wire")?;
+        let buffer = name.generated("buffer")?;
+        Self::pooled_direct_buffer_with_locals(wire, buffer, value, size)
+    }
+
+    fn pooled_direct_buffer_with_locals(
+        wire: Identifier,
+        buffer: Identifier,
+        value: Expression,
+        size: u64,
+    ) -> Result<(Vec<Statement>, Identifier, Vec<Statement>)> {
+        let setup = vec![
+            Statement::value(
+                wire.clone(),
+                Expression::call(
+                    "WireWriterPool",
+                    Identifier::parse("acquire")?,
+                    [Expression::integer(size)]
+                        .into_iter()
+                        .collect::<ArgumentList>(),
+                ),
+            ),
+            Statement::value(
+                buffer.clone(),
+                Expression::call(
+                    Expression::identifier(wire.clone()),
+                    Identifier::parse("nativeDirectBuffer")?,
+                    ArgumentList::default(),
+                ),
+            ),
+            Statement::expression(Expression::call(
+                value,
+                Identifier::parse("writeTo")?,
+                [
+                    Expression::identifier(buffer.clone()),
+                    Expression::integer(0),
+                ]
+                .into_iter()
+                .collect::<ArgumentList>(),
+            )),
+        ];
+        let cleanup = vec![Statement::expression(Expression::call(
+            Expression::identifier(wire),
+            Identifier::parse("close")?,
+            ArgumentList::default(),
+        ))];
+        Ok((setup, buffer, cleanup))
+    }
+
+    pub fn non_empty_direct_size_from_id(
+        id: RecordId,
+        context: &RenderContext<Native>,
+    ) -> Result<Option<u64>> {
+        context
+            .record(id)
+            .ok_or(KotlinHost::broken_bridge_contract(
+                "record type was not found in render context",
+            ))
+            .and_then(|record| match record {
+                RecordDecl::Direct(record) if record.fields().is_empty() => Ok(None),
+                RecordDecl::Direct(record) => Ok(Some(record.layout().size().get())),
+                RecordDecl::Encoded(_) => Err(KotlinHost::broken_bridge_contract(
+                    "direct record parameter was not lowered as a direct record",
+                )),
+            })
+    }
+
     pub fn decode_expression(record: TypeName, value: Expression) -> Result<Expression> {
         Ok(Expression::call(
             record,
@@ -314,7 +386,11 @@ impl Record {
             static_methods: Self::methods(record.methods(), None, host, bridge, context)?,
             instance_methods: Self::methods(
                 record.methods(),
-                Some(Self::direct_receiver(record.name())?),
+                Some(Self::direct_receiver(
+                    record.name(),
+                    size,
+                    record.fields().is_empty(),
+                )?),
                 host,
                 bridge,
                 context,
@@ -442,13 +518,22 @@ impl Record {
             .collect()
     }
 
-    fn direct_receiver(name: &CanonicalName) -> Result<Receiver> {
+    fn direct_receiver(name: &CanonicalName, size: u64, empty: bool) -> Result<Receiver> {
         let buffer = Identifier::parse("__boltffi_receiver")?;
-        Ok(Receiver {
-            carrier: ReceiverCarrier::direct_writeback(
+        let carrier = if empty {
+            ReceiverCarrier::direct_writeback(
                 buffer.clone(),
                 Self::direct_buffer_expression(Expression::this())?,
-            ),
+            )
+        } else {
+            let wire = Identifier::parse("__boltffi_receiver_wire")?;
+            let (setup, buffer, cleanup) =
+                Self::pooled_direct_buffer_with_locals(wire, buffer, Expression::this(), size)?;
+            ReceiverCarrier::direct_pooled(setup, buffer, cleanup)
+        };
+        let buffer = Identifier::parse("__boltffi_receiver")?;
+        Ok(Receiver {
+            carrier,
             mutation: ReceiverMutation::direct(Name::new(name).type_name(), buffer),
         })
     }

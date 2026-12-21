@@ -2,7 +2,7 @@
 source: boltffi_backend/tests/kotlin.rs
 expression: snapshot
 ---
-@@ -4,9 +4,801 @@
+@@ -4,9 +4,807 @@
  package com.boltffi.demo
 +
 +import kotlinx.coroutines.launch
@@ -216,8 +216,14 @@ expression: snapshot
 +    }
 +
 +    fun offset(step: Int = 2): Int {
-+        val __boltffi_receiver = this.toDirectBuffer()
-+        return Native.boltffi_method_data_4demo13DefaultAmount6offset(__boltffi_receiver, step)
++        val __boltffi_receiver_wire = WireWriterPool.acquire(4)
++        val __boltffi_receiver = __boltffi_receiver_wire.nativeDirectBuffer()
++        this.writeTo(__boltffi_receiver, 0)
++        try {
++            return Native.boltffi_method_data_4demo13DefaultAmount6offset(__boltffi_receiver, step)
++        } finally {
++            __boltffi_receiver_wire.close()
++        }
 +    }
 +}
 +
@@ -554,10 +560,8 @@ expression: snapshot
 +    fun create(value: Handler): Long {
 +        return HandlerMap.insert(value)
 +    }
- }
- 
--fun add(left: Int, right: Int): Int {
--    return Native.boltffi_function_4demo3add(left, right)
++}
++
 +class DefaultCounter internal constructor(private val __boltffi_handle: java.util.concurrent.atomic.AtomicLong) : AutoCloseable {
 +
 +    override fun close() {
@@ -622,8 +626,10 @@ expression: snapshot
 +            cancel = { future -> Native.boltffi_async_method_class_4demo14DefaultCounter12async_offset_cancel(future) },
 +        )
 +    }
-+}
-+
+ }
+ 
+-fun add(left: Int, right: Int): Int {
+-    return Native.boltffi_function_4demo3add(left, right)
 +class Server internal constructor(private val __boltffi_handle: java.util.concurrent.atomic.AtomicLong) : AutoCloseable {
 +
 +    override fun close() {
