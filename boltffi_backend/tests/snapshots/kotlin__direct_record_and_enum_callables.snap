@@ -2,7 +2,7 @@
 source: boltffi_backend/tests/kotlin.rs
 expression: snapshot
 ---
-@@ -6,7 +6,111 @@
+@@ -6,7 +6,121 @@
  private object Native {
 -    @JvmStatic external fun boltffi_function_4demo3add(left: Int, right: Int): Int
 +    @JvmStatic external fun boltffi_init_data_4demo5Point6origin(): ByteArray?
@@ -77,8 +77,18 @@ expression: snapshot
 +     * Returns the horizontal distance from another point.
 +     */
 +    fun distance(other: Point): Double {
-+        val __boltffi_receiver = this.toDirectBuffer()
-+        return Native.boltffi_method_data_4demo5Point8distance(__boltffi_receiver, other.toDirectBuffer())
++        val __boltffi_receiver_wire = WireWriterPool.acquire(16)
++        val __boltffi_receiver = __boltffi_receiver_wire.nativeDirectBuffer()
++        this.writeTo(__boltffi_receiver, 0)
++        val __boltffi_other_wire = WireWriterPool.acquire(16)
++        val __boltffi_other_buffer = __boltffi_other_wire.nativeDirectBuffer()
++        other.writeTo(__boltffi_other_buffer, 0)
++        try {
++            return Native.boltffi_method_data_4demo5Point8distance(__boltffi_receiver, __boltffi_other_buffer)
++        } finally {
++            __boltffi_other_wire.close()
++            __boltffi_receiver_wire.close()
++        }
 +    }
  }
  

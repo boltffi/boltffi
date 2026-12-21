@@ -2,7 +2,7 @@
 source: boltffi_backend/tests/kotlin.rs
 expression: snapshot
 ---
-@@ -6,7 +6,55 @@
+@@ -6,7 +6,61 @@
  private object Native {
 -    @JvmStatic external fun boltffi_function_4demo3add(left: Int, right: Int): Int
 +    @JvmStatic external fun boltffi_method_data_4demo5Point7move_by(`receiver`: java.nio.ByteBuffer, dx: Double): Unit
@@ -56,8 +56,14 @@ expression: snapshot
 +    }
 +
 +    fun moveBy(dx: Double): Point {
-+        val __boltffi_receiver = this.toDirectBuffer()
-+        Native.boltffi_method_data_4demo5Point7move_by(__boltffi_receiver, dx)
-+        return Point.fromBuffer(__boltffi_receiver, 0)
++        val __boltffi_receiver_wire = WireWriterPool.acquire(16)
++        val __boltffi_receiver = __boltffi_receiver_wire.nativeDirectBuffer()
++        this.writeTo(__boltffi_receiver, 0)
++        try {
++            Native.boltffi_method_data_4demo5Point7move_by(__boltffi_receiver, dx)
++            return Point.fromBuffer(__boltffi_receiver, 0)
++        } finally {
++            __boltffi_receiver_wire.close()
++        }
 +    }
  }

@@ -348,6 +348,8 @@ internal class WireWriter(initialCapacity: Int) {
             buffer = java.nio.ByteBuffer
                 .allocateDirect(requiredCapacity)
                 .order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        } else {
+            buffer.order(java.nio.ByteOrder.LITTLE_ENDIAN)
         }
         position = 0
     }
@@ -635,6 +637,9 @@ private class BorrowedWireWriter(
     fun bytes(): ByteArray = writer.toByteArray()
 
     fun directBuffer(): java.nio.ByteBuffer = writer.directBuffer()
+
+    fun nativeDirectBuffer(): java.nio.ByteBuffer =
+        writer.directBuffer().order(java.nio.ByteOrder.nativeOrder())
 
     fun size(): Int = writer.size()
 

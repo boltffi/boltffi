@@ -2,15 +2,13 @@
 source: boltffi_backend/tests/kotlin.rs
 expression: snapshot
 ---
-@@ -6,7 +6,94 @@
+@@ -6,7 +6,101 @@
  private object Native {
 -    @JvmStatic external fun boltffi_function_4demo3add(left: Int, right: Int): Int
 +    @JvmStatic external fun boltffi_function_4demo9echo_mode(mode: Byte): Byte
 +    @JvmStatic external fun boltffi_function_4demo10echo_point(point: java.nio.ByteBuffer): ByteArray?
- }
- 
--fun add(left: Int, right: Int): Int {
--    return Native.boltffi_function_4demo3add(left, right)
++}
++
 +
 +/**
 + * A two-dimensional point.
@@ -84,8 +82,10 @@ expression: snapshot
 +        fun fromValue(value: Byte): Mode =
 +            entries.first { it.value == value }
 +    }
-+}
-+
+ }
+ 
+-fun add(left: Int, right: Int): Int {
+-    return Native.boltffi_function_4demo3add(left, right)
 +/**
 + * Returns the mode unchanged.
 + */
@@ -97,6 +97,13 @@ expression: snapshot
 + * Returns the point unchanged.
 + */
 +fun echoPoint(point: Point): Point {
-+    val __boltffi_result = Native.boltffi_function_4demo10echo_point(point.toDirectBuffer()) ?: throw IllegalStateException("null buffer returned")
-+    return Point.fromByteArray(__boltffi_result)
++    val __boltffi_point_wire = WireWriterPool.acquire(8)
++    val __boltffi_point_buffer = __boltffi_point_wire.nativeDirectBuffer()
++    point.writeTo(__boltffi_point_buffer, 0)
++    try {
++        val __boltffi_result = Native.boltffi_function_4demo10echo_point(__boltffi_point_buffer) ?: throw IllegalStateException("null buffer returned")
++        return Point.fromByteArray(__boltffi_result)
++    } finally {
++        __boltffi_point_wire.close()
++    }
  }

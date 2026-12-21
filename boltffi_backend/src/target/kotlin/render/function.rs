@@ -516,6 +516,18 @@ impl ReceiverCarrier {
             cleanup: Vec::new(),
         }
     }
+
+    pub fn direct_pooled(
+        setup: Vec<Statement>,
+        buffer: Identifier,
+        cleanup: Vec<Statement>,
+    ) -> Self {
+        Self {
+            expressions: vec![Expression::identifier(buffer)],
+            setup,
+            cleanup,
+        }
+    }
 }
 
 impl ExportedCall {
@@ -702,6 +714,16 @@ impl NativeArgument {
             mutation: None,
             setup: Vec::new(),
             cleanup: Vec::new(),
+        }
+    }
+
+    fn pooled(setup: Vec<Statement>, expression: Expression, cleanup: Vec<Statement>) -> Self {
+        Self {
+            owned_class: None,
+            expressions: vec![expression],
+            mutation: None,
+            setup,
+            cleanup,
         }
     }
 
@@ -947,8 +969,21 @@ impl NativeArgumentRender<'_> {
                     DirectValueType::Primitive(primitive) => KotlinPrimitive::new(*primitive)
                         .native_argument(value)
                         .map(NativeArgument::direct),
-                    DirectValueType::Record(_) => {
-                        Record::direct_buffer_expression(value).map(NativeArgument::direct)
+                    DirectValueType::Record(record) => {
+                        match Record::non_empty_direct_size_from_id(*record, self.context)? {
+                            Some(size) => {
+                                let (setup, buffer, cleanup) =
+                                    Record::pooled_direct_buffer(&self.source_name, value, size)?;
+                                Ok(NativeArgument::pooled(
+                                    setup,
+                                    Expression::identifier(buffer),
+                                    cleanup,
+                                ))
+                            }
+                            None => {
+                                Record::direct_buffer_expression(value).map(NativeArgument::direct)
+                            }
+                        }
                     }
                     DirectValueType::Enum(enumeration) => {
                         Enumeration::native_argument(*enumeration, value, self.context)
