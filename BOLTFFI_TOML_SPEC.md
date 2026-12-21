@@ -357,6 +357,11 @@ Desktop JVM target configuration.
   - Default: `false`
 - `output` (path): Output directory for Java sources, JNI glue, and host native outputs.
   - Default: `dist/java`
+- `worker_scopes` (bool): Allow explicitly scoped Rust workers to reuse JVM attachments across callbacks and future wakes.
+  - Default: `false`
+  - Set `worker_scopes = true` here and regenerate with `boltffi generate java` or `boltffi pack java`. No extra compiler flags are needed.
+  - Use a Rust runtime exposing `boltffi::runtime::WorkerScope`. Hold a `WorkerScope::enter()` guard around a dedicated worker loop or register `WorkerScope::on_thread_start` and `WorkerScope::on_thread_stop` with a thread pool.
+  - Each worker attaches lazily on first use. End the scope on that same thread and join workers before unloading the library or shutting down the JVM. Unscoped threads and Android retain their usual behavior.
 - `host_targets` (array of strings, optional): Desired desktop native outputs.
   - Supported canonical values: `current`, `darwin-arm64`, `darwin-x86_64`, `linux-x86_64`, `linux-aarch64`, `windows-x86_64`
   - Supported aliases: `darwin-aarch64`, `darwin-x86-64`, `linux-x86-64`, `linux-arm64`, `windows-x86-64`

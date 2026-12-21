@@ -1755,6 +1755,20 @@ architectures = ["armv7", "armv7"]
     }
 
     #[test]
+    fn java_worker_scopes_require_explicit_opt_in() {
+        for (setting, expected) in [
+            ("", false),
+            ("worker_scopes = false", false),
+            ("worker_scopes = true", true),
+        ] {
+            let config = parse_config(&format!(
+                "[package]\nname = 'demo'\n[targets.java.jvm]\nenabled = true\n{setting}"
+            ));
+            assert_eq!(config.targets.java.jvm.worker_scopes, expected);
+        }
+    }
+
+    #[test]
     fn defaults_java_jvm_host_targets_to_current() {
         let config = parse_config(
             r#"

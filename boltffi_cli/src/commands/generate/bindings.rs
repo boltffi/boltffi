@@ -365,6 +365,9 @@ fn write_java(
             .java_desktop_jni_library(libraries.desktop_jni().as_str())
             .java_desktop_fallback_library(libraries.desktop_fallback().as_str())
             .java_desktop_loader(desktop_loader)
+            .java_worker_scopes(
+                plan.platform() == JavaPlatform::Jvm && config.targets.java.jvm.worker_scopes,
+            )
             .java_version(plan.version())
             .java_c_header(PathBuf::from("jni").join(format!("{artifact_name}.h")))
             .render(bindgen_target)

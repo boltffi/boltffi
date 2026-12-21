@@ -46,6 +46,7 @@ pub struct JavaHost {
     jni_source: PathBuf,
     native_libraries: NativeLibraries,
     java_version: JavaVersion,
+    worker_scopes: bool,
 }
 
 impl JavaHost {
@@ -83,6 +84,7 @@ impl JavaHost {
             jni_source: PathBuf::from("jni/jni_glue.c"),
             native_libraries: NativeLibraries::boltffi()?,
             java_version: version,
+            worker_scopes: false,
         })
     }
 
@@ -122,6 +124,12 @@ impl JavaHost {
         Ok(self)
     }
 
+    /// Enables desktop JNI attachment reuse for threads using Rust WorkerScope hooks.
+    pub fn worker_scopes(mut self, enabled: bool) -> Self {
+        self.worker_scopes = enabled;
+        self
+    }
+
     /// Selects the desktop native-library loading policy.
     pub fn desktop_loader(mut self, loader: JavaDesktopLoader) -> Self {
         self.native_libraries = self.native_libraries.with_desktop_loader(loader);
@@ -143,7 +151,8 @@ impl JavaHost {
             self.package.to_string(),
             Self::NATIVE_CLASS,
             self.jni_source.clone(),
-        )?;
+        )?
+        .worker_scopes(self.worker_scopes);
         Ok(Target::new(
             self.clone(),
             BridgeLayer::new(c_bridge, jni_bridge),

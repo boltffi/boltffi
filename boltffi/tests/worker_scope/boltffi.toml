@@ -6,3 +6,4 @@ package = "dev.boltffi.scope"
 
 [targets.java.jvm]
 enabled = true
+worker_scopes = true

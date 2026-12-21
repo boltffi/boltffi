@@ -22,6 +22,7 @@ pub struct JniBridge {
     class: JvmClassPath,
     path: FilePath,
     header_style: JniHeaderStyle,
+    worker_scopes: bool,
 }
 
 /// C-header include spelling used by generated JNI translation units.
@@ -46,6 +47,7 @@ impl JniBridge {
             class: JvmClassPath::new(package, class)?,
             path: FilePath::new(path)?,
             header_style: JniHeaderStyle::default(),
+            worker_scopes: false,
         })
     }
 
@@ -62,6 +64,12 @@ impl JniBridge {
     /// Returns the generated JNI source path.
     pub fn path(&self) -> &FilePath {
         &self.path
+    }
+
+    /// Enables desktop JNI attachment reuse for threads using Rust WorkerScope hooks.
+    pub fn worker_scopes(mut self, enabled: bool) -> Self {
+        self.worker_scopes = enabled;
+        self
     }
 
     /// Selects how the generated C header is included by the JNI source.
@@ -90,7 +98,7 @@ impl bridge::BridgeBackend for JniBridge {
         _input: &Self::Input,
         contract: &Self::Contract,
     ) -> Result<GeneratedOutput> {
-        let source = template::SourceFile::render(contract)?;
+        let source = template::SourceFile::render(contract, self.worker_scopes)?;
         FileLayout::single(self.path.clone()).assemble([Emitted::primary(source)])
     }
 }

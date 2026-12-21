@@ -68,6 +68,30 @@ fn bridge(source: &str) -> BridgeOutput<JniBridgeContract> {
     bridge_with_owner(source, "com.boltffi.demo", "Native")
 }
 
+#[test]
+fn java_worker_scopes_are_opt_in_and_only_change_jni_glue() {
+    use boltffi_backend::target::java::JavaHost;
+
+    let bindings = support::bindings(&support::fixtures(RUNTIME_FIXTURES));
+    let host = JavaHost::new("com.boltffi.demo", "Demo").unwrap();
+    let render = |host: JavaHost| {
+        host.render_with_coverage(&bindings, boltffi_backend::core::CoverageMode::Partial)
+            .unwrap()
+            .files()
+            .iter()
+            .map(|file| (file.path().as_path().to_owned(), file.contents().to_owned()))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let mut default = render(host.clone());
+    assert_eq!(default, render(host.clone().worker_scopes(false)));
+    let mut enabled = render(host.worker_scopes(true));
+    let path = std::path::Path::new("jni/jni_glue.c");
+    let flag = "#define BOLTFFI_JNI_WORKER_SCOPES 1";
+    assert!(!default.remove(path).unwrap().contains(flag));
+    assert!(enabled.remove(path).unwrap().contains(flag));
+    assert_eq!(default, enabled);
+}
+
 fn raw_files(source: &str, class: &str) -> Vec<(String, String)> {
     bridge_with_owner(source, "com.boltffi.demo", class)
         .output()

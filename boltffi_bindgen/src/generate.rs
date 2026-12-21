@@ -65,6 +65,7 @@ pub struct Generation {
     java_c_header: Option<PathBuf>,
     java_desktop_loader: JavaDesktopLoader,
     java_version: JavaVersion,
+    java_worker_scopes: bool,
     kotlin_package: Option<String>,
     kotlin_file: Option<String>,
     kotlin_android_library: Option<String>,
@@ -121,6 +122,7 @@ impl Generation {
             java_c_header: None,
             java_desktop_loader: JavaDesktopLoader::default(),
             java_version: JavaVersion::default(),
+            java_worker_scopes: false,
             kotlin_package: None,
             kotlin_file: None,
             kotlin_android_library: None,
@@ -249,6 +251,12 @@ impl Generation {
     /// Sets the generated C header included by the Java JNI bridge.
     pub fn java_c_header(mut self, path: impl Into<PathBuf>) -> Self {
         self.java_c_header = Some(path.into());
+        self
+    }
+
+    /// Enables desktop JNI attachment reuse for threads using Rust WorkerScope hooks.
+    pub fn java_worker_scopes(mut self, enabled: bool) -> Self {
+        self.java_worker_scopes = enabled;
         self
     }
 
@@ -535,7 +543,8 @@ impl Generation {
     fn java_host(&self, package: &str, file: &str) -> Result<JavaHost, GenerationError> {
         let host = JavaHost::for_version(package, file, self.java_version)
             .map_err(GenerationError::Render)?
-            .desktop_loader(self.java_desktop_loader);
+            .desktop_loader(self.java_desktop_loader)
+            .worker_scopes(self.java_worker_scopes);
         let host = self
             .java_android_library
             .iter()

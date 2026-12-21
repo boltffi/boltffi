@@ -6,8 +6,8 @@ import java.util.concurrent.atomic.AtomicReference;
 
 // From this fixture, run boltffi pack java --deny-skipped and compile
 // Smoke.java with the generated sources. Run java -Xcheck:jni with the
-// classes and dist/java on the classpath. Pass true for JNI glue compiled
-// with BOLTFFI_JNI_WORKER_SCOPES and false for the default build.
+// classes and dist/java on the classpath. Pass true for worker_scopes = true
+// and false when repeating with the setting omitted.
 public final class Smoke {
     public static void main(String[] args) throws Exception {
         boolean enabled = Boolean.parseBoolean(args[0]);

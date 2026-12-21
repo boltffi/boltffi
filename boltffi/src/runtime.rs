@@ -4,8 +4,8 @@ use std::{cell::Cell, marker::PhantomData, rc::Rc};
 
 /// A lexical lifetime for foreign runtime resources on one native worker.
 ///
-/// On desktop JVMs, compile the generated JNI bridge with
-/// `BOLTFFI_JNI_WORKER_SCOPES` to attach lazily as a daemon and reuse that
+/// For desktop Java, set `worker_scopes = true` under `[targets.java.jvm]`
+/// in `boltffi.toml` to attach lazily as a daemon and reuse that
 /// attachment across callbacks and async wakes. Nested scopes share it.
 /// A thread already owned by Java is never detached. Other targets and
 /// bridges without this option keep their existing behavior.
