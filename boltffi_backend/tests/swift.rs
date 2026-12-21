@@ -471,3 +471,56 @@ fn swift_callback_traits_compile_in_swift_6_language_mode() {
     );
     fs::remove_dir_all(directory).expect("remove Swift compilation directory");
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn swift_wire_reader_and_writer_round_trip() {
+    let directory = env::temp_dir().join(format!(
+        "boltffi-swift-wire-{}-{}",
+        std::process::id(),
+        UNIX_EPOCH.elapsed().expect("system clock").as_nanos()
+    ));
+    fs::create_dir_all(&directory).expect("create Swift wire directory");
+    let output = rendered_output(&support::fixture("exports/string_functions"), host());
+    output.files().iter().for_each(|file| {
+        let path = directory.join(file.path().as_path());
+        fs::create_dir_all(path.parent().expect("generated file directory"))
+            .expect("create generated file directory");
+        fs::write(path, file.contents()).expect("write generated file");
+    });
+    fs::write(
+        directory.join("module.modulemap"),
+        "module DemoFFI { header \"boltffi.h\" export * }\n",
+    )
+    .expect("write C module map");
+    let executable = directory.join("wire-round-trip");
+    let compilation = Command::new("swiftc")
+        .arg("-I")
+        .arg(&directory)
+        .arg(directory.join(swift_file(&output).path().as_path()))
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/swift/wire_round_trip/main.swift"
+        ))
+        .arg("-o")
+        .arg(&executable)
+        .output()
+        .expect("run Swift compiler");
+    assert!(
+        compilation.status.success(),
+        "generated Swift failed to compile in {}:\n{}\n{}",
+        directory.display(),
+        String::from_utf8_lossy(&compilation.stdout),
+        String::from_utf8_lossy(&compilation.stderr)
+    );
+    let execution = Command::new(&executable)
+        .output()
+        .expect("run Swift wire round-trip probe");
+    assert!(
+        execution.status.success(),
+        "Swift wire round-trip probe failed:\n{}\n{}",
+        String::from_utf8_lossy(&execution.stdout),
+        String::from_utf8_lossy(&execution.stderr)
+    );
+    fs::remove_dir_all(directory).expect("remove Swift wire directory");
+}
