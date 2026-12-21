@@ -644,9 +644,7 @@ fn render_proxy_body(
     let mut before = vec![
         "if (this.handle.IsNull) throw new global::System.ObjectDisposedException(GetType().Name);"
             .to_owned(),
-        format!(
-            "{bridge_name}.{method_name}Fn invoke = global::System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<{bridge_name}.{method_name}Fn>(vtable.{slot_name});"
-        ),
+        format!("{bridge_name}.{method_name}Fn invoke = this.invokers.{slot_name};"),
     ];
     before.extend(parameters.proxy_setup.iter().cloned());
     let mut arguments = vec!["this.handle.handle".to_owned()];
@@ -767,9 +765,7 @@ fn render_fallible_proxy_body(
     let mut before = vec![
         "if (this.handle.IsNull) throw new global::System.ObjectDisposedException(GetType().Name);"
             .to_owned(),
-        format!(
-            "{bridge_name}.{method_name}Fn invoke = global::System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<{bridge_name}.{method_name}Fn>(vtable.{slot_name});"
-        ),
+        format!("{bridge_name}.{method_name}Fn invoke = this.invokers.{slot_name};"),
     ];
     before.extend(parameters.proxy_setup.iter().cloned());
     let arguments = std::iter::once("this.handle.handle".to_owned())
@@ -1218,9 +1214,7 @@ fn render_async_proxy_body(
     let mut body = vec![
         "if (this.handle.IsNull) throw new global::System.ObjectDisposedException(GetType().Name);"
             .to_owned(),
-        format!(
-            "{bridge_name}.{method_name}Fn invoke = global::System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<{bridge_name}.{method_name}Fn>(vtable.{slot_name});"
-        ),
+        format!("{bridge_name}.{method_name}Fn invoke = this.invokers.{slot_name};"),
     ];
     body.extend(parameters.proxy_setup.iter().cloned());
     body.push(format!(
