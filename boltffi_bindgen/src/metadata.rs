@@ -2127,8 +2127,7 @@ pub fn captured_value() -> u32 { 42 }
         }
 
         let fixture = NestedWorkspaceFixture::with_inherited_dependency();
-        let source = fixture
-            .metadata_build()
+        let source = BindingMetadataBuild::new(fixture.manifest())
             .read_source()
             .expect("nested workspace source records read");
 
