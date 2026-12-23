@@ -1,6 +1,6 @@
 use core::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::time::Duration;
 use std::{marker::PhantomData, mem::MaybeUninit};
 
@@ -48,7 +48,7 @@ impl ContinuationSignalPolicy for StreamContinuationPolicy {
 pub struct EventSubscription<T: Send + 'static> {
     ring_buffer: SpscRingBuffer<T>,
     is_active: AtomicBool,
-    notification_mutex: Mutex<()>,
+    blocked_waiters: Mutex<usize>,
     notification_condvar: Condvar,
     continuation_scheduler: ContinuationScheduler<StreamContinuationPolicy>,
 }
@@ -66,7 +66,7 @@ impl<T: Send + 'static> EventSubscription<T> {
         Self {
             ring_buffer: SpscRingBuffer::new(capacity),
             is_active: AtomicBool::new(true),
-            notification_mutex: Mutex::new(()),
+            blocked_waiters: Mutex::new(0),
             notification_condvar: Condvar::new(),
             continuation_scheduler: ContinuationScheduler::new(),
         }
@@ -84,18 +84,29 @@ impl<T: Send + 'static> EventSubscription<T> {
         let push_succeeded = self.ring_buffer.push(event).is_ok();
 
         if push_succeeded {
-            self.let_waiter_park();
-            self.notification_condvar.notify_one();
+            if self.has_blocked_waiter() {
+                self.notification_condvar.notify_one();
+            }
             self.continuation_scheduler.wake();
         }
 
         push_succeeded
     }
 
-    /// A waiter holds the lock from its last look at the ring until it parks,
-    /// so a notify sent after this call cannot fall between the two.
-    fn let_waiter_park(&self) {
-        drop(self.notification_mutex.lock());
+    fn lock_blocked_waiters(&self) -> MutexGuard<'_, usize> {
+        self.blocked_waiters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A waiter counts itself and holds the lock from its last look at the ring
+    /// until it parks. After a push or a close, this either finds that waiter
+    /// parked, or runs first and the waiter sees the change before it parks.
+    ///
+    /// Notifying only when this is true matters because `Condvar::notify_one`
+    /// makes a system call on Linux and Android even when nobody waits.
+    fn has_blocked_waiter(&self) -> bool {
+        *self.lock_blocked_waiters() > 0
     }
 
     pub fn pop_event(&self) -> Option<T> {
@@ -120,14 +131,18 @@ impl<T: Send + 'static> EventSubscription<T> {
             return result;
         }
 
-        let notification_guard = self.notification_mutex.lock().unwrap();
+        let mut blocked_waiters = self.lock_blocked_waiters();
+        *blocked_waiters += 1;
         let timeout_duration = Duration::from_millis(timeout_milliseconds as u64);
 
-        drop(self.notification_condvar.wait_timeout_while(
-            notification_guard,
-            timeout_duration,
-            |_| self.buffered_items_or_close().is_none(),
-        ));
+        let (mut blocked_waiters, _) = self
+            .notification_condvar
+            .wait_timeout_while(blocked_waiters, timeout_duration, |_| {
+                self.buffered_items_or_close().is_none()
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        *blocked_waiters -= 1;
+        drop(blocked_waiters);
 
         self.buffered_items_or_close()
             .unwrap_or(WaitResult::Timeout)
@@ -150,8 +165,9 @@ impl<T: Send + 'static> EventSubscription<T> {
 
     pub fn unsubscribe(&self) {
         self.is_active.store(false, Ordering::Release);
-        self.let_waiter_park();
-        self.notification_condvar.notify_all();
+        if self.has_blocked_waiter() {
+            self.notification_condvar.notify_all();
+        }
         self.continuation_scheduler.cancel();
     }
 
@@ -468,6 +484,84 @@ mod tests {
             !slept_through_a_push,
             "a wait slept until its timeout with an item in the ring"
         );
+    }
+
+    #[test]
+    fn test_wait_wakes_for_a_close_sent_as_it_starts_waiting() {
+        use std::sync::Barrier;
+        use std::time::Instant;
+
+        let close_count = if cfg!(miri) { 50 } else { 2_000 };
+        let timeout = Duration::from_secs(10);
+
+        (0..close_count).for_each(|_| {
+            let subscription = EventSubscription::<i32>::new(16);
+            let start = Barrier::new(2);
+
+            let (wait_result, waited) = thread::scope(|scope| {
+                let waiter = scope.spawn(|| {
+                    start.wait();
+                    let wait_started = Instant::now();
+                    let wait_result = subscription.wait_for_events(timeout.as_millis() as u32);
+                    (wait_result, wait_started.elapsed())
+                });
+                start.wait();
+                subscription.unsubscribe();
+                waiter.join().expect("waiter thread panicked")
+            });
+
+            assert_eq!(wait_result, WaitResult::Unsubscribed);
+            assert!(
+                waited < timeout / 2,
+                "a wait slept until its timeout after the close"
+            );
+        });
+    }
+
+    #[test]
+    fn test_each_blocked_waiter_wakes_for_its_own_item() {
+        let waiter_count = 4;
+        let subscription = EventSubscription::<usize>::new(16);
+
+        let mut received = thread::scope(|scope| {
+            let waiters = (0..waiter_count)
+                .map(|_| {
+                    scope.spawn(|| {
+                        loop {
+                            match subscription.wait_for_events(10_000) {
+                                WaitResult::EventsAvailable => {
+                                    if let Some(item) = subscription.pop_event() {
+                                        break item;
+                                    }
+                                }
+                                other => panic!("expected an item, got {other:?}"),
+                            }
+                        }
+                    })
+                })
+                .collect::<Vec<_>>();
+
+            while *subscription.lock_blocked_waiters() < waiter_count {
+                thread::yield_now();
+            }
+            (0..waiter_count).for_each(|item| assert!(subscription.push_event(item)));
+
+            waiters
+                .into_iter()
+                .map(|waiter| waiter.join().expect("waiter thread panicked"))
+                .collect::<Vec<_>>()
+        });
+
+        received.sort_unstable();
+        assert!(received.into_iter().eq(0..waiter_count));
+        assert!(!subscription.has_blocked_waiter());
+    }
+
+    #[test]
+    fn test_timed_out_wait_is_no_longer_counted() {
+        let subscription = EventSubscription::<i32>::new(16);
+        assert_eq!(subscription.wait_for_events(1), WaitResult::Timeout);
+        assert!(!subscription.has_blocked_waiter());
     }
 
     #[test]
