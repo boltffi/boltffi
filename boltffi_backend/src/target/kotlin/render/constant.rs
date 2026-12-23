@@ -90,7 +90,7 @@ impl Constant {
         match declaration.value() {
             ConstantValueDecl::Inline { ty, value, .. } => Ok(Self {
                 documentation: Documentation::new(declaration.meta().doc()),
-                body: Body::Inline(scope.inline(InlineValue::new(name, ty, value, context)?)),
+                body: Body::Inline(scope.inline(InlineValue::new(name, ty, value, host, context)?)),
             }),
             ConstantValueDecl::Accessor { symbol, callable } => Ok(Self {
                 documentation: Documentation::new(declaration.meta().doc()),
@@ -233,11 +233,12 @@ impl InlineValue {
         name: Identifier,
         ty: &TypeRef,
         value: &DefaultValue,
+        host: &KotlinHost,
         context: &RenderContext<Native>,
     ) -> Result<Self> {
         Ok(Self {
             name,
-            ty: KotlinType::type_ref(ty, context)?,
+            ty: KotlinType::type_ref(ty, host, context)?,
             value: DefaultExpression::render(ty, value, context)?,
         })
     }

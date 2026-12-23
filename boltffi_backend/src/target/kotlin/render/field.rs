@@ -36,7 +36,7 @@ impl EncodedField {
             host,
             context,
             Reader::new(reader.clone(), host, context),
-            KotlinType::type_ref(field.ty(), context)?,
+            KotlinType::type_ref(field.ty(), host, context)?,
             writer,
             current,
         )
@@ -56,7 +56,7 @@ impl EncodedField {
             host,
             context,
             Reader::new(reader.clone(), host, context).package(package),
-            KotlinType::type_ref_with_package(field.ty(), context, package)?,
+            KotlinType::type_ref_with_package(field.ty(), host, context, package)?,
             writer,
             current,
         )
@@ -82,7 +82,7 @@ impl EncodedField {
             name: Self::identifier(field.key())?,
             documentation: Documentation::new(field.meta().doc()),
             ty,
-            comparison: KotlinType::comparison(field.ty(), context)?,
+            comparison: KotlinType::comparison(field.ty(), host, context)?,
             read: field.read().render_with(&mut reader)?.into_expression(),
             write: Statement::sequence(write),
             size: field

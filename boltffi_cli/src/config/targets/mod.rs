@@ -27,7 +27,7 @@ pub use java::JavaJvmConfig;
 pub use kmp::KotlinMultiplatformConfig;
 pub use kotlin::{
     AndroidConfig, AndroidLinkConfig, AndroidPackConfig, KotlinApiStyle, KotlinConfig,
-    KotlinDesktopLoader, KotlinFactoryStyle,
+    KotlinDesktopLoader, KotlinFactoryStyle, KotlinTimeTypes,
 };
 pub use python::PythonConfig;
 #[cfg(test)]

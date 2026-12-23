@@ -13,7 +13,9 @@ use boltffi_backend::target::{
     dart_web::DartWebHost,
     java::{JavaDesktopLoader, JavaHost, JavaVersion},
     kmp::{DEFAULT_KMP_MODULE_NAME, DEFAULT_KMP_PACKAGE_NAME, KmpHost, KmpSupportMode},
-    kotlin::{KotlinApiStyle, KotlinDesktopLoader, KotlinFactoryStyle, KotlinHost},
+    kotlin::{
+        KotlinApiStyle, KotlinDesktopLoader, KotlinFactoryStyle, KotlinHost, KotlinTimeTypes,
+    },
     python::PythonCExtHost,
     ruby::RubyCExtHost,
     swift::SwiftHost,
@@ -74,6 +76,7 @@ pub struct Generation {
     kotlin_desktop_loader: KotlinDesktopLoader,
     kotlin_api_style: KotlinApiStyle,
     kotlin_factory_style: KotlinFactoryStyle,
+    kotlin_time_types: KotlinTimeTypes,
     kotlin_custom_mappings: Vec<(String, CustomTypeMapping)>,
     swift_custom_mappings: Vec<(String, CustomTypeMapping)>,
     swift_ffi_module: Option<String>,
@@ -130,6 +133,7 @@ impl Generation {
             kotlin_desktop_loader: KotlinDesktopLoader::default(),
             kotlin_api_style: KotlinApiStyle::default(),
             kotlin_factory_style: KotlinFactoryStyle::default(),
+            kotlin_time_types: KotlinTimeTypes::default(),
             kotlin_custom_mappings: Vec::new(),
             swift_custom_mappings: Vec::new(),
             swift_ffi_module: None,
@@ -315,6 +319,12 @@ impl Generation {
     /// Sets the generated Kotlin class factory layout.
     pub fn kotlin_factory_style(mut self, style: KotlinFactoryStyle) -> Self {
         self.kotlin_factory_style = style;
+        self
+    }
+
+    /// Selects the Kotlin API types for Rust `Duration` and `SystemTime`. Defaults to `java.time`.
+    pub fn kotlin_time_types(mut self, types: KotlinTimeTypes) -> Self {
+        self.kotlin_time_types = types;
         self
     }
 
@@ -582,7 +592,8 @@ impl Generation {
             .map_err(GenerationError::Render)?
             .desktop_loader(self.kotlin_desktop_loader)
             .api_style(self.kotlin_api_style)
-            .factory_style(self.kotlin_factory_style);
+            .factory_style(self.kotlin_factory_style)
+            .time_types(self.kotlin_time_types);
         let host = self
             .kotlin_custom_mappings
             .iter()

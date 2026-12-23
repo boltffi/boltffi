@@ -93,6 +93,8 @@
         return extracted
     }
 
+    // Only the desktop branch extracts libraries. Android calls System.loadLibrary directly.
+    @Suppress("NewApi")
     private fun bundledLibraryDirectory(): java.io.File {
         bundledLibraryDirectory?.let { return it }
         synchronized(this) {

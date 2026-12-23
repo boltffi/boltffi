@@ -9,6 +9,7 @@ use boltffi_backend::{
     Error,
     target::kotlin::{
         KotlinApiStyle, KotlinCustomMapping, KotlinDesktopLoader, KotlinFactoryStyle, KotlinHost,
+        KotlinTimeTypes,
     },
 };
 
@@ -130,6 +131,33 @@ fn kotlin_target_renders_shared_cases_as_changes_to_the_baseline() {
 }
 
 #[test]
+fn kotlin_emits_only_the_builtin_codecs_used_by_the_module() {
+    for (ty, helper) in [
+        ("Duration", "Duration"),
+        ("SystemTime", "Instant"),
+        ("Uuid", "Uuid"),
+        ("Url", "Uri"),
+    ] {
+        let generated = files(&format!(
+            "#[export] pub fn echo(value: Option<{ty}>) -> Option<{ty}> {{ value }}"
+        ));
+        let (_, kotlin) = generated
+            .iter()
+            .find(|(path, _)| path.ends_with(".kt"))
+            .unwrap();
+        for candidate in ["Duration", "Instant", "Uuid", "Uri"] {
+            for method in ["WireReader.read", "WireWriter.write"] {
+                assert_eq!(
+                    kotlin.contains(&format!("fun {method}{candidate}(")),
+                    candidate == helper,
+                    "{method}{candidate} in {ty}-only bindings"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn kotlin_target_emits_the_shared_runtime() {
     let files = rendered_with_host(RUNTIME_FIXTURES, host());
     let runtime = files
@@ -146,6 +174,14 @@ fn kotlin_target_emits_the_shared_runtime() {
 fn kotlin_target_renders_host_variants_as_changes_to_their_default_case() {
     let default_view = |name: &str| rendered_case(support::case(name));
     [
+        (
+            "time_types",
+            default_view("builtin_functions"),
+            rendered_with(
+                &["exports/builtin_functions"],
+                host().time_types(KotlinTimeTypes::Kotlin),
+            ),
+        ),
         (
             "module_object_api_style",
             default_view("primitive_functions"),
@@ -513,6 +549,10 @@ fn kotlin_target_rejects_callback_methods_shadowing_handle_members() {
 }
 
 fn kotlin_compiler() -> Option<PathBuf> {
+    kotlin_compiler_with_probe(&["-version"])
+}
+
+fn kotlin_compiler_with_probe(probe: &[&str]) -> Option<PathBuf> {
     let compiler = if cfg!(windows) {
         "kotlinc.bat"
     } else {
@@ -522,7 +562,7 @@ fn kotlin_compiler() -> Option<PathBuf> {
         .find_map(|directory| directory.join(compiler).canonicalize().ok())
         .filter(|compiler| {
             Command::new(compiler)
-                .arg("-version")
+                .args(probe)
                 .output()
                 .is_ok_and(|output| output.status.success())
         })
@@ -842,6 +882,65 @@ fn kotlin_wire_tags_compile_and_preserve_optional_and_result_payloads() {
         files,
         "WireTags.kt",
         include_str!("fixtures/kotlin/wire_tags.kt"),
+    );
+}
+
+#[test]
+fn kotlin_time_types_preserve_the_wire_format_and_jni_contract() {
+    let source = r#"
+        #[data]
+        pub struct Timing {
+            pub elapsed: Duration,
+            pub timestamp: SystemTime,
+        }
+
+        #[export]
+        pub struct Countdown;
+
+        #[export]
+        impl Countdown {
+            pub fn new(delay: Duration) -> Self { Self }
+            pub fn from_seconds(seconds: u64) -> Self { Self }
+            pub fn from_optional(delay: Option<Duration>) -> Self { Self }
+        }
+
+        #[export]
+        pub fn observe(callback: impl Fn(Option<Duration>) -> SystemTime) {}
+
+        #[export]
+        pub fn echo(value: Vec<Option<Duration>>) -> Vec<Option<Duration>> { value }
+    "#;
+    let java = files(source);
+    let kotlin = files_with_host(source, host().time_types(KotlinTimeTypes::Kotlin));
+    for (path, contents) in &kotlin {
+        let (_, original) = java.iter().find(|(name, _)| name == path).unwrap();
+        if path.ends_with(".kt") {
+            assert!(!contents.contains("java.time."));
+            assert!(!original.contains("kotlin.time."));
+        } else {
+            assert_eq!(contents, original, "{path}");
+        }
+    }
+
+    // A newer compiler can still target an older API where Instant is experimental.
+    let Some(compiler) =
+        kotlin_compiler_with_probe(&["-e", "kotlin.time.Instant.fromEpochSeconds(0L)"])
+    else {
+        eprintln!("Skipping the Instant runtime check, which requires Kotlin 2.3+");
+        return;
+    };
+    // Give the default bindings their own package so both codecs can run in one JVM.
+    let mut modules = kotlin;
+    modules.extend(files_with_host(
+        source,
+        KotlinHost::new("com.boltffi.legacy", "Demo").expect("Kotlin host"),
+    ));
+    run_with_generated_kotlin(
+        &compiler,
+        "time-types",
+        modules,
+        "TimeTypes.kt",
+        include_str!("fixtures/kotlin/time_types.kt"),
     );
 }
 

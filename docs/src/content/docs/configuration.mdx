@@ -377,6 +377,21 @@ package = "com.mycompany.mylib"
 
 This determines the directory structure of the generated files and the package declaration in the Kotlin source.
 
+### Kotlin Time Types
+
+By default, Kotlin bindings map Rust `Duration` and `SystemTime` to `java.time.Duration` and `java.time.Instant`. These classes require Android API 26 or core library desugaring. Changing `min_sdk` alone preserves the existing public API.
+
+On Android API 24 or 25, you can use Kotlin time types without core library desugaring.
+
+```toml
+[targets.android.kotlin]
+time_types = "kotlin"
+```
+
+This selects `kotlin.time.Duration` and `kotlin.time.Instant` on both Android and desktop JVMs. If your API exports `SystemTime`, use Kotlin 2.3 or newer for stable `Instant` support. Bindings only include helpers for the types your API uses.
+
+Switching between `"java"` and `"kotlin"` changes public types and JVM signatures. Regenerate the bindings, update callers and recompile them together. For example, replace `java.time.Duration.ofMillis(500)` with `500.milliseconds` after importing `kotlin.time.Duration.Companion.milliseconds`. The Rust API and wire format stay the same.
+
 ### API Style
 
 Choose how exported functions appear in Kotlin:

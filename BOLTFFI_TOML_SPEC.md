@@ -263,6 +263,10 @@ Debug information for Apple slice libraries collected by `boltffi pack apple`.
   - Default: `top_level`
 - `factory_style` (`constructors` | `companion_methods`): How factory constructors are exposed.
   - Default: `constructors`
+- `time_types` (`java` | `kotlin`) selects the public types for Rust `Duration` and `SystemTime`.
+  - `java` (default) uses `java.time.Duration` and `java.time.Instant`. These require Android API 26 or core library desugaring.
+  - `kotlin` uses `kotlin.time.Duration` and `kotlin.time.Instant` on Android and desktop JVMs. Use Kotlin 2.3 or newer for stable `Instant` support.
+  - Changing `min_sdk` leaves this setting unchanged. Switching time types changes the generated Kotlin API and JVM signatures while preserving the wire format.
 - `error_style` (`throwing` | `result`): Error surface style in generated Kotlin.
   - Default: `throwing`
 

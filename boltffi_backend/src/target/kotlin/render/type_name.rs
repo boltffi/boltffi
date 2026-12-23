@@ -8,7 +8,7 @@ use crate::{
     bridge::jni::{JniType, NativeReturn},
     core::{RenderContext, Result},
     target::kotlin::{
-        KotlinHost,
+        KotlinHost, KotlinTimeTypes,
         codec::ScalarOption,
         name_style::KotlinPackage,
         primitive::KotlinPrimitive,
@@ -28,10 +28,16 @@ impl KotlinType {
         KotlinPrimitive::new(primitive).api_type()
     }
 
-    pub fn builtin(kind: BuiltinType) -> TypeName {
+    pub fn builtin(kind: BuiltinType, host: &KotlinHost) -> TypeName {
         match kind {
-            BuiltinType::Duration => TypeName::new("java.time.Duration"),
-            BuiltinType::SystemTime => TypeName::new("java.time.Instant"),
+            BuiltinType::Duration => TypeName::new(match host.time_types {
+                KotlinTimeTypes::Java => "java.time.Duration",
+                KotlinTimeTypes::Kotlin => "kotlin.time.Duration",
+            }),
+            BuiltinType::SystemTime => TypeName::new(match host.time_types {
+                KotlinTimeTypes::Java => "java.time.Instant",
+                KotlinTimeTypes::Kotlin => "kotlin.time.Instant",
+            }),
             BuiltinType::Uuid => TypeName::new("java.util.UUID"),
             BuiltinType::Url => TypeName::new("java.net.URI"),
         }
@@ -90,22 +96,38 @@ impl KotlinType {
         }
     }
 
-    pub fn type_ref(ty: &TypeRef, context: &RenderContext<Native>) -> Result<TypeName> {
-        ty.render_with(&mut KotlinTypeRef::new(context))
+    pub fn type_ref(
+        ty: &TypeRef,
+        host: &KotlinHost,
+        context: &RenderContext<Native>,
+    ) -> Result<TypeName> {
+        ty.render_with(&mut KotlinTypeRef::new(host, context))
             .map(ApiType::into_type)
     }
 
-    pub fn comparison(ty: &TypeRef, context: &RenderContext<Native>) -> Result<Comparison> {
-        ty.render_with(&mut KotlinTypeRef::new(context))
+    pub fn primitive_comparison(primitive: Primitive) -> Comparison {
+        match primitive {
+            Primitive::F32 | Primitive::F64 => Comparison::Float { nullable: false },
+            _ => Comparison::Value,
+        }
+    }
+
+    pub fn comparison(
+        ty: &TypeRef,
+        host: &KotlinHost,
+        context: &RenderContext<Native>,
+    ) -> Result<Comparison> {
+        ty.render_with(&mut KotlinTypeRef::new(host, context))
             .map(|ty| ty.comparison)
     }
 
     pub fn type_ref_with_package(
         ty: &TypeRef,
+        host: &KotlinHost,
         context: &RenderContext<Native>,
         package: &KotlinPackage,
     ) -> Result<TypeName> {
-        ty.render_with(&mut KotlinTypeRef::new(context).package(package))
+        ty.render_with(&mut KotlinTypeRef::new(host, context).package(package))
             .map(ApiType::into_type)
     }
 
@@ -118,6 +140,7 @@ impl KotlinType {
 }
 
 struct KotlinTypeRef<'context> {
+    host: &'context KotlinHost,
     context: &'context RenderContext<'context, Native>,
     package: Option<KotlinPackage>,
 }
@@ -129,8 +152,9 @@ struct ApiType {
 }
 
 impl<'context> KotlinTypeRef<'context> {
-    pub fn new(context: &'context RenderContext<Native>) -> Self {
+    pub fn new(host: &'context KotlinHost, context: &'context RenderContext<Native>) -> Self {
         Self {
+            host,
             context,
             package: None,
         }
@@ -155,10 +179,7 @@ impl TypeRefRender for KotlinTypeRef<'_> {
         KotlinType::primitive(primitive).map(|ty| ApiType {
             ty,
             primitive: Some(primitive),
-            comparison: match primitive {
-                Primitive::F32 | Primitive::F64 => Comparison::Float { nullable: false },
-                _ => Comparison::Value,
-            },
+            comparison: KotlinType::primitive_comparison(primitive),
         })
     }
 
@@ -209,7 +230,7 @@ impl TypeRefRender for KotlinTypeRef<'_> {
     }
 
     fn builtin(&mut self, kind: BuiltinType) -> Self::Output {
-        Ok(ApiType::new(KotlinType::builtin(kind)))
+        Ok(ApiType::new(KotlinType::builtin(kind, self.host)))
     }
 
     fn optional(&mut self, inner: Self::Output) -> Self::Output {
@@ -275,13 +296,18 @@ impl ApiType {
 }
 
 pub struct ParameterType<'context> {
+    host: &'context KotlinHost,
     context: &'context RenderContext<'context, Native>,
     package: Option<KotlinPackage>,
 }
 
 impl<'context> ParameterType<'context> {
-    pub fn new(context: &'context RenderContext<'context, Native>) -> Self {
+    pub fn new(
+        host: &'context KotlinHost,
+        context: &'context RenderContext<'context, Native>,
+    ) -> Self {
         Self {
+            host,
             context,
             package: None,
         }
@@ -337,8 +363,10 @@ impl ParameterType<'_> {
 
     fn type_ref(&self, ty: &TypeRef) -> Result<TypeName> {
         match &self.package {
-            Some(package) => KotlinType::type_ref_with_package(ty, self.context, package),
-            None => KotlinType::type_ref(ty, self.context),
+            Some(package) => {
+                KotlinType::type_ref_with_package(ty, self.host, self.context, package)
+            }
+            None => KotlinType::type_ref(ty, self.host, self.context),
         }
     }
 }

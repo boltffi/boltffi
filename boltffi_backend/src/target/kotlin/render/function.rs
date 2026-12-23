@@ -405,7 +405,7 @@ impl<'render> ExportedCallRenderer<'render> {
             })
             .collect::<Result<Vec<_>>>()?;
         let mut function_return =
-            FunctionReturnPlan::new(self.context, package).render(callable.returns())?;
+            FunctionReturnPlan::new(self.host, self.context, package).render(callable.returns())?;
         if let Some(receiver_mutation) = receiver.into_mutation() {
             function_return = function_return.with_receiver_writeback(receiver_mutation)?;
         }
@@ -606,7 +606,7 @@ impl ExportedParameter {
                 )?),
             ),
             crossing => (
-                ParameterType::new(context)
+                ParameterType::new(host, context)
                     .package(package)
                     .crossing(crossing)?,
                 NativeArgumentRender {
@@ -1026,16 +1026,19 @@ impl NativeArgumentRender<'_> {
 }
 
 pub struct FunctionReturnPlan<'context> {
+    host: &'context KotlinHost,
     context: &'context RenderContext<'context, Native>,
     package: Option<KotlinPackage>,
 }
 
 impl<'context> FunctionReturnPlan<'context> {
     pub fn new(
+        host: &'context KotlinHost,
         context: &'context RenderContext<'context, Native>,
         package: Option<&KotlinPackage>,
     ) -> Self {
         Self {
+            host,
             context,
             package: package.cloned(),
         }
@@ -1064,6 +1067,7 @@ impl FunctionReturnPlan<'_> {
             Crossing::Encoded(encoded) => FunctionReturn::encoded(
                 encoded.ty(),
                 encoded.read().clone(),
+                self.host,
                 self.context,
                 self.package.as_ref(),
             ),
@@ -1088,10 +1092,11 @@ impl FunctionReturnPlan<'_> {
                 let ty = match &self.package {
                     Some(package) => KotlinType::type_ref_with_package(
                         &TypeRef::Custom(*id),
+                        self.host,
                         self.context,
                         package,
                     )?,
-                    None => KotlinType::type_ref(&TypeRef::Custom(*id), self.context)?,
+                    None => KotlinType::type_ref(&TypeRef::Custom(*id), self.host, self.context)?,
                 };
                 Ok(FunctionReturn {
                     ty: returned.ty.map(|_| ty),
@@ -1160,13 +1165,14 @@ impl FunctionReturn {
     fn encoded(
         ty: &TypeRef,
         codec: ReadPlan,
+        host: &KotlinHost,
         context: &RenderContext<Native>,
         package: Option<&KotlinPackage>,
     ) -> Result<Self> {
         Ok(Self {
             ty: Some(match package {
-                Some(package) => KotlinType::type_ref_with_package(ty, context, package)?,
-                None => KotlinType::type_ref(ty, context)?,
+                Some(package) => KotlinType::type_ref_with_package(ty, host, context, package)?,
+                None => KotlinType::type_ref(ty, host, context)?,
             }),
             conversion: ReturnConversion::Encoded {
                 codec,

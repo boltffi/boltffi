@@ -123,6 +123,7 @@ fn create_default_config(package_name: &str) -> Config {
                     api_style: Default::default(),
                     error_style: ErrorStyle::default(),
                     factory_style: KotlinFactoryStyle::default(),
+                    time_types: Default::default(),
                     type_mappings: Default::default(),
                 },
                 header: HeaderConfig { output: None },

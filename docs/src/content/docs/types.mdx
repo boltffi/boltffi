@@ -714,7 +714,9 @@ These types are matched by name: any signature that spells `Duration`, `SystemTi
 
 ### Duration
 
-`std::time::Duration` represents a span of time. BoltFFI encodes it as seconds plus nanoseconds (12 bytes total). Swift uses `TimeInterval` (a `Double` of seconds), Kotlin and Java use `java.time.Duration`, C# uses a `long`, TypeScript uses a `{ secs: bigint, nanos: number }` object, and Python uses seconds as a `float`.
+`std::time::Duration` represents a span of time. BoltFFI encodes it as seconds plus nanoseconds (12 bytes total). Swift uses `TimeInterval` (a `Double` of seconds), Kotlin and Java use `java.time.Duration` by default, C# uses a `long`, TypeScript uses a `{ secs: bigint, nanos: number }` object, and Python uses seconds as a `float`.
+
+With [`time_types = "kotlin"`](/docs/configuration#kotlin-time-types), Kotlin uses `kotlin.time.Duration`. Pass a finite, non-negative duration. Kotlin stores very large durations with millisecond precision, so the bindings reject Rust values that would lose precision or overflow during decoding.
 
 <CodeComparison
   title=""
@@ -767,6 +769,8 @@ printf("%u ns\\n", full.nanoseconds);`}
 ### SystemTime
 
 `std::time::SystemTime` represents a point in time. BoltFFI encodes it as seconds since Unix epoch plus nanoseconds (12 bytes). Swift uses `Date`, Kotlin and Java use `Instant`, C# uses a `long`, TypeScript uses `Date`, and Python uses Unix seconds as a `float`. Negative values represent times before 1970.
+
+Kotlin defaults to `java.time.Instant`. With [`time_types = "kotlin"`](/docs/configuration#kotlin-time-types), Kotlin uses `kotlin.time.Instant` and rejects timestamps outside its range. Use Kotlin 2.3 or newer for stable support.
 
 <CodeComparison
   title=""

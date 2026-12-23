@@ -9,7 +9,7 @@ use boltffi_backend::target::jvm::{LibraryName, NativeLibraries};
 use boltffi_backend::target::kmp::{KMP_SUPPORT_REPORT_FILE, KmpSupportMode};
 use boltffi_backend::target::kotlin::{
     KotlinApiStyle as BackendKotlinApiStyle, KotlinDesktopLoader as BackendKotlinDesktopLoader,
-    KotlinFactoryStyle as BackendKotlinFactoryStyle,
+    KotlinFactoryStyle as BackendKotlinFactoryStyle, KotlinTimeTypes as BackendKotlinTimeTypes,
 };
 use boltffi_backend::target::ruby::{RubyCExtHost, name_style::extension_directory};
 use boltffi_backend::{CoverageMode, GeneratedOutput};
@@ -22,7 +22,7 @@ use crate::cargo::Cargo;
 use crate::cli::{CliError, Result};
 use crate::config::{
     Config, KotlinFactoryStyle, SpmLayout, TargetSection,
-    targets::kotlin::{KotlinApiStyle, KotlinDesktopLoader},
+    targets::kotlin::{KotlinApiStyle, KotlinDesktopLoader, KotlinTimeTypes},
 };
 use crate::toolchain::{AndroidToolchain, NativeHostToolchain};
 
@@ -749,6 +749,7 @@ fn generate_kotlin(config: &Config, options: &GenerateOptions) -> Result<()> {
         .kotlin_file(config.android_kotlin_module_name())
         .kotlin_api_style(kotlin_api_style(config.android_kotlin_api_style()))
         .kotlin_factory_style(kotlin_factory_style(config.android_kotlin_factory_style()))
+        .kotlin_time_types(kotlin_time_types(config.android_kotlin_time_types()))
         .kotlin_custom_mappings(config.android_kotlin_custom_mappings())
         .kotlin_android_library(android_library.as_str())
         .kotlin_desktop_jni_library(libraries.desktop_jni().as_str())
@@ -824,6 +825,13 @@ fn kotlin_api_style(style: KotlinApiStyle) -> BackendKotlinApiStyle {
     match style {
         KotlinApiStyle::TopLevel => BackendKotlinApiStyle::TopLevel,
         KotlinApiStyle::ModuleObject => BackendKotlinApiStyle::ModuleObject,
+    }
+}
+
+fn kotlin_time_types(types: KotlinTimeTypes) -> BackendKotlinTimeTypes {
+    match types {
+        KotlinTimeTypes::Java => BackendKotlinTimeTypes::Java,
+        KotlinTimeTypes::Kotlin => BackendKotlinTimeTypes::Kotlin,
     }
 }
 
