@@ -19,9 +19,9 @@ expression: snapshot
 +
 +fun durationAsMillis(value: java.time.Duration): ULong {
 +    val __boltffi_value_wire = WireWriterPool.acquire(12)
-+    val __boltffi_value_writer = __boltffi_value_wire.writer
-+    __boltffi_value_writer.writeDuration(value)
 +    try {
++        val __boltffi_value_writer = __boltffi_value_wire.writer
++        __boltffi_value_writer.writeDuration(value)
 +        return Native.boltffi_function_4demo18duration_as_millis(__boltffi_value_wire.directBuffer(), __boltffi_value_wire.size()).toULong()
 +    } finally {
 +        __boltffi_value_wire.close()
@@ -30,9 +30,9 @@ expression: snapshot
 +
 +fun echoDuration(value: java.time.Duration): java.time.Duration {
 +    val __boltffi_value_wire = WireWriterPool.acquire(12)
-+    val __boltffi_value_writer = __boltffi_value_wire.writer
-+    __boltffi_value_writer.writeDuration(value)
 +    try {
++        val __boltffi_value_writer = __boltffi_value_wire.writer
++        __boltffi_value_writer.writeDuration(value)
 +        val __boltffi_result = Native.boltffi_function_4demo13echo_duration(__boltffi_value_wire.directBuffer(), __boltffi_value_wire.size()) ?: throw IllegalStateException("null buffer returned")
 +        val __boltffi_reader = WireReader(__boltffi_result)
 +        return __boltffi_reader.readDuration()
@@ -45,9 +45,9 @@ expression: snapshot
 -    return Native.boltffi_function_4demo3add(left, right)
 +fun echoSystemTime(value: java.time.Instant): java.time.Instant {
 +    val __boltffi_value_wire = WireWriterPool.acquire(12)
-+    val __boltffi_value_writer = __boltffi_value_wire.writer
-+    __boltffi_value_writer.writeInstant(value)
 +    try {
++        val __boltffi_value_writer = __boltffi_value_wire.writer
++        __boltffi_value_writer.writeInstant(value)
 +        val __boltffi_result = Native.boltffi_function_4demo16echo_system_time(__boltffi_value_wire.directBuffer(), __boltffi_value_wire.size()) ?: throw IllegalStateException("null buffer returned")
 +        val __boltffi_reader = WireReader(__boltffi_result)
 +        return __boltffi_reader.readInstant()
@@ -58,9 +58,9 @@ expression: snapshot
 +
 +fun echoUrl(value: java.net.URI): java.net.URI {
 +    val __boltffi_value_wire = WireWriterPool.acquire(4 + Utf8Codec.maxBytes(value.toString()))
-+    val __boltffi_value_writer = __boltffi_value_wire.writer
-+    __boltffi_value_writer.writeUri(value)
 +    try {
++        val __boltffi_value_writer = __boltffi_value_wire.writer
++        __boltffi_value_writer.writeUri(value)
 +        val __boltffi_result = Native.boltffi_function_4demo8echo_url(__boltffi_value_wire.directBuffer(), __boltffi_value_wire.size()) ?: throw IllegalStateException("null buffer returned")
 +        val __boltffi_reader = WireReader(__boltffi_result)
 +        return __boltffi_reader.readUri()
@@ -71,9 +71,9 @@ expression: snapshot
 +
 +fun echoUuid(value: java.util.UUID): java.util.UUID {
 +    val __boltffi_value_wire = WireWriterPool.acquire(16)
-+    val __boltffi_value_writer = __boltffi_value_wire.writer
-+    __boltffi_value_writer.writeUuid(value)
 +    try {
++        val __boltffi_value_writer = __boltffi_value_wire.writer
++        __boltffi_value_writer.writeUuid(value)
 +        val __boltffi_result = Native.boltffi_function_4demo9echo_uuid(__boltffi_value_wire.directBuffer(), __boltffi_value_wire.size()) ?: throw IllegalStateException("null buffer returned")
 +        val __boltffi_reader = WireReader(__boltffi_result)
 +        return __boltffi_reader.readUuid()
@@ -96,9 +96,9 @@ expression: snapshot
 +
 +fun systemTimeToMillis(value: java.time.Instant): ULong {
 +    val __boltffi_value_wire = WireWriterPool.acquire(12)
-+    val __boltffi_value_writer = __boltffi_value_wire.writer
-+    __boltffi_value_writer.writeInstant(value)
 +    try {
++        val __boltffi_value_writer = __boltffi_value_wire.writer
++        __boltffi_value_writer.writeInstant(value)
 +        return Native.boltffi_function_4demo21system_time_to_millis(__boltffi_value_wire.directBuffer(), __boltffi_value_wire.size()).toULong()
 +    } finally {
 +        __boltffi_value_wire.close()
@@ -107,9 +107,9 @@ expression: snapshot
 +
 +fun urlToString(value: java.net.URI): String {
 +    val __boltffi_value_wire = WireWriterPool.acquire(4 + Utf8Codec.maxBytes(value.toString()))
-+    val __boltffi_value_writer = __boltffi_value_wire.writer
-+    __boltffi_value_writer.writeUri(value)
 +    try {
++        val __boltffi_value_writer = __boltffi_value_wire.writer
++        __boltffi_value_writer.writeUri(value)
 +        val __boltffi_result = Native.boltffi_function_4demo13url_to_string(__boltffi_value_wire.directBuffer(), __boltffi_value_wire.size()) ?: throw IllegalStateException("null buffer returned")
 +        val __boltffi_reader = WireReader(__boltffi_result)
 +        return __boltffi_reader.readString()
@@ -120,9 +120,9 @@ expression: snapshot
 +
 +fun uuidToString(value: java.util.UUID): String {
 +    val __boltffi_value_wire = WireWriterPool.acquire(16)
-+    val __boltffi_value_writer = __boltffi_value_wire.writer
-+    __boltffi_value_writer.writeUuid(value)
 +    try {
++        val __boltffi_value_writer = __boltffi_value_wire.writer
++        __boltffi_value_writer.writeUuid(value)
 +        val __boltffi_result = Native.boltffi_function_4demo14uuid_to_string(__boltffi_value_wire.directBuffer(), __boltffi_value_wire.size()) ?: throw IllegalStateException("null buffer returned")
 +        val __boltffi_reader = WireReader(__boltffi_result)
 +        return __boltffi_reader.readString()

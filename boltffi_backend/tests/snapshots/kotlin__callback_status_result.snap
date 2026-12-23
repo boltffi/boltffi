@@ -53,7 +53,7 @@ expression: snapshot
 -        return impl.onValue(value.toUInt()).toInt()
 +    fun map_status(handle: Long, status: Int): Int {
 +        val impl = StatusMapperMap.get(handle) ?: error("StatusMapperMap: invalid handle $handle")
-+        return try { impl.mapStatus(status) } catch (__boltffi_mapStatus_error: Throwable) { throw BoltFfiErrorBufferException(run { val __boltffi_mapStatus_wire = WireWriterPool.acquire(4 + Utf8Codec.maxBytes(__boltffi_mapStatus_error.message ?: __boltffi_mapStatus_error.toString())); val __boltffi_mapStatus_writer = __boltffi_mapStatus_wire.writer; __boltffi_mapStatus_writer.writeString(__boltffi_mapStatus_error.message ?: __boltffi_mapStatus_error.toString()); val __boltffi_mapStatus_error_bytes = __boltffi_mapStatus_wire.bytes(); __boltffi_mapStatus_wire.close(); __boltffi_mapStatus_error_bytes }) }
++        return try { impl.mapStatus(status) } catch (__boltffi_mapStatus_error: Throwable) { throw BoltFfiErrorBufferException(WireWriterPool.acquire(4 + Utf8Codec.maxBytes(__boltffi_mapStatus_error.message ?: __boltffi_mapStatus_error.toString())).use { __boltffi_mapStatus_wire -> val __boltffi_mapStatus_writer = __boltffi_mapStatus_wire.writer; __boltffi_mapStatus_writer.writeString(__boltffi_mapStatus_error.message ?: __boltffi_mapStatus_error.toString()); __boltffi_mapStatus_wire.bytes() }) }
      }
 @@ -51,10 +47,6 @@
  

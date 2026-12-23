@@ -76,9 +76,9 @@ expression: snapshot
 +
 +fun parsePoint(text: String): Point {
 +    val __boltffi_text_wire = WireWriterPool.acquire(4 + Utf8Codec.maxBytes(text))
-+    val __boltffi_text_writer = __boltffi_text_wire.writer
-+    __boltffi_text_writer.writeString(text)
 +    try {
++        val __boltffi_text_writer = __boltffi_text_wire.writer
++        __boltffi_text_writer.writeString(text)
 +        val __boltffi_result = try { Native.boltffi_function_4demo11parse_point(__boltffi_text_wire.directBuffer(), __boltffi_text_wire.size()) } catch (__boltffi_error: BoltFfiErrorBufferException) { run { val __boltffi_error_reader = WireReader(__boltffi_error.bytes); throw MathError.fromValue(__boltffi_error_reader.readI32()) } } ?: throw IllegalStateException("null buffer returned")
 +        return Point.fromByteArray(__boltffi_result)
 +    } finally {
@@ -88,9 +88,9 @@ expression: snapshot
 +
 +fun storeName(name: String) {
 +    val __boltffi_name_wire = WireWriterPool.acquire(4 + Utf8Codec.maxBytes(name))
-+    val __boltffi_name_writer = __boltffi_name_wire.writer
-+    __boltffi_name_writer.writeString(name)
 +    try {
++        val __boltffi_name_writer = __boltffi_name_wire.writer
++        __boltffi_name_writer.writeString(name)
 +        try { Native.boltffi_function_4demo10store_name(__boltffi_name_wire.directBuffer(), __boltffi_name_wire.size()) } catch (__boltffi_error: BoltFfiErrorBufferException) { run { val __boltffi_error_reader = WireReader(__boltffi_error.bytes); throw MathError.fromValue(__boltffi_error_reader.readI32()) } }
 +    } finally {
 +        __boltffi_name_wire.close()
@@ -101,9 +101,9 @@ expression: snapshot
 -    return Native.boltffi_function_4demo3add(left, right)
 +fun validateName(name: String): String {
 +    val __boltffi_name_wire = WireWriterPool.acquire(4 + Utf8Codec.maxBytes(name))
-+    val __boltffi_name_writer = __boltffi_name_wire.writer
-+    __boltffi_name_writer.writeString(name)
 +    try {
++        val __boltffi_name_writer = __boltffi_name_wire.writer
++        __boltffi_name_writer.writeString(name)
 +        val __boltffi_result = try { Native.boltffi_function_4demo13validate_name(__boltffi_name_wire.directBuffer(), __boltffi_name_wire.size()) } catch (__boltffi_error: BoltFfiErrorBufferException) { run { val __boltffi_error_reader = WireReader(__boltffi_error.bytes); throw MathError.fromValue(__boltffi_error_reader.readI32()) } } ?: throw IllegalStateException("null buffer returned")
 +        val __boltffi_reader = WireReader(__boltffi_result)
 +        return __boltffi_reader.readString()

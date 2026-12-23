@@ -1,3 +1,4 @@
+{%- import "target/kotlin/function.kt" as functions -%}
 {{ callback.documentation() }}{% if callback.fun_interface() %}fun {% endif %}interface {{ callback.name() }} {
 {%- for method in callback.methods() %}
 {{ method.documentation().indented("    ") }}    {% if method.asynchronous() %}suspend {% endif %}fun {{ method.name() }}({% for parameter in method.public_parameters() %}{{ parameter.name() }}: {{ parameter.ty() }}{% if !loop.last %}, {% endif %}{% endfor %}){% if let Some(return_type) = method.public_return() %}: {{ return_type }}{% endif %}
@@ -85,24 +86,7 @@ private class {{ callback.handle_name() }}(private val handle: Long) : {{ callba
 {%- for method in callback.handle_methods() %}
 
     override fun {{ method.name() }}({% for parameter in method.parameters() %}{{ parameter.name() }}: {{ parameter.ty() }}{% if !loop.last %}, {% endif %}{% endfor %}){% if let Some(return_type) = method.returns() %}: {{ return_type }}{% endif %} {
-{%- for statement in method.setup() %}
-        {{ statement }}
-{%- endfor %}
-{%- if method.has_cleanup() %}
-        try {
-{%- for statement in method.call() %}
-            {{ statement }}
-{%- endfor %}
-        } finally {
-{%- for statement in method.cleanup() %}
-            {{ statement }}
-{%- endfor %}
-        }
-{%- else %}
-{%- for statement in method.call() %}
-        {{ statement }}
-{%- endfor %}
-{%- endif %}
+{%- call functions::body(method, "    ") %}{% endcall %}
     }
 {%- endfor %}
 }

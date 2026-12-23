@@ -18,10 +18,11 @@ use crate::{
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EncodedWrite {
-    setup: Vec<Statement>,
+    buffer: Identifier,
+    acquire: Expression,
+    writes: Vec<Statement>,
     array_argument: Expression,
     direct_arguments: Vec<Expression>,
-    cleanup: Vec<Statement>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -44,26 +45,26 @@ pub struct WriteStatement {
 }
 
 impl EncodedWrite {
-    pub fn new(
-        setup: Vec<Statement>,
-        array_argument: Expression,
-        direct_arguments: Vec<Expression>,
-        cleanup: Vec<Statement>,
-    ) -> Self {
-        Self {
-            setup,
-            array_argument,
-            direct_arguments,
-            cleanup,
-        }
+    pub fn buffer(&self) -> &Identifier {
+        &self.buffer
     }
 
-    pub fn into_array_parts(self) -> (Vec<Statement>, Expression, Vec<Statement>) {
-        (self.setup, self.array_argument, self.cleanup)
+    pub fn acquire(&self) -> &Expression {
+        &self.acquire
     }
 
-    pub fn into_direct_parts(self) -> (Vec<Statement>, Vec<Expression>, Vec<Statement>) {
-        (self.setup, self.direct_arguments, self.cleanup)
+    pub fn writes(&self) -> &[Statement] {
+        &self.writes
+    }
+
+    pub fn direct_arguments(&self) -> &[Expression] {
+        &self.direct_arguments
+    }
+
+    /// Callback payloads are copied, so the borrow ends as soon as the array is ready.
+    pub fn into_array_expression(self) -> Expression {
+        self.acquire
+            .use_resource(self.buffer, self.writes, self.array_argument)
     }
 }
 
@@ -75,8 +76,26 @@ impl WireBuffer {
         })
     }
 
-    pub fn writer(&self) -> &Identifier {
-        &self.writer
+    /// A parameter may have the receiver type's name. Keep these locals outside
+    /// the parameter naming scheme so nested borrows cannot shadow the receiver.
+    pub fn write_receiver() -> Result<EncodedWrite> {
+        let buffer = Self {
+            buffer: Identifier::parse("__boltffi_receiver")?,
+            writer: Identifier::parse("__boltffi_writer")?,
+        };
+        let size = Expression::call(
+            Expression::this(),
+            Identifier::parse("wireSize")?,
+            ArgumentList::default(),
+        );
+        let write = Expression::call(
+            Expression::this(),
+            Identifier::parse("writeTo")?,
+            [Expression::identifier(buffer.writer.clone())]
+                .into_iter()
+                .collect::<ArgumentList>(),
+        );
+        buffer.write_statements(size, vec![Statement::expression(write)])
     }
 
     pub fn write(
@@ -112,34 +131,19 @@ impl WireBuffer {
         self.write_statements(size, writes)
     }
 
-    pub fn write_statements(
-        self,
-        size: Expression,
-        writes: Vec<Statement>,
-    ) -> Result<EncodedWrite> {
-        let setup = std::iter::once(Statement::value(
-            self.buffer.clone(),
-            Expression::call(
-                "WireWriterPool",
-                Identifier::parse("acquire")?,
-                [size].into_iter().collect::<ArgumentList>(),
-            ),
+    fn write_statements(self, size: Expression, writes: Vec<Statement>) -> Result<EncodedWrite> {
+        let acquire = Expression::call(
+            "WireWriterPool",
+            Identifier::parse("acquire")?,
+            [size].into_iter().collect::<ArgumentList>(),
+        );
+        let buffer = Expression::identifier(self.buffer.clone());
+        let writes = std::iter::once(Statement::value(
+            self.writer,
+            Expression::property(buffer.clone(), Identifier::parse("writer")?),
         ))
-        .chain(std::iter::once(Statement::value(
-            self.writer.clone(),
-            Expression::property(
-                Expression::identifier(self.buffer.clone()),
-                Identifier::parse("writer")?,
-            ),
-        )))
         .chain(writes)
         .collect();
-        let cleanup = vec![Statement::expression(Expression::call(
-            Expression::identifier(self.buffer.clone()),
-            Identifier::parse("close")?,
-            ArgumentList::default(),
-        ))];
-        let buffer = Expression::identifier(self.buffer);
         let array_argument = Expression::call(
             buffer.clone(),
             Identifier::parse("bytes")?,
@@ -152,12 +156,13 @@ impl WireBuffer {
                     .map(|method| Expression::call(buffer.clone(), method, ArgumentList::default()))
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(EncodedWrite::new(
-            setup,
+        Ok(EncodedWrite {
+            buffer: self.buffer,
+            acquire,
+            writes,
             array_argument,
             direct_arguments,
-            cleanup,
-        ))
+        })
     }
 }
 

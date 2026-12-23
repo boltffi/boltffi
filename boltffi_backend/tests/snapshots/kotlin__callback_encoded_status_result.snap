@@ -46,22 +46,17 @@ expression: snapshot
 -        return ListenerMap.clone(handle)
 +        return MessageMapperMap.clone(handle)
      }
-@@ -45,5 +41,11 @@
+@@ -45,5 +41,6 @@
      @JvmStatic
 -    fun on_value(handle: Long, value: Int): Int {
 -        val impl = ListenerMap.get(handle) ?: error("ListenerMap: invalid handle $handle")
 -        return impl.onValue(value.toUInt()).toInt()
 +    fun map_message(handle: Long, key: Int): ByteArray {
 +        val impl = MessageMapperMap.get(handle) ?: error("MessageMapperMap: invalid handle $handle")
-+        val __boltffi_mapMessage_result = try { impl.mapMessage(key) } catch (__boltffi_mapMessage_error: Throwable) { throw BoltFfiErrorBufferException(run { val __boltffi_mapMessage_wire = WireWriterPool.acquire(4 + Utf8Codec.maxBytes(__boltffi_mapMessage_error.message ?: __boltffi_mapMessage_error.toString())); val __boltffi_mapMessage_writer = __boltffi_mapMessage_wire.writer; __boltffi_mapMessage_writer.writeString(__boltffi_mapMessage_error.message ?: __boltffi_mapMessage_error.toString()); val __boltffi_mapMessage_error_bytes = __boltffi_mapMessage_wire.bytes(); __boltffi_mapMessage_wire.close(); __boltffi_mapMessage_error_bytes }) }
-+        val __boltffi_mapMessage_wire = WireWriterPool.acquire(4 + Utf8Codec.maxBytes(__boltffi_mapMessage_result))
-+        val __boltffi_mapMessage_writer = __boltffi_mapMessage_wire.writer
-+        __boltffi_mapMessage_writer.writeString(__boltffi_mapMessage_result)
-+        val __boltffi_mapMessage_bytes = __boltffi_mapMessage_wire.bytes()
-+        __boltffi_mapMessage_wire.close()
-+        return __boltffi_mapMessage_bytes
++        val __boltffi_mapMessage_result = try { impl.mapMessage(key) } catch (__boltffi_mapMessage_error: Throwable) { throw BoltFfiErrorBufferException(WireWriterPool.acquire(4 + Utf8Codec.maxBytes(__boltffi_mapMessage_error.message ?: __boltffi_mapMessage_error.toString())).use { __boltffi_mapMessage_wire -> val __boltffi_mapMessage_writer = __boltffi_mapMessage_wire.writer; __boltffi_mapMessage_writer.writeString(__boltffi_mapMessage_error.message ?: __boltffi_mapMessage_error.toString()); __boltffi_mapMessage_wire.bytes() }) }
++        return WireWriterPool.acquire(4 + Utf8Codec.maxBytes(__boltffi_mapMessage_result)).use { __boltffi_mapMessage_wire -> val __boltffi_mapMessage_writer = __boltffi_mapMessage_wire.writer; __boltffi_mapMessage_writer.writeString(__boltffi_mapMessage_result); __boltffi_mapMessage_wire.bytes() }
      }
-@@ -51,10 +53,6 @@
+@@ -51,10 +48,6 @@
  
 -object ListenerBridge {
 -    fun create(value: Listener): Long {

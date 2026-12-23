@@ -351,9 +351,9 @@ expression: snapshot
 +
 +fun echoMessage(message: Message): Message {
 +    val __boltffi_message_wire = WireWriterPool.acquire(message.wireSize())
-+    val __boltffi_message_writer = __boltffi_message_wire.writer
-+    message.writeTo(__boltffi_message_writer)
 +    try {
++        val __boltffi_message_writer = __boltffi_message_wire.writer
++        message.writeTo(__boltffi_message_writer)
 +        val __boltffi_result = Native.boltffi_function_4demo12echo_message(__boltffi_message_wire.directBuffer(), __boltffi_message_wire.size()) ?: throw IllegalStateException("null buffer returned")
 +        val __boltffi_reader = WireReader(__boltffi_result)
 +        return Message.fromReader(__boltffi_reader)
@@ -364,9 +364,9 @@ expression: snapshot
 +
 +fun echoMessageRecord(record: MessageRecord): MessageRecord {
 +    val __boltffi_record_wire = WireWriterPool.acquire(record.wireSize())
-+    val __boltffi_record_writer = __boltffi_record_wire.writer
-+    record.writeTo(__boltffi_record_writer)
 +    try {
++        val __boltffi_record_writer = __boltffi_record_wire.writer
++        record.writeTo(__boltffi_record_writer)
 +        val __boltffi_result = Native.boltffi_function_4demo19echo_message_record(__boltffi_record_wire.directBuffer(), __boltffi_record_wire.size()) ?: throw IllegalStateException("null buffer returned")
 +        val __boltffi_reader = WireReader(__boltffi_result)
 +        return MessageRecord.fromReader(__boltffi_reader)

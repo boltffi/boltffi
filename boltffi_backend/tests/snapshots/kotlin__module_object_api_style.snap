@@ -14,9 +14,9 @@ expression: "support::diff(&default, &variant)"
  
 -fun echoBytes(bytes: ByteArray): ByteArray {
 -    val __boltffi_bytes_wire = WireWriterPool.acquire(4 + bytes.size)
--    val __boltffi_bytes_writer = __boltffi_bytes_wire.writer
--    __boltffi_bytes_writer.writeBytes(bytes)
 -    try {
+-        val __boltffi_bytes_writer = __boltffi_bytes_wire.writer
+-        __boltffi_bytes_writer.writeBytes(bytes)
 -        val __boltffi_result = Native.boltffi_function_4demo10echo_bytes(__boltffi_bytes_wire.directBuffer(), __boltffi_bytes_wire.size()) ?: throw IllegalStateException("null buffer returned")
 -        val __boltffi_reader = WireReader(__boltffi_result)
 -        return __boltffi_reader.readBytes()
@@ -24,9 +24,9 @@ expression: "support::diff(&default, &variant)"
 -        __boltffi_bytes_wire.close()
 +    fun echoBytes(bytes: ByteArray): ByteArray {
 +        val __boltffi_bytes_wire = WireWriterPool.acquire(4 + bytes.size)
-+        val __boltffi_bytes_writer = __boltffi_bytes_wire.writer
-+        __boltffi_bytes_writer.writeBytes(bytes)
 +        try {
++            val __boltffi_bytes_writer = __boltffi_bytes_wire.writer
++            __boltffi_bytes_writer.writeBytes(bytes)
 +            val __boltffi_result = Native.boltffi_function_4demo10echo_bytes(__boltffi_bytes_wire.directBuffer(), __boltffi_bytes_wire.size()) ?: throw IllegalStateException("null buffer returned")
 +            val __boltffi_reader = WireReader(__boltffi_result)
 +            return __boltffi_reader.readBytes()

@@ -384,23 +384,8 @@ impl Enumeration {
     ) -> Result<Self> {
         let error = enumeration.is_error_payload();
         let name = Name::new(enumeration.name()).type_name();
-        let buffer = WireBuffer::new(&Name::new(enumeration.name()))?;
-        let writer = buffer.writer().clone();
         let receiver = Receiver {
-            carrier: ReceiverCarrier::encoded(buffer.write_statements(
-                Expression::call(
-                    Expression::this(),
-                    Identifier::parse("wireSize")?,
-                    ArgumentList::default(),
-                ),
-                vec![Statement::expression(Expression::call(
-                    Expression::this(),
-                    Identifier::parse("writeTo")?,
-                    [Expression::identifier(writer)]
-                        .into_iter()
-                        .collect::<ArgumentList>(),
-                ))],
-            )?),
+            carrier: ReceiverCarrier::encoded(WireBuffer::write_receiver()?),
             writeback: Some(name.clone()),
         };
         let variant_names = enumeration

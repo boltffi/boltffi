@@ -72,9 +72,9 @@ expression: snapshot
 +
 +fun echoUser(user: User): User {
 +    val __boltffi_user_wire = WireWriterPool.acquire(user.wireSize())
-+    val __boltffi_user_writer = __boltffi_user_wire.writer
-+    user.writeTo(__boltffi_user_writer)
 +    try {
++        val __boltffi_user_writer = __boltffi_user_wire.writer
++        user.writeTo(__boltffi_user_writer)
 +        val __boltffi_result = Native.boltffi_function_4demo9echo_user(__boltffi_user_wire.directBuffer(), __boltffi_user_wire.size()) ?: throw IllegalStateException("null buffer returned")
 +        val __boltffi_reader = WireReader(__boltffi_result)
 +        return User.fromReader(__boltffi_reader)

@@ -42,7 +42,7 @@ expression: snapshot
 -        return impl.onValue(value.toUInt()).toInt()
 +        boltffiLaunchCallback {
 +            try {
-+                try { impl.remove(key.toUInt()) } catch (__boltffi_remove_error: LoadError) { throw BoltFfiErrorBufferException(run { val __boltffi_remove_wire = WireWriterPool.acquire(4); val __boltffi_remove_writer = __boltffi_remove_wire.writer; __boltffi_remove_writer.writeI32(__boltffi_remove_error.value); val __boltffi_remove_error_bytes = __boltffi_remove_wire.bytes(); __boltffi_remove_wire.close(); __boltffi_remove_error_bytes }) }
++                try { impl.remove(key.toUInt()) } catch (__boltffi_remove_error: LoadError) { throw BoltFfiErrorBufferException(WireWriterPool.acquire(4).use { __boltffi_remove_wire -> val __boltffi_remove_writer = __boltffi_remove_wire.writer; __boltffi_remove_writer.writeI32(__boltffi_remove_error.value); __boltffi_remove_wire.bytes() }) }
 +                Native.boltffi_async_callback_complete_Fallible_Void(callbackToken, callbackContext)
 +            } catch (throwable: Throwable) {
 +                Native.boltffi_async_callback_complete_Fallible_Void_failure(callbackToken, callbackContext, throwable)

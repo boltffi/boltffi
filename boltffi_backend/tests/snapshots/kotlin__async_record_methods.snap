@@ -72,13 +72,13 @@ expression: snapshot
 +    suspend fun measure(): UInt {
 +        return boltffiCallAsync(
 +            createFuture = {
-+                val __boltffi_label_wire = WireWriterPool.acquire(this.wireSize())
-+                val __boltffi_label_writer = __boltffi_label_wire.writer
-+                this.writeTo(__boltffi_label_writer)
++                val __boltffi_receiver = WireWriterPool.acquire(this.wireSize())
 +                try {
-+                    Native.boltffi_method_data_4demo5Label7measure(__boltffi_label_wire.directBuffer(), __boltffi_label_wire.size())
++                    val __boltffi_writer = __boltffi_receiver.writer
++                    this.writeTo(__boltffi_writer)
++                    Native.boltffi_method_data_4demo5Label7measure(__boltffi_receiver.directBuffer(), __boltffi_receiver.size())
 +                } finally {
-+                    __boltffi_label_wire.close()
++                    __boltffi_receiver.close()
 +                }
 +            },
 +            poll = { future, contHandle -> Native.boltffi_async_method_data_4demo5Label7measure_poll(future, contHandle) },
@@ -112,13 +112,13 @@ expression: snapshot
 +    suspend fun fetch(): UInt {
 +        return boltffiCallAsync(
 +            createFuture = {
-+                val __boltffi_marker_wire = WireWriterPool.acquire(this.wireSize())
-+                val __boltffi_marker_writer = __boltffi_marker_wire.writer
-+                this.writeTo(__boltffi_marker_writer)
++                val __boltffi_receiver = WireWriterPool.acquire(this.wireSize())
 +                try {
-+                    Native.boltffi_method_data_4demo6Marker5fetch(__boltffi_marker_wire.directBuffer(), __boltffi_marker_wire.size())
++                    val __boltffi_writer = __boltffi_receiver.writer
++                    this.writeTo(__boltffi_writer)
++                    Native.boltffi_method_data_4demo6Marker5fetch(__boltffi_receiver.directBuffer(), __boltffi_receiver.size())
 +                } finally {
-+                    __boltffi_marker_wire.close()
++                    __boltffi_receiver.close()
 +                }
 +            },
 +            poll = { future, contHandle -> Native.boltffi_async_method_data_4demo6Marker5fetch_poll(future, contHandle) },

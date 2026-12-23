@@ -36,116 +36,12 @@
 {%- endfor %}
 {%- for method in enumeration.static_methods() %}
 
-{{ method.documentation().indented("        ") }}        {% if method.async_call().is_some() %}suspend {% endif %}fun {{ method.name() }}({% for parameter in method.parameters() %}{{ parameter.declaration() }}{% if !loop.last %}, {% endif %}{% endfor %}){% if let Some(return_type) = method.returns() %}: {{ return_type }}{% endif %} {
-{%- if let Some(async_call) = method.async_call() %}
-{%- if async_call.returns_value() %}
-            return boltffiCallAsync(
-{%- else %}
-            boltffiCallAsync(
-{%- endif %}
-                createFuture = {
-{%- for statement in async_call.create_setup() %}
-                    {{ statement }}
-{%- endfor %}
-{%- if async_call.has_create_cleanup() %}
-                    try {
-                        {{ async_call.create() }}
-                    } finally {
-{%- for statement in async_call.create_cleanup() %}
-                        {{ statement }}
-{%- endfor %}
-                    }
-{%- else %}
-                    {{ async_call.create() }}
-{%- endif %}
-                },
-                poll = { future, contHandle -> Native.{{ async_call.poll() }}(future, contHandle) },
-                complete = { future ->
-{%- for statement in async_call.complete_body() %}
-                    {{ statement }}
-{%- endfor %}
-                },
-                free = { future -> Native.{{ async_call.free() }}(future) },
-                cancel = { future -> Native.{{ async_call.cancel() }}(future) },
-            )
-{%- else %}
-{%- for statement in method.setup() %}
-            {{ statement }}
-{%- endfor %}
-{%- if method.has_cleanup() %}
-            try {
-{%- for statement in method.call() %}
-                {{ statement }}
-{%- endfor %}
-            } finally {
-{%- for statement in method.cleanup() %}
-                {{ statement }}
-{%- endfor %}
-            }
-{%- else %}
-{%- for statement in method.call() %}
-            {{ statement }}
-{%- endfor %}
-{%- endif %}
-{%- endif %}
-        }
+{% call functions::exported_call(method, "        ") %}{% endcall %}
 {%- endfor %}
     }
 {%- for method in enumeration.instance_methods() %}
 
-{{ method.documentation().indented("    ") }}    {% if method.async_call().is_some() %}suspend {% endif %}fun {{ method.name() }}({% for parameter in method.parameters() %}{{ parameter.declaration() }}{% if !loop.last %}, {% endif %}{% endfor %}){% if let Some(return_type) = method.returns() %}: {{ return_type }}{% endif %} {
-{%- if let Some(async_call) = method.async_call() %}
-{%- if async_call.returns_value() %}
-        return boltffiCallAsync(
-{%- else %}
-        boltffiCallAsync(
-{%- endif %}
-            createFuture = {
-{%- for statement in async_call.create_setup() %}
-                {{ statement }}
-{%- endfor %}
-{%- if async_call.has_create_cleanup() %}
-                try {
-                    {{ async_call.create() }}
-                } finally {
-{%- for statement in async_call.create_cleanup() %}
-                    {{ statement }}
-{%- endfor %}
-                }
-{%- else %}
-                {{ async_call.create() }}
-{%- endif %}
-            },
-            poll = { future, contHandle -> Native.{{ async_call.poll() }}(future, contHandle) },
-            complete = { future ->
-{%- for statement in async_call.complete_body() %}
-                {{ statement }}
-{%- endfor %}
-            },
-            free = { future -> Native.{{ async_call.free() }}(future) },
-            cancel = { future -> Native.{{ async_call.cancel() }}(future) },
-        )
-{%- else %}
-{%- for statement in method.setup() %}
-        {{ statement }}
-{%- endfor %}
-{%- if method.has_cleanup() %}
-        try {
-{%- for statement in method.call() %}
-            {{ statement }}
-{%- endfor %}
-        } finally {
-{%- for statement in method.cleanup() %}
-            {{ statement }}
-{%- endfor %}
-        }
-{%- else %}
-{%- for statement in method.call() %}
-        {{ statement }}
-{%- endfor %}
-{%- endif %}
-{%- endif %}
-    }
+{% call functions::exported_call(method, "    ") %}{% endcall %}
 {%- endfor %}
 }
 {%- endif %}
@@ -226,116 +122,12 @@
 {%- endfor %}
 {%- for method in enumeration.static_methods() %}
 
-{{ method.documentation().indented("        ") }}        {% if method.async_call().is_some() %}suspend {% endif %}fun {{ method.name() }}({% for parameter in method.parameters() %}{{ parameter.declaration() }}{% if !loop.last %}, {% endif %}{% endfor %}){% if let Some(return_type) = method.returns() %}: {{ return_type }}{% endif %} {
-{%- if let Some(async_call) = method.async_call() %}
-{%- if async_call.returns_value() %}
-            return boltffiCallAsync(
-{%- else %}
-            boltffiCallAsync(
-{%- endif %}
-                createFuture = {
-{%- for statement in async_call.create_setup() %}
-                    {{ statement }}
-{%- endfor %}
-{%- if async_call.has_create_cleanup() %}
-                    try {
-                        {{ async_call.create() }}
-                    } finally {
-{%- for statement in async_call.create_cleanup() %}
-                        {{ statement }}
-{%- endfor %}
-                    }
-{%- else %}
-                    {{ async_call.create() }}
-{%- endif %}
-                },
-                poll = { future, contHandle -> Native.{{ async_call.poll() }}(future, contHandle) },
-                complete = { future ->
-{%- for statement in async_call.complete_body() %}
-                    {{ statement }}
-{%- endfor %}
-                },
-                free = { future -> Native.{{ async_call.free() }}(future) },
-                cancel = { future -> Native.{{ async_call.cancel() }}(future) },
-            )
-{%- else %}
-{%- for statement in method.setup() %}
-            {{ statement }}
-{%- endfor %}
-{%- if method.has_cleanup() %}
-            try {
-{%- for statement in method.call() %}
-                {{ statement }}
-{%- endfor %}
-            } finally {
-{%- for statement in method.cleanup() %}
-                {{ statement }}
-{%- endfor %}
-            }
-{%- else %}
-{%- for statement in method.call() %}
-            {{ statement }}
-{%- endfor %}
-{%- endif %}
-{%- endif %}
-        }
+{% call functions::exported_call(method, "        ") %}{% endcall %}
 {%- endfor %}
     }
 {%- for method in enumeration.instance_methods() %}
 
-{{ method.documentation().indented("    ") }}    {% if method.async_call().is_some() %}suspend {% endif %}fun {{ method.name() }}({% for parameter in method.parameters() %}{{ parameter.declaration() }}{% if !loop.last %}, {% endif %}{% endfor %}){% if let Some(return_type) = method.returns() %}: {{ return_type }}{% endif %} {
-{%- if let Some(async_call) = method.async_call() %}
-{%- if async_call.returns_value() %}
-        return boltffiCallAsync(
-{%- else %}
-        boltffiCallAsync(
-{%- endif %}
-            createFuture = {
-{%- for statement in async_call.create_setup() %}
-                {{ statement }}
-{%- endfor %}
-{%- if async_call.has_create_cleanup() %}
-                try {
-                    {{ async_call.create() }}
-                } finally {
-{%- for statement in async_call.create_cleanup() %}
-                    {{ statement }}
-{%- endfor %}
-                }
-{%- else %}
-                {{ async_call.create() }}
-{%- endif %}
-            },
-            poll = { future, contHandle -> Native.{{ async_call.poll() }}(future, contHandle) },
-            complete = { future ->
-{%- for statement in async_call.complete_body() %}
-                {{ statement }}
-{%- endfor %}
-            },
-            free = { future -> Native.{{ async_call.free() }}(future) },
-            cancel = { future -> Native.{{ async_call.cancel() }}(future) },
-        )
-{%- else %}
-{%- for statement in method.setup() %}
-        {{ statement }}
-{%- endfor %}
-{%- if method.has_cleanup() %}
-        try {
-{%- for statement in method.call() %}
-            {{ statement }}
-{%- endfor %}
-        } finally {
-{%- for statement in method.cleanup() %}
-            {{ statement }}
-{%- endfor %}
-        }
-{%- else %}
-{%- for statement in method.call() %}
-        {{ statement }}
-{%- endfor %}
-{%- endif %}
-{%- endif %}
-    }
+{% call functions::exported_call(method, "    ") %}{% endcall %}
 {%- endfor %}
 }
 {%- endif %}

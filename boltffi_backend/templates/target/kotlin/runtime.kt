@@ -653,7 +653,6 @@ private class WireWriterPoolState(private val cacheSize: Int = 4) {
 
     fun acquire(requiredCapacity: Int): BorrowedWireWriter {
         val slot = depth
-        depth = slot + 1
         val shouldCache = requiredCapacity <= MAX_CACHED_WIRE_WRITER_BYTES && slot < cacheSize
         val writer = if (shouldCache) {
             cachedWriters[slot] ?: WireWriter(requiredCapacity).also { cachedWriters[slot] = it }
@@ -662,7 +661,8 @@ private class WireWriterPoolState(private val cacheSize: Int = 4) {
         }
 
         writer.reset(requiredCapacity)
-        return BorrowedWireWriter(this, writer)
+        // Allocation or reset can fail before the caller has a borrow to close.
+        return BorrowedWireWriter(this, writer).also { depth = slot + 1 }
     }
 
     fun release() {
