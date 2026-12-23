@@ -558,7 +558,7 @@ impl<'error> FallibleReturn<'error> {
             call,
             error,
             payload,
-            KotlinType::type_ref(self.error_ty, context)?,
+            KotlinType::type_ref(self.error_ty, host, context)?,
             host,
             context,
         )
@@ -689,7 +689,7 @@ impl<'context> ReturnRender<'context> {
         match crossing {
             Crossing::Direct(ty) => self.direct(ty),
             Crossing::Encoded(encoded) => Ok(ReturnValue {
-                public_ty: Some(KotlinType::type_ref(encoded.ty(), self.context)?),
+                public_ty: Some(KotlinType::type_ref(encoded.ty(), self.host, self.context)?),
                 jvm_ty: Some(TypeName::byte_array(false)),
                 conversion: ReturnConversion::Encoded {
                     codec: encoded.write().clone(),
@@ -739,7 +739,11 @@ impl<'context> ReturnRender<'context> {
             Crossing::Custom { id, representation } => {
                 let returned = self.crossing(representation)?;
                 Ok(ReturnValue {
-                    public_ty: Some(KotlinType::type_ref(&TypeRef::Custom(*id), self.context)?),
+                    public_ty: Some(KotlinType::type_ref(
+                        &TypeRef::Custom(*id),
+                        self.host,
+                        self.context,
+                    )?),
                     ..returned
                 })
             }

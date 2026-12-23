@@ -24,6 +24,8 @@ pub struct KotlinConfig {
     #[serde(default)]
     pub factory_style: KotlinFactoryStyle,
     #[serde(default)]
+    pub time_types: KotlinTimeTypes,
+    #[serde(default)]
     pub type_mappings: HashMap<String, TypeMapping>,
 }
 
@@ -48,6 +50,14 @@ pub enum KotlinFactoryStyle {
     #[default]
     Constructors,
     CompanionMethods,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum KotlinTimeTypes {
+    #[default]
+    Java,
+    Kotlin,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default)]

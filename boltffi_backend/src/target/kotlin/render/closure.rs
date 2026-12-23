@@ -401,7 +401,7 @@ impl TypeRefRender for ClosureTypeName<'_> {
     }
 
     fn builtin(&mut self, kind: BuiltinType) -> Self::Output {
-        Ok(type_name_fragment(&KotlinType::builtin(kind)))
+        Ok(type_name_fragment(&KotlinType::builtin(kind, self.host)))
     }
 
     fn optional(&mut self, inner: Self::Output) -> Self::Output {

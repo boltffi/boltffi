@@ -1,0 +1,34 @@
+---
+source: boltffi_backend/tests/kotlin.rs
+expression: "support::diff(&default, &variant)"
+---
+@@ -18,3 +18,3 @@
+ 
+-fun durationAsMillis(value: java.time.Duration): ULong {
++fun durationAsMillis(value: kotlin.time.Duration): ULong {
+     val __boltffi_value_wire = WireWriterPool.acquire(12)
+@@ -29,3 +29,3 @@
+ 
+-fun echoDuration(value: java.time.Duration): java.time.Duration {
++fun echoDuration(value: kotlin.time.Duration): kotlin.time.Duration {
+     val __boltffi_value_wire = WireWriterPool.acquire(12)
+@@ -42,3 +42,3 @@
+ 
+-fun echoSystemTime(value: java.time.Instant): java.time.Instant {
++fun echoSystemTime(value: kotlin.time.Instant): kotlin.time.Instant {
+     val __boltffi_value_wire = WireWriterPool.acquire(12)
+@@ -81,3 +81,3 @@
+ 
+-fun makeDuration(seconds: ULong, nanos: UInt): java.time.Duration {
++fun makeDuration(seconds: ULong, nanos: UInt): kotlin.time.Duration {
+     val __boltffi_result = Native.boltffi_function_4demo13make_duration(seconds.toLong(), nanos.toInt()) ?: throw IllegalStateException("null buffer returned")
+@@ -87,3 +87,3 @@
+ 
+-fun millisToSystemTime(value: ULong): java.time.Instant {
++fun millisToSystemTime(value: ULong): kotlin.time.Instant {
+     val __boltffi_result = Native.boltffi_function_4demo21millis_to_system_time(value.toLong()) ?: throw IllegalStateException("null buffer returned")
+@@ -93,3 +93,3 @@
+ 
+-fun systemTimeToMillis(value: java.time.Instant): ULong {
++fun systemTimeToMillis(value: kotlin.time.Instant): ULong {
+     val __boltffi_value_wire = WireWriterPool.acquire(12)

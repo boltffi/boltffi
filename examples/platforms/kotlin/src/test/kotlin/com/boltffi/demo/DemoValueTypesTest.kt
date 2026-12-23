@@ -3,8 +3,6 @@
 package com.boltffi.demo
 
 import java.net.URI
-import java.time.Duration
-import java.time.Instant
 import java.util.UUID
 import kotlin.math.PI
 import kotlin.test.Test
@@ -14,6 +12,11 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.nanoseconds
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Instant
 
 class DemoValueTypesTest {
     @Test
@@ -45,19 +48,19 @@ class DemoValueTypesTest {
 
     @Test
     fun builtinsAndCustomTypesRoundTrip() {
-        val duration = Duration.ofSeconds(2).plusMillis(500)
+        val duration = 2.seconds + 500.milliseconds
         demoCase("case:builtins.duration.should_roundtrip_value")
         assertEquals(duration, echoDuration(duration))
         demoCase("case:builtins.duration.should_construct_from_parts")
-        assertEquals(Duration.ofSeconds(3).plusNanos(25), makeDuration(3uL, 25u))
+        assertEquals(3.seconds + 25.nanoseconds, makeDuration(3uL, 25u))
         demoCase("case:builtins.duration.should_report_milliseconds")
         assertEquals(2_500uL, durationAsMillis(duration))
 
-        val instant = Instant.ofEpochMilli(1_701_234_567_890L)
+        val instant = Instant.fromEpochMilliseconds(1_701_234_567_890L)
         demoCase("case:builtins.system_time.should_roundtrip_value")
         assertEquals(instant, echoSystemTime(instant))
         demoCase("case:builtins.system_time.should_roundtrip_pre_epoch_value")
-        val preEpoch = Instant.ofEpochSecond(-1, 500_000_000)
+        val preEpoch = Instant.fromEpochSeconds(-1, 500_000_000)
         assertEquals(preEpoch, echoSystemTime(preEpoch))
         demoCase("case:builtins.system_time.should_convert_to_epoch_milliseconds")
         assertEquals(1_701_234_567_890uL, systemTimeToMillis(instant))
@@ -105,6 +108,15 @@ class DemoValueTypesTest {
         val datetimes = listOf<Long>(1_710_000_000_000L, 1_710_000_001_000L, 1_710_000_002_000L)
         demoCase("case:custom_types.vectors.datetimes.should_roundtrip_millis_values")
         assertContentEquals(datetimes, echoDatetimes(datetimes))
+    }
+
+    @Test
+    fun durationRejectsValuesThatCannotRoundTripExactly() {
+        assertFailsWith<IllegalArgumentException> { echoDuration((-1).nanoseconds) }
+        assertFailsWith<IllegalArgumentException> { echoDuration(Duration.INFINITE) }
+        assertFailsWith<IllegalArgumentException> { makeDuration(5_000_000_000uL, 1u) }
+        assertFailsWith<IllegalArgumentException> { makeDuration(Long.MAX_VALUE.toULong(), 0u) }
+        assertEquals(5_000_000_000L.seconds + 1.milliseconds, makeDuration(5_000_000_000uL, 1_000_000u))
     }
 
     @Test

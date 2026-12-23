@@ -29,6 +29,7 @@ enabled = true
 [targets.android.kotlin]
 package = "com.boltffi.demo"
 output = "../platforms/kotlin/generated"
+time_types = "kotlin"
 
 [targets.android.pack]
 output = "../platforms/android/src/main/jniLibs"

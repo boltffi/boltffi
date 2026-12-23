@@ -11,7 +11,7 @@ use crate::{
         RenderedDeclaration, Result,
     },
     target::kotlin::{
-        KotlinApiStyle, KotlinHost, KotlinPackage,
+        KotlinApiStyle, KotlinHost, KotlinPackage, KotlinTimeTypes,
         render::{
             closure::Closures,
             native::{NativeFunction, NativeMethods},
@@ -43,9 +43,15 @@ struct RuntimeTemplate {
 #[template(path = "target/kotlin/runtime/result.kt", escape = "none")]
 struct ResultRuntimeTemplate;
 
-#[derive(AskamaTemplate)]
+#[derive(AskamaTemplate, Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[template(path = "target/kotlin/runtime/builtin.kt", escape = "none")]
-struct BuiltinRuntimeTemplate;
+struct BuiltinRuntimeTemplate {
+    duration: bool,
+    instant: bool,
+    uuid: bool,
+    uri: bool,
+    kotlin_time: bool,
+}
 
 #[derive(AskamaTemplate)]
 #[template(path = "target/kotlin/runtime/async.kt", escape = "none")]
@@ -59,7 +65,7 @@ struct StreamRuntimeTemplate;
 struct RuntimeFeatures {
     asynchronous: bool,
     streaming: bool,
-    builtin: bool,
+    builtins: BuiltinRuntimeTemplate,
     result: bool,
     record_vectors: bool,
 }
@@ -91,7 +97,7 @@ impl<'host, 'bridge, 'decl> Module<'host, 'bridge, 'decl> {
         let native_functions = self.native_functions()?;
         let closures = self.closures()?;
         let declarations = self.declarations()?;
-        let features = RuntimeFeatures::from_declarations(&self.declarations);
+        let features = RuntimeFeatures::from_declarations(&self.declarations, self.host.time_types);
         let contents = ModuleTemplate {
             package: self.host.package().clone(),
             native_library_loader: NativeLibraryLoader::new(self.host.native_libraries())
@@ -335,8 +341,9 @@ impl Runtime {
         if self.features.streaming {
             blocks.push(StreamRuntimeTemplate.render()?);
         }
-        if self.features.builtin {
-            blocks.push(BuiltinRuntimeTemplate.render()?);
+        let builtins = self.features.builtins.render()?;
+        if !builtins.trim().is_empty() {
+            blocks.push(builtins.trim().to_owned());
         }
         if self.features.result {
             blocks.push(ResultRuntimeTemplate.render()?);
@@ -346,7 +353,15 @@ impl Runtime {
 }
 
 impl RuntimeFeatures {
-    fn from_declarations(declarations: &[RenderedDeclaration<'_, Native>]) -> Self {
+    fn from_declarations(
+        declarations: &[RenderedDeclaration<'_, Native>],
+        time_types: KotlinTimeTypes,
+    ) -> Self {
+        let uses = |kind| {
+            declarations
+                .iter()
+                .any(|declaration| declaration.declaration().uses_builtin_codec(kind))
+        };
         Self {
             asynchronous: declarations.iter().any(|declaration| {
                 declaration.declaration().uses_async_execution()
@@ -355,9 +370,13 @@ impl RuntimeFeatures {
             streaming: declarations
                 .iter()
                 .any(|declaration| matches!(declaration.declaration(), DeclarationRef::Stream(_))),
-            builtin: declarations
-                .iter()
-                .any(|declaration| Self::declaration_uses_builtin(declaration.declaration())),
+            builtins: BuiltinRuntimeTemplate {
+                duration: uses(BuiltinType::Duration),
+                instant: uses(BuiltinType::SystemTime),
+                uuid: uses(BuiltinType::Uuid),
+                uri: uses(BuiltinType::Url),
+                kotlin_time: time_types == KotlinTimeTypes::Kotlin,
+            },
             result: declarations
                 .iter()
                 .any(|declaration| declaration.declaration().uses_result_codec()),
@@ -365,16 +384,5 @@ impl RuntimeFeatures {
                 .iter()
                 .any(|declaration| declaration.declaration().uses_direct_record_vector()),
         }
-    }
-
-    fn declaration_uses_builtin(declaration: DeclarationRef<'_, Native>) -> bool {
-        [
-            BuiltinType::Duration,
-            BuiltinType::SystemTime,
-            BuiltinType::Uuid,
-            BuiltinType::Url,
-        ]
-        .into_iter()
-        .any(|kind| declaration.uses_builtin_codec(kind))
     }
 }

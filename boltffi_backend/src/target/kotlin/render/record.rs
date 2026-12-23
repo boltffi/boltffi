@@ -553,7 +553,7 @@ impl Field {
         Ok(Self {
             documentation: Documentation::new(field.meta().doc()),
             ty: KotlinPrimitive::new(primitive).api_type()?,
-            comparison: KotlinType::comparison(&TypeRef::Primitive(primitive), context)?,
+            comparison: KotlinType::primitive_comparison(primitive),
             read: Expression::call(
                 padded(reader, "skip")?,
                 Identifier::parse(format!("read{wire_method_suffix}"))?,

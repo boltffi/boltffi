@@ -276,24 +276,23 @@ impl TypeName {
     }
 
     /// The type as a JVM signature sees it. Parameter lists that erase alike
-    /// share a JVM signature and clash however their Kotlin types differ: an
-    /// unsigned value class erases to the signed primitive it wraps, a
-    /// nullable reference to the reference, a generic to its raw type and a
-    /// function type to the `FunctionN` of its arity. A nullable primitive
-    /// stays apart, being boxed.
+    /// share a JVM signature and clash even when their Kotlin types differ.
+    /// Value classes such as `ULong` and `kotlin.time.Duration` use their
+    /// underlying types. Nullable value classes and primitives stay boxed.
+    /// Generics erase to their raw types and functions to `FunctionN` by arity.
     pub fn jvm_erasure(&self) -> Self {
         let name = self.0.as_str();
         if let Some(arity) = Self::function_arity(name) {
             return Self::new(format!("kotlin.jvm.functions.Function{arity}"));
         }
         if let Some(inner) = name.strip_suffix('?') {
-            return match Self::unsigned_carrier(inner).is_some() || Self::is_primitive(inner) {
+            return match Self::value_class_carrier(inner).is_some() || Self::is_primitive(inner) {
                 true => self.clone(),
                 false => Self::new(inner).jvm_erasure(),
             };
         }
         let raw = name.split_once('<').map_or(name, |(raw, _)| raw);
-        Self::new(Self::unsigned_carrier(raw).unwrap_or(raw))
+        Self::new(Self::value_class_carrier(raw).unwrap_or(raw))
     }
 
     fn is_primitive(name: &str) -> bool {
@@ -303,13 +302,12 @@ impl TypeName {
         )
     }
 
-    /// The signed type an unsigned value class carries on the JVM.
-    fn unsigned_carrier(name: &str) -> Option<&'static str> {
+    fn value_class_carrier(name: &str) -> Option<&'static str> {
         match name {
             "UByte" => Some("Byte"),
             "UShort" => Some("Short"),
             "UInt" => Some("Int"),
-            "ULong" => Some("Long"),
+            "ULong" | "kotlin.time.Duration" => Some("Long"),
             "UByteArray" => Some("ByteArray"),
             "UShortArray" => Some("ShortArray"),
             "UIntArray" => Some("IntArray"),
@@ -759,6 +757,8 @@ mod tests {
 
         [
             ("ULong", "Long"),
+            ("kotlin.time.Duration", "Long"),
+            ("java.time.Duration?", "java.time.Duration"),
             ("UInt", "Int"),
             ("UIntArray", "IntArray"),
             ("String?", "String"),
@@ -783,6 +783,9 @@ mod tests {
         [
             ("Long?", "Long"),
             ("ULong?", "Long?"),
+            ("kotlin.time.Duration?", "kotlin.time.Duration"),
+            ("kotlin.time.Duration?", "Long?"),
+            ("java.time.Duration", "Long"),
             ("Int", "Long"),
             ("IntArray", "List<Int>"),
             ("(() -> Unit)", "((Int) -> Unit)"),

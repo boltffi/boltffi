@@ -22,9 +22,10 @@ pub use symbols::{DebugSymbolsBundle, DebugSymbolsConfig, DebugSymbolsFormat};
 pub use targets::{
     AndroidConfig, AndroidLinkConfig, AndroidPackConfig, AppleConfig, CConfig, CSharpConfig,
     DartConfig, DartWebConfig, HeaderConfig, JavaConfig, KotlinApiStyle, KotlinConfig,
-    KotlinDesktopLoader, KotlinFactoryStyle, KotlinMultiplatformConfig, PythonConfig, RubyConfig,
-    SpmConfig, SpmDistribution, SpmLayout, SwiftConfig, TargetSection, TargetsConfig, WasmConfig,
-    WasmNpmTarget, WasmOptimizeLevel, WasmOptimizeOnMissing, WasmProfile, XcframeworkConfig,
+    KotlinDesktopLoader, KotlinFactoryStyle, KotlinMultiplatformConfig, KotlinTimeTypes,
+    PythonConfig, RubyConfig, SpmConfig, SpmDistribution, SpmLayout, SwiftConfig, TargetSection,
+    TargetsConfig, WasmConfig, WasmNpmTarget, WasmOptimizeLevel, WasmOptimizeOnMissing,
+    WasmProfile, XcframeworkConfig,
 };
 #[cfg(test)]
 pub use targets::{CSharpNugetConfig, JavaJvmConfig, PythonWheelConfig};
@@ -660,6 +661,10 @@ impl Config {
 
     pub fn android_kotlin_factory_style(&self) -> KotlinFactoryStyle {
         self.targets.android.kotlin.factory_style
+    }
+
+    pub fn android_kotlin_time_types(&self) -> KotlinTimeTypes {
+        self.targets.android.kotlin.time_types
     }
 
     pub fn android_kotlin_output(&self) -> PathBuf {
@@ -2495,6 +2500,29 @@ enabled = true
         );
 
         assert!(!config.kotlin_multiplatform_preview_prune_unsupported());
+    }
+
+    #[test]
+    fn kotlin_time_types_default_to_java_independently_of_min_sdk() {
+        let base = r#"
+[package]
+name = "mylib"
+
+[targets.android]
+min_sdk = 24
+"#;
+        assert_eq!(
+            parse_config(base).android_kotlin_time_types(),
+            KotlinTimeTypes::Java
+        );
+        let config = parse_config_with_overlay(
+            base,
+            r#"
+[targets.android.kotlin]
+time_types = "kotlin"
+"#,
+        );
+        assert_eq!(config.android_kotlin_time_types(), KotlinTimeTypes::Kotlin);
     }
 
     #[test]

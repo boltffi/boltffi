@@ -87,7 +87,7 @@ impl Renderer<'_> {
                 Ok(Parameter {
                     public: SignatureParameter::new(
                         self.name.clone(),
-                        KotlinType::type_ref(encoded.ty(), self.context)?,
+                        KotlinType::type_ref(encoded.ty(), self.host, self.context)?,
                     ),
                     jvm: SignatureParameter::new(self.name.clone(), TypeName::byte_array(false)),
                     setup: vec![
@@ -135,7 +135,7 @@ impl Renderer<'_> {
                 Ok(Parameter {
                     public: SignatureParameter::new(
                         self.name.clone(),
-                        KotlinType::type_ref(&TypeRef::Custom(*id), self.context)?,
+                        KotlinType::type_ref(&TypeRef::Custom(*id), self.host, self.context)?,
                     ),
                     ..parameter
                 })

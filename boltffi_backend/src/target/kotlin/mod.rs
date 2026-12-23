@@ -59,6 +59,17 @@ pub enum KotlinFactoryStyle {
     CompanionMethods,
 }
 
+/// Public Kotlin types used for Rust `Duration` and `SystemTime`.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+#[non_exhaustive]
+pub enum KotlinTimeTypes {
+    /// Preserve the existing `java.time` API. Android requires API 26 or core library desugaring.
+    #[default]
+    Java,
+    /// Use `kotlin.time`. Stable `Instant` support requires Kotlin 2.3 or newer.
+    Kotlin,
+}
+
 /// Kotlin host renderer for a generated JNI owner class.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
@@ -69,6 +80,7 @@ pub struct KotlinHost {
     native_libraries: NativeLibraries,
     api_style: KotlinApiStyle,
     factory_style: KotlinFactoryStyle,
+    time_types: KotlinTimeTypes,
     custom_mappings: crate::core::CustomTypeMappingSet,
 }
 
@@ -84,6 +96,7 @@ impl KotlinHost {
             native_libraries: NativeLibraries::boltffi()?,
             api_style: KotlinApiStyle::default(),
             factory_style: KotlinFactoryStyle::default(),
+            time_types: KotlinTimeTypes::default(),
             custom_mappings: crate::core::CustomTypeMappingSet::default(),
         })
     }
@@ -133,6 +146,12 @@ impl KotlinHost {
     /// Selects the generated Kotlin class factory layout.
     pub fn factory_style(mut self, style: KotlinFactoryStyle) -> Self {
         self.factory_style = style;
+        self
+    }
+
+    /// Changes public Kotlin signatures without changing the JNI or wire representation.
+    pub fn time_types(mut self, types: KotlinTimeTypes) -> Self {
+        self.time_types = types;
         self
     }
 
@@ -350,7 +369,7 @@ impl host::HostBackend for KotlinHost {
         _bridge: &Self::Bridge,
         context: &RenderContext<Self::Surface>,
     ) -> Result<Emitted> {
-        render::CustomType::from_declaration(decl, context)?.render()
+        render::CustomType::from_declaration(decl, self, context)?.render()
     }
 
     fn assemble<'decl>(
