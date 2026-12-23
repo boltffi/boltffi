@@ -13,21 +13,16 @@ expression: snapshot
 -    fun onValue(value: UInt): UInt
 +    fun name(): String
  }
-@@ -45,5 +41,11 @@
+@@ -45,5 +41,6 @@
      @JvmStatic
 -    fun on_value(handle: Long, value: Int): Int {
 +    fun name(handle: Long): ByteArray {
          val impl = ListenerMap.get(handle) ?: error("ListenerMap: invalid handle $handle")
 -        return impl.onValue(value.toUInt()).toInt()
 +        val __boltffi_name_result = impl.name()
-+        val __boltffi_name_wire = WireWriterPool.acquire(4 + Utf8Codec.maxBytes(__boltffi_name_result))
-+        val __boltffi_name_writer = __boltffi_name_wire.writer
-+        __boltffi_name_writer.writeString(__boltffi_name_result)
-+        val __boltffi_name_bytes = __boltffi_name_wire.bytes()
-+        __boltffi_name_wire.close()
-+        return __boltffi_name_bytes
++        return WireWriterPool.acquire(4 + Utf8Codec.maxBytes(__boltffi_name_result)).use { __boltffi_name_wire -> val __boltffi_name_writer = __boltffi_name_wire.writer; __boltffi_name_writer.writeString(__boltffi_name_result); __boltffi_name_wire.bytes() }
      }
-@@ -55,6 +57,2 @@
+@@ -55,6 +52,2 @@
      }
 -}
 -

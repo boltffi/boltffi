@@ -95,12 +95,11 @@ expression: snapshot
 +}
 +
  private object ListenerMap {
-@@ -45,6 +123,69 @@
+@@ -45,6 +123,65 @@
      @JvmStatic
 -    fun on_value(handle: Long, value: Int): Int {
 +    fun value(handle: Long, key: Int, callbackToken: Long, callbackContext: Long) {
-         val impl = ListenerMap.get(handle) ?: error("ListenerMap: invalid handle $handle")
--        return impl.onValue(value.toUInt()).toInt()
++        val impl = ListenerMap.get(handle) ?: error("ListenerMap: invalid handle $handle")
 +        boltffiLaunchCallback {
 +            try {
 +                val __boltffi_result = impl.value(key.toUInt())
@@ -109,11 +108,12 @@ expression: snapshot
 +                Native.boltffi_async_callback_complete_U32_failure(callbackToken, callbackContext, throwable)
 +            }
 +        }
-     }
++    }
 +
 +    @JvmStatic
 +    fun point(handle: Long, point: ByteArray, callbackToken: Long, callbackContext: Long) {
-+        val impl = ListenerMap.get(handle) ?: error("ListenerMap: invalid handle $handle")
+         val impl = ListenerMap.get(handle) ?: error("ListenerMap: invalid handle $handle")
+-        return impl.onValue(value.toUInt()).toInt()
 +        boltffiLaunchCallback {
 +            try {
 +                val __boltffi_result = impl.point(Point.fromByteArray(point))
@@ -122,7 +122,7 @@ expression: snapshot
 +                Native.boltffi_async_callback_complete_Record____Point_failure(callbackToken, callbackContext, throwable)
 +            }
 +        }
-+    }
+     }
 +
 +    @JvmStatic
 +    fun values(handle: Long, count: Int, callbackToken: Long, callbackContext: Long) {
@@ -142,12 +142,8 @@ expression: snapshot
 +        val impl = ListenerMap.get(handle) ?: error("ListenerMap: invalid handle $handle")
 +        boltffiLaunchCallback {
 +            try {
-+                val __boltffi_result = try { impl.tryLoad(key.toUInt()) } catch (__boltffi_tryLoad_error: LoadError) { throw BoltFfiErrorBufferException(run { val __boltffi_tryLoad_wire = WireWriterPool.acquire(4); val __boltffi_tryLoad_writer = __boltffi_tryLoad_wire.writer; __boltffi_tryLoad_writer.writeI32(__boltffi_tryLoad_error.value); val __boltffi_tryLoad_error_bytes = __boltffi_tryLoad_wire.bytes(); __boltffi_tryLoad_wire.close(); __boltffi_tryLoad_error_bytes }) }
-+                val __boltffi_tryLoad_wire = WireWriterPool.acquire(4 + Utf8Codec.maxBytes(__boltffi_result))
-+                val __boltffi_tryLoad_writer = __boltffi_tryLoad_wire.writer
-+                __boltffi_tryLoad_writer.writeString(__boltffi_result)
-+                Native.boltffi_async_callback_complete_Fallible_Bytes(callbackToken, callbackContext, __boltffi_tryLoad_wire.bytes())
-+                __boltffi_tryLoad_wire.close()
++                val __boltffi_result = try { impl.tryLoad(key.toUInt()) } catch (__boltffi_tryLoad_error: LoadError) { throw BoltFfiErrorBufferException(WireWriterPool.acquire(4).use { __boltffi_tryLoad_wire -> val __boltffi_tryLoad_writer = __boltffi_tryLoad_wire.writer; __boltffi_tryLoad_writer.writeI32(__boltffi_tryLoad_error.value); __boltffi_tryLoad_wire.bytes() }) }
++                Native.boltffi_async_callback_complete_Fallible_Bytes(callbackToken, callbackContext, WireWriterPool.acquire(4 + Utf8Codec.maxBytes(__boltffi_result)).use { __boltffi_tryLoad_wire -> val __boltffi_tryLoad_writer = __boltffi_tryLoad_wire.writer; __boltffi_tryLoad_writer.writeString(__boltffi_result); __boltffi_tryLoad_wire.bytes() })
 +            } catch (throwable: Throwable) {
 +                Native.boltffi_async_callback_complete_Fallible_Bytes_failure(callbackToken, callbackContext, throwable)
 +            }
@@ -159,7 +155,7 @@ expression: snapshot
 +        val impl = ListenerMap.get(handle) ?: error("ListenerMap: invalid handle $handle")
 +        boltffiLaunchCallback {
 +            try {
-+                val __boltffi_result = try { impl.checkEnabled(key.toUInt()) } catch (__boltffi_checkEnabled_error: LoadError) { throw BoltFfiErrorBufferException(run { val __boltffi_checkEnabled_wire = WireWriterPool.acquire(4); val __boltffi_checkEnabled_writer = __boltffi_checkEnabled_wire.writer; __boltffi_checkEnabled_writer.writeI32(__boltffi_checkEnabled_error.value); val __boltffi_checkEnabled_error_bytes = __boltffi_checkEnabled_wire.bytes(); __boltffi_checkEnabled_wire.close(); __boltffi_checkEnabled_error_bytes }) }
++                val __boltffi_result = try { impl.checkEnabled(key.toUInt()) } catch (__boltffi_checkEnabled_error: LoadError) { throw BoltFfiErrorBufferException(WireWriterPool.acquire(4).use { __boltffi_checkEnabled_wire -> val __boltffi_checkEnabled_writer = __boltffi_checkEnabled_wire.writer; __boltffi_checkEnabled_writer.writeI32(__boltffi_checkEnabled_error.value); __boltffi_checkEnabled_wire.bytes() }) }
 +                Native.boltffi_async_callback_complete_Fallible_Bool(callbackToken, callbackContext, __boltffi_result)
 +            } catch (throwable: Throwable) {
 +                Native.boltffi_async_callback_complete_Fallible_Bool_failure(callbackToken, callbackContext, throwable)
@@ -167,7 +163,7 @@ expression: snapshot
 +        }
 +    }
  }
-@@ -55,6 +196,2 @@
+@@ -55,6 +192,2 @@
      }
 -}
 -

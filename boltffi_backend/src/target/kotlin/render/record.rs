@@ -454,24 +454,8 @@ impl Record {
     }
 
     fn encoded_receiver(name: &CanonicalName) -> Result<Receiver> {
-        let buffer = WireBuffer::new(&Name::new(name))?;
-        let writer = buffer.writer().clone();
-        let write = buffer.write_statements(
-            Expression::call(
-                Expression::this(),
-                Identifier::parse("wireSize")?,
-                ArgumentList::default(),
-            ),
-            vec![Statement::expression(Expression::call(
-                Expression::this(),
-                Identifier::parse("writeTo")?,
-                [Expression::identifier(writer)]
-                    .into_iter()
-                    .collect::<ArgumentList>(),
-            ))],
-        )?;
         Ok(Receiver {
-            carrier: ReceiverCarrier::encoded(write),
+            carrier: ReceiverCarrier::encoded(WireBuffer::write_receiver()?),
             mutation: ReceiverMutation::encoded(Name::new(name).type_name()),
         })
     }

@@ -1,3 +1,4 @@
+{%- import "target/kotlin/function.kt" as functions %}
 {%- match constant.body() %}
 {%- when Body::Inline with (inline) %}
 {%- match inline %}
@@ -10,23 +11,6 @@
 {%- when Body::Accessor with (accessor) %}
 {{ constant.documentation() }}val {{ accessor.name() }}{% if let Some(return_type) = accessor.returns() %}: {{ return_type }}{% endif %}
     get() {
-{%- for statement in accessor.setup() %}
-        {{ statement }}
-{%- endfor %}
-{%- if accessor.has_cleanup() %}
-        try {
-{%- for statement in accessor.call() %}
-            {{ statement }}
-{%- endfor %}
-        } finally {
-{%- for statement in accessor.cleanup() %}
-            {{ statement }}
-{%- endfor %}
-        }
-{%- else %}
-{%- for statement in accessor.call() %}
-        {{ statement }}
-{%- endfor %}
-{%- endif %}
+{%- call functions::body(accessor, "    ") %}{% endcall %}
     }
 {%- endmatch %}

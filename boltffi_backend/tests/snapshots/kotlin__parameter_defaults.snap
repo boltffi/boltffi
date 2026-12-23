@@ -2,7 +2,7 @@
 source: boltffi_backend/tests/kotlin.rs
 expression: snapshot
 ---
-@@ -4,9 +4,801 @@
+@@ -4,9 +4,810 @@
  package com.boltffi.demo
 +
 +import kotlinx.coroutines.launch
@@ -327,8 +327,10 @@ expression: snapshot
 +            return NamedAmount.fromByteArray(__boltffi_result)
 +        }
 +    }
-+}
-+
+ }
+ 
+-fun add(left: Int, right: Int): Int {
+-    return Native.boltffi_function_4demo3add(left, right)
 +
 +data class Quota(
 +    val limit: UInt? = null
@@ -554,10 +556,8 @@ expression: snapshot
 +    fun create(value: Handler): Long {
 +        return HandlerMap.insert(value)
 +    }
- }
- 
--fun add(left: Int, right: Int): Int {
--    return Native.boltffi_function_4demo3add(left, right)
++}
++
 +class DefaultCounter internal constructor(private val __boltffi_handle: java.util.concurrent.atomic.AtomicLong) : AutoCloseable {
 +
 +    override fun close() {
@@ -586,9 +586,9 @@ expression: snapshot
 +    companion object {
 +        fun fromText(value: String = "40"): DefaultCounter {
 +            val __boltffi_value_wire = WireWriterPool.acquire(4 + Utf8Codec.maxBytes(value))
-+            val __boltffi_value_writer = __boltffi_value_wire.writer
-+            __boltffi_value_writer.writeString(value)
 +            try {
++                val __boltffi_value_writer = __boltffi_value_wire.writer
++                __boltffi_value_writer.writeString(value)
 +                return DefaultCounter(java.util.concurrent.atomic.AtomicLong(Native.boltffi_init_class_4demo14DefaultCounter9from_text(__boltffi_value_wire.directBuffer(), __boltffi_value_wire.size())))
 +            } finally {
 +                __boltffi_value_wire.close()
@@ -695,9 +695,9 @@ expression: snapshot
 +
 +fun defaultAmount(amount: DefaultAmount = DefaultAmount(5)): DefaultAmount {
 +    val __boltffi_amount_wire = WireWriterPool.acquire(amount.wireSize())
-+    val __boltffi_amount_writer = __boltffi_amount_wire.writer
-+    amount.writeTo(__boltffi_amount_writer)
 +    try {
++        val __boltffi_amount_writer = __boltffi_amount_wire.writer
++        amount.writeTo(__boltffi_amount_writer)
 +        val __boltffi_result = Native.boltffi_function_4demo14default_amount(__boltffi_amount_wire.directBuffer(), __boltffi_amount_wire.size()) ?: throw IllegalStateException("null buffer returned")
 +        val __boltffi_reader = WireReader(__boltffi_result)
 +        return DefaultAmount.fromReader(__boltffi_reader)
@@ -712,9 +712,9 @@ expression: snapshot
 +
 +fun defaultEmail(email: String = "mailto:ada@example.com"): String {
 +    val __boltffi_email_wire = WireWriterPool.acquire(4 + Utf8Codec.maxBytes(email))
-+    val __boltffi_email_writer = __boltffi_email_wire.writer
-+    __boltffi_email_writer.writeString(email)
 +    try {
++        val __boltffi_email_writer = __boltffi_email_wire.writer
++        __boltffi_email_writer.writeString(email)
 +        val __boltffi_result = Native.boltffi_function_4demo13default_email(__boltffi_email_wire.directBuffer(), __boltffi_email_wire.size()) ?: throw IllegalStateException("null buffer returned")
 +        val __boltffi_reader = WireReader(__boltffi_result)
 +        return __boltffi_reader.readString()
@@ -729,9 +729,9 @@ expression: snapshot
 +
 +fun defaultIdentifier(identifier: String = "01234567-89ab-cdef-0123-456789abcdef"): String {
 +    val __boltffi_identifier_wire = WireWriterPool.acquire(4 + Utf8Codec.maxBytes(identifier))
-+    val __boltffi_identifier_writer = __boltffi_identifier_wire.writer
-+    __boltffi_identifier_writer.writeString(identifier)
 +    try {
++        val __boltffi_identifier_writer = __boltffi_identifier_wire.writer
++        __boltffi_identifier_writer.writeString(identifier)
 +        val __boltffi_result = Native.boltffi_function_4demo18default_identifier(__boltffi_identifier_wire.directBuffer(), __boltffi_identifier_wire.size()) ?: throw IllegalStateException("null buffer returned")
 +        val __boltffi_reader = WireReader(__boltffi_result)
 +        return __boltffi_reader.readString()
@@ -742,9 +742,9 @@ expression: snapshot
 +
 +fun defaultOptionalEmail(email: String? = "mailto:ada@example.com"): String? {
 +    val __boltffi_email_wire = WireWriterPool.acquire(1 + (email?.let { __boltffi_value_0 -> 4 + Utf8Codec.maxBytes(__boltffi_value_0) } ?: 0))
-+    val __boltffi_email_writer = __boltffi_email_wire.writer
-+    __boltffi_email_writer.writeOptionalValue(email, { __boltffi_email_writer, __boltffi_value_0 -> __boltffi_email_writer.writeString(__boltffi_value_0) })
 +    try {
++        val __boltffi_email_writer = __boltffi_email_wire.writer
++        __boltffi_email_writer.writeOptionalValue(email, { __boltffi_email_writer, __boltffi_value_0 -> __boltffi_email_writer.writeString(__boltffi_value_0) })
 +        val __boltffi_result = Native.boltffi_function_4demo22default_optional_email(__boltffi_email_wire.directBuffer(), __boltffi_email_wire.size()) ?: throw IllegalStateException("null buffer returned")
 +        val __boltffi_reader = WireReader(__boltffi_result)
 +        return __boltffi_reader.readOptionalValue({ __boltffi_reader -> __boltffi_reader.readString() })
@@ -755,39 +755,48 @@ expression: snapshot
 +
 +fun formatDefaults(name: String, greeting: String = "hello", enabled: Boolean = true, ratio: Float = 0.5f, mode: DefaultMode = DefaultMode.QUIET, weight: Double? = 1.5, handler: DefaultHandler? = null): String {
 +    val __boltffi_name_wire = WireWriterPool.acquire(4 + Utf8Codec.maxBytes(name))
-+    val __boltffi_name_writer = __boltffi_name_wire.writer
-+    __boltffi_name_writer.writeString(name)
-+    val __boltffi_greeting_wire = WireWriterPool.acquire(4 + Utf8Codec.maxBytes(greeting))
-+    val __boltffi_greeting_writer = __boltffi_greeting_wire.writer
-+    __boltffi_greeting_writer.writeString(greeting)
 +    try {
-+        val __boltffi_result = Native.boltffi_function_4demo15format_defaults(__boltffi_name_wire.directBuffer(), __boltffi_name_wire.size(), __boltffi_greeting_wire.directBuffer(), __boltffi_greeting_wire.size(), enabled, ratio, mode.value.toByte(), weight?.let({ present -> doubleArrayOf(present) }), handler?.let { __boltffi_callback -> DefaultHandlerBridge.create(__boltffi_callback) } ?: 0L) ?: throw IllegalStateException("null buffer returned")
-+        val __boltffi_reader = WireReader(__boltffi_result)
-+        return __boltffi_reader.readString()
++        val __boltffi_name_writer = __boltffi_name_wire.writer
++        __boltffi_name_writer.writeString(name)
++        val __boltffi_greeting_wire = WireWriterPool.acquire(4 + Utf8Codec.maxBytes(greeting))
++        try {
++            val __boltffi_greeting_writer = __boltffi_greeting_wire.writer
++            __boltffi_greeting_writer.writeString(greeting)
++            val __boltffi_result = Native.boltffi_function_4demo15format_defaults(__boltffi_name_wire.directBuffer(), __boltffi_name_wire.size(), __boltffi_greeting_wire.directBuffer(), __boltffi_greeting_wire.size(), enabled, ratio, mode.value.toByte(), weight?.let({ present -> doubleArrayOf(present) }), handler?.let { __boltffi_callback -> DefaultHandlerBridge.create(__boltffi_callback) } ?: 0L) ?: throw IllegalStateException("null buffer returned")
++            val __boltffi_reader = WireReader(__boltffi_result)
++            return __boltffi_reader.readString()
++        } finally {
++            __boltffi_greeting_wire.close()
++        }
 +    } finally {
 +        __boltffi_name_wire.close()
-+        __boltffi_greeting_wire.close()
 +    }
 +}
 +
 +fun greet(name: String, greeting: String = "world", times: UInt = 3u, offset: Long = -1, shout: Boolean = true, ratio: Float = 0.5f, mode: Mode = Mode.SLOW, suffix: String? = null, limit: UShort? = 7u): String {
 +    val __boltffi_name_wire = WireWriterPool.acquire(4 + Utf8Codec.maxBytes(name))
-+    val __boltffi_name_writer = __boltffi_name_wire.writer
-+    __boltffi_name_writer.writeString(name)
-+    val __boltffi_greeting_wire = WireWriterPool.acquire(4 + Utf8Codec.maxBytes(greeting))
-+    val __boltffi_greeting_writer = __boltffi_greeting_wire.writer
-+    __boltffi_greeting_writer.writeString(greeting)
-+    val __boltffi_suffix_wire = WireWriterPool.acquire(1 + (suffix?.let { __boltffi_value_0 -> 4 + Utf8Codec.maxBytes(__boltffi_value_0) } ?: 0))
-+    val __boltffi_suffix_writer = __boltffi_suffix_wire.writer
-+    __boltffi_suffix_writer.writeOptionalValue(suffix, { __boltffi_suffix_writer, __boltffi_value_0 -> __boltffi_suffix_writer.writeString(__boltffi_value_0) })
 +    try {
-+        val __boltffi_result = Native.boltffi_function_4demo5greet(__boltffi_name_wire.directBuffer(), __boltffi_name_wire.size(), __boltffi_greeting_wire.directBuffer(), __boltffi_greeting_wire.size(), times.toInt(), offset, shout, ratio, mode.value.toByte(), __boltffi_suffix_wire.directBuffer(), __boltffi_suffix_wire.size(), limit?.let({ present -> shortArrayOf(present.toShort()) })) ?: throw IllegalStateException("null buffer returned")
-+        val __boltffi_reader = WireReader(__boltffi_result)
-+        return __boltffi_reader.readString()
++        val __boltffi_name_writer = __boltffi_name_wire.writer
++        __boltffi_name_writer.writeString(name)
++        val __boltffi_greeting_wire = WireWriterPool.acquire(4 + Utf8Codec.maxBytes(greeting))
++        try {
++            val __boltffi_greeting_writer = __boltffi_greeting_wire.writer
++            __boltffi_greeting_writer.writeString(greeting)
++            val __boltffi_suffix_wire = WireWriterPool.acquire(1 + (suffix?.let { __boltffi_value_0 -> 4 + Utf8Codec.maxBytes(__boltffi_value_0) } ?: 0))
++            try {
++                val __boltffi_suffix_writer = __boltffi_suffix_wire.writer
++                __boltffi_suffix_writer.writeOptionalValue(suffix, { __boltffi_suffix_writer, __boltffi_value_0 -> __boltffi_suffix_writer.writeString(__boltffi_value_0) })
++                val __boltffi_result = Native.boltffi_function_4demo5greet(__boltffi_name_wire.directBuffer(), __boltffi_name_wire.size(), __boltffi_greeting_wire.directBuffer(), __boltffi_greeting_wire.size(), times.toInt(), offset, shout, ratio, mode.value.toByte(), __boltffi_suffix_wire.directBuffer(), __boltffi_suffix_wire.size(), limit?.let({ present -> shortArrayOf(present.toShort()) })) ?: throw IllegalStateException("null buffer returned")
++                val __boltffi_reader = WireReader(__boltffi_result)
++                return __boltffi_reader.readString()
++            } finally {
++                __boltffi_suffix_wire.close()
++            }
++        } finally {
++            __boltffi_greeting_wire.close()
++        }
 +    } finally {
 +        __boltffi_name_wire.close()
-+        __boltffi_greeting_wire.close()
-+        __boltffi_suffix_wire.close()
 +    }
 +}
 +
@@ -797,9 +806,9 @@ expression: snapshot
 +
 +fun throttle(limit: UInt? = null): UInt? {
 +    val __boltffi_limit_wire = WireWriterPool.acquire(1 + (limit?.let { __boltffi_value_0 -> 4 } ?: 0))
-+    val __boltffi_limit_writer = __boltffi_limit_wire.writer
-+    __boltffi_limit_writer.writeOptionalValue(limit, { __boltffi_limit_writer, __boltffi_value_0 -> __boltffi_limit_writer.writeU32(__boltffi_value_0) })
 +    try {
++        val __boltffi_limit_writer = __boltffi_limit_wire.writer
++        __boltffi_limit_writer.writeOptionalValue(limit, { __boltffi_limit_writer, __boltffi_value_0 -> __boltffi_limit_writer.writeU32(__boltffi_value_0) })
 +        val __boltffi_result = Native.boltffi_function_4demo8throttle(__boltffi_limit_wire.directBuffer(), __boltffi_limit_wire.size()) ?: throw IllegalStateException("null buffer returned")
 +        val __boltffi_reader = WireReader(__boltffi_result)
 +        return __boltffi_reader.readOptionalValue({ __boltffi_reader -> __boltffi_reader.readU32() })

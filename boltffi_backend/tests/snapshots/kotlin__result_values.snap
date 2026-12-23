@@ -50,9 +50,9 @@ expression: snapshot
 -    return Native.boltffi_function_4demo3add(left, right)
 +fun echoResponse(response: Response): Response {
 +    val __boltffi_response_wire = WireWriterPool.acquire(response.wireSize())
-+    val __boltffi_response_writer = __boltffi_response_wire.writer
-+    response.writeTo(__boltffi_response_writer)
 +    try {
++        val __boltffi_response_writer = __boltffi_response_wire.writer
++        response.writeTo(__boltffi_response_writer)
 +        val __boltffi_result = Native.boltffi_function_4demo13echo_response(__boltffi_response_wire.directBuffer(), __boltffi_response_wire.size()) ?: throw IllegalStateException("null buffer returned")
 +        val __boltffi_reader = WireReader(__boltffi_result)
 +        return Response.fromReader(__boltffi_reader)
@@ -63,9 +63,9 @@ expression: snapshot
 +
 +fun resultToString(value: BoltFFIResult<Int, String>): String {
 +    val __boltffi_value_wire = WireWriterPool.acquire(value.wireSize({ __boltffi_value_0 -> 4 }, { __boltffi_value_0 -> 4 + Utf8Codec.maxBytes(__boltffi_value_0) }))
-+    val __boltffi_value_writer = __boltffi_value_wire.writer
-+    __boltffi_value_writer.writeResult(value, { __boltffi_value_writer, __boltffi_value_0 -> __boltffi_value_writer.writeI32(__boltffi_value_0) }, { __boltffi_value_writer, __boltffi_value_0 -> __boltffi_value_writer.writeString(__boltffi_value_0) })
 +    try {
++        val __boltffi_value_writer = __boltffi_value_wire.writer
++        __boltffi_value_writer.writeResult(value, { __boltffi_value_writer, __boltffi_value_0 -> __boltffi_value_writer.writeI32(__boltffi_value_0) }, { __boltffi_value_writer, __boltffi_value_0 -> __boltffi_value_writer.writeString(__boltffi_value_0) })
 +        val __boltffi_result = Native.boltffi_function_4demo16result_to_string(__boltffi_value_wire.directBuffer(), __boltffi_value_wire.size()) ?: throw IllegalStateException("null buffer returned")
 +        val __boltffi_reader = WireReader(__boltffi_result)
 +        return __boltffi_reader.readString()

@@ -33,20 +33,11 @@ use crate::{
 #[derive(AskamaTemplate)]
 #[template(path = "target/kotlin/function.kt", escape = "none")]
 struct FunctionTemplate {
-    function: Function,
+    function: ExportedCall,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Function {
-    name: Identifier,
-    documentation: Documentation,
-    parameters: Vec<ExportedParameter>,
-    returns: Option<TypeName>,
-    setup: Vec<Statement>,
-    call: Vec<Statement>,
-    cleanup: Vec<Statement>,
-    async_call: Option<AsyncCall>,
-}
+pub struct Function(ExportedCall);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExportedCall {
@@ -54,9 +45,9 @@ pub struct ExportedCall {
     documentation: Documentation,
     parameters: Vec<ExportedParameter>,
     returns: Option<TypeName>,
-    setup: Vec<Statement>,
+    setup: Option<Statement>,
+    receiver_writer: Option<EncodedWrite>,
     call: Vec<Statement>,
-    cleanup: Vec<Statement>,
     async_call: Option<AsyncCall>,
 }
 
@@ -69,8 +60,8 @@ pub struct ExportedCallRenderer<'render> {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ReceiverCarrier {
     expressions: Vec<Expression>,
-    setup: Vec<Statement>,
-    cleanup: Vec<Statement>,
+    setup: Option<Statement>,
+    writer: Option<EncodedWrite>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -82,16 +73,14 @@ pub struct ExportedParameter {
     default: Option<Expression>,
     native_arguments: Vec<Expression>,
     mutation: Option<ParameterMutation>,
-    setup: Vec<Statement>,
-    cleanup: Vec<Statement>,
+    writer: Option<EncodedWrite>,
 }
 
 struct NativeArgument {
     owned_class: Option<OwnedClassArgument>,
     expressions: Vec<Expression>,
     mutation: Option<ParameterMutation>,
-    setup: Vec<Statement>,
-    cleanup: Vec<Statement>,
+    writer: Option<EncodedWrite>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -185,20 +174,11 @@ enum ErrorConversion {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AsyncCall {
-    create_setup: Vec<Statement>,
-    create: Expression,
-    create_cleanup: Vec<Statement>,
     poll: Identifier,
     complete_body: Vec<Statement>,
     free: Identifier,
     cancel: Identifier,
     returns_value: bool,
-}
-
-struct AsyncStart {
-    call: Expression,
-    setup: Vec<Statement>,
-    cleanup: Vec<Statement>,
 }
 
 struct AsyncProtocolFunctions {
@@ -243,62 +223,13 @@ impl Function {
                 None,
             )
             .map(|call| call.documented(decl.meta().doc()))
-            .map(Self::from_call)
+            .map(Self)
     }
 
     pub fn render(self) -> Result<Emitted> {
         Ok(Emitted::primary(
-            FunctionTemplate { function: self }.render()?,
+            FunctionTemplate { function: self.0 }.render()?,
         ))
-    }
-
-    pub fn name(&self) -> &Identifier {
-        &self.name
-    }
-
-    pub fn documentation(&self) -> &Documentation {
-        &self.documentation
-    }
-
-    pub fn parameters(&self) -> &[ExportedParameter] {
-        &self.parameters
-    }
-
-    pub fn returns(&self) -> Option<&TypeName> {
-        self.returns.as_ref()
-    }
-
-    pub fn setup(&self) -> &[Statement] {
-        &self.setup
-    }
-
-    pub fn call(&self) -> &[Statement] {
-        &self.call
-    }
-
-    pub fn cleanup(&self) -> &[Statement] {
-        &self.cleanup
-    }
-
-    pub fn has_cleanup(&self) -> bool {
-        !self.cleanup.is_empty()
-    }
-
-    pub fn async_call(&self) -> Option<&AsyncCall> {
-        self.async_call.as_ref()
-    }
-
-    fn from_call(call: ExportedCall) -> Self {
-        Self {
-            name: call.name,
-            documentation: call.documentation,
-            parameters: call.parameters,
-            returns: call.returns,
-            setup: call.setup,
-            call: call.call,
-            cleanup: call.cleanup,
-            async_call: call.async_call,
-        }
     }
 }
 
@@ -414,8 +345,8 @@ impl<'render> ExportedCallRenderer<'render> {
         }
         let ReceiverCarrier {
             expressions: receiver_arguments,
-            setup: receiver_setup,
-            cleanup: receiver_cleanup,
+            setup,
+            writer: receiver_writer,
         } = receiver_carrier.unwrap_or_default();
         let native_arguments = receiver_arguments
             .into_iter()
@@ -432,62 +363,48 @@ impl<'render> ExportedCallRenderer<'render> {
         let native_call =
             OwnedCallTemplate::expression(Identifier::escape(native)?, native_arguments, owned)?;
         let error_conversion = ErrorConversion::from_error(callable.error());
-        let setup = receiver_setup
-            .into_iter()
-            .chain(
-                parameters
-                    .iter()
-                    .flat_map(|parameter| parameter.setup().iter().cloned()),
-            )
-            .collect::<Vec<_>>();
-        let cleanup = parameters
-            .iter()
-            .flat_map(|parameter| parameter.cleanup().iter().cloned())
-            .chain(receiver_cleanup)
-            .collect::<Vec<_>>();
         let returns = function_return.ty.clone();
-        match callable.execution() {
-            None => Ok(ExportedCall {
-                name,
-                documentation: Documentation::default(),
-                parameters,
-                returns,
-                setup,
-                call: function_return.return_statements(
-                    error_conversion.wrap(native_call.clone(), self.host, self.context)?,
+        let (call, async_call) = match callable.execution() {
+            None => (
+                function_return.return_statements(
+                    error_conversion.wrap(native_call, self.host, self.context)?,
                     self.host,
                     self.context,
                 )?,
-                cleanup,
-                async_call: None,
-            }),
+                None,
+            ),
             Some(native::AsyncProtocol::PollHandle {
                 poll,
                 complete,
                 cancel,
                 free,
                 ..
-            }) => Ok(ExportedCall {
-                name,
-                documentation: Documentation::default(),
-                parameters,
-                returns,
-                setup: Vec::new(),
-                call: Vec::new(),
-                cleanup: Vec::new(),
-                async_call: Some(AsyncCall::new(
-                    AsyncStart::new(native_call, setup, cleanup),
+            }) => (
+                vec![Statement::expression(native_call)],
+                Some(AsyncCall::new(
                     AsyncProtocolFunctions::new(poll, complete, cancel, free)?,
                     function_return,
                     error_conversion,
                     self.host,
                     self.context,
                 )?),
-            }),
-            Some(_) => Err(KotlinHost::unsupported(
-                "unsupported async function protocol",
-            )),
-        }
+            ),
+            Some(_) => {
+                return Err(KotlinHost::unsupported(
+                    "unsupported async function protocol",
+                ));
+            }
+        };
+        Ok(ExportedCall {
+            name,
+            documentation: Documentation::default(),
+            parameters,
+            returns,
+            setup,
+            receiver_writer,
+            call,
+            async_call,
+        })
     }
 }
 
@@ -495,25 +412,24 @@ impl ReceiverCarrier {
     pub fn direct(expression: Expression) -> Self {
         Self {
             expressions: vec![expression],
-            setup: Vec::new(),
-            cleanup: Vec::new(),
+            setup: None,
+            writer: None,
         }
     }
 
     pub fn encoded(write: EncodedWrite) -> Self {
-        let (setup, expressions, cleanup) = write.into_direct_parts();
         Self {
-            expressions,
-            setup,
-            cleanup,
+            expressions: write.direct_arguments().to_vec(),
+            setup: None,
+            writer: Some(write),
         }
     }
 
     pub fn direct_writeback(buffer: Identifier, expression: Expression) -> Self {
         Self {
             expressions: vec![Expression::identifier(buffer.clone())],
-            setup: vec![Statement::value(buffer, expression)],
-            cleanup: Vec::new(),
+            setup: Some(Statement::value(buffer, expression)),
+            writer: None,
         }
     }
 }
@@ -549,20 +465,25 @@ impl ExportedCall {
         self.returns.as_ref()
     }
 
-    pub fn setup(&self) -> &[Statement] {
-        &self.setup
+    pub fn setup(&self) -> Option<&Statement> {
+        self.setup.as_ref()
+    }
+
+    /// Nest borrows in argument order so each one covers its own encoding,
+    /// subsequent arguments, and the synchronous JNI call or future creation.
+    pub fn writers(&self) -> Vec<&EncodedWrite> {
+        self.receiver_writer
+            .iter()
+            .chain(
+                self.parameters
+                    .iter()
+                    .filter_map(|parameter| parameter.writer.as_ref()),
+            )
+            .collect()
     }
 
     pub fn call(&self) -> &[Statement] {
         &self.call
-    }
-
-    pub fn cleanup(&self) -> &[Statement] {
-        &self.cleanup
-    }
-
-    pub fn has_cleanup(&self) -> bool {
-        !self.cleanup.is_empty()
     }
 
     pub fn async_call(&self) -> Option<&AsyncCall> {
@@ -624,8 +545,7 @@ impl ExportedParameter {
             mutation: native_argument.mutation,
             signature: signature::Parameter::new(name, ty),
             default,
-            setup: native_argument.setup,
-            cleanup: native_argument.cleanup,
+            writer: native_argument.writer,
         })
     }
 
@@ -674,14 +594,6 @@ impl ExportedParameter {
         &self.native_arguments
     }
 
-    fn setup(&self) -> &[Statement] {
-        &self.setup
-    }
-
-    fn cleanup(&self) -> &[Statement] {
-        &self.cleanup
-    }
-
     fn mutation(&self) -> Option<&ParameterMutation> {
         self.mutation.as_ref()
     }
@@ -700,19 +612,16 @@ impl NativeArgument {
             owned_class: None,
             expressions: vec![expression],
             mutation: None,
-            setup: Vec::new(),
-            cleanup: Vec::new(),
+            writer: None,
         }
     }
 
     fn encoded(write: EncodedWrite, mutation: Option<ParameterMutation>) -> Self {
-        let (setup, expressions, cleanup) = write.into_direct_parts();
         Self {
             owned_class: None,
-            expressions,
+            expressions: write.direct_arguments().to_vec(),
             mutation,
-            setup,
-            cleanup,
+            writer: Some(write),
         }
     }
 }
@@ -781,19 +690,8 @@ impl ParameterMutation {
     }
 }
 
-impl AsyncStart {
-    fn new(call: Expression, setup: Vec<Statement>, cleanup: Vec<Statement>) -> Self {
-        Self {
-            call,
-            setup,
-            cleanup,
-        }
-    }
-}
-
 impl AsyncCall {
     fn new(
-        start: AsyncStart,
         functions: AsyncProtocolFunctions,
         returns: FunctionReturn,
         error_conversion: ErrorConversion,
@@ -807,31 +705,12 @@ impl AsyncCall {
             context,
         )?;
         Ok(Self {
-            create_setup: start.setup,
-            create: start.call,
-            create_cleanup: start.cleanup,
             poll: functions.poll,
             complete_body: returns.value_statements(complete_call, host, context)?,
             free: functions.free,
             cancel: functions.cancel,
             returns_value: returns.ty.is_some(),
         })
-    }
-
-    pub fn create_setup(&self) -> &[Statement] {
-        &self.create_setup
-    }
-
-    pub fn create(&self) -> &Expression {
-        &self.create
-    }
-
-    pub fn create_cleanup(&self) -> &[Statement] {
-        &self.create_cleanup
-    }
-
-    pub fn has_create_cleanup(&self) -> bool {
-        !self.create_cleanup.is_empty()
     }
 
     pub fn poll(&self) -> &Identifier {

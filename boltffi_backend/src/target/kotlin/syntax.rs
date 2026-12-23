@@ -577,6 +577,14 @@ impl Expression {
         ))
     }
 
+    pub fn use_resource(self, name: Identifier, statements: Vec<Statement>, result: Self) -> Self {
+        let mut expression = format!("{self}.use {{ {name} -> ");
+        for statement in statements {
+            write!(expression, "{statement}; ").expect("writing a Kotlin use block");
+        }
+        Self(format!("{expression}{result} }}"))
+    }
+
     pub fn run(statements: Vec<Statement>, result: Self) -> Self {
         match statements.is_empty() {
             true => result,

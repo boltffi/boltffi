@@ -1059,16 +1059,63 @@ fn kotlin_stream_handles_outlive_in_flight_native_calls() {
 }
 
 #[test]
-fn kotlin_wire_writer_pool_evicts_oversized_writers_at_runtime() {
+fn kotlin_encoded_receivers_do_not_share_a_buffer_with_a_same_named_argument() {
+    let source = r#"
+        #[data]
+        pub struct Label { pub text: String }
+
+        #[data(impl)]
+        impl Label {
+            pub fn compare(&self, label: Label) -> bool { false }
+        }
+
+        #[data]
+        pub enum Choice { Text(String), Empty }
+
+        #[data(impl)]
+        impl Choice {
+            pub async fn compare(&self, choice: Choice) -> bool { false }
+        }
+    "#;
+    let generated = files(source);
+    let (_, kotlin) = generated
+        .iter()
+        .find(|(path, _)| path.ends_with(".kt"))
+        .unwrap();
+    for argument in ["label", "choice"] {
+        let buffers = format!(
+            "(__boltffi_receiver.directBuffer(), __boltffi_receiver.size(), __boltffi_{argument}_wire.directBuffer(), __boltffi_{argument}_wire.size())"
+        );
+        assert!(
+            kotlin.contains(&buffers),
+            "expected distinct JNI arguments for {argument}"
+        );
+    }
+}
+
+#[test]
+fn kotlin_wire_writer_pool_reuses_and_evicts_writers_at_runtime() {
     let Some(compiler) = kotlin_compiler() else {
         eprintln!("Kotlin compiler is unavailable; skipping wire writer pool runtime assertions");
         return;
     };
 
+    let source = r#"
+        #[export]
+        pub fn echo_duration(value: Duration) -> Duration { value }
+
+        #[export]
+        pub async fn send_durations(first: Duration, rest: Vec<Option<Duration>>) {}
+
+        #[export]
+        pub trait Timer {
+            fn delay(&self) -> Duration;
+        }
+    "#;
     run_with_generated_kotlin(
         &compiler,
         "wire-writer-pool",
-        files(&support::fixture("records/array_fields")),
+        files_with_host(source, host().time_types(KotlinTimeTypes::Kotlin)),
         "WireWriterPool.kt",
         include_str!("fixtures/kotlin/wire_writer_pool.kt"),
     );

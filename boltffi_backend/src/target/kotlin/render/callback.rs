@@ -817,13 +817,12 @@ impl ReturnValue {
             }),
             Some(_) => {
                 let result = Identifier::parse("__boltffi_result")?;
-                let (setup, payload, cleanup) =
+                let payload =
                     self.success_value(Expression::identifier(result.clone()), host, context)?;
-                Ok(std::iter::once(Statement::value(result, call))
-                    .chain(setup)
-                    .chain(std::iter::once(completion.success_statement(Some(payload))))
-                    .chain(cleanup)
-                    .collect())
+                Ok(vec![
+                    Statement::value(result, call),
+                    completion.success_statement(Some(payload)),
+                ])
             }
         }
     }
@@ -839,33 +838,18 @@ impl ReturnValue {
             ReturnConversion::Direct(DirectValueType::Record(_) | DirectValueType::Enum(_)) => {
                 Err(KotlinHost::unsupported("callback method direct return"))
             }
-            ReturnConversion::Encoded { codec, source_name } => {
+            ReturnConversion::Encoded { source_name, .. } => {
                 let result = source_name.generated("result")?;
-                let bytes = source_name.generated("bytes")?;
-                let write = WireBuffer::new(source_name)?.write_value(
-                    codec,
-                    Expression::identifier(result.clone()),
-                    host,
-                    context,
-                )?;
-                let (setup, expression, cleanup) = write.into_array_parts();
-                Ok(std::iter::once(Statement::value(result, call))
-                    .chain(setup)
-                    .chain(std::iter::once(Statement::value(bytes.clone(), expression)))
-                    .chain(cleanup)
-                    .chain(std::iter::once(Statement::return_value(
-                        Expression::identifier(bytes),
-                    )))
-                    .collect())
+                let payload =
+                    self.success_value(Expression::identifier(result.clone()), host, context)?;
+                Ok(vec![
+                    Statement::value(result, call),
+                    Statement::return_value(payload),
+                ])
             }
-            _ => {
-                let (setup, payload, cleanup) = self.success_value(call, host, context)?;
-                Ok(setup
-                    .into_iter()
-                    .chain(std::iter::once(Statement::return_value(payload)))
-                    .chain(cleanup)
-                    .collect())
-            }
+            _ => Ok(vec![Statement::return_value(
+                self.success_value(call, host, context)?,
+            )]),
         }
     }
 
@@ -874,39 +858,23 @@ impl ReturnValue {
         value: Expression,
         host: &KotlinHost,
         context: &RenderContext<Native>,
-    ) -> Result<(Vec<Statement>, Expression, Vec<Statement>)> {
+    ) -> Result<Expression> {
         match &self.conversion {
-            ReturnConversion::Direct(DirectValueType::Primitive(primitive)) => Ok((
-                Vec::new(),
-                KotlinPrimitive::new(*primitive).native_argument(value)?,
-                Vec::new(),
-            )),
-            ReturnConversion::DirectEnum { repr } => Ok((
-                Vec::new(),
-                KotlinPrimitive::new(*repr)
-                    .native_argument(Expression::property(value, Identifier::parse("value")?))?,
-                Vec::new(),
-            )),
-            ReturnConversion::DirectRecord => {
-                Ok((Vec::new(), Record::encode_expression(value)?, Vec::new()))
+            ReturnConversion::Direct(DirectValueType::Primitive(primitive)) => {
+                KotlinPrimitive::new(*primitive).native_argument(value)
             }
+            ReturnConversion::DirectEnum { repr } => KotlinPrimitive::new(*repr)
+                .native_argument(Expression::property(value, Identifier::parse("value")?)),
+            ReturnConversion::DirectRecord => Record::encode_expression(value),
             ReturnConversion::Encoded { codec, source_name } => Ok(WireBuffer::new(source_name)?
                 .write_value(codec, value, host, context)?
-                .into_array_parts()),
-            ReturnConversion::ScalarOption(primitive) => Ok((
-                Vec::new(),
-                ScalarOption::new(*primitive).argument(value)?,
-                Vec::new(),
-            )),
-            ReturnConversion::DirectVector(vector) => {
-                Ok((Vec::new(), vector.byte_array_expression(value)?, Vec::new()))
+                .into_array_expression()),
+            ReturnConversion::ScalarOption(primitive) => {
+                ScalarOption::new(*primitive).argument(value)
             }
-            ReturnConversion::ClassHandle(handle) => {
-                Ok((Vec::new(), handle.parameter_argument(value)?, Vec::new()))
-            }
-            ReturnConversion::CallbackHandle(handle) => {
-                Ok((Vec::new(), handle.parameter_argument(value)?, Vec::new()))
-            }
+            ReturnConversion::DirectVector(vector) => vector.byte_array_expression(value),
+            ReturnConversion::ClassHandle(handle) => handle.parameter_argument(value),
+            ReturnConversion::CallbackHandle(handle) => handle.parameter_argument(value),
             ReturnConversion::Void | ReturnConversion::Direct(_) => Err(KotlinHost::unsupported(
                 "fallible callback method success return",
             )),
@@ -975,21 +943,8 @@ impl FallibleReturn<'_> {
         host: &KotlinHost,
         context: &RenderContext<Native>,
     ) -> Result<Expression> {
-        let bytes = self.source_name.generated("error_bytes")?;
-        let write = WireBuffer::new(&self.source_name)?.write_value(
-            self.error_codec,
-            value,
-            host,
-            context,
-        )?;
-        let (setup, expression, cleanup) = write.into_array_parts();
-        Ok(Expression::run(
-            setup
-                .into_iter()
-                .chain(std::iter::once(Statement::value(bytes.clone(), expression)))
-                .chain(cleanup)
-                .collect(),
-            Expression::identifier(bytes),
-        ))
+        Ok(WireBuffer::new(&self.source_name)?
+            .write_value(self.error_codec, value, host, context)?
+            .into_array_expression())
     }
 }

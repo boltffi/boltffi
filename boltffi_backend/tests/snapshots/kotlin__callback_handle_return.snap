@@ -51,9 +51,9 @@ expression: snapshot
 +
 +    override fun onName(name: String) {
 +        val __boltffi_name_wire = WireWriterPool.acquire(4 + Utf8Codec.maxBytes(name))
-+        val __boltffi_name_writer = __boltffi_name_wire.writer
-+        __boltffi_name_writer.writeString(name)
 +        try {
++            val __boltffi_name_writer = __boltffi_name_wire.writer
++            __boltffi_name_writer.writeString(name)
 +            Native.boltffi_callback_handle_4demo8Listener_on_name(this.requireOpen(), __boltffi_name_wire.directBuffer(), __boltffi_name_wire.size())
 +        } finally {
 +            __boltffi_name_wire.close()

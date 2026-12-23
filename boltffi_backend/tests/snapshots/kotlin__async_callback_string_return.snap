@@ -21,7 +21,7 @@ expression: snapshot
 -    fun onValue(value: UInt): UInt
 +    suspend fun load(key: UInt): String
  }
-@@ -45,5 +52,16 @@
+@@ -45,5 +52,12 @@
      @JvmStatic
 -    fun on_value(handle: Long, value: Int): Int {
 +    fun load(handle: Long, key: Int, callbackToken: Long, callbackContext: Long) {
@@ -30,17 +30,13 @@ expression: snapshot
 +        boltffiLaunchCallback {
 +            try {
 +                val __boltffi_result = impl.load(key.toUInt())
-+                val __boltffi_load_wire = WireWriterPool.acquire(4 + Utf8Codec.maxBytes(__boltffi_result))
-+                val __boltffi_load_writer = __boltffi_load_wire.writer
-+                __boltffi_load_writer.writeString(__boltffi_result)
-+                Native.boltffi_async_callback_complete_Bytes(callbackToken, callbackContext, __boltffi_load_wire.bytes())
-+                __boltffi_load_wire.close()
++                Native.boltffi_async_callback_complete_Bytes(callbackToken, callbackContext, WireWriterPool.acquire(4 + Utf8Codec.maxBytes(__boltffi_result)).use { __boltffi_load_wire -> val __boltffi_load_writer = __boltffi_load_wire.writer; __boltffi_load_writer.writeString(__boltffi_result); __boltffi_load_wire.bytes() })
 +            } catch (throwable: Throwable) {
 +                Native.boltffi_async_callback_complete_Bytes_failure(callbackToken, callbackContext, throwable)
 +            }
 +        }
      }
-@@ -55,6 +73,2 @@
+@@ -55,6 +69,2 @@
      }
 -}
 -

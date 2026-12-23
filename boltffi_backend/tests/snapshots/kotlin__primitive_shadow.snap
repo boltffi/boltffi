@@ -181,13 +181,13 @@ expression: snapshot
 +    }
 +
 +    fun scaled(factor: kotlin.Int): kotlin.Int {
-+        val __boltffi_primitiveValue_wire = WireWriterPool.acquire(this.wireSize())
-+        val __boltffi_primitiveValue_writer = __boltffi_primitiveValue_wire.writer
-+        this.writeTo(__boltffi_primitiveValue_writer)
++        val __boltffi_receiver = WireWriterPool.acquire(this.wireSize())
 +        try {
-+            return Native.boltffi_method_data_4demo14PrimitiveValue6scaled(__boltffi_primitiveValue_wire.directBuffer(), __boltffi_primitiveValue_wire.size(), factor)
++            val __boltffi_writer = __boltffi_receiver.writer
++            this.writeTo(__boltffi_writer)
++            return Native.boltffi_method_data_4demo14PrimitiveValue6scaled(__boltffi_receiver.directBuffer(), __boltffi_receiver.size(), factor)
 +        } finally {
-+            __boltffi_primitiveValue_wire.close()
++            __boltffi_receiver.close()
 +        }
 +    }
  }
