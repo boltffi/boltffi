@@ -30,6 +30,7 @@ use crate::{
 struct ClassTemplate<'class> {
     package: &'class JavaPackage,
     class: &'class Class,
+    async_namespace: Option<&'class super::async_api::AsyncNamespace>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -234,11 +235,16 @@ impl Class {
         })
     }
 
-    pub fn render(&self, package: &JavaPackage) -> Result<Emitted> {
+    pub fn render(
+        &self,
+        package: &JavaPackage,
+        async_namespace: Option<&super::async_api::AsyncNamespace>,
+    ) -> Result<Emitted> {
         let emitted = Emitted::primary(
             ClassTemplate {
                 package,
                 class: self,
+                async_namespace,
             }
             .render()?,
         )

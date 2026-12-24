@@ -27,6 +27,8 @@
 
 extern crate self as boltffi;
 
+pub mod runtime;
+
 /// The Dart callback runtime, reached by the code `#[export]` and callback
 /// traits generate for `pack dart` builds.
 #[cfg(boltffi_dart)]

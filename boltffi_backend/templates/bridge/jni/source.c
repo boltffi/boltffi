@@ -1,6 +1,11 @@
 {% include "bridge/jni/source/includes.c" %}
 
 {%- if helpers.contains(&Helper::Lifecycle) %}
+{%- if worker_scopes %}
+#ifndef BOLTFFI_JNI_WORKER_SCOPES
+#define BOLTFFI_JNI_WORKER_SCOPES 1
+#endif
+{%- endif %}
 {% include "bridge/jni/runtime.c" %}
 {%- endif %}
 

@@ -29,6 +29,9 @@ pub struct JavaJvmConfig {
     pub host_targets: Option<Vec<JavaHostTarget>>,
     #[serde(default)]
     pub strip_symbols: bool,
+    /// Support attachment reuse on explicitly scoped Rust workers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub worker_scopes: bool,
     #[serde(default)]
     pub debug_symbols: DebugSymbolsConfig,
 }
@@ -40,6 +43,7 @@ impl Default for JavaJvmConfig {
             output: default_java_jvm_output(),
             host_targets: None,
             strip_symbols: false,
+            worker_scopes: false,
             debug_symbols: DebugSymbolsConfig::default(),
         }
     }

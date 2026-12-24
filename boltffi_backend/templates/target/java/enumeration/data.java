@@ -166,4 +166,6 @@ package {{ package }};
 {% include "target/java/call/static_method.java" %}
 {% endfor %}{% for call in enumeration.calls().instance_methods() %}
 {% if enumeration.sealed() %}{% include "target/java/call/interface_instance_method.java" %}{% else %}{% include "target/java/call/instance_method.java" %}{% endif %}
-{% endfor %}}
+{% endfor %}{% if let Some(namespace) = async_namespace %}
+{{ namespace }}
+{% endif %}}

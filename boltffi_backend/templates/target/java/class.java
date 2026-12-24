@@ -55,4 +55,6 @@ package {{ package }};
 {% include "target/java/call/instance_method.java" %}
 {% endfor %}{% for stream in class.streams() %}
 {% include "target/java/stream.java" %}
-{% endfor %}}
+{% endfor %}{% if let Some(namespace) = async_namespace %}
+{{ namespace }}
+{% endif %}}

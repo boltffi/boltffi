@@ -27,6 +27,7 @@ struct ModuleTemplate<'module> {
     loader: MemberSource,
     native_methods: Vec<MemberSource>,
     helpers: Vec<MemberSource>,
+    async_api: Option<super::async_api::AsyncApi>,
     declarations: Vec<MemberSource>,
 }
 
@@ -80,6 +81,7 @@ impl<'host, 'bridge, 'decl> Module<'host, 'bridge, 'decl> {
             .declarations
             .iter()
             .any(|declaration| declaration.declaration().uses_result_codec());
+        let async_api = super::async_api::AsyncApi::new(host, self.context.bindings())?;
         let (mut chunks, mut declaration_files) = ModuleChunks::from_declarations(
             self.declarations,
             host.package(),
@@ -110,6 +112,7 @@ impl<'host, 'bridge, 'decl> Module<'host, 'bridge, 'decl> {
             loader: MemberSource::rendered(loader.render()?),
             native_methods: chunks.forwards(),
             helpers: chunks.helpers(),
+            async_api,
             declarations: chunks.primary(),
         }
         .render()?;

@@ -20,43 +20,207 @@ interface BoltFfiFutureLifecycle {
 
 final class BoltFfiAsync {
     private static final byte READY = 0;
-    private static final java.util.concurrent.atomic.AtomicLong NEXT_CONTINUATION =
-        new java.util.concurrent.atomic.AtomicLong(1L);
-    private static final java.util.concurrent.ConcurrentHashMap<Long, PollSignal> CONTINUATIONS =
-        new java.util.concurrent.ConcurrentHashMap<>();
-    private static final java.util.concurrent.Executor RESUMES =
-        java.util.concurrent.Executors.newCachedThreadPool(task -> {
-            Thread thread = new Thread(task, "boltffi-async-resume");
-            thread.setDaemon(true);
-            return thread;
-        });
+
+    // One atomic publication controls both configuration and the first use of scopes.
+    // Only modules which actually use a scope ever read a ThreadLocal on the call path.
+    private static final Settings DEFAULT = new Fixed(task -> DefaultExecutorHolder.INSTANCE.execute(task));
+    private static final java.util.concurrent.atomic.AtomicReference<Resolver> RESOLVER =
+        new java.util.concurrent.atomic.AtomicReference<>();
+    private static final java.lang.ThreadLocal<java.util.concurrent.Executor> SCOPED =
+        new java.lang.ThreadLocal<>();
+
+    private interface Resolver {
+        Settings settings();
+        java.util.concurrent.Executor resolve(int index);
+    }
+
+    abstract static class Settings implements Resolver {
+        @Override public final Settings settings() { return this; }
+
+        static Settings build(java.util.concurrent.Executor fallback,
+                              java.util.concurrent.Executor[] groups,
+                              java.util.concurrent.Executor[] operations) {
+            java.util.concurrent.Executor base = fallback != null ? fallback : DEFAULT.resolve(0);
+            java.util.concurrent.Executor[] table = null;
+            for (int i = 0; i < operations.length; i++) {
+                java.util.concurrent.Executor choice = operations[i] != null ? operations[i] : groups[i];
+                if (choice == null || choice == base) continue;
+                if (table == null) {
+                    table = new java.util.concurrent.Executor[operations.length];
+                    java.util.Arrays.fill(table, base);
+                }
+                table[i] = choice;
+            }
+            return table == null ? new Fixed(base) : new Indexed(base, table);
+        }
+    }
+
+    private static final class Fixed extends Settings {
+        private final java.util.concurrent.Executor executor;
+        Fixed(java.util.concurrent.Executor executor) { this.executor = executor; }
+        @Override public java.util.concurrent.Executor resolve(int index) { return executor; }
+    }
+
+    private static final class Indexed extends Settings {
+        private final java.util.concurrent.Executor fallback;
+        private final java.util.concurrent.Executor[] table;
+
+        Indexed(java.util.concurrent.Executor fallback, java.util.concurrent.Executor[] table) {
+            this.fallback = fallback;
+            this.table = table;
+        }
+
+        @Override public java.util.concurrent.Executor resolve(int index) {
+            return index < 0 ? fallback : table[index];
+        }
+    }
+
+    private static final class Scoped implements Resolver {
+        private final Settings base;
+        // A supplier can run before configuration without starting an async call.
+        Scoped(Settings base) { this.base = base; }
+        @Override public Settings settings() { return base; }
+        @Override public java.util.concurrent.Executor resolve(int index) {
+            java.util.concurrent.Executor override = SCOPED.get();
+            return override != null ? override : base.resolve(index);
+        }
+    }
+
+    private static final class DefaultExecutorHolder {
+        private static final java.util.concurrent.Executor INSTANCE =
+            java.util.concurrent.Executors.newCachedThreadPool(task -> {
+                Thread thread = new Thread(task, "boltffi-async-resume");
+                thread.setDaemon(true);
+                return thread;
+            });
+    }
+
+    private static final class RecoveryExecutorHolder {
+        private static final java.util.concurrent.Executor INSTANCE =
+            java.util.concurrent.Executors.newSingleThreadExecutor(task -> {
+                Thread thread = new Thread(task, "boltffi-async-recovery");
+                thread.setDaemon(true);
+                return thread;
+            });
+    }
 
     private BoltFfiAsync() {}
 
-    /** Moves a resume off the thread that woke the future, or runs it inline if it cannot. */
-    private static void resumeOffWakingThread(Runnable resume) {
-        try {
-            RESUMES.execute(resume);
-        } catch (Throwable rejected) {
-            resume.run();
+    static void configure(Settings settings) {
+        install(java.util.Objects.requireNonNull(settings, "settings"), false);
+    }
+
+    static void configureExecutor(java.util.concurrent.Executor executor) {
+        install(new Fixed(java.util.Objects.requireNonNull(executor, "executor")), true);
+    }
+
+    private static void install(Settings settings, boolean byExecutor) {
+        while (true) {
+            Resolver current = RESOLVER.get();
+            Settings selected = current == null ? null : current.settings();
+            if (selected != null) {
+                if (selected == settings) return;
+                if (byExecutor && selected instanceof Fixed && selected.resolve(0) == settings.resolve(0)) return;
+                throw new IllegalStateException("Async configuration is already selected");
+            }
+            Resolver next = current == null ? settings : new Scoped(settings);
+            if (RESOLVER.compareAndSet(current, next)) return;
         }
+    }
+
+    static <T> T withExecutor(java.util.concurrent.Executor executor, java.util.function.Supplier<T> action) {
+        java.util.Objects.requireNonNull(executor, "executor");
+        java.util.Objects.requireNonNull(action, "action");
+        while (true) {
+            Resolver current = RESOLVER.get();
+            if (current instanceof Scoped || RESOLVER.compareAndSet(current, new Scoped((Settings) current))) break;
+        }
+        java.util.concurrent.Executor previous = SCOPED.get();
+        SCOPED.set(executor);
+        try {
+            return action.get();
+        } finally {
+            // Restore null too. Reuse the entry without retaining an executor on a pooled thread.
+            SCOPED.set(previous);
+        }
+    }
+
+    private static java.util.concurrent.Executor resolveExecutor(int index) {
+        while (true) {
+            Resolver current = RESOLVER.get();
+            if (current != null && current.settings() != null) return current.resolve(index);
+            Resolver next = current == null ? DEFAULT : new Scoped(DEFAULT);
+            if (RESOLVER.compareAndSet(current, next)) return next.resolve(index);
+        }
+    }
+
+    // Each page has one candidate slot per handle. A collision spills into the next
+    // page. Pages never move, so a late callback can only remove its exact handle.
+    // The registry allocates on growth only and holds no locks across native calls.
+    private static final class Page {
+        final java.util.concurrent.atomic.AtomicReferenceArray<Continuation> slots;
+        final java.util.concurrent.atomic.AtomicReference<Page> next =
+            new java.util.concurrent.atomic.AtomicReference<>();
+
+        Page(int size) {
+            slots = new java.util.concurrent.atomic.AtomicReferenceArray<>(size);
+        }
+
+        int slot(long handle) {
+            // Spread periodic long-lived polls across slots even at the page size cap.
+            return (int) (handle ^ (handle >>> 16) ^ (handle >>> 32)) & (slots.length() - 1);
+        }
+
+        Page overflow() {
+            Page page = next.get();
+            if (page != null) return page;
+            Page created = new Page(java.lang.Math.min(65536, slots.length() * 2));
+            return next.compareAndSet(null, created) ? created : next.get();
+        }
+    }
+
+    private static final Page FIRST = new Page(256);
+    private static final java.util.concurrent.atomic.AtomicLong NEXT_CONTINUATION =
+        new java.util.concurrent.atomic.AtomicLong(1L);
+
+    abstract static class Continuation {
+        final long handle = NEXT_CONTINUATION.getAndIncrement();
+
+        final void register() {
+            for (Page page = FIRST; ; page = page.overflow()) {
+                if (page.slots.compareAndSet(page.slot(handle), null, this)) return;
+            }
+        }
+
+        final void discard() { take(handle); }
+        abstract void wake(byte result);
+    }
+
+    private static Continuation take(long handle) {
+        for (Page page = FIRST; page != null; page = page.next.get()) {
+            int index = page.slot(handle);
+            Continuation entry = page.slots.get(index);
+            if (entry != null && entry.handle == handle) {
+                return page.slots.compareAndSet(index, entry, null) ? entry : null;
+            }
+        }
+        return null;
     }
 
     static void resume(long handle, byte result) {
-        PollSignal signal = CONTINUATIONS.get(handle);
-        if (signal != null && signal.begin(result)) {
-            signal.finish(result);
-            CONTINUATIONS.remove(handle, signal);
-        }
+        Continuation continuation = take(handle);
+        if (continuation != null) continuation.wake(result);
     }
 
     static <T> java.util.concurrent.CompletableFuture<T> call(
+        int index,
         BoltFfiFutureStart start,
         BoltFfiFuturePoll poll,
         BoltFfiFutureComplete<T> complete,
         BoltFfiFutureLifecycle cancel,
         BoltFfiFutureLifecycle free
     ) {
+        java.util.concurrent.Executor executor = resolveExecutor(index);
         long future;
         try {
             future = start.start();
@@ -66,9 +230,9 @@ final class BoltFfiAsync {
             failed.completeExceptionally(error);
             return failed;
         }
-        Operation<T> operation = new Operation<>(future, poll, complete, cancel, free);
-        operation.drive();
-        return operation.result;
+        Operation<T> operation = new Operation<>(future, executor, poll, complete, cancel, free);
+        operation.drive(new ActivePoll(operation));
+        return operation;
     }
 
     static RuntimeException failure(
@@ -88,294 +252,169 @@ final class BoltFfiAsync {
         return new RuntimeException(failure);
     }
 
-    static java.util.concurrent.CompletableFuture<Byte> poll(
-        long owner,
-        BoltFfiFuturePoll poll
-    ) {
-        PollSignal signal = new PollSignal(() -> {});
-        long handle = NEXT_CONTINUATION.getAndIncrement();
-        CONTINUATIONS.put(handle, signal);
-        try {
-            poll.poll(owner, handle);
-        } catch (Throwable failure) {
-            CONTINUATIONS.remove(handle, signal);
-            signal.future.completeExceptionally(failure);
-        }
-        return signal.future;
+    // A poll is both its registry entry and its executor task. The CAS from
+    // POLLING to WAITING hands completion to the waking thread. Before that
+    // point a wake only records the result and the polling thread consumes it.
+    // A PENDING poll advances exactly once by linking to its successor, so
+    // cancellation can follow a repoll without confusing two WAITING states.
+    private interface Step {}
+    private enum Phase implements Step {
+        POLLING, WAITING, READY, PENDING, CANCEL_REQUESTED, CLOSED
     }
 
-    private enum Phase {
-        ACTIVE,
-        POLLING,
-        WAITING,
-        CANCEL_REQUESTED,
-        READY,
-        OWNED
-    }
+    private static final class ActivePoll extends Continuation implements Step, Runnable {
+        private static final java.util.concurrent.atomic.AtomicReferenceFieldUpdater<ActivePoll, Step> STATE =
+            java.util.concurrent.atomic.AtomicReferenceFieldUpdater.newUpdater(ActivePoll.class, Step.class, "state");
+        private volatile Step state = Phase.POLLING;
+        private final Operation<?> operation;
 
-    private enum Cancellation {
-        REJECTED,
-        DEFERRED,
-        OWNED
-    }
+        ActivePoll(Operation<?> operation) { this.operation = operation; }
 
-    private enum Pending {
-        STOPPED,
-        CONTINUE,
-        CANCELLED
-    }
-
-    private enum Delivery {
-        WAITING,
-        PENDING,
-        READY,
-        CANCELLED
-    }
-
-    private static final class PollSignal {
-        private final java.util.concurrent.atomic.AtomicReference<Delivery> delivery =
-            new java.util.concurrent.atomic.AtomicReference<>(Delivery.WAITING);
-        private final java.util.concurrent.CompletableFuture<Byte> future =
-            new java.util.concurrent.CompletableFuture<>();
-        private final Runnable ready;
-
-        private PollSignal(Runnable ready) {
-            this.ready = ready;
-        }
-
-        private boolean begin(byte result) {
-            Delivery next = result == READY ? Delivery.READY : Delivery.PENDING;
-            if (!delivery.compareAndSet(Delivery.WAITING, next)) return false;
-            if (next == Delivery.READY) ready.run();
-            return true;
-        }
-
-        private Cancellation cancel() {
-            while (true) {
-                Delivery current = delivery.get();
-                if (current == Delivery.READY) return Cancellation.REJECTED;
-                if (current == Delivery.PENDING) return Cancellation.DEFERRED;
-                if (current == Delivery.CANCELLED) return Cancellation.OWNED;
-                if (delivery.compareAndSet(Delivery.WAITING, Delivery.CANCELLED)) {
-                    return Cancellation.OWNED;
+        @Override void wake(byte result) {
+            Phase delivered = result == READY ? Phase.READY : Phase.PENDING;
+            if (STATE.compareAndSet(this, Phase.POLLING, delivered)) return;
+            if (!STATE.compareAndSet(this, Phase.WAITING, delivered)) return;
+            try {
+                operation.executor.execute(this);
+            } catch (Throwable rejected) {
+                // A submitter may enqueue or even run the task before throwing.
+                // Only the winner of this same transition may clean up the handle.
+                if (STATE.compareAndSet(this, delivered, Phase.CLOSED)) {
+                    RecoveryExecutorHolder.INSTANCE.execute(
+                        () -> operation.fail(rejected, delivered != Phase.READY)
+                    );
+                } else if (claimCancellation()) {
+                    RecoveryExecutorHolder.INSTANCE.execute(operation::finishCancelled);
                 }
             }
         }
 
-        private boolean readyStarted() {
-            return delivery.get() == Delivery.READY;
+        @Override public void run() {
+            ActivePoll next = advance();
+            if (next != null) operation.drive(next);
         }
 
-        private void finish(byte result) {
-            future.complete(result);
+        boolean handOff() {
+            return STATE.compareAndSet(this, Phase.POLLING, Phase.WAITING);
+        }
+
+        private boolean claimCancellation() {
+            return state == Phase.CANCEL_REQUESTED
+                && STATE.compareAndSet(this, Phase.CANCEL_REQUESTED, Phase.CLOSED);
+        }
+
+        void pollFailed(Throwable failure) {
+            discard();
+            Step prior = STATE.getAndSet(this, Phase.CLOSED);
+            if (prior == Phase.CANCEL_REQUESTED) operation.finishCancelled();
+            else operation.fail(failure, true);
+        }
+
+        ActivePoll advance() {
+            Step delivered = state;
+            if (delivered == Phase.READY && STATE.compareAndSet(this, Phase.READY, Phase.CLOSED)) {
+                operation.finishReady();
+                return null;
+            } else if (delivered == Phase.PENDING) {
+                ActivePoll next = new ActivePoll(operation);
+                if (STATE.compareAndSet(this, Phase.PENDING, next)) return next;
+            }
+            if (claimCancellation()) {
+                // Cancellation during native poll can leave a registered, unwoken handle.
+                discard();
+                operation.finishCancelled();
+            }
+            return null;
+        }
+
+        boolean cancel() {
+            ActivePoll current = this;
+            while (true) {
+                Step step = current.state;
+                if (step instanceof ActivePoll) {
+                    current = (ActivePoll) step;
+                    continue;
+                }
+                if (step == Phase.READY || step == Phase.CLOSED) return false;
+                if (step == Phase.CANCEL_REQUESTED) return true;
+                if (step == Phase.WAITING) {
+                    if (!STATE.compareAndSet(current, step, Phase.CLOSED)) continue;
+                    current.discard();
+                    operation.cancelAndFree();
+                    return true;
+                }
+                // Polling still owns native access, or a pending wake is queued.
+                // The driver/task performs cleanup once it is safe to release.
+                if (STATE.compareAndSet(current, step, Phase.CANCEL_REQUESTED)) return true;
+            }
         }
     }
 
-    private static final class ActivePoll {
-        private final long handle;
-        private final PollSignal signal;
-
-        private ActivePoll(long handle, PollSignal signal) {
-            this.handle = handle;
-            this.signal = signal;
-        }
-    }
-
-    private static final class Result<T> extends java.util.concurrent.CompletableFuture<T> {
-        private final Operation<T> operation;
-
-        private Result(Operation<T> operation) {
-            this.operation = operation;
-        }
-
-        @Override
-        public boolean cancel(boolean mayInterruptIfRunning) {
-            Cancellation cancellation = operation.requestCancellation();
-            if (cancellation == Cancellation.REJECTED) return false;
-            if (cancellation == Cancellation.OWNED) operation.cancelAndFree();
-            return super.cancel(mayInterruptIfRunning);
-        }
-
-        private void finishCancelled() {
-            operation.cancelAndFree();
-            super.cancel(false);
-        }
-    }
-
-    private static final class Operation<T> {
+    private static final class Operation<T> extends java.util.concurrent.CompletableFuture<T> {
         private final long future;
+        private final java.util.concurrent.Executor executor;
         private final BoltFfiFuturePoll poll;
         private final BoltFfiFutureComplete<T> complete;
         private final BoltFfiFutureLifecycle cancel;
         private final BoltFfiFutureLifecycle free;
-        private final java.util.concurrent.atomic.AtomicReference<Phase> phase =
-            new java.util.concurrent.atomic.AtomicReference<>(Phase.ACTIVE);
-        private final java.util.concurrent.atomic.AtomicReference<ActivePoll> active =
-            new java.util.concurrent.atomic.AtomicReference<>();
-        private final Result<T> result = new Result<>(this);
+        private volatile ActivePoll active;
 
-        private Operation(
+        Operation(
             long future,
+            java.util.concurrent.Executor executor,
             BoltFfiFuturePoll poll,
             BoltFfiFutureComplete<T> complete,
             BoltFfiFutureLifecycle cancel,
             BoltFfiFutureLifecycle free
         ) {
             this.future = future;
+            this.executor = executor;
             this.poll = poll;
             this.complete = complete;
             this.cancel = cancel;
             this.free = free;
         }
 
-        private void drive() {
-            while (true) {
-                if (!phase.compareAndSet(Phase.ACTIVE, Phase.POLLING)) return;
-                PollSignal signal = new PollSignal(this::markReady);
-                long handle = NEXT_CONTINUATION.getAndIncrement();
-                ActivePoll currentPoll = new ActivePoll(handle, signal);
-                CONTINUATIONS.put(handle, signal);
-                active.set(currentPoll);
+        void drive(ActivePoll current) {
+            while (current != null) {
+                active = current;
+                if (current.claimCancellation()) {
+                    finishCancelled();
+                    return;
+                }
+                current.register();
                 try {
-                    poll.poll(future, handle);
-                } catch (Throwable error) {
-                    finishPollingFailure(currentPoll, error);
+                    poll.poll(future, current.handle);
+                } catch (Throwable failure) {
+                    current.pollFailed(failure);
                     return;
                 }
-                if (!signal.future.isDone()) {
-                    if (phase.compareAndSet(Phase.POLLING, Phase.WAITING)) {
-                        signal.future.whenComplete(
-                            (pollResult, error) -> resumeOffWakingThread(
-                                () -> finishAsyncPoll(currentPoll, pollResult, error)
-                            )
-                        );
-                        return;
-                    }
-                    release(currentPoll);
-                    if (finishDeferredCancellation()) return;
-                    if (claimReady()) finishReady();
-                    return;
-                }
-                byte pollResult;
-                try {
-                    pollResult = signal.future.join();
-                } catch (Throwable error) {
-                    finishPollingFailure(currentPoll, error);
-                    return;
-                }
-                if (pollResult == READY) {
-                    finishJoinedReady(currentPoll);
-                    return;
-                }
-                if (finishDeferredCancellation(currentPoll)) return;
-                Pending pending = finishJoinedPending(currentPoll);
-                if (pending == Pending.CANCELLED) {
-                    result.finishCancelled();
-                    return;
-                }
-                if (pending != Pending.CONTINUE) return;
+                if (current.handOff()) return;
+                current = current.advance();
             }
         }
 
-        private void finishAsyncPoll(ActivePoll currentPoll, Byte pollResult, Throwable error) {
-            release(currentPoll);
-            if (error != null) {
-                if (phase.getAndSet(Phase.OWNED) != Phase.OWNED) cancelAndFree();
-                result.completeExceptionally(error);
-                return;
-            }
-            if (pollResult == READY) {
-                if (claimReady()) {
-                    finishReady();
-                    return;
-                }
-                finishDeferredCancellation();
-                return;
-            }
-            if (finishDeferredCancellation()) return;
-            if (rearm()) drive();
+        @Override public boolean cancel(boolean mayInterruptIfRunning) {
+            ActivePoll current = active;
+            return current != null && current.cancel() && super.cancel(mayInterruptIfRunning);
         }
 
-        private Cancellation requestCancellation() {
-            while (true) {
-                Phase current = phase.get();
-                if (current == Phase.OWNED || current == Phase.READY) {
-                    return Cancellation.REJECTED;
-                }
-                if (current == Phase.CANCEL_REQUESTED) return Cancellation.DEFERRED;
-                if (current == Phase.ACTIVE) {
-                    if (phase.compareAndSet(Phase.ACTIVE, Phase.OWNED)) {
-                        return Cancellation.OWNED;
-                    }
-                    continue;
-                }
-                ActivePoll currentPoll = active.get();
-                if (currentPoll == null) continue;
-                if (current == Phase.WAITING) {
-                    Cancellation delivery = currentPoll.signal.cancel();
-                    if (delivery == Cancellation.REJECTED) return Cancellation.REJECTED;
-                    if (delivery == Cancellation.DEFERRED) {
-                        if (phase.compareAndSet(Phase.WAITING, Phase.CANCEL_REQUESTED)) {
-                            return Cancellation.DEFERRED;
-                        }
-                        continue;
-                    }
-                    if (!phase.compareAndSet(Phase.WAITING, Phase.OWNED)) continue;
-                    release(currentPoll);
-                    CONTINUATIONS.remove(currentPoll.handle, currentPoll.signal);
-                    return Cancellation.OWNED;
-                }
-                if (current == Phase.POLLING) {
-                    if (currentPoll.signal.readyStarted()) return Cancellation.REJECTED;
-                    if (!phase.compareAndSet(Phase.POLLING, Phase.CANCEL_REQUESTED)) continue;
-                    ActivePoll updated = active.get();
-                    if (updated != null && updated.signal.readyStarted()) {
-                        if (phase.compareAndSet(Phase.CANCEL_REQUESTED, Phase.READY)) {
-                            return Cancellation.REJECTED;
-                        }
-                        continue;
-                    }
-                    return Cancellation.DEFERRED;
-                }
-            }
+        private void finishCancelled() {
+            cancelAndFree();
+            super.cancel(false);
         }
 
-        private void finishJoinedReady(ActivePoll currentPoll) {
-            if (claimReady()) {
-                finishReady();
-                release(currentPoll);
-                return;
-            }
-            finishDeferredCancellation(currentPoll);
-            release(currentPoll);
-        }
-
-        private Pending finishJoinedPending(ActivePoll currentPoll) {
-            if (claimDeferredCancellation()) {
-                release(currentPoll);
-                return Pending.CANCELLED;
-            }
-            Pending pending = rearm()
-                ? Pending.CONTINUE
-                : claimDeferredCancellation()
-                    ? Pending.CANCELLED
-                    : Pending.STOPPED;
-            release(currentPoll);
-            return pending;
-        }
-
-        private void finishPollingFailure(ActivePoll currentPoll, Throwable error) {
-            release(currentPoll);
-            CONTINUATIONS.remove(currentPoll.handle, currentPoll.signal);
-            if (phase.getAndSet(Phase.OWNED) != Phase.OWNED) cancelAndFree();
-            result.completeExceptionally(error);
+        private void fail(Throwable failure, boolean cancelNative) {
+            if (cancelNative) cancelAndFree();
+            else releaseFuture();
+            completeExceptionally(failure);
         }
 
         private void finishReady() {
             try {
-                result.complete(complete.complete(future));
+                complete(complete.complete(future));
             } catch (Throwable error) {
-                result.completeExceptionally(error);
+                completeExceptionally(error);
             } finally {
                 releaseFuture();
             }
@@ -389,52 +428,10 @@ final class BoltFfiAsync {
         }
 
         private void releaseFuture() {
+            active = null;
             try {
                 free.apply(future);
             } catch (Throwable ignored) {}
-        }
-
-        private boolean finishDeferredCancellation() {
-            if (!claimDeferredCancellation()) return false;
-            result.finishCancelled();
-            return true;
-        }
-
-        private boolean finishDeferredCancellation(ActivePoll currentPoll) {
-            if (!claimDeferredCancellation()) return false;
-            release(currentPoll);
-            result.finishCancelled();
-            return true;
-        }
-
-        private void markReady() {
-            while (true) {
-                Phase current = phase.get();
-                if (current == Phase.CANCEL_REQUESTED
-                    || current == Phase.READY
-                    || current == Phase.OWNED) return;
-                if (phase.compareAndSet(current, Phase.READY)) return;
-            }
-        }
-
-        private boolean claimReady() {
-            return phase.compareAndSet(Phase.READY, Phase.OWNED);
-        }
-
-        private boolean claimDeferredCancellation() {
-            return phase.compareAndSet(Phase.CANCEL_REQUESTED, Phase.OWNED);
-        }
-
-        private boolean rearm() {
-            while (true) {
-                Phase current = phase.get();
-                if (current != Phase.WAITING && current != Phase.POLLING) return false;
-                if (phase.compareAndSet(current, Phase.ACTIVE)) return true;
-            }
-        }
-
-        private void release(ActivePoll currentPoll) {
-            active.compareAndSet(currentPoll, null);
         }
     }
 }

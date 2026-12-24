@@ -18,6 +18,7 @@ use crate::{
 #[template(path = "bridge/jni/source.c", escape = "none")]
 struct SourceFileTemplate<'contract> {
     contract: &'contract JniBridgeContract,
+    worker_scopes: bool,
     helpers: BTreeSet<Helper>,
     c_header: String,
     class_name: ModifiedUtf8,
@@ -34,13 +35,14 @@ pub struct SourceFile;
 
 impl SourceFile {
     /// Renders the generated JNI C source file.
-    pub fn render(contract: &JniBridgeContract) -> Result<String> {
+    pub fn render(contract: &JniBridgeContract, worker_scopes: bool) -> Result<String> {
         let lifecycle = match contract.callback_handle_lifecycle() {
             Some(lifecycle) => lifecycle.clone(),
             None => CallbackHandleLifecycle::new(contract.class())?,
         };
         let rendered = SourceFileTemplate {
             contract,
+            worker_scopes,
             helpers: contract.helpers(),
             c_header: match contract.header_style() {
                 JniHeaderStyle::Quoted => Literal::string(contract.c_header().as_str()).to_string(),

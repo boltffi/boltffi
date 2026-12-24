@@ -43,4 +43,6 @@ package {{ package }};
 {% include "target/java/call/static_method.java" %}
 {% endfor %}{% for call in enumeration.calls().instance_methods() %}
 {% include "target/java/call/instance_method.java" %}
-{% endfor %}}
+{% endfor %}{% if let Some(namespace) = async_namespace %}
+{{ namespace }}
+{% endif %}}
