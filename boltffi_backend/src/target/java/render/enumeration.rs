@@ -31,6 +31,7 @@ use crate::{
 struct CStyleTemplate<'enumeration> {
     package: &'enumeration JavaPackage,
     enumeration: &'enumeration CStyle,
+    async_namespace: Option<&'enumeration super::async_api::AsyncNamespace>,
 }
 
 #[derive(AskamaTemplate)]
@@ -38,6 +39,7 @@ struct CStyleTemplate<'enumeration> {
 struct DataTemplate<'enumeration> {
     package: &'enumeration JavaPackage,
     enumeration: &'enumeration Data,
+    async_namespace: Option<&'enumeration super::async_api::AsyncNamespace>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -124,10 +126,14 @@ impl Enumeration {
         }
     }
 
-    pub fn render(&self, package: &JavaPackage) -> Result<Emitted> {
+    pub fn render(
+        &self,
+        package: &JavaPackage,
+        async_namespace: Option<&super::async_api::AsyncNamespace>,
+    ) -> Result<Emitted> {
         match self {
-            Self::CStyle(enumeration) => enumeration.render(package),
-            Self::Data(enumeration) => enumeration.render(package),
+            Self::CStyle(enumeration) => enumeration.render(package, async_namespace),
+            Self::Data(enumeration) => enumeration.render(package, async_namespace),
         }
     }
 
@@ -316,11 +322,16 @@ impl CStyle {
         })
     }
 
-    fn render(&self, package: &JavaPackage) -> Result<Emitted> {
+    fn render(
+        &self,
+        package: &JavaPackage,
+        async_namespace: Option<&super::async_api::AsyncNamespace>,
+    ) -> Result<Emitted> {
         let emitted = Emitted::primary(
             CStyleTemplate {
                 package,
                 enumeration: self,
+                async_namespace,
             }
             .render()?,
         );
@@ -415,11 +426,16 @@ impl Data {
         })
     }
 
-    fn render(&self, package: &JavaPackage) -> Result<Emitted> {
+    fn render(
+        &self,
+        package: &JavaPackage,
+        async_namespace: Option<&super::async_api::AsyncNamespace>,
+    ) -> Result<Emitted> {
         let emitted = Emitted::primary(
             DataTemplate {
                 package,
                 enumeration: self,
+                async_namespace,
             }
             .render()?,
         )

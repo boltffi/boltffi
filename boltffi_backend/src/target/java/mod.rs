@@ -403,8 +403,15 @@ impl host::HostBackend for JavaHost {
         bridge: &Self::Bridge,
         context: &RenderContext<Self::Surface>,
     ) -> Result<Emitted> {
-        self.record_plan(declaration, bridge, context)?
-            .render(self.package())
+        self.record_plan(declaration, bridge, context)?.render(
+            self.package(),
+            render::async_api::AsyncNamespace::for_owner(
+                self,
+                context.bindings(),
+                DeclarationRef::Record(declaration),
+            )?
+            .as_ref(),
+        )
     }
 
     fn enumeration(
@@ -413,8 +420,15 @@ impl host::HostBackend for JavaHost {
         bridge: &Self::Bridge,
         context: &RenderContext<Self::Surface>,
     ) -> Result<Emitted> {
-        self.enum_plan(declaration, bridge, context)?
-            .render(self.package())
+        self.enum_plan(declaration, bridge, context)?.render(
+            self.package(),
+            render::async_api::AsyncNamespace::for_owner(
+                self,
+                context.bindings(),
+                DeclarationRef::Enum(declaration),
+            )?
+            .as_ref(),
+        )
     }
 
     fn function(
@@ -432,8 +446,15 @@ impl host::HostBackend for JavaHost {
         bridge: &Self::Bridge,
         context: &RenderContext<Self::Surface>,
     ) -> Result<Emitted> {
-        self.class_plan(declaration, bridge, context)?
-            .render(self.package())
+        self.class_plan(declaration, bridge, context)?.render(
+            self.package(),
+            render::async_api::AsyncNamespace::for_owner(
+                self,
+                context.bindings(),
+                DeclarationRef::Class(declaration),
+            )?
+            .as_ref(),
+        )
     }
 
     fn callback(

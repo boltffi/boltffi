@@ -131,4 +131,6 @@ package {{ package }};
     static {{ record.name() }} fromByteArray(byte[] bytes) {
         return fromReader(new WireReader(bytes));
     }
+{% endif %}{% if let Some(namespace) = async_namespace %}
+{{ namespace }}
 {% endif %}}

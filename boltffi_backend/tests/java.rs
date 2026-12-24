@@ -645,6 +645,7 @@ const STREAM_RUNTIME_PROBE: &str = r#"
     import java.util.Collections;
     import java.util.List;
     import java.util.concurrent.atomic.AtomicInteger;
+    import java.util.concurrent.atomic.AtomicReference;
     import java.util.concurrent.atomic.AtomicLong;
 
     public final class StreamRuntimeProbe {
@@ -652,11 +653,32 @@ const STREAM_RUNTIME_PROBE: &str = r#"
 
         public static void main(String[] arguments) throws Exception {
             callbackDelivery();
+            closeWithoutWake();
             callbackFailure();
             callbackCloseDuringPoll();
             batchLifecycle();
             batchCloseDuringWait();
             directBatches();
+        }
+
+        private static void closeWithoutWake() throws Exception {
+            AtomicLong handle = new AtomicLong();
+            AtomicInteger frees = new AtomicInteger();
+            AtomicInteger reads = new AtomicInteger();
+            StreamSubscription<Integer> subscription = BoltFfiStream.callback(
+                7L, 16L, (stream, size) -> {
+                    reads.incrementAndGet();
+                    return Collections.emptyList();
+                },
+                (stream, continuation) -> handle.set(continuation),
+                stream -> {}, stream -> frees.incrementAndGet(), value -> {}
+            );
+            subscription.close();
+            java.lang.reflect.Method take = BoltFfiAsync.class.getDeclaredMethod("take", long.class);
+            take.setAccessible(true);
+            require(take.invoke(null, handle.get()) == null, "closed stream retained poll");
+            BoltFfiAsync.resume(handle.get(), (byte) 0);
+            require(frees.get() == 1 && reads.get() == 0, "late stream wake");
         }
 
         private static void callbackDelivery() {
@@ -1039,7 +1061,10 @@ const ASYNC_RUNTIME_PROBE: &str = r#"
 
         public static void main(String[] arguments) {
             immediateReady();
+            synchronousPending();
             asynchronousPending();
+            duplicateWakeAndStaleHandle();
+            barrierWakeBurst();
             startFailure();
             pollFailure();
             completionFailure();
@@ -1047,13 +1072,14 @@ const ASYNC_RUNTIME_PROBE: &str = r#"
             cancellation();
             lifecycleFailure();
             readyCancellationRace();
+            cancellationDuringReadyRepoll();
         }
 
         private static void immediateReady() {
             AtomicInteger completed = new AtomicInteger();
             AtomicInteger cancelled = new AtomicInteger();
             AtomicInteger freed = new AtomicInteger();
-            CompletableFuture<Integer> result = BoltFfiAsync.call(
+            CompletableFuture<Integer> result = BoltFfiAsync.call(-1,
                 () -> 11L,
                 (future, continuation) -> BoltFfiAsync.resume(continuation, (byte) 0),
                 future -> {
@@ -1074,7 +1100,8 @@ const ASYNC_RUNTIME_PROBE: &str = r#"
             AtomicInteger freed = new AtomicInteger();
             AtomicLong continuation = new AtomicLong();
             AtomicReference<Thread> repollThread = new AtomicReference<>();
-            CompletableFuture<Integer> result = BoltFfiAsync.call(
+            Thread wakingThread = Thread.currentThread();
+            CompletableFuture<Integer> result = BoltFfiAsync.call(-1,
                 () -> 12L,
                 (future, handle) -> {
                     continuation.set(handle);
@@ -1089,6 +1116,10 @@ const ASYNC_RUNTIME_PROBE: &str = r#"
             BoltFfiAsync.resume(continuation.get(), (byte) 1);
             eventually(() -> polls.get() == 2, "pending repoll");
             require(
+                repollThread.get() != wakingThread,
+                "repoll runs off waking thread identity"
+            );
+            require(
                 repollThread.get().getName().equals("boltffi-async-resume"),
                 "repoll off the resuming thread"
             );
@@ -1098,10 +1129,128 @@ const ASYNC_RUNTIME_PROBE: &str = r#"
             eventually(() -> freed.get() == 1, "pending free");
         }
 
+        private static void synchronousPending() {
+            AtomicInteger polls = new AtomicInteger();
+            AtomicInteger completed = new AtomicInteger();
+            AtomicInteger freed = new AtomicInteger();
+            Thread callingThread = Thread.currentThread();
+            CompletableFuture<Integer> result = BoltFfiAsync.call(-1,
+                () -> 20L,
+                (future, continuation) -> {
+                    int attempt = polls.incrementAndGet();
+                    require(Thread.currentThread() == callingThread, "sync pending stays inline");
+                    BoltFfiAsync.resume(continuation, (byte) (attempt == 1 ? 1 : 0));
+                },
+                future -> {
+                    completed.incrementAndGet();
+                    return 55;
+                },
+                future -> fail("sync pending cancellation"),
+                future -> freed.incrementAndGet()
+            );
+            require(result.join() == 55, "sync pending value");
+            require(polls.get() == 2, "sync pending polls");
+            require(completed.get() == 1, "sync pending completed");
+            require(freed.get() == 1, "sync pending freed");
+        }
+
+        private static void duplicateWakeAndStaleHandle() {
+            AtomicInteger polls = new AtomicInteger();
+            AtomicInteger completed = new AtomicInteger();
+            AtomicInteger cancelled = new AtomicInteger();
+            AtomicInteger freed = new AtomicInteger();
+            AtomicLong continuation = new AtomicLong();
+            CompletableFuture<Integer> result = BoltFfiAsync.call(-1,
+                () -> 21L,
+                (future, handle) -> {
+                    continuation.set(handle);
+                    polls.incrementAndGet();
+                },
+                future -> {
+                    completed.incrementAndGet();
+                    return 66;
+                },
+                future -> cancelled.incrementAndGet(),
+                future -> freed.incrementAndGet()
+            );
+            long handle = continuation.get();
+            BoltFfiAsync.resume(handle, (byte) 0);
+            BoltFfiAsync.resume(handle, (byte) 0);
+            BoltFfiAsync.resume(handle, (byte) 1);
+            BoltFfiAsync.resume(999999L, (byte) 0);
+            require(result.join() == 66, "duplicate wake value");
+            eventually(() -> freed.get() == 1, "duplicate wake free");
+            require(polls.get() == 1, "duplicate wake poll count");
+            require(completed.get() == 1, "duplicate wake complete count");
+            require(cancelled.get() == 0, "duplicate wake cancel count");
+            require(freed.get() == 1, "duplicate wake single free");
+        }
+
+        private static void barrierWakeBurst() {
+            int count = 16;
+            AtomicInteger[] polls = new AtomicInteger[count];
+            AtomicInteger[] completed = new AtomicInteger[count];
+            AtomicInteger[] cancelled = new AtomicInteger[count];
+            AtomicInteger[] freed = new AtomicInteger[count];
+            AtomicLong[] handles = new AtomicLong[count];
+            @SuppressWarnings("unchecked")
+            CompletableFuture<Integer>[] results = new CompletableFuture[count];
+            CountDownLatch releaseRepolls = new CountDownLatch(1);
+            for (int i = 0; i < count; i++) {
+                final int index = i;
+                polls[i] = new AtomicInteger();
+                completed[i] = new AtomicInteger();
+                cancelled[i] = new AtomicInteger();
+                freed[i] = new AtomicInteger();
+                handles[i] = new AtomicLong();
+                results[i] = BoltFfiAsync.call(-1,
+                    () -> 100L + index,
+                    (future, handle) -> {
+                        handles[index].set(handle);
+                        int attempt = polls[index].incrementAndGet();
+                        if (attempt == 2) {
+                            await(releaseRepolls);
+                            BoltFfiAsync.resume(handle, (byte) 0);
+                        }
+                    },
+                    future -> {
+                        completed[index].incrementAndGet();
+                        return index;
+                    },
+                    future -> cancelled[index].incrementAndGet(),
+                    future -> freed[index].incrementAndGet()
+                );
+            }
+            java.util.concurrent.CyclicBarrier barrier = new java.util.concurrent.CyclicBarrier(count);
+            Thread[] wakers = new Thread[count];
+            for (int i = 0; i < count; i++) {
+                final int index = i;
+                wakers[i] = new Thread(() -> {
+                    try {
+                        barrier.await();
+                    } catch (Exception error) {
+                        throw new RuntimeException(error);
+                    }
+                    BoltFfiAsync.resume(handles[index].get(), (byte) 1);
+                });
+                wakers[i].start();
+            }
+            for (Thread waker : wakers) join(waker);
+            releaseRepolls.countDown();
+            for (int i = 0; i < count; i++) {
+                require(results[i].join() == i, "burst value " + i);
+                final int index = i;
+                eventually(() -> freed[index].get() == 1, "burst free " + i);
+                require(polls[i].get() == 2, "burst polls " + i);
+                require(completed[i].get() == 1, "burst completed " + i);
+                require(cancelled[i].get() == 0, "burst cancelled " + i);
+            }
+        }
+
         private static void startFailure() {
             AtomicInteger cancelled = new AtomicInteger();
             AtomicInteger freed = new AtomicInteger();
-            CompletableFuture<Integer> result = BoltFfiAsync.call(
+            CompletableFuture<Integer> result = BoltFfiAsync.call(-1,
                 () -> { throw new IllegalStateException("start"); },
                 (future, continuation) -> fail("start poll"),
                 future -> failValue("start complete"),
@@ -1116,7 +1265,7 @@ const ASYNC_RUNTIME_PROBE: &str = r#"
         private static void pollFailure() {
             AtomicInteger cancelled = new AtomicInteger();
             AtomicInteger freed = new AtomicInteger();
-            CompletableFuture<Integer> result = BoltFfiAsync.call(
+            CompletableFuture<Integer> result = BoltFfiAsync.call(-1,
                 () -> 13L,
                 (future, continuation) -> { throw new IllegalStateException("poll"); },
                 future -> failValue("poll complete"),
@@ -1131,7 +1280,7 @@ const ASYNC_RUNTIME_PROBE: &str = r#"
         private static void completionFailure() {
             AtomicInteger cancelled = new AtomicInteger();
             AtomicInteger freed = new AtomicInteger();
-            CompletableFuture<Integer> result = BoltFfiAsync.call(
+            CompletableFuture<Integer> result = BoltFfiAsync.call(-1,
                 () -> 14L,
                 (future, continuation) -> BoltFfiAsync.resume(continuation, (byte) 0),
                 future -> { throw new IllegalStateException("complete"); },
@@ -1168,7 +1317,7 @@ const ASYNC_RUNTIME_PROBE: &str = r#"
             AtomicInteger cancelled = new AtomicInteger();
             AtomicInteger freed = new AtomicInteger();
             AtomicLong continuation = new AtomicLong();
-            CompletableFuture<Integer> result = BoltFfiAsync.call(
+            CompletableFuture<Integer> result = BoltFfiAsync.call(-1,
                 () -> 15L,
                 (future, handle) -> continuation.set(handle),
                 future -> failValue("cancel complete"),
@@ -1185,7 +1334,7 @@ const ASYNC_RUNTIME_PROBE: &str = r#"
         }
 
         private static void lifecycleFailure() {
-            CompletableFuture<Integer> result = BoltFfiAsync.call(
+            CompletableFuture<Integer> result = BoltFfiAsync.call(-1,
                 () -> 16L,
                 (future, continuation) -> {},
                 future -> failValue("lifecycle complete"),
@@ -1196,13 +1345,43 @@ const ASYNC_RUNTIME_PROBE: &str = r#"
             require(result.isCancelled(), "lifecycle cancel state");
         }
 
+        private static void cancellationDuringReadyRepoll() {
+            // A racing cancellation can restore READY during a synchronous repoll.
+            for (int i = 0; i < 500; i++) {
+                AtomicLong first = new AtomicLong();
+                AtomicInteger cancelled = new AtomicInteger();
+                AtomicInteger freed = new AtomicInteger();
+                CountDownLatch repoll = new CountDownLatch(1);
+                CountDownLatch release = new CountDownLatch(1);
+                CompletableFuture<Integer> result = BoltFfiAsync.call(-1,
+                    () -> 18L,
+                    (future, handle) -> {
+                        if (first.compareAndSet(0L, handle)) return;
+                        repoll.countDown();
+                        await(release);
+                        BoltFfiAsync.resume(handle, (byte) 0);
+                    },
+                    future -> 42,
+                    future -> cancelled.incrementAndGet(),
+                    future -> freed.incrementAndGet()
+                );
+                BoltFfiAsync.resume(first.get(), (byte) 1);
+                eventually(() -> repoll.getCount() == 0, "repoll entered");
+                release.countDown();
+                result.cancel(false);
+                eventually(() -> result.isDone() && freed.get() == 1, "repoll cleanup " + i);
+                require(cancelled.get() == (result.isCancelled() ? 1 : 0), "repoll cancellation");
+                if (!result.isCancelled()) require(result.join() == 42, "repoll value");
+            }
+        }
+
         private static void readyCancellationRace() {
             java.util.stream.IntStream.range(0, 500).forEach(iteration -> {
                 AtomicInteger completed = new AtomicInteger();
                 AtomicInteger cancelled = new AtomicInteger();
                 AtomicInteger freed = new AtomicInteger();
                 AtomicLong continuation = new AtomicLong();
-                CompletableFuture<Integer> result = BoltFfiAsync.call(
+                CompletableFuture<Integer> result = BoltFfiAsync.call(-1,
                     () -> 17L,
                     (future, handle) -> continuation.set(handle),
                     future -> {
@@ -1283,6 +1462,557 @@ const ASYNC_RUNTIME_PROBE: &str = r#"
 
         private static void fail(String message) {
             throw new AssertionError(message);
+        }
+    }
+"#;
+
+const ASYNC_EXECUTOR_PROBE: &str = r#"
+    package com.boltffi.demo;
+
+    import java.util.concurrent.ArrayBlockingQueue;
+    import java.util.concurrent.BlockingQueue;
+    import java.util.concurrent.CompletableFuture;
+    import java.util.concurrent.CompletionException;
+    import java.util.concurrent.CountDownLatch;
+    import java.util.concurrent.Executor;
+    import java.util.concurrent.RejectedExecutionException;
+    import java.util.concurrent.ThreadPoolExecutor;
+    import java.util.concurrent.TimeUnit;
+    import java.util.concurrent.atomic.AtomicInteger;
+    import java.util.concurrent.atomic.AtomicLong;
+    import java.util.concurrent.atomic.AtomicReference;
+
+    public final class AsyncExecutorProbe {
+        private AsyncExecutorProbe() {}
+
+        public static void main(String[] arguments) {
+            nullExecutorRejected();
+            configureIdempotentAndRejectsCompeting();
+            immediateReadyUsesZeroSubmissions();
+            asyncWorkUsesConfiguredExecutor();
+            cancellationWithQueuedWork();
+            reentrantCompletionStartsAnotherCall();
+            concurrentInitializationIsDeterministic();
+        }
+
+        private static final class InstrumentedExecutor implements Executor {
+            final ThreadPoolExecutor delegate;
+            final AtomicInteger submitted = new AtomicInteger();
+            final AtomicInteger running = new AtomicInteger();
+            final AtomicInteger peak = new AtomicInteger();
+            final AtomicInteger completed = new AtomicInteger();
+            final AtomicInteger rejected = new AtomicInteger();
+
+            InstrumentedExecutor(int threads, int queueCapacity) {
+                BlockingQueue<Runnable> queue = new ArrayBlockingQueue<Runnable>(queueCapacity);
+                this.delegate = new ThreadPoolExecutor(
+                    threads,
+                    threads,
+                    30L,
+                    TimeUnit.SECONDS,
+                    queue,
+                    task -> {
+                        Thread thread = new Thread(task, "custom-async-worker");
+                        thread.setDaemon(true);
+                        return thread;
+                    },
+                    new ThreadPoolExecutor.AbortPolicy()
+                );
+            }
+
+            @Override
+            public void execute(Runnable command) {
+                submitted.incrementAndGet();
+                try {
+                    delegate.execute(() -> {
+                        int active = running.incrementAndGet();
+                        peak.accumulateAndGet(active, Math::max);
+                        try {
+                            command.run();
+                        } finally {
+                            running.decrementAndGet();
+                            completed.incrementAndGet();
+                        }
+                    });
+                } catch (RejectedExecutionException error) {
+                    rejected.incrementAndGet();
+                    throw error;
+                }
+            }
+
+            void shutdown() {
+                delegate.shutdownNow();
+            }
+        }
+
+        private static final InstrumentedExecutor SHARED = new InstrumentedExecutor(2, 64);
+
+        private static void nullExecutorRejected() {
+            try {
+                Demo.configureAsyncExecutor(null);
+                fail("expected NullPointerException");
+            } catch (NullPointerException expected) {
+            }
+        }
+
+        private static void configureIdempotentAndRejectsCompeting() {
+            Demo.configureAsyncExecutor(SHARED);
+            Demo.configureAsyncExecutor(SHARED);
+            try {
+                Demo.configureAsyncExecutor(Runnable::run);
+                fail("expected IllegalStateException for competing executor");
+            } catch (IllegalStateException expected) {
+            }
+        }
+
+        private static void immediateReadyUsesZeroSubmissions() {
+            int before = SHARED.submitted.get();
+            AtomicInteger completed = new AtomicInteger();
+            AtomicInteger freed = new AtomicInteger();
+            CompletableFuture<Integer> result = BoltFfiAsync.call(-1,
+                () -> 1L,
+                (future, continuation) -> BoltFfiAsync.resume(continuation, (byte) 0),
+                future -> {
+                    completed.incrementAndGet();
+                    return 7;
+                },
+                future -> fail("immediate cancel"),
+                future -> freed.incrementAndGet()
+            );
+            require(result.join() == 7, "immediate value");
+            require(completed.get() == 1, "immediate completed");
+            require(freed.get() == 1, "immediate freed");
+            require(SHARED.submitted.get() == before, "zero executor submissions");
+        }
+
+        private static void asyncWorkUsesConfiguredExecutor() {
+            int before = SHARED.submitted.get();
+            AtomicLong handleRef = new AtomicLong();
+            AtomicInteger polls = new AtomicInteger();
+            AtomicInteger freed = new AtomicInteger();
+            AtomicReference<String> repollThread = new AtomicReference<>();
+            CompletableFuture<Integer> result = BoltFfiAsync.call(-1,
+                () -> 2L,
+                (future, handle) -> {
+                    handleRef.set(handle);
+                    repollThread.set(Thread.currentThread().getName());
+                    polls.incrementAndGet();
+                },
+                future -> 88,
+                future -> fail("async cancel"),
+                future -> freed.incrementAndGet()
+            );
+            BoltFfiAsync.resume(handleRef.get(), (byte) 1);
+            eventually(() -> polls.get() == 2, "custom executor repoll");
+            require("custom-async-worker".equals(repollThread.get()), "custom thread name");
+            BoltFfiAsync.resume(handleRef.get(), (byte) 0);
+            require(result.join() == 88, "custom executor value");
+            eventually(() -> freed.get() == 1, "custom executor free");
+            require(SHARED.submitted.get() == before + 2, "two executor submissions");
+        }
+
+        private static void cancellationWithQueuedWork() {
+            CountDownLatch occupied = new CountDownLatch(2);
+            CountDownLatch release = new CountDownLatch(1);
+            CountDownLatch drained = new CountDownLatch(1);
+            for (int i = 0; i < 2; i++) {
+                SHARED.execute(() -> {
+                    occupied.countDown();
+                    await(release);
+                });
+            }
+            await(occupied);
+            AtomicLong handleRef = new AtomicLong();
+            AtomicInteger polls = new AtomicInteger();
+            AtomicInteger cancelled = new AtomicInteger();
+            AtomicInteger freed = new AtomicInteger();
+            CompletableFuture<Integer> result = BoltFfiAsync.call(-1,
+                () -> 3L,
+                (future, handle) -> {
+                    handleRef.set(handle);
+                    polls.incrementAndGet();
+                },
+                future -> failValue("cancelled queued must not complete"),
+                future -> cancelled.incrementAndGet(),
+                future -> freed.incrementAndGet()
+            );
+            BoltFfiAsync.resume(handleRef.get(), (byte) 1);
+            require(result.cancel(false), "queued cancellation accepted");
+            SHARED.execute(drained::countDown);
+            release.countDown();
+            await(drained);
+            eventually(() -> freed.get() == 1, "cancelled queued free");
+            require(polls.get() == 1, "cancelled queued must not repoll");
+            require(cancelled.get() == 1, "cancelled queued single cancel");
+            require(freed.get() == 1, "cancelled queued single free");
+        }
+
+        private static void reentrantCompletionStartsAnotherCall() {
+            AtomicInteger freedA = new AtomicInteger();
+            AtomicInteger freedB = new AtomicInteger();
+            AtomicLong handleA = new AtomicLong();
+            CompletableFuture<Integer> second = new CompletableFuture<>();
+            CompletableFuture<Integer> first = BoltFfiAsync.call(-1,
+                () -> 4L,
+                (future, handle) -> handleA.set(handle),
+                future -> {
+                    CompletableFuture<Integer> nested = BoltFfiAsync.call(-1,
+                        () -> 5L,
+                        (f, h) -> BoltFfiAsync.resume(h, (byte) 0),
+                        f -> 99,
+                        f -> fail("nested cancel"),
+                        f -> freedB.incrementAndGet()
+                    );
+                    second.complete(nested.join());
+                    return 44;
+                },
+                future -> fail("reentrant cancel"),
+                future -> freedA.incrementAndGet()
+            );
+            BoltFfiAsync.resume(handleA.get(), (byte) 0);
+            require(first.join() == 44, "reentrant first value");
+            require(second.join() == 99, "reentrant second value");
+            eventually(() -> freedA.get() == 1 && freedB.get() == 1, "reentrant frees");
+        }
+
+        private static void concurrentInitializationIsDeterministic() {
+            // SHARED is already installed; concurrent callers with SHARED succeed and
+            // concurrent callers with another executor all fail with IllegalStateException.
+            CountDownLatch start = new CountDownLatch(1);
+            AtomicInteger successes = new AtomicInteger();
+            AtomicInteger rejections = new AtomicInteger();
+            Thread[] threads = new Thread[8];
+            for (int i = 0; i < threads.length; i++) {
+                final boolean same = (i % 2 == 0);
+                threads[i] = new Thread(() -> {
+                    await(start);
+                    try {
+                        Demo.configureAsyncExecutor(same ? SHARED : Runnable::run);
+                        successes.incrementAndGet();
+                    } catch (IllegalStateException expected) {
+                        rejections.incrementAndGet();
+                    }
+                });
+                threads[i].start();
+            }
+            start.countDown();
+            for (Thread thread : threads) join(thread);
+            require(successes.get() == 4, "concurrent same succeeds");
+            require(rejections.get() == 4, "concurrent competing rejected");
+            SHARED.shutdown();
+        }
+
+        private static void eventually(java.util.function.BooleanSupplier condition, String message) {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (!condition.getAsBoolean()) {
+                if (System.nanoTime() > deadline) fail(message);
+                Thread.yield();
+            }
+        }
+
+        private static void await(CountDownLatch latch) {
+            try {
+                latch.await();
+            } catch (InterruptedException error) {
+                Thread.currentThread().interrupt();
+                throw new RuntimeException(error);
+            }
+        }
+
+        private static void join(Thread thread) {
+            try {
+                thread.join();
+            } catch (InterruptedException error) {
+                Thread.currentThread().interrupt();
+                throw new RuntimeException(error);
+            }
+        }
+
+        private static Integer failValue(String message) {
+            fail(message);
+            return 0;
+        }
+
+        private static void require(boolean condition, String message) {
+            if (!condition) fail(message);
+        }
+
+        private static void fail(String message) {
+            throw new AssertionError(message);
+        }
+    }
+"#;
+
+const ASYNC_EXECUTOR_REJECTION_PROBE: &str = r#"
+    package com.boltffi.demo;
+
+    import java.util.concurrent.CompletableFuture;
+    import java.util.concurrent.CountDownLatch;
+    import java.util.concurrent.TimeUnit;
+    import java.util.concurrent.CompletionException;
+    import java.util.concurrent.RejectedExecutionException;
+    import java.util.concurrent.atomic.AtomicInteger;
+    import java.util.concurrent.atomic.AtomicLong;
+
+    public final class AsyncExecutorRejectionProbe {
+        private AsyncExecutorRejectionProbe() {}
+
+        public static void main(String[] arguments) {
+            Demo.configureAsyncExecutor(task -> {
+                throw new RejectedExecutionException("full");
+            });
+            pendingRejectedCancelsAndFrees();
+            readyRejectedFreesWithoutCancel();
+            rejectionDoesNotBlockWaker();
+        }
+
+        private static void rejectionDoesNotBlockWaker() {
+            CountDownLatch entered = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            AtomicLong handle = new AtomicLong();
+            AtomicInteger freed = new AtomicInteger();
+            CompletableFuture<Integer> result = BoltFfiAsync.call(-1,
+                () -> 3L, (f, h) -> handle.set(h),
+                f -> failValue("must not complete"),
+                f -> {
+                    entered.countDown();
+                    try {
+                        if (!release.await(10, TimeUnit.SECONDS)) throw new AssertionError("release timeout");
+                    } catch (InterruptedException error) {
+                        throw new AssertionError(error);
+                    }
+                },
+                f -> freed.incrementAndGet()
+            );
+            Thread waker = new Thread(() -> BoltFfiAsync.resume(handle.get(), (byte) 1));
+            waker.start();
+            try {
+                if (!entered.await(5, TimeUnit.SECONDS)) throw new AssertionError("recovery did not start");
+                waker.join(1000);
+                require(!waker.isAlive(), "native waker must return while recovery is blocked");
+            } catch (InterruptedException error) {
+                throw new AssertionError(error);
+            } finally {
+                release.countDown();
+            }
+            requireRejected(result, "blocked recovery");
+            require(freed.get() == 1, "blocked recovery frees once");
+        }
+
+        private static void pendingRejectedCancelsAndFrees() {
+            AtomicInteger cancelled = new AtomicInteger();
+            AtomicInteger freed = new AtomicInteger();
+            AtomicLong handleRef = new AtomicLong();
+            CompletableFuture<Integer> result = BoltFfiAsync.call(-1,
+                () -> 1L,
+                (future, handle) -> handleRef.set(handle),
+                future -> failValue("pending rejected must not complete"),
+                future -> cancelled.incrementAndGet(),
+                future -> freed.incrementAndGet()
+            );
+            BoltFfiAsync.resume(handleRef.get(), (byte) 1);
+            requireRejected(result, "pending rejection");
+            require(cancelled.get() == 1, "pending rejection cancels once");
+            require(freed.get() == 1, "pending rejection frees once");
+        }
+
+        private static void readyRejectedFreesWithoutCancel() {
+            AtomicInteger cancelled = new AtomicInteger();
+            AtomicInteger freed = new AtomicInteger();
+            AtomicLong handleRef = new AtomicLong();
+            CompletableFuture<Integer> result = BoltFfiAsync.call(-1,
+                () -> 2L,
+                (future, handle) -> handleRef.set(handle),
+                future -> failValue("ready rejected must not complete"),
+                future -> cancelled.incrementAndGet(),
+                future -> freed.incrementAndGet()
+            );
+            BoltFfiAsync.resume(handleRef.get(), (byte) 0);
+            requireRejected(result, "ready rejection");
+            require(cancelled.get() == 0, "ready rejection must NOT cancel");
+            require(freed.get() == 1, "ready rejection frees once");
+        }
+
+        private static void requireRejected(CompletableFuture<?> result, String label) {
+            try {
+                result.join();
+                fail(label + " should have failed");
+            } catch (CompletionException error) {
+                require(
+                    error.getCause() instanceof RejectedExecutionException,
+                    label + " preserves RejectedExecutionException"
+                );
+            }
+        }
+
+        private static Integer failValue(String message) {
+            fail(message);
+            return 0;
+        }
+
+        private static void require(boolean condition, String message) {
+            if (!condition) fail(message);
+        }
+
+        private static void fail(String message) {
+            throw new AssertionError(message);
+        }
+    }
+"#;
+
+const ASYNC_EXECUTOR_THROW_AFTER_RUN_PROBE: &str = r#"
+    package com.boltffi.demo;
+
+    import java.util.concurrent.CompletableFuture;
+    import java.util.concurrent.atomic.AtomicInteger;
+    import java.util.concurrent.atomic.AtomicLong;
+
+    public final class AsyncExecutorThrowAfterRunProbe {
+        private AsyncExecutorThrowAfterRunProbe() {}
+
+        public static void main(String[] arguments) {
+            Demo.configureAsyncExecutor(task -> {
+                task.run();
+                throw new RuntimeException("post-run failure");
+            });
+            AtomicInteger completed = new AtomicInteger();
+            AtomicInteger cancelled = new AtomicInteger();
+            AtomicInteger freed = new AtomicInteger();
+            AtomicLong handleRef = new AtomicLong();
+            CompletableFuture<Integer> result = BoltFfiAsync.call(-1,
+                () -> 1L,
+                (future, handle) -> handleRef.set(handle),
+                future -> {
+                    completed.incrementAndGet();
+                    return 123;
+                },
+                future -> cancelled.incrementAndGet(),
+                future -> freed.incrementAndGet()
+            );
+            BoltFfiAsync.resume(handleRef.get(), (byte) 0);
+            require(result.join() == 123, "post-run throw keeps completed value");
+            require(completed.get() == 1, "continuation ran exactly once");
+            require(cancelled.get() == 0, "no cancel after run");
+            require(freed.get() == 1, "single free after run");
+        }
+
+        private static void require(boolean condition, String message) {
+            if (!condition) fail(message);
+        }
+
+        private static void fail(String message) {
+            throw new AssertionError(message);
+        }
+    }
+"#;
+
+const ASYNC_LATE_CONFIG_PROBE: &str = r#"
+    package com.boltffi.demo;
+
+    import java.util.concurrent.CompletableFuture;
+    import java.util.concurrent.CountDownLatch;
+    import java.util.concurrent.Executor;
+    import java.util.concurrent.atomic.AtomicInteger;
+    import java.util.concurrent.atomic.AtomicReference;
+
+    public final class AsyncLateConfigProbe {
+        private AsyncLateConfigProbe() {}
+
+        public static void main(String[] arguments) throws Exception {
+            if (arguments.length == 0) {
+                for (String mode : new String[] {"install", "call"}) {
+                    Process process = new ProcessBuilder(
+                        System.getProperty("java.home") + java.io.File.separator + "bin"
+                            + java.io.File.separator + "java",
+                        "-cp", System.getProperty("java.class.path"),
+                        AsyncLateConfigProbe.class.getName(), mode
+                    ).inheritIO().start();
+                    if (!process.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) {
+                        process.destroyForcibly();
+                        throw new AssertionError("race timed out " + mode);
+                    }
+                    if (process.exitValue() != 0) throw new AssertionError("race " + mode);
+                }
+            } else {
+                race(arguments[0].equals("call"));
+                return;
+            }
+            CompletableFuture<Integer> result = BoltFfiAsync.call(-1,
+                () -> 1L,
+                (future, continuation) -> BoltFfiAsync.resume(continuation, (byte) 0),
+                future -> 42,
+                future -> {},
+                future -> {}
+            );
+            if (result.join() != 42) throw new AssertionError("expected 42");
+            try {
+                Demo.configureAsyncExecutor(Runnable::run);
+                throw new AssertionError("expected IllegalStateException after first call");
+            } catch (IllegalStateException expected) {
+            }
+        }
+
+        private static void race(boolean withCall) throws Exception {
+            Executor first = task -> task.run();
+            Executor second = task -> task.run();
+            CountDownLatch start = new CountDownLatch(1);
+            AtomicInteger installed = new AtomicInteger();
+            AtomicInteger rejected = new AtomicInteger();
+            AtomicReference<Throwable> failure = new AtomicReference<>();
+            Thread[] threads = new Thread[2];
+            for (int i = 0; i < 2; i++) {
+                final boolean other = i == 1;
+                threads[i] = new Thread(() -> {
+                    try {
+                        start.await();
+                        if (other && withCall) {
+                            int value = BoltFfiAsync.call(-1,
+                                () -> 1L, (f, h) -> BoltFfiAsync.resume(h, (byte) 0),
+                                f -> 42, f -> {}, f -> {}
+                            ).join();
+                            if (value != 42) throw new AssertionError();
+                        } else {
+                            try {
+                                Demo.configureAsyncExecutor(other ? second : first);
+                                installed.incrementAndGet();
+                            } catch (IllegalStateException expected) {
+                                rejected.incrementAndGet();
+                            }
+                        }
+                    } catch (Throwable error) {
+                        failure.compareAndSet(null, error);
+                    }
+                });
+                threads[i].start();
+            }
+            start.countDown();
+            for (Thread thread : threads) {
+                thread.join(10000);
+                if (thread.isAlive()) throw new AssertionError("race timed out");
+            }
+            if (failure.get() != null) throw new AssertionError(failure.get());
+            if (withCall ? installed.get() + rejected.get() != 1
+                : installed.get() != 1 || rejected.get() != 1) {
+                throw new AssertionError("unexpected race outcome");
+            }
+            boolean firstWon;
+            try {
+                Demo.configureAsyncExecutor(first);
+                firstWon = true;
+            } catch (IllegalStateException expected) {
+                firstWon = false;
+            }
+            if (withCall && firstWon != (installed.get() == 1)) {
+                throw new AssertionError("installed executor lost");
+            }
+            if (!withCall) {
+                try {
+                    Demo.configureAsyncExecutor(second);
+                    if (firstWon) throw new AssertionError("both executors installed");
+                } catch (IllegalStateException expected) {
+                    if (!firstWon) throw new AssertionError("neither executor installed");
+                }
+            }
         }
     }
 "#;
@@ -2370,7 +3100,11 @@ fn java_target_renders_async_functions_and_methods_from_poll_handle_protocols() 
     assert!(module.contains("boltffi_async_function_4demo7refresh_panic_message(future)"));
     assert!(module.contains("BoltFfiAsync.failure(__boltffi_failure, () -> Native."));
     assert!(module.contains("(future, continuation) -> Native."));
-    assert!(module.contains("() -> finishAsyncPoll(currentPoll, pollResult, error)"));
+    assert!(module.contains("operation.executor.execute(this)"));
+    assert!(!module.contains("CompletableFuture<Byte>"));
+    assert!(!module.contains("ConcurrentHashMap<Long,"));
+    assert!(!module.contains("class PollSignal"));
+    assert!(module.contains("BoltFfiAsync.configureExecutor(executor);"));
     assert!(module.contains("new Thread(task, \"boltffi-async-resume\")"));
     assert!(
         module.contains(
@@ -3315,6 +4049,30 @@ fn programs() -> Vec<Program> {
                 ASYNC_RUNTIME_PROBE,
             )])
             .running("com.boltffi.demo.AsyncRuntimeProbe"),
+        Program::new("async-executor", ASYNC_FUNCTIONS)
+            .calling(&[(
+                "com/boltffi/demo/AsyncExecutorProbe.java",
+                ASYNC_EXECUTOR_PROBE,
+            )])
+            .running("com.boltffi.demo.AsyncExecutorProbe"),
+        Program::new("async-executor-rejection", ASYNC_FUNCTIONS)
+            .calling(&[(
+                "com/boltffi/demo/AsyncExecutorRejectionProbe.java",
+                ASYNC_EXECUTOR_REJECTION_PROBE,
+            )])
+            .running("com.boltffi.demo.AsyncExecutorRejectionProbe"),
+        Program::new("async-executor-throw-after-run", ASYNC_FUNCTIONS)
+            .calling(&[(
+                "com/boltffi/demo/AsyncExecutorThrowAfterRunProbe.java",
+                ASYNC_EXECUTOR_THROW_AFTER_RUN_PROBE,
+            )])
+            .running("com.boltffi.demo.AsyncExecutorThrowAfterRunProbe"),
+        Program::new("async-late-config", ASYNC_FUNCTIONS)
+            .calling(&[(
+                "com/boltffi/demo/AsyncLateConfigProbe.java",
+                ASYNC_LATE_CONFIG_PROBE,
+            )])
+            .running("com.boltffi.demo.AsyncLateConfigProbe"),
         Program::new("async-callbacks", ASYNC_CALLBACKS),
         Program::new("async-returned-callbacks", ASYNC_RETURNED_CALLBACKS),
     ]
@@ -3393,3 +4151,277 @@ fn mutable_direct_parameters_are_refused_instead_of_losing_the_write() {
     );
     assert!(demo_source(&output, "Demo").contains("public static double readOnly(Point point)"));
 }
+
+#[test]
+fn sync_only_module_omits_configure_async_executor() {
+    let output = render(PRIMITIVE_FUNCTIONS);
+    let demo = demo_source(&output, "Demo");
+    assert!(!demo.contains("configureAsyncExecutor"));
+    assert!(!demo.contains("BoltFfiAsync"));
+}
+
+#[test]
+fn stream_only_omits_configurator_but_mixed_module_exposes_it() {
+    let output = render(STREAMS);
+    assert!(!demo_source(&output, "Demo").contains("public static void configureAsyncExecutor("));
+    let output = render(&format!("{STREAMS}\n{ASYNC_FUNCTIONS}"));
+    assert!(demo_source(&output, "Demo").contains("public static void configureAsyncExecutor("));
+}
+
+#[test]
+fn async_module_emits_configure_async_executor_and_avoids_collision() {
+    let output = render(ASYNC_FUNCTIONS);
+    let demo = demo_source(&output, "Demo");
+    assert!(demo.contains(
+        "public static void configureAsyncExecutor(java.util.concurrent.Executor executor)"
+    ));
+    assert!(demo.contains("BoltFfiAsync.configureExecutor(executor);"));
+
+    let colliding =
+        format!("{ASYNC_FUNCTIONS}\n#[export]\npub fn configure_async_executor() -> i32 {{ 1 }}\n");
+    let output = render(&colliding);
+    let demo = demo_source(&output, "Demo");
+    assert!(demo.contains("public static int configureAsyncExecutor()"));
+    assert!(demo.contains(
+        "public static void configureBoltFfiAsyncExecutor(java.util.concurrent.Executor executor)"
+    ));
+}
+
+#[test]
+fn generated_async_runtime_probes_compile_and_run_when_available() {
+    let Some(compiler) = JavaCompiler::discover() else {
+        return;
+    };
+    let probes = [
+        Program::new("async-handoff", ASYNC_FUNCTIONS)
+            .calling(&[(
+                "com/boltffi/demo/AsyncHandoffProbe.java",
+                include_str!("fixtures/java/AsyncHandoffProbe.java"),
+            )])
+            .running("com.boltffi.demo.AsyncHandoffProbe"),
+        Program::new("async-routing-only", ASYNC_ROUTING)
+            .calling(&[(
+                "com/boltffi/demo/AsyncRoutingProbe.java",
+                ASYNC_ROUTING_PROBE,
+            )])
+            .running("com.boltffi.demo.AsyncRoutingProbe"),
+        Program::new("async-runtime-only", ASYNC_FUNCTIONS)
+            .calling(&[(
+                "com/boltffi/demo/AsyncRuntimeProbe.java",
+                ASYNC_RUNTIME_PROBE,
+            )])
+            .running("com.boltffi.demo.AsyncRuntimeProbe"),
+        Program::new("async-executor-only", ASYNC_FUNCTIONS)
+            .calling(&[(
+                "com/boltffi/demo/AsyncExecutorProbe.java",
+                ASYNC_EXECUTOR_PROBE,
+            )])
+            .running("com.boltffi.demo.AsyncExecutorProbe"),
+        Program::new("async-executor-rejection-only", ASYNC_FUNCTIONS)
+            .calling(&[(
+                "com/boltffi/demo/AsyncExecutorRejectionProbe.java",
+                ASYNC_EXECUTOR_REJECTION_PROBE,
+            )])
+            .running("com.boltffi.demo.AsyncExecutorRejectionProbe"),
+        Program::new("async-executor-throw-after-run-only", ASYNC_FUNCTIONS)
+            .calling(&[(
+                "com/boltffi/demo/AsyncExecutorThrowAfterRunProbe.java",
+                ASYNC_EXECUTOR_THROW_AFTER_RUN_PROBE,
+            )])
+            .running("com.boltffi.demo.AsyncExecutorThrowAfterRunProbe"),
+        Program::new("async-late-config-only", ASYNC_FUNCTIONS)
+            .calling(&[(
+                "com/boltffi/demo/AsyncLateConfigProbe.java",
+                ASYNC_LATE_CONFIG_PROBE,
+            )])
+            .running("com.boltffi.demo.AsyncLateConfigProbe"),
+    ];
+    for program in probes {
+        program.compile(&compiler, JavaVersion::JAVA_8);
+    }
+}
+
+const ASYNC_ROUTING: &str = r#"
+    #[export]
+    pub async fn fetch() -> u32 { 1 }
+
+    #[export]
+    pub struct Database;
+
+    #[export]
+    impl Database {
+        pub async fn query(&self) -> u32 { 2 }
+        pub async fn all(&self) -> u32 { 3 }
+    }
+
+    #[export]
+    pub struct Cache;
+
+    #[export]
+    impl Cache {
+        pub async fn read(&self) -> u32 { 4 }
+    }
+"#;
+
+#[test]
+fn async_namespaces_preserve_exports_and_group_default_overloads() {
+    let src = r#"
+        #[export]
+        pub struct Async;
+        #[export]
+        impl Async {
+            pub async fn fetch_all(&self, #[boltffi::default(1)] count: u32) -> u32 { count }
+        }
+        #[export]
+        pub struct AsyncConfig;
+        #[export]
+        pub fn configure_async() {}
+        #[export]
+        pub fn with_async_executor() {}
+    "#;
+    let output = render(src);
+    let module = demo_source(&output, "Demo");
+    let owner = demo_source(&output, "Async");
+    assert!(module.contains("class BoltFfiAsyncConfig"));
+    assert!(module.contains("void configureBoltFfiAsync("));
+    assert!(module.contains("withBoltFfiAsyncExecutor("));
+    assert!(owner.contains("class BoltFfiAsyncOperations"));
+    assert_eq!(owner.matches(" FETCH_ALL = ").count(), 1);
+    assert_eq!(owner.matches("return BoltFfiAsync.call(").count(), 1);
+    assert!(owner.contains("fetchAll()"));
+    if let Some(compiler) = JavaCompiler::discover() {
+        Program::new("async-name-collisions", src).compile(&compiler, JavaVersion::JAVA_8);
+    }
+}
+
+#[test]
+fn async_routing_exposes_typed_operations_and_groups() {
+    let output = render(ASYNC_ROUTING);
+    let module = demo_source(&output, "Demo");
+    let database = demo_source(&output, "Database");
+    assert!(module.contains("class AsyncConfig"));
+    assert!(module.contains("class AsyncOperation"));
+    assert!(module.contains("class AsyncOperationGroup"));
+    assert!(module.contains("configureAsync("));
+    assert!(module.contains("withAsyncExecutor("));
+    assert!(module.contains("class Async"));
+    assert!(database.contains("class Async"));
+    assert!(database.contains("ALL"));
+    assert!(database.contains("allOperations()"));
+}
+const ASYNC_ROUTING_PROBE: &str = r#"
+package com.boltffi.demo;
+
+import java.lang.reflect.Field;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+
+public final class AsyncRoutingProbe {
+    private static final class Recorder implements Executor {
+        final AtomicInteger count = new AtomicInteger();
+        public void execute(Runnable task) {
+            count.incrementAndGet();
+            task.run();
+        }
+    }
+
+    private static void require(boolean condition, String message) {
+        if (!condition) throw new AssertionError(message);
+    }
+
+    private static int index(Demo.AsyncOperation operation) {
+        try {
+            Field field = Demo.AsyncOperation.class.getDeclaredField("index");
+            field.setAccessible(true);
+            return field.getInt(operation);
+        } catch (ReflectiveOperationException error) {
+            throw new AssertionError(error);
+        }
+    }
+
+    private static Runnable pending(Demo.AsyncOperation operation) {
+        AtomicLong continuation = new AtomicLong();
+        CompletableFuture<Integer> result = BoltFfiAsync.call(
+            index(operation), () -> 1L,
+            (future, handle) -> continuation.set(handle),
+            future -> 42, future -> {}, future -> {}
+        );
+        require(!result.isDone(), "pending");
+        return () -> {
+            BoltFfiAsync.resume(continuation.get(), (byte) 1);
+            BoltFfiAsync.resume(continuation.get(), (byte) 0);
+            require(result.isDone() && result.join() == 42, "result");
+        };
+    }
+
+    public static void main(String[] args) {
+        Recorder fallback = new Recorder(), group = new Recorder(), individual = new Recorder();
+        Recorder scope = new Recorder(), inner = new Recorder();
+        Demo.AsyncConfig.Builder builder = Demo.AsyncConfig.builder()
+            .executor(Database.Async.QUERY, individual)
+            .executor(Database.Async.allOperations(), group)
+            .defaultExecutor(fallback);
+        Demo.AsyncConfig config = builder.build();
+        builder.defaultExecutor(inner).executor(Database.Async.QUERY, inner);
+        java.util.concurrent.CountDownLatch start = new java.util.concurrent.CountDownLatch(1);
+        AtomicInteger configured = new AtomicInteger();
+        Thread[] threads = new Thread[8];
+        for (int i = 0; i < threads.length; i++) {
+            threads[i] = new Thread(() -> {
+                try {
+                    start.await();
+                    Demo.configureAsync(config);
+                    configured.incrementAndGet();
+                } catch (InterruptedException error) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            threads[i].start();
+        }
+        start.countDown();
+        for (Thread thread : threads) {
+            try { thread.join(); }
+            catch (InterruptedException error) { throw new AssertionError(error); }
+        }
+        require(configured.get() == threads.length, "atomic configuration");
+        Demo.configureAsync(config);
+        try {
+            Demo.configureAsync(builder.build());
+            throw new AssertionError("configuration replaced");
+        } catch (IllegalStateException expected) {}
+
+        pending(Database.Async.QUERY).run();
+        pending(Database.Async.ALL).run();
+        pending(Cache.Async.READ).run();
+        pending(Demo.Async.FETCH).run();
+        require(individual.count.get() == 2, "individual");
+        require(group.count.get() == 2, "group");
+        require(fallback.count.get() == 4, "fallback");
+
+        Runnable captured = Demo.withAsyncExecutor(scope, () -> {
+            Thread other = new Thread(() -> pending(Cache.Async.READ).run());
+            other.start();
+            try { other.join(5000); }
+            catch (InterruptedException error) { throw new AssertionError(error); }
+            require(!other.isAlive() && fallback.count.get() == 6, "scope leaked across threads");
+            Runnable first = pending(Database.Async.QUERY);
+            try {
+                Demo.withAsyncExecutor(inner, () -> {
+                    pending(Database.Async.ALL).run();
+                    throw new IllegalArgumentException();
+                });
+                throw new AssertionError("exception missing");
+            } catch (IllegalArgumentException expected) {}
+            pending(Cache.Async.READ).run();
+            return first;
+        });
+        captured.run();
+        pending(Database.Async.QUERY).run();
+        require(scope.count.get() == 4, "scope restored and captured");
+        require(inner.count.get() == 2, "nested scope");
+        require(individual.count.get() == 4, "scope removed");
+    }
+}
+"#;

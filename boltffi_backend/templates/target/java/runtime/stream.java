@@ -67,6 +67,32 @@ final class BoltFfiStream {
         return new RuntimeException(failure);
     }
 
+    // Preserve the stream callback thread. A synchronous wake is drained only
+    // after releasing the native poll lease. A later wake owns the next drain.
+    private static final class StreamPoll extends BoltFfiAsync.Continuation {
+        private static final int POLLING = -2;
+        private static final int WAITING = -1;
+        private static final java.util.concurrent.atomic.AtomicIntegerFieldUpdater<StreamPoll> STATE =
+            java.util.concurrent.atomic.AtomicIntegerFieldUpdater.newUpdater(StreamPoll.class, "state");
+        private volatile int state = POLLING;
+        private final Context<?> context;
+
+        StreamPoll(Context<?> context) { this.context = context; }
+
+        int handOff() {
+            return STATE.compareAndSet(this, POLLING, WAITING) ? WAITING : state;
+        }
+
+        @Override void wake(byte result) {
+            if (STATE.compareAndSet(this, POLLING, result & 0xff)) return;
+            // The registry admits exactly one wake. Never propagate a listener
+            // exception through JNI after processPoll has terminated the stream.
+            try {
+                if (context.processPoll(result)) context.drive();
+            } catch (Throwable ignored) {}
+        }
+    }
+
     private static final class Context<T> {
         private static final int ACTIVE = 0;
         private static final int TERMINATING = 1;
@@ -84,6 +110,8 @@ final class BoltFfiStream {
             new java.util.concurrent.atomic.AtomicInteger(ACTIVE);
         private final java.util.concurrent.atomic.AtomicBoolean processing =
             new java.util.concurrent.atomic.AtomicBoolean(false);
+
+        private volatile StreamPoll current;
 
         private Context(
             long stream,
@@ -115,6 +143,8 @@ final class BoltFfiStream {
                 } catch (Throwable error) {
                     failure = error;
                 } finally {
+                    StreamPoll waiting = current;
+                    if (waiting != null) waiting.discard();
                     lifecycle.compareAndSet(TERMINATING, RELEASABLE);
                 }
             }
@@ -129,38 +159,30 @@ final class BoltFfiStream {
 
         private void drive() {
             while (lifecycle.get() == ACTIVE && handle.acquire()) {
-                java.util.concurrent.CompletableFuture<Byte> result;
+                StreamPoll pending = new StreamPoll(this);
                 try {
-                    result = BoltFfiAsync.poll(stream, poll);
+                    pending.register();
+                    current = pending;
+                    if (lifecycle.get() != ACTIVE) {
+                        pending.discard();
+                        break;
+                    }
+                    poll.poll(stream, pending.handle);
+                } catch (Throwable failure) {
+                    pending.discard();
+                    try {
+                        requestTermination();
+                    } catch (Throwable terminationFailure) {
+                        if (terminationFailure != failure) failure.addSuppressed(terminationFailure);
+                    }
+                    throw BoltFfiStream.failure(failure);
                 } finally {
                     handle.release();
                 }
-                if (!result.isDone()) {
-                    result.whenComplete(this::finishPoll);
-                    return;
-                }
-                byte pollResult;
-                try {
-                    pollResult = result.join();
-                } catch (Throwable failure) {
-                    finishPoll(null, failure);
-                    return;
-                }
-                if (!processPoll(pollResult)) return;
+                int result = pending.handOff();
+                if (result == StreamPoll.WAITING || !processPoll((byte) result)) return;
             }
             finalizeIfIdle();
-        }
-
-        private void finishPoll(Byte pollResult, Throwable failure) {
-            if (failure != null) {
-                try {
-                    requestTermination();
-                } catch (Throwable terminationFailure) {
-                    failure.addSuppressed(terminationFailure);
-                }
-                throw BoltFfiStream.failure(failure);
-            }
-            if (processPoll(pollResult)) drive();
         }
 
         private boolean processPoll(byte pollResult) {
