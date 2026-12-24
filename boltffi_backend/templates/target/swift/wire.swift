@@ -1,14 +1,14 @@
 @usableFromInline struct WireReader {
-    @usableFromInline let data: Data
+    @usableFromInline let buffer: UnsafeRawBufferPointer
     @usableFromInline var position: Int
 
-    @inlinable init(data: Data, position: Int = 0) {
-        self.data = data
+    @inlinable init(buffer: UnsafeRawBufferPointer, position: Int = 0) {
+        self.buffer = buffer
         self.position = position
     }
 
     @inlinable init(ptr: UnsafePointer<UInt8>, len: Int) {
-        self.data = Data(bytes: ptr, count: len)
+        self.buffer = UnsafeRawBufferPointer(start: ptr, count: len)
         self.position = 0
     }
 
@@ -17,7 +17,7 @@
     }
 
     @inlinable mutating func readU8() -> UInt8 {
-        let value = data[position]
+        let value = buffer[position]
         position += 1
         return value
     }
@@ -27,9 +27,7 @@
     }
 
     @inlinable mutating func readU16() -> UInt16 {
-        let value = data.withUnsafeBytes { buffer in
-            buffer.loadUnaligned(fromByteOffset: position, as: UInt16.self)
-        }
+        let value = buffer.loadUnaligned(fromByteOffset: position, as: UInt16.self)
         position += 2
         return UInt16(littleEndian: value)
     }
@@ -39,9 +37,7 @@
     }
 
     @inlinable mutating func readU32() -> UInt32 {
-        let value = data.withUnsafeBytes { buffer in
-            buffer.loadUnaligned(fromByteOffset: position, as: UInt32.self)
-        }
+        let value = buffer.loadUnaligned(fromByteOffset: position, as: UInt32.self)
         position += 4
         return UInt32(littleEndian: value)
     }
@@ -51,9 +47,7 @@
     }
 
     @inlinable mutating func readU64() -> UInt64 {
-        let value = data.withUnsafeBytes { buffer in
-            buffer.loadUnaligned(fromByteOffset: position, as: UInt64.self)
-        }
+        let value = buffer.loadUnaligned(fromByteOffset: position, as: UInt64.self)
         position += 8
         return UInt64(littleEndian: value)
     }
@@ -79,11 +73,8 @@
         guard length > 0 else { return "" }
         let start = position
         position += length
-        return data.withUnsafeBytes { bytes in
-            let pointer = bytes.baseAddress!.advanced(by: start).assumingMemoryBound(to: UInt8.self)
-            let buffer = UnsafeBufferPointer(start: pointer, count: length)
-            return String(decoding: buffer, as: UTF8.self)
-        }
+        let pointer = buffer.baseAddress!.advanced(by: start).assumingMemoryBound(to: UInt8.self)
+        return String(decoding: UnsafeBufferPointer(start: pointer, count: length), as: UTF8.self)
     }
 
     @inlinable mutating func readBytes() -> Data {
@@ -91,7 +82,7 @@
         guard length > 0 else { return Data() }
         let start = position
         position += length
-        return Data(data[start..<(start + length)])
+        return Data(bytes: buffer.baseAddress!.advanced(by: start), count: length)
     }
 
     @inlinable mutating func readDuration() -> TimeInterval {
@@ -184,18 +175,20 @@
 }
 
 @usableFromInline struct WireWriter {
-    @usableFromInline var data: Data
+    @usableFromInline var bytes: [UInt8]
 
     @inlinable init(capacity: Int = 64) {
-        self.data = Data(capacity: capacity)
+        self.bytes = []
+        self.bytes.reserveCapacity(capacity)
     }
 
     @inlinable mutating func pad(_ count: Int) {
-        data.append(contentsOf: repeatElement(0, count: count))
+        guard count > 0 else { return }
+        bytes.append(contentsOf: repeatElement(0, count: count))
     }
 
     @inlinable mutating func writeU8(_ value: UInt8) {
-        data.append(value)
+        bytes.append(value)
     }
 
     @inlinable mutating func writeI8(_ value: Int8) {
@@ -203,10 +196,8 @@
     }
 
     @inlinable mutating func writeU16(_ value: UInt16) {
-        var value = value.littleEndian
-        Swift.withUnsafeBytes(of: &value) { bytes in
-            data.append(contentsOf: bytes)
-        }
+        bytes.append(UInt8(truncatingIfNeeded: value))
+        bytes.append(UInt8(truncatingIfNeeded: value &>> 8))
     }
 
     @inlinable mutating func writeI16(_ value: Int16) {
@@ -214,10 +205,10 @@
     }
 
     @inlinable mutating func writeU32(_ value: UInt32) {
-        var value = value.littleEndian
-        Swift.withUnsafeBytes(of: &value) { bytes in
-            data.append(contentsOf: bytes)
-        }
+        bytes.append(UInt8(truncatingIfNeeded: value))
+        bytes.append(UInt8(truncatingIfNeeded: value &>> 8))
+        bytes.append(UInt8(truncatingIfNeeded: value &>> 16))
+        bytes.append(UInt8(truncatingIfNeeded: value &>> 24))
     }
 
     @inlinable mutating func writeI32(_ value: Int32) {
@@ -225,10 +216,14 @@
     }
 
     @inlinable mutating func writeU64(_ value: UInt64) {
-        var value = value.littleEndian
-        Swift.withUnsafeBytes(of: &value) { bytes in
-            data.append(contentsOf: bytes)
-        }
+        bytes.append(UInt8(truncatingIfNeeded: value))
+        bytes.append(UInt8(truncatingIfNeeded: value &>> 8))
+        bytes.append(UInt8(truncatingIfNeeded: value &>> 16))
+        bytes.append(UInt8(truncatingIfNeeded: value &>> 24))
+        bytes.append(UInt8(truncatingIfNeeded: value &>> 32))
+        bytes.append(UInt8(truncatingIfNeeded: value &>> 40))
+        bytes.append(UInt8(truncatingIfNeeded: value &>> 48))
+        bytes.append(UInt8(truncatingIfNeeded: value &>> 56))
     }
 
     @inlinable mutating func writeI64(_ value: Int64) {
@@ -251,13 +246,13 @@
         var value = value
         value.withUTF8 { utf8 in
             writeU32(UInt32(utf8.count))
-            data.append(contentsOf: utf8)
+            bytes.append(contentsOf: utf8)
         }
     }
 
     @inlinable mutating func writeBytes(_ value: Data) {
         writeU32(UInt32(value.count))
-        data.append(contentsOf: value)
+        bytes.append(contentsOf: value)
     }
 
     @inlinable mutating func writeDuration(_ value: TimeInterval) {
@@ -342,8 +337,8 @@
         }
     }
 
-    @inlinable func finalize() -> Data {
-        data
+    @inlinable func finalize() -> [UInt8] {
+        bytes
     }
 }
 
@@ -352,14 +347,14 @@
     _ length: Int,
     _ decode: (inout WireReader) -> T
 ) -> T {
-    var reader = WireReader(ptr: pointer!, len: length)
+    var reader = WireReader(buffer: UnsafeRawBufferPointer(start: pointer, count: length))
     return decode(&reader)
 }
 
 @inlinable func boltffiEncode(_ body: (inout WireWriter) -> Void) -> [UInt8] {
     var writer = WireWriter()
     body(&writer)
-    return [UInt8](writer.finalize())
+    return writer.finalize()
 }
 
 func boltffiEncodeUnexpectedCallbackError(_ error: Error) -> FfiBuf_u8 {
